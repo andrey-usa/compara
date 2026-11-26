@@ -90,7 +90,7 @@ pub enum Work {
 ///
 /// A stack is a private mapping, and `RLIMIT_DATA` counts all of it whether
 /// or not a thread touches it. Three of the runtime's 2 MB stacks were 6 MB
-/// of the 20 MB a named sortmerge starts from, for threads that went no
+/// of the 20 MB a named sortmerge started from, for threads that went no
 /// deeper than 19 KB. Measured, painting each stack at its thread's start
 /// and reading it at the end: the deepest of 11,000 engine threads in the
 /// test suite (release optimizations) was 70 KB, the report's deflate, then

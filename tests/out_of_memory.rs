@@ -375,7 +375,7 @@ fn a_csv_pair_too_big_for_the_heap_is_compared_by_spilling() {
 #[test]
 fn a_named_sortmerge_without_room_is_refused_up_front() {
     let f = Fixture::new();
-    let run = run_script(16 * 1024, &f.a(), &f.b(), "--engine sortmerge");
+    let run = run_script(8 * 1024, &f.a(), &f.b(), "--engine sortmerge");
     assert!(!run.hung, "hung");
     assert_eq!(run.code, Some(2), "stderr: {}", run.stderr);
     assert!(
@@ -583,8 +583,9 @@ fn a_named_sortmerge_near_its_floor_answers_rather_than_aborting() {
     let (code, free, err) = run(None, 4);
     assert_eq!(code, Some(1), "{err}");
     let (mut failed, mut answered) = (Vec::new(), 0);
+    // From the least the engine is started with up, past the band that aborted.
     for threads in [4, 16] {
-        for mb in 24..=31 {
+        for mb in 10..=31 {
             let kb = mb * 1024 + 512;
             let (code, counts, err) = run(Some(kb), threads);
             match code {
@@ -601,7 +602,7 @@ fn a_named_sortmerge_near_its_floor_answers_rather_than_aborting() {
     let _ = fs::remove_dir_all(&dir);
     assert!(
         failed.is_empty(),
-        "{} of 16 runs neither answered as the unlimited run ({free:?}) nor refused:\n{}",
+        "{} of 44 runs neither answered as the unlimited run ({free:?}) nor refused:\n{}",
         failed.len(),
         failed.join("\n")
     );
@@ -911,7 +912,7 @@ fn auto_under_a_heap_limit_answers_where_a_named_sortmerge_does() {
     assert_eq!(code, Some(1), "{err}");
     let (mut failed, mut compared, mut fell_back) = (Vec::new(), 0, 0);
     for threads in [4, 16] {
-        for mb in [20, 24, 28, 32] {
+        for mb in [10, 14, 20, 24, 28, 32] {
             let kb = mb * 1024;
             let (named, named_counts, _) = run(Some(kb), "sortmerge", threads);
             if named != Some(1) || named_counts != free {
@@ -950,7 +951,7 @@ fn auto_under_a_heap_limit_answers_where_a_named_sortmerge_does() {
 /// past the cap, and built the report's section from it at the end, none of
 /// it asked for with a refusal: with 60,000 keys twice each, every run from
 /// 20 to 26 MB ended on signal 6 ("memory allocation of 972778 bytes
-/// failed", then of 128 bytes), above the 20 MB the engine starts from.
+/// failed", then of 128 bytes), above the 20 MB the engine started from then.
 #[test]
 fn a_file_whose_keys_all_repeat_is_compared_at_the_heap_limit() {
     let dir = std::env::temp_dir().join(format!("compara-oom-dups-{}", std::process::id()));

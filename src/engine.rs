@@ -278,10 +278,17 @@ pub fn head(path: &Path, want: usize, opt: &Options) -> Result<(Vec<String>, Vec
 
 /// The least heap a named sortmerge is started with: below it the engine's
 /// threads, batches and read-ahead do not always fit. Runs there are refused
-/// mid-run (exit 2), where they once ended on signal 6; the 200k- and 2M-row
-/// pairs were refused at up to 17.5 MB, and answered at every limit from 18
-/// MB, as the 10M-row pair did from 20 MB.
-const SORTMERGE_MIN: u64 = 20 << 20;
+/// mid-run (exit 2), where they once ended on signal 6. On builds that start
+/// it from 4 MB, every 0.5 MB from 4 to 32 MB, threads 4 and 16, three
+/// rounds: the 200,000- and 2M-row pairs and one whose every key repeats were
+/// refused by a named sortmerge at up to 6.5 MB and under `auto` at up to 8
+/// MB, and answered at every limit from 8.5 MB. The 10M-row pair, at 4 to 12
+/// MB by 2 and to 32 MB by 4, was refused by a named sortmerge at 6 MB only;
+/// under `auto` at 16 threads, once in 30 runs, at 24 MB, where the build
+/// before the thread stacks were made smaller was twice, at 10 and 12 MB: in
+/// `turbo`'s handover, not for want of this least, and no longer since its
+/// threads share one heap ([`crate::memory::one_heap_under_limit`]).
+const SORTMERGE_MIN: u64 = 10 << 20;
 
 /// The heap below which a CSV pair that does not fit `turbo` is refused
 /// rather than handed to `sortmerge`. It was twice the named engine's least,

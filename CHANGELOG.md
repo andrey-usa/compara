@@ -8,12 +8,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
-- Under a heap limit (`ulimit -d`, or a container's), the threads an engine
-  starts for its own work (a lane, a sort, the merge's read-ahead, a Parquet
-  decode) run on smaller stacks, which the limit counts whether or not a
-  thread goes deep into them; a thread that opens an input, which may run a
-  transfer, keeps the runtime's stack. As many threads start as before: what
-  the smaller stacks give back goes to the data.
+- A named `sortmerge` starts under smaller heap limits (`ulimit -d`, or a
+  container's) than before, and under `--engine auto` a CSV pair that does
+  not fit `turbo` falls back to it under those limits too. Under a heap
+  limit, the threads an engine starts for its own work (a lane, a sort, the
+  merge's read-ahead, a Parquet decode) run on smaller stacks, which the
+  limit counts whether or not a thread goes deep into them; a thread that
+  opens an input, which may run a transfer, keeps the runtime's stack. As
+  many threads start as before: what the smaller stacks give back goes to
+  the data.
 
 ### Fixed
 
