@@ -85,9 +85,10 @@ const RELEASE_STEP: usize = 8 << 20;
 /// Proofs between the insertion's releases of its file, where it releases.
 ///
 /// The sweep has released every row it read, and the insertion reads some
-/// back: a key whose stored hash matches an earlier key's is proved against
-/// that row's bytes, which on 10M generated rows is about 25,000 rows a side
-/// (32-bit hashes collide that often, and the repeated keys are proved too).
+/// back: a key whose stored hash and check byte match an earlier key's is
+/// proved against that row's bytes -- every repeated key, and the distinct
+/// keys whose 40 stored bits collide, about 100 a side on 10M generated rows
+/// (`check_of`).
 /// A read maps a whole folio of the page cache, often a few hundred
 /// kilobytes, so that many scattered reads would map most of the file back.
 /// Releasing the file every so many proofs bounds that at about this many
@@ -560,6 +561,30 @@ fn key_hash(slab: &Slab, fields: &[Field], key_size: usize, opt: &Options) -> u6
     }
 }
 
+/// The stored hash: the full hash's high half XOR its low half.
+#[inline(always)]
+fn fold(hash: u64) -> u32 {
+    (hash ^ (hash >> 32)) as u32
+}
+
+/// Eight more bits of the full hash, kept beside the folded one for the
+/// insertion's equality filter. The fold leaves the high half free -- for a
+/// given fold, the high half can be anything -- so its top byte is
+/// independent of the fold and rejects 255 in 256 of the keys whose folds
+/// collide.
+///
+/// Those collisions grow with the square of the rows: among `n` distinct keys
+/// about `n * n / 2^33` pairs share a 32-bit fold, 11,600 at 10M rows a side
+/// and 1.16M at 100M. Each one used to be proved by reading both rows' keys
+/// back from the file, at random; at 100M those reads were 21s and 50s of
+/// the two insertions on a 15 GB host, where the pair (10 GB) and its
+/// indexes (6 GB) no longer fit in memory together and every read went to
+/// the disk. With the byte, 4,500 are left at 100M.
+#[inline(always)]
+fn check_of(hash: u64) -> u8 {
+    (hash >> 56) as u8
+}
+
 /// `COMPARA_NARROW_HASH=<bits>` folds every key's hash into one of `1 << bits`
 /// values, still spread over the table, so that different keys share a full
 /// hash. It is how the tests reach the code that tells such keys apart, which
@@ -720,11 +745,12 @@ fn table_slots(rows: usize) -> usize {
 }
 
 /// The heap one side's key index reserves for `rows` rows, at the least: an
-/// offset (8 bytes), a hash (4), a first row (4) and a count (4) per row, and a
-/// 4-byte slot per table entry. The report, the changed cells and the sweep's
-/// own buffers come on top, so a pair this says does not fit cannot.
+/// offset (8 bytes), a hash (4), its check (1), a first row (4) and a count
+/// (4) per row, and a 4-byte slot per table entry. The report, the changed
+/// cells and the sweep's own buffers come on top, so a pair this says does
+/// not fit cannot.
 fn index_bytes(rows: u64) -> u64 {
-    rows.saturating_mul(20)
+    rows.saturating_mul(21)
         .saturating_add((table_slots(rows as usize) as u64).saturating_mul(4))
 }
 
@@ -984,6 +1010,8 @@ struct Chunk {
     // build's: the slot was the folded hash masked, and the fold is the
     // stored value now.
     hash: Vec<u32>,
+    // The full hash's top byte (see `check_of`).
+    check: Vec<u8>,
 }
 
 impl Chunk {
@@ -994,13 +1022,15 @@ impl Chunk {
     /// kept it out of line, 13M instructions of calls on the perf gate's
     /// 200k-row CSV pair.
     #[inline(always)]
-    fn push(&mut self, at: u64, hash: u32) -> Result<()> {
+    fn push(&mut self, at: u64, hash: u32, check: u8) -> Result<()> {
         if self.at.len() == self.at.capacity() {
             alloc::room(&mut self.at, 1, "one offset per row")?;
             alloc::room(&mut self.hash, 1, "one hash per row")?;
+            alloc::room(&mut self.check, 1, "one hash check per row")?;
         }
         self.at.push(at);
         self.hash.push(hash);
+        self.check.push(check);
         Ok(())
     }
 }
@@ -1014,6 +1044,8 @@ struct RowIndex {
     row_at: Vec<u64>,
     // One stored hash per row: the full hash folded to 32 bits (see `Chunk`).
     row_hash: Vec<u32>,
+    /// One more byte of each row's hash, for the insertion (`check_of`).
+    row_check: Vec<u8>,
     table: Vec<u32>,
     /// Low bits of a slot holding `first_row` positions plus one; the high
     /// bits hold the top of the key's hash as a tag. Chosen from the row count
@@ -1168,24 +1200,38 @@ impl RowIndex {
         // chunk released as soon as it has been. With one chunk that is no copy
         // at all where there used to be two pushes a row into a second pair of
         // lists the size of the file.
-        let (mut row_at, mut row_hash) = match chunks.first_mut() {
-            Some(c) => (std::mem::take(&mut c.at), std::mem::take(&mut c.hash)),
-            None => (Vec::new(), Vec::new()),
+        let (mut row_at, mut row_hash, mut row_check) = match chunks.first_mut() {
+            Some(c) => (
+                std::mem::take(&mut c.at),
+                std::mem::take(&mut c.hash),
+                std::mem::take(&mut c.check),
+            ),
+            None => (Vec::new(), Vec::new(), Vec::new()),
         };
         let rest = total - row_at.len();
         alloc::grow(&mut row_at, rest, "one offset per row")?;
         alloc::grow(&mut row_hash, rest, "one hash per row")?;
+        alloc::grow(&mut row_check, rest, "one hash check per row")?;
         // The rest are copied in, each by a thread of its own and released
         // as soon as it has been: at 150M rows that is 1.8 GB, which on one
         // thread was a second or more of every index's build.
-        let (ats, hashes): (Vec<Vec<u64>>, Vec<Vec<u32>>) =
-            chunks.drain(..).skip(1).map(|c| (c.at, c.hash)).unzip();
+        let mut checks: Vec<Vec<u8>> = Vec::new();
+        let (ats, hashes): (Vec<Vec<u64>>, Vec<Vec<u32>>) = chunks
+            .drain(..)
+            .skip(1)
+            .map(|c| {
+                checks.push(c.check);
+                (c.at, c.hash)
+            })
+            .unzip();
         append_in_parallel(&mut row_at, ats)?;
         append_in_parallel(&mut row_hash, hashes)?;
+        append_in_parallel(&mut row_check, checks)?;
         drop(chunks);
         let mut idx = RowIndex {
             row_at,
             row_hash,
+            row_check,
             table: empty_table(cap)?,
             pos_bits,
             pos_mask,
@@ -1291,7 +1337,9 @@ impl RowIndex {
             if self.tag_is(word, hash) {
                 let key = self.pos_of(word);
                 let candidate = self.first_row[key];
-                if self.row_hash[candidate as usize] == hash {
+                if self.row_hash[candidate as usize] == hash
+                    && self.row_check[candidate as usize] == self.row_check[row as usize]
+                {
                     self.proofs += 1;
                     if self.proofs.is_multiple_of(PROOF_RELEASE) {
                         side.slab.release_all();
@@ -1576,7 +1624,9 @@ impl RowIndex {
                 }
                 if self.tag_is(word, hash) {
                     let candidate = self.pos_of(word);
-                    if self.row_hash[candidate] == hash {
+                    if self.row_hash[candidate] == hash
+                        && self.row_check[candidate] == self.row_check[row]
+                    {
                         // Taken as the same key now, proved below.
                         side.slab.will_need(self.row_at[row] as usize, PAGE);
                         side.slab.will_need(self.row_at[candidate] as usize, PAGE);
@@ -2136,6 +2186,7 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
         let mut chunk = Chunk {
             at: Vec::new(),
             hash: Vec::new(),
+            check: Vec::new(),
         };
         // The fused join's counts live in the worker that joined them: no
         // lock, no sharing, just returned with the chunk.
@@ -2189,7 +2240,7 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
             // Folded here, once, at the sweep: every later use -- the
             // tag, the slot, the equality filter -- reads the stored
             // value, so a stored hash is always the same 32 bits.
-            chunk.push(pos as u64, (hash ^ (hash >> 32)) as u32)?;
+            chunk.push(pos as u64, fold(hash), check_of(hash))?;
             // The row before this one ends where this one starts, and its
             // pages are still hot: the fused join takes it now, rather than
             // re-reading it after the sweep.
@@ -2248,17 +2299,16 @@ fn sweep_columnar(
         let mut chunk = Chunk {
             at: alloc::sized(hi - lo, "one offset per row")?,
             hash: alloc::sized(hi - lo, "one hash per row")?,
+            check: alloc::sized(hi - lo, "one hash check per row")?,
         };
         let mut fields = vec![ABSENT; side.width];
         for row in lo..hi {
             side.fields_at(row as u64, &mut fields);
             chunk.at.push(row as u64);
-            // Same fold as the text sweep: the stored hash is the full
-            // hash's high half XOR its low half.
-            chunk.hash.push({
-                let h = key_hash(&side.slab, &fields, key_size, opt);
-                (h ^ (h >> 32)) as u32
-            });
+            // Same fold and check as the text sweep.
+            let h = key_hash(&side.slab, &fields, key_size, opt);
+            chunk.hash.push(fold(h));
+            chunk.check.push(check_of(h));
         }
         Ok(chunk)
     });
@@ -5575,5 +5625,80 @@ mod sort_tests {
                 assert_eq!(unstable, want, "{n} rows, unstable");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::*;
+
+    /// Pairs of rows, each with an earlier one, whose stored hashes `same`
+    /// calls equal: what the insertion would prove over distinct keys, since
+    /// a linear probe from a key's home slot passes every earlier key with
+    /// the same home slot.
+    fn earlier_equal<K: std::hash::Hash + Eq>(keys: impl Iterator<Item = K>) -> usize {
+        let mut seen: HashMap<K, usize> = HashMap::new();
+        let mut pairs = 0;
+        for k in keys {
+            let n = seen.entry(k).or_insert(0);
+            pairs += *n;
+            *n += 1;
+        }
+        pairs
+    }
+
+    /// Among 400,000 distinct keys about 19 pairs share a 32-bit fold, and
+    /// each was a read of both rows back from the file. The check byte lets
+    /// through only those whose byte matches too: the insertion proves
+    /// exactly the pairs that share fold and byte, and no key is taken for
+    /// another.
+    #[test]
+    fn the_check_byte_spares_the_proofs_of_distinct_keys() {
+        let rows = 400_000;
+        let mut text = String::from("id,v\n");
+        for i in 0..rows {
+            text.push_str(&format!("{i},x\n"));
+        }
+        let dir = std::env::temp_dir().join(format!("compara-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.csv");
+        std::fs::write(&path, text).unwrap();
+
+        let opt = Options::with_key(["id"]);
+        let input = Input::open(&path, &opt).unwrap();
+        let id = "id".to_string();
+        let side = input.project(&[&id], 1, 1).unwrap();
+        let (idx, _) = RowIndex::build(&side, 1, &opt, 1, "", None, None, None).unwrap();
+        drop(side);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(idx.rows, rows as i64);
+        assert_eq!(idx.dup_keys, 0);
+        assert_eq!(idx.first_row.len(), rows);
+        let folds = earlier_equal(idx.row_hash.iter().copied());
+        let both = earlier_equal(
+            idx.row_hash
+                .iter()
+                .zip(&idx.row_check)
+                .map(|(&h, &c)| (h, c)),
+        );
+        assert_eq!(idx.proofs, both);
+        // About nineteen expected: none at all for one hash seed in a hundred
+        // million, and all of them matching on the byte too far less often.
+        assert!(
+            folds > both,
+            "{folds} fold collisions, {both} with the byte too"
+        );
+    }
+
+    #[test]
+    fn the_check_byte_is_the_full_hash_s_top_byte() {
+        let h = 0xA5_00_00_00_12_34_56_78u64;
+        assert_eq!(check_of(h), 0xA5);
+        assert_eq!(fold(h), 0xA500_0000 ^ 0x1234_5678);
+        // The same fold with another high half: the byte tells them apart.
+        let g = h ^ 0xFF00_0000_FF00_0000;
+        assert_eq!(fold(g), fold(h));
+        assert_ne!(check_of(g), check_of(h));
     }
 }
