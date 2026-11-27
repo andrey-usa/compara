@@ -568,7 +568,7 @@ fn fold(hash: u64) -> u32 {
 }
 
 /// Eight more bits of the full hash, kept beside the folded one for the
-/// insertion's equality filter. The fold leaves the high half free -- for a
+/// equality filter of the insertion and of the join's probe. The fold leaves the high half free -- for a
 /// given fold, the high half can be anything -- so its top byte is
 /// independent of the fold and rejects 255 in 256 of the keys whose folds
 /// collide.
@@ -1044,7 +1044,8 @@ struct RowIndex {
     row_at: Vec<u64>,
     // One stored hash per row: the full hash folded to 32 bits (see `Chunk`).
     row_hash: Vec<u32>,
-    /// One more byte of each row's hash, for the insertion (`check_of`).
+    /// One more byte of each row's hash, for the insertion and the probe
+    /// (`check_of`).
     row_check: Vec<u8>,
     table: Vec<u32>,
     /// Low bits of a slot holding `first_row` positions plus one; the high
@@ -1752,6 +1753,7 @@ impl RowIndex {
         other: &Slab,
         fields: Option<&[Field]>,
         hash: u32,
+        check: u8,
         key_size: usize,
         opt: &Options,
         span: Option<Proof<'_>>,
@@ -1765,7 +1767,9 @@ impl RowIndex {
             }
             if self.tag_is(word, hash) {
                 let candidate = self.first_row[self.pos_of(word)];
-                if self.row_hash[candidate as usize] == hash {
+                if self.row_hash[candidate as usize] == hash
+                    && self.row_check[candidate as usize] == check
+                {
                     // The bytes first, where the caller offered them. A candidate
                     // whose row opens with the same bytes as far as either file
                     // reads has the same keys and the same columns, and neither
@@ -1909,6 +1913,7 @@ impl RowSink<'_> {
         from: u64,
         end: u64,
         hash: u32,
+        check: u8,
         next_hash: Option<u32>,
     ) {
         if let Some(next) = next_hash {
@@ -1922,6 +1927,7 @@ impl RowSink<'_> {
             from as usize,
             end as usize,
             hash,
+            check,
             j,
             self.seen,
         );
@@ -2255,6 +2261,7 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
                     chunk.at[j],
                     pos as u64,
                     chunk.hash[j],
+                    chunk.check[j],
                     Some(chunk.hash[j + 1]),
                 );
             }
@@ -2273,7 +2280,16 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
             && let Some(&lo) = chunk.at.last()
         {
             let j = chunk.at.len() - 1;
-            s.row(part, scratch, j, lo, pos as u64, chunk.hash[j], None);
+            s.row(
+                part,
+                scratch,
+                j,
+                lo,
+                pos as u64,
+                chunk.hash[j],
+                chunk.check[j],
+                None,
+            );
         }
         if let (Some(s), Some((_, scratch))) = (sink, fused.as_mut()) {
             settle_b(s.ctx, scratch);
@@ -2862,6 +2878,7 @@ fn join_row(
     from: usize,
     end: usize,
     hash: u32,
+    check: u8,
     k: usize,
     seen: &[AtomicU64],
 ) -> i32 {
@@ -2889,6 +2906,7 @@ fn join_row(
                 &ctx.a.slab,
                 None,
                 hash,
+                check,
                 ctx.key_size,
                 ctx.opt,
                 None,
@@ -2926,6 +2944,7 @@ fn join_row(
             &ctx.a.slab,
             None,
             hash,
+            check,
             ctx.key_size,
             ctx.opt,
             None,
@@ -2958,6 +2977,7 @@ fn join_row(
                     &ctx.a.slab,
                     None,
                     hash,
+                    check,
                     ctx.key_size,
                     ctx.opt,
                     span,
@@ -3071,6 +3091,7 @@ fn join_row(
         &ctx.a.slab,
         Some(&scratch.fa),
         hash,
+        check,
         ctx.key_size,
         ctx.opt,
         span,
@@ -3369,6 +3390,7 @@ fn join(
                 ai.row_at[row as usize] as usize,
                 row_end(ai, row, data_len),
                 hash,
+                ai.row_check[row as usize],
                 i,
                 &seen,
             );
@@ -3878,6 +3900,7 @@ fn fused_join<'x>(
                 ai.row_at[row as usize] as usize,
                 row_end(&ai, row, data_len),
                 ai.row_hash[row as usize],
+                ai.row_check[row as usize],
                 k,
                 &seen,
             );
@@ -4131,6 +4154,7 @@ fn fused_picks(
                 ai.row_at[row] as usize,
                 row_end(ai, row as i32, data_len),
                 ai.row_hash[row],
+                ai.row_check[row],
                 row - swept.rows.start,
                 seen,
             );
@@ -5689,6 +5713,90 @@ mod check_tests {
             folds > both,
             "{folds} fold collisions, {both} with the byte too"
         );
+    }
+
+    /// The join's probe: a candidate whose fold matches but whose check byte
+    /// does not is passed over without its row being read. The probe is
+    /// handed the candidate's own key bytes, so a lookup that read the row
+    /// would prove it the same key; only the byte keeps it out.
+    #[test]
+    fn the_probe_passes_over_a_fold_match_whose_byte_differs() {
+        let mut text = String::from("id,v\n");
+        for i in 0..1000 {
+            text.push_str(&format!("{i},x\n"));
+        }
+        let dir = std::env::temp_dir().join(format!("compara-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.csv");
+        std::fs::write(&path, text).unwrap();
+
+        let opt = Options::with_key(["id"]);
+        let input = Input::open(&path, &opt).unwrap();
+        let id = "id".to_string();
+        let side = input.project(&[&id], 1, 1).unwrap();
+        let (idx, _) = RowIndex::build(&side, 1, &opt, 1, "", None, None, None).unwrap();
+        let mut probe = vec![ABSENT; side.width];
+        let mut fields = vec![ABSENT; side.width];
+        for row in [0usize, 7, 500, 999] {
+            let (hash, check) = (idx.row_hash[row], idx.row_check[row]);
+            let key = row.to_string();
+            let span = || {
+                Some(Proof::Csv {
+                    bytes: key.as_bytes(),
+                    delimiter: b',',
+                })
+            };
+            let found = idx.lookup(
+                &side,
+                &side.slab,
+                None,
+                hash,
+                check,
+                1,
+                &opt,
+                span(),
+                &mut probe,
+            );
+            assert_eq!(found, Some((row as i32, true)), "row {row}, its own byte");
+            for other in [check ^ 1, check ^ 0x80, !check] {
+                let found = idx.lookup(
+                    &side,
+                    &side.slab,
+                    None,
+                    hash,
+                    other,
+                    1,
+                    &opt,
+                    span(),
+                    &mut probe,
+                );
+                assert_eq!(found, None, "row {row}, byte {other:#04x} for {check:#04x}");
+                // Unproven, and with the fields to compare: still passed over.
+                assert_eq!(
+                    idx.lookup(
+                        &side, &side.slab, None, hash, other, 1, &opt, None, &mut probe
+                    ),
+                    None
+                );
+                side.fields_at(idx.row_at[row], &mut fields);
+                assert_eq!(
+                    idx.lookup(
+                        &side,
+                        &side.slab,
+                        Some(&fields),
+                        hash,
+                        other,
+                        1,
+                        &opt,
+                        None,
+                        &mut probe
+                    ),
+                    None
+                );
+            }
+        }
+        drop(side);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
