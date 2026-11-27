@@ -185,6 +185,7 @@ fn main() -> ExitCode {
     compara::alloc::hold_reserve();
     // Inside a container, out of memory is a refusal, not an OOM kill.
     compara::memory::contain();
+    compara::memory::one_heap_under_limit();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let status = run(&args);
     report_peak_rss();

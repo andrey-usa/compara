@@ -397,6 +397,39 @@ pub fn write_out(file: &std::fs::File) {
     flush::all_and_forget(file);
 }
 
+/// Under a heap limit, has the C library keep one heap for every thread
+/// rather than one for each thread that allocates, so that the room one
+/// thread frees is room for any other.
+///
+/// glibc gives a thread its own arena (up to eight a core), and an arena
+/// other than the first never gives back the room its heap grew to: what is
+/// freed there is discarded but stays mapped writable (it is unmapped only
+/// under `vm.overcommit_memory` = 2), and `RLIMIT_DATA` counts it. Nor can a
+/// thread attached to another arena use it. Under `--engine auto`, `turbo`'s
+/// lanes left up to 16 MB of a 24 MB limit in one such arena when the pair
+/// was handed to `sortmerge`, with 140 KB of it in use (the 10M-row pair at
+/// 16 threads), and `sortmerge` was refused wherever its threads were not the
+/// ones attached there, about one run in twenty, where a named `sortmerge`
+/// answered. The first arena grows and shrinks at the program break, and
+/// [`release_free`] gives back what it holds free.
+///
+/// Called before any thread is started. Without a limit, or with another C
+/// library, it does nothing.
+pub fn one_heap_under_limit() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if heap_limit().is_some() {
+        const M_ARENA_MAX: std::ffi::c_int = -8;
+        unsafe extern "C" {
+            fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        // SAFETY: mallopt sets one of the allocator's parameters; this one
+        // bounds the arenas threads are given from here on.
+        unsafe {
+            mallopt(M_ARENA_MAX, 1);
+        }
+    }
+}
+
 /// Hands memory the allocator holds but nothing uses back to the system, after
 /// an engine that ran out of it: the next engine starts from what it needs,
 /// not from what the last one left in the allocator's free lists.

@@ -30,6 +30,12 @@ name = "compara-bench"
 path = "src/bin/bench.rs"
 required-features = ["bench"]
 
+# Without the test harness: the arena setting it checks is made before any
+# other thread allocates, and the harness runs each test on a thread of its own.
+[[test]]
+name = "one_heap"
+harness = false
+
 [features]
 default = ["cloud"]
 # The benchmark harness: `cargo run --release --features bench --bin compara-bench`.

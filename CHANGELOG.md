@@ -36,6 +36,12 @@ All notable changes to this project are documented here. The format follows
   copies a changed row only when the report's list holds it. With the heap
   that full, `sortmerge` could also abort in giving a block of rows back to
   the merge's read-ahead; that no longer allocates.
+- Under a heap limit, `--engine auto` was sometimes refused (exit 2) where
+  a named `sortmerge` answered, on a pair `turbo` handed on for want of
+  memory: the C library kept the room `turbo`'s threads had freed mapped in
+  heaps of their own, which the limit counts and which `sortmerge`'s
+  threads could not use. Under a heap limit, on Linux with glibc, every
+  thread now allocates from one heap, and what is freed there is given back.
 - The refusal of a row the merge's read-ahead has no room for is written in
   the room set aside for it, as `sortmerge`'s other refusals at the limit
   are, where formatting it afresh could abort too.
