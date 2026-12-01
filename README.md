@@ -15,12 +15,12 @@ Parquet a warehouse emits, a migration's source against its target.
 
 - Reads **CSV, TSV, JSON (newline-delimited or one array of objects) and
   Parquet**, and the two sides need not be in the same format.
-- Ten million rows × 20 columns of CSV in about a second on GitHub's
+- Ten million rows × 20 columns of CSV in under a second on GitHub's
   4-core runner with the files cached, where the fastest of DuckDB,
-  Polars, qsv and ClickHouse takes about 10 s; on Parquet as Polars or
-  DuckDB write it, about twice as fast as the fastest of them (1.7–2.2 s
-  vs 3.9–4.7 s); from a cold disk, little more than the time to read the
-  files (CSV 9.3 s vs 8.6 s to read)
+  Polars, qsv and ClickHouse takes 6.7 s; on Parquet as Polars or DuckDB
+  write it, 1.7–1.8 times as fast as the fastest of them (1.5–2.0 s vs
+  2.8–3.3 s); from a cold disk, little more than the time to read the
+  files, as with DuckDB (CSV 7.2 s, DuckDB 7.1 s, the read alone 6.8 s)
   ([benchmarks](https://andrey-usa.github.io/compara/benchmarks/results.html)).
 - Reads and writes **object storage and the web** directly (`s3://`,
   `gs://`, `az://`, `https://`), with each cloud's own credentials, and
@@ -88,14 +88,14 @@ changed and `--export-dir` for the rows.
 
 ## Benchmarks
 
-Two tables of 20 columns compared on a composite key (`-k account_id,txn_id -i updated_at`), every tool's unchanged, changed, added and removed counts checked identical, on GitHub's `ubuntu-24.04, image 20261116.376.1` (AMD EPYC 7763 64-Core Processor, 4 cores, 15 GB), [bench-contenders run 45112799027](https://github.com/andrey-usa/compara/actions/runs/45112799027), 2026-11-23, on pairs with no key twice in a file:
+Two tables of 20 columns compared on a composite key (`-k account_id,txn_id -i updated_at`), every tool's unchanged, changed, added and removed counts checked identical, on GitHub's `ubuntu-24.04, image 20261122.23.1` (Intel(R) Xeon(R) 6975P-C, 4 cores, 15 GB), [bench-contenders run 46510343218](https://github.com/andrey-usa/compara/actions/runs/46510343218), 2026-11-30, on pairs with no key twice in a file:
 
-| input, both files | compara 0.8.0 | DuckDB 2.0.1 | Polars 2.1.0 | qsv 29.0.0 | ClickHouse 26.9.36.3 |
+| input, both files | compara 0.9.0 | DuckDB 2.0.1 | Polars 2.2.0 | qsv 30.0.0 | ClickHouse 26.3.76.2 |
 |---|---|---|---|---|---|
-| 10M rows, CSV, 3,679 MB | **0.94 s (0.94-0.95)** · cold 9.32 s (9.30-9.33) · 3.1 s · 4,030 MB (511 private) | 9.87 s (9.81-9.89) · cold 10.19 s (10.16-10.23) · 37.1 s · 4,240 MB (4,178 private) | 9.75 s (9.67-9.99) · cold 13.37 s (13.25-13.56) · 35.7 s · 9,880 MB (9,816 private) | 11.72 s (10.07-11.96) · cold 10.76 s (10.38-12.29) · 27.8 s · 2,123 MB (2,096 private) | 30.04 s (29.88-30.26) · cold 29.97 s (29.77-30.30) · 75.8 s · 7,662 MB (5,986 private) |
-| 10M rows, Parquet by compara-gen-data, 1,609 MB | **1.16 s (1.14-1.17)** · cold 4.03 s (4.00-4.05) · 3.8 s · 2,776 MB (1,261 private) | 4.93 s (4.87-5.13) · cold 5.91 s (5.79-6.04) · 17.3 s · 5,044 MB (4,997 private) | 5.97 s (5.87-5.99) · cold 7.67 s (7.50-7.77) · 19.2 s · 10,760 MB (10,723 private) | not run | 23.82 s (23.52-23.98) · cold 23.99 s (23.84-24.21) · 51.6 s · 7,102 MB (6,157 private) |
-| 10M rows, Parquet by Polars, 609 MB | **2.24 s (2.22-2.43)** · cold 2.57 s (2.53-2.59) · 7.8 s · 3,138 MB (2,551 private) | 4.74 s (4.70-4.81) · cold 4.80 s (4.72-4.84) · 18.4 s · 3,572 MB (3,525 private) | 5.39 s (5.28-5.42) · cold 5.82 s (5.76-5.86) · 20.4 s · 9,084 MB (9,039 private) | not run | 23.39 s (23.27-23.56) · cold 23.47 s (23.33-23.82) · 49.3 s · 6,708 MB (6,212 private) |
-| 10M rows, Parquet by DuckDB, 964 MB | **1.73 s (1.72-1.74)** · cold 2.69 s (2.67-2.73) · 5.9 s · 3,589 MB (2,664 private) | 3.93 s (3.91-3.95) · cold 3.95 s (3.92-4.00) · 15.2 s · 3,417 MB (3,370 private) | 4.66 s (4.63-4.79) · cold 5.47 s (5.39-5.51) · 17.8 s · 8,534 MB (8,491 private) | not run | 22.88 s (22.82-23.12) · cold 23.20 s (23.03-23.26) · 47.1 s · 6,504 MB (5,849 private) |
+| 10M rows, CSV, 3,679 MB | **0.88 s (0.86-0.97)** · cold 7.16 s (6.83-7.27) · 2.9 s · 4,030 MB (511 private) | 6.65 s (6.63-6.74) · cold 7.14 s (6.95-7.22) · 25.4 s · 4,148 MB (4,086 private) | 9.01 s (7.50-10.26) · cold 12.27 s (11.33-13.60) · 33.5 s · 9,781 MB (9,706 private) | 7.80 s (7.62-7.88) · cold 8.15 s (7.72-8.41) · 20.5 s · 1,042 MB (1,012 private) | 9.82 s (9.73-9.93) · cold 10.15 s (9.94-10.20) · 32.3 s · 8,025 MB (6,130 private) |
+| 10M rows, Parquet by compara-gen-data, 1,609 MB | **1.06 s (1.06-1.11)** · cold 2.18 s (2.07-2.55) · 3.5 s · 2,639 MB (1,263 private) | 3.43 s (3.43-3.48) · cold 4.16 s (3.74-4.28) · 12.3 s · 4,894 MB (4,835 private) | 4.02 s (3.96-4.09) · cold 5.72 s (5.31-6.00) · 15.5 s · 8,047 MB (7,981 private) | not run | 6.06 s (5.97-6.14) · cold 6.26 s (6.20-6.29) · 19.4 s · 7,771 MB (6,863 private) |
+| 10M rows, Parquet by Polars, 609 MB | **1.95 s (1.89-2.00)** · cold 2.03 s (2.00-2.07) · 6.7 s · 3,032 MB (2,572 private) | 3.30 s (3.28-3.33) · cold 3.36 s (3.34-3.37) · 13.0 s · 3,610 MB (3,556 private) | 4.08 s (4.07-4.24) · cold 4.30 s (4.25-4.46) · 15.8 s · 7,911 MB (7,851 private) | not run | 5.79 s (5.71-5.82) · cold 5.86 s (5.79-6.00) · 17.9 s · 5,783 MB (5,335 private) |
+| 10M rows, Parquet by DuckDB, 964 MB | **1.53 s (1.49-1.58)** · cold 1.75 s (1.71-1.90) · 5.2 s · 3,472 MB (2,651 private) | 2.82 s (2.80-2.83) · cold 2.92 s (2.91-2.93) · 11.2 s · 3,427 MB (3,373 private) | 3.99 s (3.95-4.01) · cold 4.18 s (4.14-4.19) · 15.3 s · 8,236 MB (8,188 private) | not run | 5.24 s (5.16-5.32) · cold 5.42 s (5.36-5.48) · 16.7 s · 6,061 MB (5,446 private) |
 
 Smaller pairs, every run and the method: [Benchmarks](https://andrey-usa.github.io/compara/benchmarks/results.html).
 
@@ -103,7 +103,7 @@ Where a file repeats 0.01% of its keys, each compared by its first row as compar
 
 Each cell: wall time from a warm page cache, median of 5 runs (fastest-slowest in brackets) · CPU time (user and system) · peak memory (RSS, and in brackets the private part of it), of the median run; fastest median in bold. Every run starts from a stated page cache: warm (its inputs read to the end just before) is the first figure, cold (its inputs dropped from the page cache, so read from the disk) the second. DuckDB and Polars run from Python, and their time starts at their first read, after the interpreter's start and the import; qsv and ClickHouse are binaries timed as a whole process, like compara. qsv reads CSV only and is given the files with the ignored column already taken out (and, where keys repeat, each key's first row only), untimed (the page says how). ClickHouse (clickhouse-local) runs on the pairs with unique keys. The tools run in a different order each round. A tool the runner's kernel stopped for lack of memory says so.
 
-Where another tool did better in this run (by more than 2%): peak memory on 1M rows, CSV, 368 MB: qsv 135 MB, compara 411 MB; peak memory on 1M rows, CSV, repeated keys, 368 MB: qsv 222 MB, compara 411 MB; peak memory on 10M rows, CSV, 3,679 MB: qsv 2,123 MB, compara 4,030 MB; peak memory on 10M rows, Parquet by DuckDB, 964 MB: DuckDB 3,417 MB, compara 3,589 MB; peak memory on 10M rows, CSV, repeated keys, 3,679 MB: qsv 1,418 MB, compara 4,031 MB.
+Where another tool did better in this run (by more than 2%): peak memory on 1M rows, CSV, 368 MB: qsv 142 MB, compara 411 MB; peak memory on 1M rows, CSV, repeated keys, 368 MB: qsv 145 MB, compara 411 MB; peak memory on 10M rows, CSV, 3,679 MB: qsv 1,042 MB, compara 4,030 MB; peak memory on 10M rows, CSV, repeated keys, 3,679 MB: qsv 1,025 MB, compara 4,030 MB.
 
 The method, every run and object storage: [Benchmarks](https://andrey-usa.github.io/compara/benchmarks/results.html).
 
