@@ -132,6 +132,44 @@ impl Slab {
         let _ = (from, len);
     }
 
+    /// How many of `samples` pages, spread evenly over the mapped file, are in
+    /// the page cache now (mincore), and how many were asked about: whether a
+    /// pass over the file will wait on the disk. `None` for bytes not mapped
+    /// from a file, and where the kernel cannot be asked (not Linux).
+    ///
+    /// A sample and not every page: mincore over a whole 1.8 GB file looks up
+    /// 450,000 pages, where 64 lookups cost microseconds and still tell a
+    /// file in memory from one that is not.
+    pub(super) fn resident_pages(&self, samples: usize) -> Option<(usize, usize)> {
+        #[cfg(target_os = "linux")]
+        if let Bytes::Mapped { map, .. } = &self.bytes {
+            // Safety: sysconf reads a constant of the system.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            let page = usize::try_from(page).ok().filter(|&p| p > 0)?;
+            let pages = map.len().div_ceil(page);
+            let asked = samples.min(pages);
+            let mut have = 0;
+            for i in 0..asked {
+                let at = pages * i / asked * page;
+                let mut vec = 0u8;
+                // Safety: `at` is a multiple of the page size inside the
+                // mapping, which starts on a page (mmap), and one byte is
+                // asked about, so the kernel writes the one byte `vec` holds.
+                // mincore only reports; it changes nothing in the mapping.
+                let ok = unsafe {
+                    libc::mincore(map.as_ptr().add(at) as *mut libc::c_void, 1, &mut vec)
+                } == 0;
+                if !ok {
+                    return None;
+                }
+                have += usize::from(vec & 1);
+            }
+            return Some((have, asked));
+        }
+        let _ = samples;
+        None
+    }
+
     /// Has `release` let go of what it is given from here on: for a pair read
     /// past the memory it has, where the text engine joins inside A's sweep.
     ///
@@ -1608,6 +1646,52 @@ mod tests {
         slab.release_all();
         assert!(mapped_kb(&path) <= 8);
         assert_eq!(slab.data(), &text[..]);
+        drop(slab);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_pages_tells_a_file_on_disk_from_one_in_memory() {
+        use std::os::fd::AsRawFd;
+        let path = std::env::temp_dir().join(format!("compara-resident-{}", std::process::id()));
+        // 64 MB: a sample every megabyte, far past what reading the first
+        // page (the byte order mark) brings in ahead.
+        let text: Vec<u8> = (0..64u32 << 20).map(|i| b'a' + (i % 26) as u8).collect();
+        std::fs::write(&path, &text).expect("a temp file");
+        let file = std::fs::File::open(&path).expect("the file");
+        file.sync_all().expect("written out");
+        // Safety: a valid descriptor; the call only drops clean cached pages.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        // A file system in memory (tmpfs) keeps its pages whatever it is
+        // advised: there no file is ever on disk, so only the warm half holds.
+        let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // Safety: `path` is a valid C string for the call; `fs` is written by it.
+        let in_memory = unsafe {
+            let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("a path");
+            libc::statfs(c.as_ptr(), fs.as_mut_ptr()) == 0
+                && fs.assume_init().f_type == libc::TMPFS_MAGIC
+        };
+        let slab = Slab::map(&path).expect("the mapping");
+        let (have, asked) = slab.resident_pages(64).expect("a mapped file");
+        assert_eq!(asked, 64);
+        if !in_memory {
+            assert!(
+                have <= 2,
+                "{have} of {asked} sampled pages in memory after eviction"
+            );
+        }
+        assert_eq!(slab.data(), &text[..]);
+        assert_eq!(
+            slab.resident_pages(64),
+            Some((64, 64)),
+            "read whole, all resident"
+        );
+        assert_eq!(
+            Slab::owned(text[..10].to_vec(), Dialect::Csv).resident_pages(64),
+            None,
+            "bytes built here are not a file"
+        );
         drop(slab);
         let _ = std::fs::remove_file(&path);
     }

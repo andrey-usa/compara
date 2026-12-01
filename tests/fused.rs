@@ -650,6 +650,7 @@ fn run_with(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String, St
         .env_remove("COMPARA_NARROW_HASH")
         .env_remove("COMPARA_MEMORY")
         .env_remove("COMPARA_PHASES")
+        .env_remove("COMPARA_COLD_FLOOR")
         .envs(env.iter().copied())
         .output()
         .expect("the binary");
@@ -963,4 +964,91 @@ fn a_parquet_first_file_is_refused_by_the_fused_join_and_a_second_one_joins() {
     let (code, out, err) = run(&fx.0, &args("a.csv", "b.parquet"), true);
     assert_eq!(code, 1, "{err}");
     assert_eq!(counts(&out), counts(&csv));
+}
+
+/// Drops the file's pages from the page cache, as a pair read once and
+/// pushed out since: written out first, as the kernel keeps dirty pages.
+/// False where they stay anyway: a file system in memory (tmpfs) has no disk
+/// to drop them to.
+#[cfg(target_os = "linux")]
+fn evict(path: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let file = fs::File::open(path).expect("the file");
+    file.sync_all().expect("written out");
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("a path");
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // Safety: `c` is a valid C string and `stat` is written by the call;
+    // posix_fadvise takes an open descriptor and only drops clean pages.
+    unsafe {
+        if libc::statfs(c.as_ptr(), stat.as_mut_ptr()) != 0
+            || stat.assume_init().f_type == libc::TMPFS_MAGIC
+        {
+            return false;
+        }
+        libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) == 0
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pair_on_disk_takes_the_fused_path_and_one_in_memory_does_not() {
+    // Unforced, with memory to spare: the pair (about 74 MB) is under any
+    // size gate, so only where its pages are decides. It is under the floor
+    // the plan asks the page cache from, too, which is lowered for it. In the page cache it is
+    // joined after both sweeps; dropped from it, inside A's sweep, as the
+    // pair is read -- and the report is the same row for row.
+    let fx = Fixture::rows(200_000);
+    let args = [
+        "compare",
+        "a.csv",
+        "b.csv",
+        "-k",
+        "account_id,txn_id",
+        "-i",
+        "updated_at",
+        "--threads",
+        "4",
+        "--max-rows",
+        "1000",
+        "--no-compress",
+        "-o",
+        "report.html",
+        "--memory",
+        "64G",
+    ];
+    let phases = [("COMPARA_PHASES", "1"), ("COMPARA_COLD_FLOOR", "0")];
+    for f in ["a.csv", "b.csv"] {
+        fs::read(fx.path(f)).expect("read into the page cache");
+    }
+    let (code, out, err) = run_with(&fx.0, &args, &phases);
+    assert!(code == 0 || code == 1, "in-memory run failed: {err}");
+    assert!(
+        !err.contains("fused join"),
+        "a pair in memory took the fused path:\n{err}"
+    );
+    let ordinary = report_payload(&fx.path("report.html"));
+
+    if !(evict(&fx.path("a.csv")) && evict(&fx.path("b.csv"))) {
+        eprintln!("the temp directory keeps its pages in memory: no pair on disk to compare");
+        return;
+    }
+    let (ccode, cout, cerr) = run_with(&fx.0, &args, &phases);
+    assert_eq!(ccode, code, "on-disk run failed: {cerr}");
+    assert!(
+        cerr.contains("fused join"),
+        "a pair on disk did not take the fused path:\n{cerr}"
+    );
+    assert_eq!(counts(&cout), counts(&out));
+    assert_eq!(report_payload(&fx.path("report.html")), ordinary);
+
+    // Under the floor, as the perf gate's pairs are, the plan is the one in
+    // memory wherever the pages are.
+    assert!(evict(&fx.path("a.csv")) && evict(&fx.path("b.csv")));
+    let (fcode, fout, ferr) = run_with(&fx.0, &args, &[("COMPARA_PHASES", "1")]);
+    assert_eq!(fcode, code, "on-disk run under the floor failed: {ferr}");
+    assert!(
+        !ferr.contains("fused join"),
+        "a pair under the floor took the fused path:\n{ferr}"
+    );
+    assert_eq!(counts(&fout), counts(&out));
 }

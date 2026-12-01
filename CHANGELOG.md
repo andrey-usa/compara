@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- `turbo` joins a CSV pair of 256 MB or more that is on disk rather than in
+  the page cache (fewer than half of a sample of its pages resident) inside
+  the first file's read, as it already did for a pair past memory, so the
+  join no longer waits for the last byte; a pair in the page cache keeps the
+  plan it had.
 - A named `sortmerge` starts under smaller heap limits (`ulimit -d`, or a
   container's) than before, and under `--engine auto` a CSV pair that does
   not fit `turbo` falls back to it under those limits too. Under a heap

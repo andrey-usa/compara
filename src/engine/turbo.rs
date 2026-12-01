@@ -3884,6 +3884,68 @@ fn fused_active(a_bytes: Option<u64>, b_bytes: Option<u64>, opt: &Options, threa
     }
 }
 
+/// Whether a pair that fits in memory is on disk instead: then the fused join
+/// is the faster plan too.
+///
+/// The ordinary plan reads both files at once and joins after the last byte
+/// is in, so on a cold page cache its run is the disk's read plus the index
+/// and the join, nothing of which overlaps it. The fused join reads B, builds
+/// B's index while A's first chunks are read ahead, and joins A's rows as the
+/// sweep reads them: what is left after the last byte is A's insertion. On a
+/// 10M-row pair (3.7 GB) read cold at 542 MB/s on 4 cores, the run went from
+/// 0.97s past the read alone to 0.64s, median of 5. On a disk three times as
+/// fast it is no faster (0.2s slower to none, within the noise), and in memory
+/// it is slower, so a pair in the page cache keeps the ordinary plan.
+///
+/// Cold means fewer than half of a sample of the pair's pages in the page
+/// cache (`Slab::resident_pages`), with the conditions of the fused join past
+/// memory -- more than one thread, no export and no normalisation -- and CSV
+/// on both sides. Below `COLD_FLOOR` bytes the plan is left as it is: there
+/// the read is short and the join shorter.
+fn on_disk(a: &Input, b: &Input, opt: &Options, threads: usize) -> bool {
+    if threads < 2 || needs_normalising(opt) || opt.export_dir.is_some() {
+        return false;
+    }
+    let (Input::Text { slab: sa, .. }, Input::Text { slab: sb, .. }) = (a, b) else {
+        return false;
+    };
+    // Measured on CSV only; JSON keeps its plan until it is measured too.
+    if sa.dialect() != Dialect::Csv || sb.dialect() != Dialect::Csv {
+        return false;
+    }
+    if (sa.data().len() as u64).saturating_add(sb.data().len() as u64) < cold_floor() {
+        return false;
+    }
+    let (mut have, mut asked) = (0, 0);
+    for slab in [sa, sb] {
+        match slab.resident_pages(COLD_SAMPLES) {
+            Some((h, n)) => {
+                have += h;
+                asked += n;
+            }
+            None => return false,
+        }
+    }
+    asked > 0 && have * 2 < asked
+}
+
+/// Pages of each file [`on_disk`] asks the page cache about.
+const COLD_SAMPLES: usize = 64;
+
+/// The pair size below which [`on_disk`] does not ask: above every pair the
+/// perf gate counts, so the plan it counts never turns on what the page
+/// cache holds.
+const COLD_FLOOR: u64 = 256 << 20;
+
+/// [`COLD_FLOOR`], or `COMPARA_COLD_FLOOR` bytes where that is set: the tests
+/// evict pairs far smaller.
+fn cold_floor() -> u64 {
+    std::env::var("COMPARA_COLD_FLOOR")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(COLD_FLOOR)
+}
+
 /// Whether `COMPARA_FUSED_JOIN` is set, and not to "0".
 fn fused_forced() -> bool {
     std::env::var("COMPARA_FUSED_JOIN")
@@ -4279,6 +4341,7 @@ fn compare_fused(
     b_cols: usize,
     wanted: &[&String],
     total: usize,
+    release: bool,
 ) -> Result<EngineResult> {
     let nc = resolved.compared.len();
     let exporting = opt.export_dir.is_some();
@@ -4294,10 +4357,14 @@ fn compare_fused(
     let mut a = a_input.project(wanted, key_size, total)?;
     b.slab.set_json_text(json_text);
     a.slab.set_json_text(json_text);
-    // This path is taken because the pair does not fit comfortably: each
-    // file's pages are let go of once read (`Slab::release_as_read`).
-    b.slab.release_as_read();
-    a.slab.release_as_read();
+    // Past memory, each file's pages are let go of once read
+    // (`Slab::release_as_read`). A pair that fits and is only on disk keeps
+    // them: the join reads B's rows again, and a released page is a fault
+    // each time.
+    if release {
+        b.slab.release_as_read();
+        a.slab.release_as_read();
+    }
     let heap = crate::memory::heap_limit();
     let fits = estimate_may_refuse(
         opt.engine_name().ok(),
@@ -4922,7 +4989,8 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
     let b_cols = b_input.header().len();
     let wanted: Vec<&String> = opt.key.iter().chain(&resolved.compared).collect();
 
-    if fused_active(a_input.text_bytes(), b_input.text_bytes(), opt, total) {
+    let past_memory = fused_active(a_input.text_bytes(), b_input.text_bytes(), opt, total);
+    if past_memory || on_disk(&a_input, &b_input, opt, total) {
         // Only forced: the size gate never picks it for Parquet. A's rows are
         // joined by the text sweep, which a Parquet file does not have, so the
         // sweep would join none of them and the check below fail on its own
@@ -4936,7 +5004,16 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
             )));
         }
         return compare_fused(
-            a_input, b_input, opt, &resolved, key_size, a_cols, b_cols, &wanted, total,
+            a_input,
+            b_input,
+            opt,
+            &resolved,
+            key_size,
+            a_cols,
+            b_cols,
+            &wanted,
+            total,
+            past_memory,
         );
     }
 
