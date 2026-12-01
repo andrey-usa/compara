@@ -1,0 +1,140 @@
+name: npm
+
+# npm as a release publishes it (release.yml: `packages`, then `npm`), up to
+# the upload: each OS's binary archived as the release archives it, the
+# packages package.py writes from them, packed and checked as the npm job
+# does after the artifact download that drops their file modes, `npm
+# publish --dry-run`, then (npm-install) the tarballs installed and run
+# through npx on Linux, macOS and Windows. Only when what it tests changes:
+# the packaging, the release workflow or this file.
+
+on:
+  push:
+    branches: [main, next]
+    paths:
+      - "packaging/**"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/npm.yml"
+  pull_request:
+    paths:
+      - "packaging/**"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/npm.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to a branch replaces the run of the one before it.
+concurrency:
+  group: npm-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  npm-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          cache-on-failure: false
+      # The dev profile: the packaging is under test here, not the code.
+      - id: build
+        run: |
+          cargo build --locked --bin compara
+          echo "target=$(rustc -vV | sed -n 's/^host: //p')" >> "$GITHUB_OUTPUT"
+      - if: runner.os != 'Windows'
+        run: mkdir -p dist && tar -C target/debug -czf "dist/compara-${{ steps.build.outputs.target }}.tar.gz" compara
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path target/debug/compara.exe -DestinationPath "dist/compara-${{ steps.build.outputs.target }}.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: npm-dist-${{ steps.build.outputs.target }}
+          path: dist/
+          retention-days: 1
+
+  npm-pack:
+    needs: npm-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.pack.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: npm-dist-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - id: pack
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          python3 packaging/package.py npm --name compara --version "$version" --dist dist --out pkg \
+            --repo "$GITHUB_REPOSITORY" --description "compara (ci dry run)" --scope getcompara
+          # The modes the release's npm job finds after its download.
+          find pkg/npm -type f -exec chmod 644 {} +
+          bash packaging/npm-publish.sh --dry-run pkg/npm compara
+          mkdir tarballs
+          for dir in pkg/npm/*/; do (cd "$dir" && npm pack --silent --pack-destination "$GITHUB_WORKSPACE/tarballs"); done
+          ls -l tarballs | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: npm-tarballs
+          path: tarballs/
+          retention-days: 1
+
+  npm-install:
+    needs: npm-pack
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: npm-tarballs
+          path: tarballs
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      # The main package and this platform's package, as npm would pick it
+      # from the registry; the other platforms' are not on npm and are
+      # skipped as optional.
+      - env:
+          VERSION: ${{ needs.npm-pack.outputs.version }}
+        run: |
+          platform=$(node -p 'process.platform + "-" + process.arch')
+          mkdir npm-test && cd npm-test && npm init -y >/dev/null
+          npm install --no-audit --no-fund "../tarballs/getcompara-$platform-$VERSION.tgz" "../tarballs/compara-$VERSION.tgz"
+          got=$(npx compara --version | tr -d '\r')
+          echo "$platform: npx compara --version -> $got" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$got" = "compara $VERSION" ] || { echo "::error title=npm::$platform: expected 'compara $VERSION', got '$got'"; exit 1; }
