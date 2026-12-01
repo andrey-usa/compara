@@ -48,6 +48,16 @@ All notable changes to this project are documented here. The format follows
 - The refusal of a row the merge's read-ahead has no room for is written in
   the room set aside for it, as `sortmerge`'s other refusals at the limit
   are, where formatting it afresh could abort too.
+- `turbo` no longer slows down with the square of the row count on large
+  keyed pairs. Its index keeps each key's hash folded to 32 bits, and among
+  `n` distinct keys about `n * n / 2^33` pairs share a fold; each such pair
+  was proved by reading both rows' keys back from the file, at random, in
+  the index's insertion and again in the join's lookup, and once the pair
+  no longer fits in memory beside its indexes each of those reads went to
+  the disk. The index now keeps one more byte of each key's hash beside the
+  fold (one byte a row; its memory estimate counts it) and compares it
+  before any read, which spares 255 in 256 of them. The answers are the
+  same: the byte only filters, and the keys' bytes still decide.
 
 ## [0.9.0] - 2026-11-25
 
