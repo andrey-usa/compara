@@ -142,7 +142,7 @@ account and trusted publisher exist:
 | variable | publishes to | trusted publisher to configure |
 |---|---|---|
 | `PUBLISH_CRATES=true` | crates.io | crate `compara`, workflow `release.yml` |
-| `PUBLISH_NPM=true` | npm (`compara` + one package per platform) | each package, workflow `release.yml` |
+| `PUBLISH_NPM=true` | npm (`compara` + one package per platform, `@getcompara/<os>-<cpu>`) | each package, workflow `release.yml`; a platform package is first published once by hand |
 | `PUBLISH_PYPI=true` | PyPI (platform wheels) | project `compara`, workflow `release.yml`, environment `release` |
 | `HOMEBREW_TAP=owner/homebrew-tap` | Homebrew formula | secret `TAP_TOKEN` with write access to the tap |
 | `SCOOP_BUCKET=owner/scoop-bucket` | Scoop manifest | the same `TAP_TOKEN` |

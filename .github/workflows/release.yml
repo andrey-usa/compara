@@ -16,6 +16,10 @@ name: release
 #   PUBLISH_CRATES=true  PUBLISH_NPM=true  PUBLISH_PYPI=true
 #   HOMEBREW_TAP=<owner>/homebrew-tap  SCOOP_BUCKET=<owner>/scoop-bucket
 #   (the last two push with the secret TAP_TOKEN)
+# npm: the main package `compara` and one package per platform,
+# @getcompara/<os>-<cpu> (the scope @compara is another company's). A trusted
+# publisher is set on a package that exists, so each platform package was
+# first published once by hand.
 # Switched off, the packages are still built and installed in the
 # `packages` job, so a dry run checks them too.
 
@@ -379,7 +383,8 @@ jobs:
           for kind in npm wheel homebrew scoop; do
             python3 packaging/package.py "$kind" --name compara --version "$VERSION" --dist dist --out pkg \
               --repo "$GITHUB_REPOSITORY" --description "$DESCRIPTION" --keywords "$KEYWORDS" \
-              --readme release-ref/README.md --license-file release-ref/LICENSE
+              --readme release-ref/README.md --license-file release-ref/LICENSE \
+              --scope getcompara
           done
           for dir in pkg/npm/*/; do (cd "$dir" && npm pack --silent); done
       - name: Install and run them
@@ -389,8 +394,11 @@ jobs:
           /tmp/venv/bin/compara --version
           /tmp/venv/bin/pip install --quiet twine && /tmp/venv/bin/twine check pkg/wheels/*.whl
           mkdir /tmp/npm-test && cd /tmp/npm-test && npm init -y >/dev/null
-          npm install --no-audit --no-fund "$GITHUB_WORKSPACE"/pkg/npm/compara-linux-x64/*.tgz "$GITHUB_WORKSPACE"/pkg/npm/compara/*.tgz
+          npm install --no-audit --no-fund "$GITHUB_WORKSPACE"/pkg/npm/getcompara-linux-x64/*.tgz "$GITHUB_WORKSPACE"/pkg/npm/compara/*.tgz
           npx compara --version
+      - name: Registries switched off
+        if: vars.PUBLISH_NPM != 'true'
+        run: echo "::notice title=npm::not published (the repository variable PUBLISH_NPM is not true); the packages above were built, installed and run"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: packages
@@ -431,6 +439,10 @@ jobs:
       contents: read
       id-token: write
     steps:
+      # The publishing script from this workflow's commit, as in `packages`.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: packages
@@ -440,18 +452,10 @@ jobs:
           node-version: 24
           package-manager-cache: false
           registry-url: https://registry.npmjs.org
-      - env:
-          VERSION: ${{ needs.packages.outputs.version }}
-        run: |
-          # Platform packages first: the main package depends on them.
-          for dir in $(ls -d pkg/npm/*/ | grep -v '/compara/$') pkg/npm/compara/; do
-            name=$(node -p "require('./$dir/package.json').name")
-            if npm view "$name@$VERSION" version >/dev/null 2>&1; then
-              echo "::notice title=npm::$name $VERSION is already published"
-            else
-              (cd "$dir" && npm publish --provenance --access public)
-            fi
-          done
+      # Makes the binaries executable again (the download drops file modes),
+      # refuses a package whose binary is not, then publishes the platform
+      # packages and the main one. npm.yml runs the same script with --dry-run.
+      - run: bash packaging/npm-publish.sh pkg/npm compara
 
   pypi:
     needs: [plan, publish, packages]
