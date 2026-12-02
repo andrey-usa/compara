@@ -24,6 +24,12 @@ All notable changes to this project are documented here. The format follows
   opens an input, which may run a transfer, keeps the runtime's stack. As
   many threads start as before: what the smaller stacks give back goes to
   the data.
+- With a report (`-o`), `sortmerge` holds the report's lists of changed,
+  added and removed rows, and of the most repeated keys, as compactly as it
+  reads the rows, and makes the report's rows of them only once the merge's
+  buffers are freed. A report under a heap limit (`ulimit -d`, or a
+  container's) is written under lower limits than before, where it was
+  refused.
 
 ### Fixed
 
