@@ -1100,6 +1100,84 @@ fn a_report_of_a_file_whose_keys_all_repeat_is_written_at_the_heap_limit() {
     );
 }
 
+/// A pair of 120,000 rows of 17 columns, every key in both files, where each
+/// B row differs from its A row in one column: A's paths, then B's.
+fn every_row_changed(dir: &Path) -> (PathBuf, PathBuf) {
+    fs::create_dir_all(dir).expect("temp dir");
+    let mut header = String::from("account_id,txn_id");
+    for j in 0..15 {
+        header.push_str(&format!(",c{j}"));
+    }
+    header.push('\n');
+    let (mut a, mut b) = (header.clone(), header);
+    for i in 0..120_000 {
+        let cells: Vec<String> = (0..15)
+            .map(|j| format!("v{:06}{j:02}", (i * 7 + j) % 100_000))
+            .collect();
+        let changed = i % 15;
+        a.push_str(&format!("a{i:07},t{i}"));
+        b.push_str(&format!("a{i:07},t{i}"));
+        for (j, cell) in cells.iter().enumerate() {
+            a.push_str(&format!(",{cell}"));
+            b.push_str(&format!(",{}{cell}", if j == changed { "x" } else { "" }));
+        }
+        a.push('\n');
+        b.push('\n');
+    }
+    let (a_path, b_path) = (dir.join("a.csv"), dir.join("b.csv"));
+    fs::write(&a_path, a).expect("write a");
+    fs::write(&b_path, b).expect("write b");
+    (a_path, b_path)
+}
+
+/// A report of a pair whose every row changed, at a heap limit between the
+/// one it is written from and the one it was written from when the report's
+/// lists were built as cells while the merge ran. The 50,001 changed rows,
+/// a `String` a cell, were built beside the merge's run buffers and
+/// read-ahead blocks, and once those were freed the report's payload did not
+/// fit beside them: at 31 and 32 MB with 4 threads every run was refused
+/// ("the report payload needs 2 MB"), and with 16 most were; the report was
+/// written from 33-36 MB. Held packed while the merge runs and made into
+/// cells after it, the same report is written from 29 MB.
+#[test]
+fn a_report_of_a_pair_whose_every_row_changed_is_written_under_the_limit() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-changed-o-{}", std::process::id()));
+    let (a_path, b_path) = every_row_changed(&dir);
+    let report = dir.join("report.html");
+    let run = |limit_kb: Option<usize>, threads: usize| {
+        let _ = fs::remove_file(&report);
+        let more = format!("-o {}", report.display());
+        let (code, counts, err) = sortmerge_under(limit_kb, threads, &a_path, &b_path, &more);
+        let written = fs::metadata(&report).is_ok_and(|m| m.len() > 0);
+        (code, counts, err, written)
+    };
+    let (code, free, err, written) = run(None, 4);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(written, "no report without a limit");
+    assert!(free.contains("changed 120,000"), "{free}");
+    let mut failed = Vec::new();
+    let mut tried = 0;
+    for threads in [4, 16] {
+        for mb in [31, 32] {
+            tried += 1;
+            let (code, counts, err, written) = run(Some(mb * 1024), threads);
+            if !(code == Some(1) && counts == free && written) {
+                failed.push(format!(
+                    "{mb} MB, {threads} threads: exit {code:?}, report {written}, {counts:?}: {}",
+                    err.lines().find(|l| !l.starts_with("note")).unwrap_or("")
+                ));
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} of {tried} runs with a report did not answer as the unlimited run ({free:?}):\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
 /// A Parquet file whose footer carries a field no reader knows, a struct
 /// holding a struct `depth` levels down, after the fields it has.
 fn with_nested_footer_field(file: &Path, depth: usize) -> Vec<u8> {
