@@ -650,6 +650,7 @@ fn run_with(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String, St
         .env_remove("COMPARA_NARROW_HASH")
         .env_remove("COMPARA_MEMORY")
         .env_remove("COMPARA_PHASES")
+        .env_remove("COMPARA_STREAM_CHUNK")
         .env_remove("COMPARA_COLD_FLOOR")
         .envs(env.iter().copied())
         .output()
@@ -726,6 +727,11 @@ fn a_chunk_guessed_inside_a_quoted_field_hides_no_row_of_b() {
                 &args[..],
                 &[("COMPARA_PHASES", "1"), ("COMPARA_FUSED_JOIN", "1")][..],
             ),
+            (
+                "--memory 8M, indexed as read in 64 KB chunks",
+                &memory[..],
+                &[("COMPARA_PHASES", "1"), ("COMPARA_STREAM_CHUNK", "65536")][..],
+            ),
         ] {
             let (fcode, fout, ferr) = run_with(&fx.0, args, env);
             assert_eq!(fcode, code, "{how}, --threads {threads}: {ferr}");
@@ -739,6 +745,71 @@ fn a_chunk_guessed_inside_a_quoted_field_hides_no_row_of_b() {
                 ordinary,
                 "{how}, stray {stray}, --threads {threads}: the report's rows"
             );
+        }
+    }
+}
+
+#[test]
+fn the_insertion_trailing_the_sweep_gives_the_ordinary_answer() {
+    // Chunks of 4 KB, so these small files are swept in many: each side's
+    // rows are inserted as the chunks come in, behind the sweep. Forced, the
+    // run also joins after the sweep and fails unless every row agrees; the
+    // report must be the ordinary join's too. Quoted fields across lines put
+    // a chunk's guessed start inside a row, and that side is indexed as
+    // before instead.
+    let fixtures = [
+        (Fixture::new(), "account_id,txn_id", true),
+        (Fixture::with_duplicates(), "id", true),
+        (Fixture::with_early_repeats(), "id", true),
+        (Fixture::with_interleaved_additions(), "id", true),
+        (Fixture::with_quotes(), "id", false),
+    ];
+    for (fx, key, streams) in fixtures {
+        for threads in ["1", "4"] {
+            let args = [
+                "compare",
+                "a.csv",
+                "b.csv",
+                "-k",
+                key,
+                "--threads",
+                threads,
+                "--max-rows",
+                "1000",
+                "--no-compress",
+                "-o",
+                "report.html",
+            ];
+            let (code, out, err) = run_with(&fx.0, &args, &[]);
+            assert!(code == 0 || code == 1, "ordinary run failed: {err}");
+            let ordinary = report_payload(&fx.path("report.html"));
+            let (scode, sout, serr) = run_with(
+                &fx.0,
+                &args,
+                &[
+                    ("COMPARA_FUSED_JOIN", "1"),
+                    ("COMPARA_STREAM_CHUNK", "4096"),
+                    ("COMPARA_PHASES", "1"),
+                ],
+            );
+            assert_eq!(scode, code, "key {key}, --threads {threads}: {serr}");
+            assert_eq!(
+                counts(&sout),
+                counts(&out),
+                "key {key}, --threads {threads}"
+            );
+            assert_eq!(
+                report_payload(&fx.path("report.html")),
+                ordinary,
+                "key {key}, --threads {threads}"
+            );
+            for side in ["A", "B"] {
+                let streamed = serr.contains(&format!("{side} sweep + index insert (streamed)"));
+                assert_eq!(
+                    streamed, streams,
+                    "key {key}, --threads {threads}, side {side}:\n{serr}"
+                );
+            }
         }
     }
 }
@@ -1037,6 +1108,11 @@ fn a_pair_on_disk_takes_the_fused_path_and_one_in_memory_does_not() {
     assert!(
         cerr.contains("fused join"),
         "a pair on disk did not take the fused path:\n{cerr}"
+    );
+    assert!(
+        cerr.contains("A sweep + index insert (streamed)")
+            && cerr.contains("B sweep + index insert (streamed)"),
+        "a pair on disk was not indexed behind its sweep:\n{cerr}"
     );
     assert_eq!(counts(&cout), counts(&out));
     assert_eq!(report_payload(&fx.path("report.html")), ordinary);

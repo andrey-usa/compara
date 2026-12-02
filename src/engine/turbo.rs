@@ -1035,6 +1035,43 @@ impl Chunk {
     }
 }
 
+/// The low bits of a slot that hold a position (see `EMPTY_SLOT`) for an
+/// index of `rows` rows: every key index plus the +1 that keeps 0 for empty.
+/// Past four billion keys no width fits, and that is refused rather than
+/// truncated.
+fn pos_bits_for(rows: usize) -> Result<u32> {
+    if rows as u64 + 2 > 1u64 << 32 {
+        return Err(Error::new("too many rows for the 32-bit key index"));
+    }
+    let mut pos_bits: u32 = 1;
+    while pos_bits < 32 && (1u64 << pos_bits) < rows as u64 + 2 {
+        pos_bits += 1;
+    }
+    Ok(pos_bits)
+}
+
+fn pos_mask_of(pos_bits: u32) -> u32 {
+    if pos_bits >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << pos_bits) - 1
+    }
+}
+
+/// About how many bytes of a file each chunk of a streamed sweep covers
+/// (`RowIndex::build_streamed`): the insertion trails the sweep by a chunk or
+/// a few, so the run ends that much after the file's last byte is read.
+const STREAM_CHUNK: usize = 16 << 20;
+
+/// [`STREAM_CHUNK`], or `COMPARA_STREAM_CHUNK` bytes where that is set: the
+/// tests stream files far smaller than a chunk.
+fn stream_chunk() -> usize {
+    std::env::var("COMPARA_STREAM_CHUNK")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(STREAM_CHUNK)
+}
+
 /// An open-addressing index over one file's rows, keyed on the composite key.
 ///
 /// Everything is a primitive array: where each row is, its key hash, and a table
@@ -1293,6 +1330,304 @@ impl RowIndex {
         side.slab.release_all();
         phases.mark("index insert (serial)");
         Ok((idx, fparts))
+    }
+
+    /// [`RowIndex::build`], with the insertion trailing the sweep where it
+    /// can (`build_streamed`): for the fused join, whose plan otherwise
+    /// waits on each side's serial insertion after its last byte is read.
+    #[allow(clippy::too_many_arguments)]
+    fn build_trailing(
+        side: &Side,
+        key_size: usize,
+        opt: &Options,
+        threads: usize,
+        tag: &'static str,
+        sink: Option<&RowSink<'_>>,
+        after_sweep: Option<&(dyn Fn(usize) + Sync)>,
+        fits: Option<&(dyn Fn(usize) -> Result<()> + Sync)>,
+    ) -> Result<(Self, Vec<SweptPart>)> {
+        // The parallel insertion is opted into whole.
+        if !parallel_insert(threads)
+            && let Some(built) = Self::build_streamed(
+                side,
+                key_size,
+                opt,
+                threads,
+                tag,
+                sink,
+                after_sweep,
+                fits,
+                stream_chunk(),
+            )?
+        {
+            return Ok(built);
+        }
+        Self::build(side, key_size, opt, threads, tag, sink, after_sweep, fits)
+    }
+
+    /// Sweeps a CSV file in chunks of about `chunk` bytes, taken in
+    /// file order by `threads` workers, and inserts each chunk's rows on this
+    /// thread as soon as it and every chunk before it are swept. The insertion
+    /// is serial and in file order, as in `build`, so the index is the same
+    /// one -- first rows, counts, repeats -- only its table may be sized from
+    /// an estimate (the first chunk's rows per byte) rather than the count. On
+    /// a file read from disk the sweep waits on the reads, and the insertion
+    /// that `build` runs after the last byte runs during them instead.
+    ///
+    /// The chunks start at guessed row starts, checked in order as in
+    /// `sweep_checked`: a chunk is inserted only once the one before it ended
+    /// where it began. `None` when a guess was wrong (a quoted newline at a
+    /// split), or no worker could be started: the caller builds the index as
+    /// before, what this run joined is dropped unread, and what it marked in
+    /// B is taken back (`RowSink::undo`).
+    ///
+    /// Under a heap limit, `fits` refuses on the count as in `build`, once
+    /// the last chunk is in; asked first about the estimate, it is not
+    /// acted on, but the index is left to `build`, which counts first.
+    #[allow(clippy::too_many_arguments)]
+    fn build_streamed(
+        side: &Side,
+        key_size: usize,
+        opt: &Options,
+        threads: usize,
+        tag: &'static str,
+        sink: Option<&RowSink<'_>>,
+        after_sweep: Option<&(dyn Fn(usize) + Sync)>,
+        fits: Option<&(dyn Fn(usize) -> Result<()> + Sync)>,
+        chunk: usize,
+    ) -> Result<Option<(Self, Vec<SweptPart>)>> {
+        let Rows::Text {
+            parser: whole,
+            keys,
+            from,
+        } = &side.rows
+        else {
+            return Ok(None);
+        };
+        let (data, from) = (side.slab.data(), *from);
+        let chunk = chunk.max(1);
+        if side.slab.dialect() != Dialect::Csv || data.len() <= from + chunk {
+            return Ok(None);
+        }
+        let mut phases = Phases::new(tag);
+        // Chunk `k` starts at the first row start guessed at or past
+        // `from + k * chunk`: just past the next newline. Each worker guesses
+        // its own chunk's start and end, so no pass over the file comes first.
+        let parts = (data.len() - from).div_ceil(chunk);
+        let guess = |k: usize| -> usize {
+            if k == 0 {
+                return from;
+            }
+            let nominal = from + k * chunk;
+            if k >= parts || nominal >= data.len() {
+                return data.len();
+            }
+            (next_of1(data, nominal, data.len(), b'\n') + 1).min(data.len())
+        };
+        let next = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        // A chunk, and whether it ended where the next one was guessed to
+        // start: if not, the next started inside a row (`sweep_checked`).
+        type Swept = Result<(Chunk, bool, Option<Part>)>;
+        let (send, swept) = std::sync::mpsc::channel::<(usize, Swept)>();
+        let work = |send: std::sync::mpsc::Sender<(usize, Swept)>| {
+            while !stop.load(Ordering::Relaxed) {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= parts {
+                    break;
+                }
+                let (begin, end) = (guess(i), guess(i + 1).max(guess(i)));
+                // One chunk, on this worker: `sweep_chunks` runs a single
+                // pair of bounds on the calling thread.
+                let one = sweep_chunks(side, keys, whole, &[begin, end], key_size, opt, sink)
+                    .pop()
+                    .expect("one result for one chunk");
+                let one = one.map(|(rows, at, part)| (rows, at == end, part));
+                if send.send((i, one)).is_err() {
+                    break;
+                }
+            }
+        };
+        let built = std::thread::scope(|scope| -> Result<Option<(Self, Vec<SweptPart>)>> {
+            let work = &work;
+            let mut started = 0;
+            // The whole budget sweeps; this thread inserts, and mostly waits
+            // on the sweep. Three workers instead of four were slower on the
+            // 10M pair read at 1.8 GB/s, where the sweep is the CPU's.
+            for _ in 0..threads.max(1) {
+                let send = send.clone();
+                if parallel::spawn_scoped(scope, move || work(send)).is_ok() {
+                    started += 1;
+                }
+            }
+            drop(send);
+            if started == 0 {
+                return Ok(None);
+            }
+            let stopped = |out| {
+                stop.store(true, Ordering::Relaxed);
+                out
+            };
+            let mut held: Vec<Option<Swept>> = (0..parts).map(|_| None).collect();
+            let (mut arrived, mut inserted, mut held_rows) = (0, 0, 0usize);
+            let mut idx: Option<RowIndex> = None;
+            let mut fparts = Vec::new();
+            let mut probe = vec![ABSENT; side.width];
+            let mut mine = vec![ABSENT; side.width];
+            while inserted < parts {
+                let Ok((i, one)) = swept.recv() else {
+                    // Every worker gone with chunks unswept: a worker panicked.
+                    return stopped(Err(Error::new("a comparison worker panicked")));
+                };
+                if let Ok((chunk, _, _)) = &one {
+                    held_rows += chunk.at.len();
+                }
+                held[i] = Some(one);
+                arrived += 1;
+                if arrived == parts
+                    && let Some(hook) = after_sweep
+                {
+                    hook(held_rows);
+                }
+                while inserted < parts
+                    && let Some(one) = held[inserted].take()
+                {
+                    let (chunk, ended_right, fpart) = match one {
+                        Ok(swept) => swept,
+                        Err(e) => return stopped(Err(e)),
+                    };
+                    if inserted + 1 < parts && !ended_right {
+                        return stopped(Ok(None));
+                    }
+                    held_rows -= chunk.at.len();
+                    let idx = match &mut idx {
+                        Some(idx) => idx,
+                        None => {
+                            // The first chunk's rows per byte, for the rest.
+                            let swept = guess(1) - from;
+                            let rows = (chunk.at.len() as u128 * (data.len() - from) as u128
+                                / swept.max(1) as u128)
+                                as usize;
+                            if fits.is_some_and(|fits| fits(rows).is_err()) {
+                                return stopped(Ok(None));
+                            }
+                            idx.insert(RowIndex::trailing(rows, sink.is_some(), opt.row_lists)?)
+                        }
+                    };
+                    let base = idx.row_at.len();
+                    if let Some(mut part) = fpart {
+                        for pick in part.changed.iter_mut().chain(part.removed.iter_mut()) {
+                            pick.row += base as i32;
+                        }
+                        for kept in &mut part.kept.a_rows {
+                            kept.0 += base as i32;
+                        }
+                        fparts.push(SweptPart {
+                            part,
+                            rows: base..base + chunk.at.len(),
+                        });
+                    }
+                    if let Err(e) =
+                        idx.insert_chunk(side, chunk, key_size, opt, &mut probe, &mut mine)
+                    {
+                        return stopped(Err(e));
+                    }
+                    inserted += 1;
+                }
+            }
+            let Some(mut idx) = idx else {
+                return Ok(None);
+            };
+            if let Some(fits) = fits {
+                fits(idx.row_at.len())?;
+            }
+            idx.rows = idx.row_at.len() as i64;
+            Ok(Some((idx, fparts)))
+        })?;
+        match (&built, sink) {
+            (Some(_), _) => {
+                side.slab.release_all();
+                phases.mark("sweep + index insert (streamed)");
+            }
+            // `build` sweeps again from the start, and what this sweep
+            // joined, from a wrong guess too, is taken back first: every
+            // worker has finished with the scope.
+            (None, Some(sink)) => sink.undo(),
+            (None, None) => {}
+        }
+        Ok(built)
+    }
+
+    /// An empty index for about `rows` rows, which [`RowIndex::insert_chunk`]
+    /// fills: the table, the position width and the lists sized as `build`
+    /// sizes them for that many, and grown if there turn out to be more.
+    fn trailing(rows: usize, track_later: bool, keep_dup_keys: bool) -> Result<Self> {
+        let cap = table_slots(rows);
+        let pos_bits = pos_bits_for(rows)?;
+        // A few percent over the estimate, so a close one does not double
+        // the lists for their last rows.
+        let room = rows + rows / 16;
+        Ok(RowIndex {
+            row_at: alloc::sized(room, "one offset per row")?,
+            row_hash: alloc::sized(room, "one hash per row")?,
+            row_check: alloc::sized(room, "one hash check per row")?,
+            table: empty_table(cap)?,
+            pos_bits,
+            pos_mask: pos_mask_of(pos_bits),
+            mask: cap - 1,
+            region_mask: cap - 1,
+            first_row: alloc::sized(room, "one row per distinct key")?,
+            occurrences: alloc::sized(room, "one count per distinct key")?,
+            rows: 0,
+            dup_keys: 0,
+            dup_rows: 0,
+            later: Vec::new(),
+            track_later,
+            dup_key_values: HashMap::new(),
+            keep_dup_keys,
+            proofs: 0,
+        })
+    }
+
+    /// Appends a chunk's rows, the next in file order, and inserts them.
+    fn insert_chunk(
+        &mut self,
+        side: &Side,
+        chunk: Chunk,
+        key_size: usize,
+        opt: &Options,
+        probe: &mut [Field],
+        mine: &mut [Field],
+    ) -> Result<()> {
+        let base = self.row_at.len();
+        let total = base + chunk.at.len();
+        // More rows than the estimate gave positions for: the slots are
+        // packed again, wider, as `build` would have packed them for this
+        // count.
+        let bits = pos_bits_for(total)?;
+        if bits > self.pos_bits {
+            self.pos_bits = bits;
+            self.pos_mask = pos_mask_of(bits);
+            self.retable(self.table.len())?;
+        }
+        alloc::room(&mut self.row_at, chunk.at.len(), "one offset per row")?;
+        alloc::room(&mut self.row_hash, chunk.hash.len(), "one hash per row")?;
+        alloc::room(
+            &mut self.row_check,
+            chunk.check.len(),
+            "one hash check per row",
+        )?;
+        self.row_at.extend_from_slice(&chunk.at);
+        self.row_hash.extend_from_slice(&chunk.hash);
+        self.row_check.extend_from_slice(&chunk.check);
+        drop(chunk);
+        for row in base..total {
+            if let Some(&soon) = self.row_hash.get(row + PREFETCH_AHEAD) {
+                self.prefetch(soon);
+            }
+            self.insert(side, row as i32, key_size, opt, probe, mine)?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1720,7 +2055,11 @@ impl RowIndex {
     /// Only reached if the row count was underestimated: `build` sizes the table
     /// for the rows it is about to insert, so the common path never grows it.
     fn rehash(&mut self) -> Result<()> {
-        let size = self.table.len() * 2;
+        self.retable(self.table.len() * 2)
+    }
+
+    /// Lays every distinct key out again in a table of `size` slots.
+    fn retable(&mut self, size: usize) -> Result<()> {
         self.table = empty_table(size)?;
         self.mask = size - 1;
         self.region_mask = self.mask;
@@ -3887,15 +4226,16 @@ fn fused_active(a_bytes: Option<u64>, b_bytes: Option<u64>, opt: &Options, threa
 /// Whether a pair that fits in memory is on disk instead: then the fused join
 /// is the faster plan too.
 ///
-/// The ordinary plan reads both files at once and joins after the last byte
-/// is in, so on a cold page cache its run is the disk's read plus the index
-/// and the join, nothing of which overlaps it. The fused join reads B, builds
-/// B's index while A's first chunks are read ahead, and joins A's rows as the
-/// sweep reads them: what is left after the last byte is A's insertion. On a
-/// 10M-row pair (3.7 GB) read cold at 542 MB/s on 4 cores, the run went from
-/// 0.97s past the read alone to 0.64s, median of 5. On a disk three times as
-/// fast it is no faster (0.2s slower to none, within the noise), and in memory
-/// it is slower, so a pair in the page cache keeps the ordinary plan.
+/// The ordinary plan reads both files at once and indexes and joins them
+/// after the last byte is in, so on a cold page cache its run is the disk's
+/// read plus the insertions and the join, none of which overlaps it. The
+/// fused join reads B, then A, each indexed as it is read
+/// (`RowIndex::build_streamed`), and joins A's rows as the sweep reads them:
+/// the run ends a chunk or so after the last byte. On a 10M-row pair (3.7 GB)
+/// read cold on 4 cores, the run past the read alone went from 0.64s to
+/// 0.08s at 542 MB/s and from 0.58s to 0.23s at 1.8 GB/s, medians of 5. In
+/// memory the two plans take about the same time, so a pair in the page cache
+/// keeps the ordinary plan.
 ///
 /// Cold means fewer than half of a sample of the pair's pages in the page
 /// cache (`Slab::resident_pages`), with the conditions of the fused join past
@@ -3990,7 +4330,8 @@ fn fused_join<'x>(
         nc,
         keep_rows: ctx.keep_picks,
     };
-    let (ai, parts) = RowIndex::build(a, key_size, opt, threads, "A ", Some(&sink), None, None)?;
+    let (ai, parts) =
+        RowIndex::build_trailing(a, key_size, opt, threads, "A ", Some(&sink), None, None)?;
 
     // The rows that turned out to repeat a key were joined as though first;
     // join them again and subtract. Re-marking the same seen bits changes
@@ -4389,7 +4730,7 @@ fn compare_fused(
         let start = move |rows: usize| {
             let _ = go.send(rows);
         };
-        let built = RowIndex::build(
+        let built = RowIndex::build_trailing(
             &b,
             key_size,
             opt,
@@ -5931,5 +6272,119 @@ mod check_tests {
         let g = h ^ 0xFF00_0000_FF00_0000;
         assert_eq!(fold(g), fold(h));
         assert_ne!(check_of(g), check_of(h));
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    /// `text` written to a file of its own, opened and projected on `id`.
+    fn side_of(text: &str, name: &str) -> (std::path::PathBuf, Side) {
+        let dir =
+            std::env::temp_dir().join(format!("compara-stream-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.csv");
+        std::fs::write(&path, text).unwrap();
+        let opt = Options::with_key(["id"]);
+        let input = Input::open(&path, &opt).unwrap();
+        let (id, v) = ("id".to_string(), "v".to_string());
+        (dir, input.project(&[&id, &v], 1, 3).unwrap())
+    }
+
+    /// What the join and the duplicate sections read of an index.
+    fn same_index(streamed: &RowIndex, built: &RowIndex) {
+        assert_eq!(streamed.rows, built.rows);
+        assert_eq!(streamed.row_at, built.row_at);
+        assert_eq!(streamed.row_hash, built.row_hash);
+        assert_eq!(streamed.row_check, built.row_check);
+        assert_eq!(streamed.first_row, built.first_row);
+        assert_eq!(streamed.occurrences, built.occurrences);
+        assert_eq!(streamed.dup_keys, built.dup_keys);
+        assert_eq!(streamed.dup_rows, built.dup_rows);
+        assert_eq!(streamed.dup_key_values, built.dup_key_values);
+        // Every key is found where `build` put it.
+        for (pos, &row) in built.first_row.iter().enumerate() {
+            let hash = streamed.row_hash[row as usize];
+            let mut slot = streamed.slot(hash);
+            loop {
+                let word = streamed.table[slot];
+                assert_ne!(word, EMPTY_SLOT, "key {pos} not in the streamed table");
+                if streamed.tag_is(word, hash) && streamed.pos_of(word) == pos {
+                    break;
+                }
+                slot = streamed.next(slot);
+            }
+        }
+    }
+
+    /// Chunks of a few hundred bytes over 40,000 rows, a tenth of whose keys
+    /// repeat, on three workers: the index the insertion builds behind the
+    /// sweep is the one `build` builds after it, row for row and key for key.
+    #[test]
+    fn the_trailing_insertion_builds_the_index_build_does() {
+        let mut text = String::from("id,v\n");
+        for i in 0..40_000u32 {
+            let id = if i % 10 == 3 { i / 7 } else { i };
+            text.push_str(&format!("{id},v{i}\n"));
+        }
+        let (dir, side) = side_of(&text, "same");
+        let mut opt = Options::with_key(["id"]);
+        opt.row_lists = true;
+        let (built, _) = RowIndex::build(&side, 1, &opt, 3, "", None, None, None).unwrap();
+        assert!(built.dup_keys > 0, "the file has repeated keys");
+        for chunk in [300, 4096, 65_536] {
+            let (streamed, parts) =
+                RowIndex::build_streamed(&side, 1, &opt, 3, "", None, None, None, chunk)
+                    .unwrap()
+                    .expect("no quotes, so every guessed start is a row's");
+            assert!(parts.is_empty(), "no join ran");
+            same_index(&streamed, &built);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The first chunk's rows are long and the rest short, so the estimate
+    /// from it is a tenth of the count: the positions are widened and the
+    /// table grown as the rows come, and the index is still `build`'s.
+    #[test]
+    fn an_estimate_short_of_the_count_widens_the_slots() {
+        let mut text = String::from("id,v\n");
+        let long = "x".repeat(400);
+        for i in 0..50_000u32 {
+            let v = if i < 20 { long.as_str() } else { "y" };
+            text.push_str(&format!("{i},{v}\n"));
+        }
+        let (dir, side) = side_of(&text, "short");
+        let opt = Options::with_key(["id"]);
+        let (built, _) = RowIndex::build(&side, 1, &opt, 2, "", None, None, None).unwrap();
+        let (streamed, _) = RowIndex::build_streamed(&side, 1, &opt, 2, "", None, None, None, 8192)
+            .unwrap()
+            .expect("no quotes");
+        // 20 rows in the first 8 KB: an estimate of about 2,500 rows.
+        assert!(pos_bits_for(2_600).unwrap() < built.pos_bits);
+        assert_eq!(streamed.pos_bits, built.pos_bits);
+        same_index(&streamed, &built);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A quoted field across lines puts a guessed start inside a row: the
+    /// streamed build says so rather than index half rows, and `build`,
+    /// which counts the quotes, indexes the file.
+    #[test]
+    fn a_guess_inside_a_quoted_field_is_left_to_build() {
+        let mut text = String::from("id,v\n");
+        for i in 0..20_000u32 {
+            text.push_str(&format!("{i},\"line one\nline two {i}\"\n"));
+        }
+        let (dir, side) = side_of(&text, "quoted");
+        let opt = Options::with_key(["id"]);
+        let streamed =
+            RowIndex::build_streamed(&side, 1, &opt, 3, "", None, None, None, 1000).unwrap();
+        assert!(streamed.is_none(), "a chunk began inside a quoted field");
+        let (built, _) = RowIndex::build_trailing(&side, 1, &opt, 3, "", None, None, None).unwrap();
+        assert_eq!(built.rows, 20_000);
+        assert_eq!(built.dup_keys, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

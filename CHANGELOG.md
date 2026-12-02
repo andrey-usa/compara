@@ -12,7 +12,9 @@ All notable changes to this project are documented here. The format follows
   the page cache (fewer than half of a sample of its pages resident) inside
   the first file's read, as it already did for a pair past memory, so the
   join no longer waits for the last byte; a pair in the page cache keeps the
-  plan it had.
+  plan it had. In that join, past memory too, each file's rows are now put
+  in its index as the file is read rather than after its last byte, so the
+  run ends about when the reading does.
 - A named `sortmerge` starts under smaller heap limits (`ulimit -d`, or a
   container's) than before, and under `--engine auto` a CSV pair that does
   not fit `turbo` falls back to it under those limits too. Under a heap
