@@ -29,7 +29,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 
-use crate::columns::{compare_keys, differs_text, resolve};
+use crate::columns::{differs_text, resolve};
 use crate::contract::{Cell, CellDiff, ColumnStat, Counts, EngineResult, Section, Val};
 use crate::error::{Error, Result};
 use crate::options::Options;
@@ -152,7 +152,7 @@ pub(crate) fn compare_after(
             opt.export_dir.is_some(),
         )
     };
-    let joined = if opt.thread_budget() > 2 {
+    let merged = if opt.thread_budget() > 2 {
         std::thread::scope(|scope| {
             let ca = Ahead::start(scope, ca, width)?;
             let cb = Ahead::start(scope, cb, width)?;
@@ -161,6 +161,9 @@ pub(crate) fn compare_after(
     } else {
         join(ca, cb)?
     };
+    // The cursors, their runs' buffers and the read-ahead threads are gone
+    // here: the report's cells are built in the room they had.
+    let joined = merged.joined()?;
     phases.mark("merge join");
 
     let meta = resolved.meta(&opt.key, a_header.len(), b_header.len());
@@ -1394,7 +1397,7 @@ fn merge_join(
     dup_a: &mut Dups,
     dup_b: &mut Dups,
     exporting: bool,
-) -> Result<Joined> {
+) -> Result<Merged> {
     let key_size = opt.key.len();
     let nc = compared.len();
     let width = key_size + nc;
@@ -1410,9 +1413,13 @@ fn merge_join(
     let cap = if opt.row_lists { opt.max_rows } else { 0 };
     // An export's changed rows are written as the merge finds them, so the
     // report's list stays at its cap either way.
-    let mut changed = Capped::new(if exporting { opt.max_rows } else { cap }, false, CHANGED);
-    let mut added = Capped::new(cap, exporting, ADDED);
-    let mut removed = Capped::new(cap, exporting, REMOVED);
+    // Held packed while the merge runs, as the rows arrive, and decoded into
+    // the report's cells only once the merge's buffers are gone.
+    let mut changed = Capped::changed(if exporting { opt.max_rows } else { cap }, key_size);
+    let mut added = Capped::new(cap, exporting, ADDED, width);
+    let mut removed = Capped::new(cap, exporting, REMOVED, width);
+    // The compared columns of a matched row that differ, reused row to row.
+    let mut differing: Vec<u32> = crate::alloc::sized(nc, CHANGED[0])?;
     // The merge visits matched keys in key order, which is the order of the
     // file, so each changed row goes straight to it and is dropped.
     let mut changed_out = match (&opt.export_dir, exporting) {
@@ -1441,12 +1448,12 @@ fn merge_join(
         match order {
             Ordering::Less => {
                 a_keys += 1;
-                removed.push_with(|list| list.cells_of(&ar, width))?;
+                removed.push_row(&ar)?;
                 skip_key(a, &mut ar, key_size, dup_a)?;
             }
             Ordering::Greater => {
                 b_keys += 1;
-                added.push_with(|list| list.cells_of(&br, width))?;
+                added.push_row(&br)?;
                 skip_key(b, &mut br, key_size, dup_b)?;
             }
             Ordering::Equal => {
@@ -1456,7 +1463,7 @@ fn merge_join(
 
                 // Counted from the cells in place: a changed row is copied
                 // only when the report's list holds it.
-                let mut differing = false;
+                differing.clear();
                 for i in 0..nc {
                     let c = key_size + i;
                     // Equal text is never a difference, with or without a
@@ -1474,10 +1481,10 @@ fn merge_join(
                             filled_per[i] += 1;
                         }
                         changed_per[i] += 1;
-                        differing = true;
+                        differing.push(i as u32);
                     }
                 }
-                if differing {
+                if !differing.is_empty() {
                     if let Some(out) = changed_out.as_mut() {
                         let mut record: Vec<&str> = Vec::with_capacity(key_size + 2 * nc);
                         for i in 0..key_size {
@@ -1489,7 +1496,7 @@ fn merge_join(
                         }
                         out.write_record(&record)?;
                     }
-                    changed.push_with(|list| list.changed_row(&ar, &br, key_size, opt))?;
+                    changed.push_changed(&ar, &br, key_size, &differing)?;
                 }
                 skip_key(a, &mut ar, key_size, dup_a)?;
                 skip_key(b, &mut br, key_size, dup_b)?;
@@ -1525,19 +1532,57 @@ fn merge_join(
         b_dup_rows: dup_b.rows,
     };
 
-    Ok(Joined {
+    Ok(Merged {
         counts,
         columns,
-        changed: changed.held,
-        added: added.held,
-        removed: removed.held,
-        // `sections` reads these only for an export, and this engine writes
-        // its export's changed rows itself, as the merge finds them: rows
-        // kept here were copied for nothing.
-        changed_a: Vec::new(),
-        changed_b: Vec::new(),
-        changed_written: exporting,
+        changed,
+        added,
+        removed,
+        exporting,
     })
+}
+
+/// What the merge found: the counts, and the report's rows still packed.
+struct Merged {
+    counts: Counts,
+    columns: Vec<ColumnStat>,
+    changed: Capped,
+    added: Capped,
+    removed: Capped,
+    exporting: bool,
+}
+
+impl Merged {
+    /// The join, its rows decoded into the report's cells. Called once the
+    /// merge's runs, buffers and read-ahead blocks are freed, so the cells
+    /// take the room they had rather than room beside them. Each list's
+    /// packed rows go as soon as its cells are built.
+    fn joined(self) -> Result<Joined> {
+        let Merged {
+            counts,
+            columns,
+            changed,
+            added,
+            removed,
+            exporting,
+        } = self;
+        let changed = changed.into_cells()?;
+        let added = added.into_cells()?;
+        let removed = removed.into_cells()?;
+        Ok(Joined {
+            counts,
+            columns,
+            changed,
+            added,
+            removed,
+            // `sections` reads these only for an export, and this engine writes
+            // its export's changed rows itself, as the merge finds them: rows
+            // kept here were copied for nothing.
+            changed_a: Vec::new(),
+            changed_b: Vec::new(),
+            changed_written: exporting,
+        })
+    }
 }
 
 /// Copies the cursor's row into `into`, which is left empty past the end.
@@ -1580,12 +1625,29 @@ fn skip_key(
 /// capped, so holding more than the cap only ever serves `--export-dir`. Not
 /// holding them is what lets this engine compare a file far larger than memory.
 ///
-/// The list, its rows and their text are asked for with a refusal. Under a heap
-/// limit they were built with ones that abort: a pair whose every key repeats,
-/// with a report, ended in "memory allocation of 1572864 bytes failed" -- the
-/// added rows' list doubling past 32,768 rows -- at `ulimit -d` 10-28 MB.
+/// The rows are held packed, as the merge reads them: an added or removed row
+/// whole, a changed row as its key and the two sides of each compared cell
+/// that differs. They become the report's cells, a `String` a cell, only
+/// once the merge is done ([`Capped::into_cells`]). Built as cells while the
+/// merge ran, a pair whose every key repeats held about 280 bytes a row beside
+/// the merge's buffers, against about 50 packed, and with a report, under a
+/// heap limit, was refused below 40 MB where without one it answered from 10.
+///
+/// All of it is asked for with a refusal. Under a heap limit it was built with
+/// ones that abort: a pair whose every key repeats, with a report, ended in
+/// "memory allocation of 1572864 bytes failed" -- the added rows' list
+/// doubling past 32,768 rows -- at `ulimit -d` 10-28 MB.
 struct Capped {
-    held: Vec<Vec<Cell>>,
+    /// The rows held: an added or removed row whole, a changed row's key.
+    rows: Packed,
+    /// A changed row's differing cells, a row each: its A side and its B side.
+    diffs: Packed,
+    /// The compared column of each of `diffs`.
+    columns: Vec<u32>,
+    /// Where each changed row's cells end in `diffs`.
+    diff_ends: Vec<u32>,
+    /// Whether this is the list of changed rows.
+    changed: bool,
     cap: usize,
     unbounded: bool,
     total: i64,
@@ -1610,9 +1672,14 @@ const REMOVED: [&str; 2] = [
 const FEWER_ROWS: &str = ", or a lower `--max-rows` lists fewer";
 
 impl Capped {
-    fn new(cap: usize, unbounded: bool, what: [&'static str; 2]) -> Self {
+    /// A list of added or removed rows, `width` cells wide.
+    fn new(cap: usize, unbounded: bool, what: [&'static str; 2], width: usize) -> Self {
         Self {
-            held: Vec::new(),
+            rows: Packed::new(width),
+            diffs: Packed::new(2),
+            columns: Vec::new(),
+            diff_ends: Vec::new(),
+            changed: false,
             cap,
             unbounded,
             total: 0,
@@ -1620,28 +1687,69 @@ impl Capped {
         }
     }
 
-    /// Counts a row, and builds it only if it will be held.
-    fn push_with(&mut self, row: impl FnOnce(&Self) -> Result<Vec<Cell>>) -> Result<()> {
+    /// A list of changed rows, whose keys are `key_size` cells.
+    fn changed(cap: usize, key_size: usize) -> Self {
+        Self {
+            changed: true,
+            ..Self::new(cap, false, CHANGED, key_size)
+        }
+    }
+
+    /// Counts a row, and whether it will be held: one past the cap, so a
+    /// section can still report that it was truncated.
+    fn count(&mut self) -> bool {
         self.total += 1;
-        // One past the cap, so a section can still report that it was truncated.
-        if !self.unbounded && self.held.len() > self.cap {
+        self.unbounded || self.rows.len() <= self.cap
+    }
+
+    /// An added or removed row: the first row of `row`.
+    fn push_row(&mut self, row: &Packed) -> Result<()> {
+        if self.count() {
+            self.keep(row)?;
+        }
+        Ok(())
+    }
+
+    /// A changed row: the key of `a`'s first row, and the two sides of the
+    /// compared columns `differing` (counted from the first after the key).
+    fn push_changed(
+        &mut self,
+        a: &Packed,
+        b: &Packed,
+        key_size: usize,
+        differing: &[u32],
+    ) -> Result<()> {
+        if !self.count() {
             return Ok(());
         }
-        if self.held.len() == self.held.capacity() {
-            // Doubling, as `push` would, but never past the cap's one extra
-            // row: a 50,000-row list doubled to 65,536 rows' room.
-            let len = self.held.len();
-            let mut extra = len.max(4);
-            if !self.unbounded {
-                extra = extra.min(self.cap + 1 - len);
+        self.keep(a)?;
+        for &i in differing {
+            let c = key_size + i as usize;
+            let (x, y) = (a.cell(0, c), b.cell(0, c));
+            let text = x.map_or(0, str::len) + y.map_or(0, str::len);
+            if !self.diffs.try_room(text) {
+                return Err(self.refusal(self.diffs.bytes() + text + 16));
             }
-            self.held
-                .try_reserve_exact(extra)
-                .map_err(|_| self.refusal((len + extra).saturating_mul(size_of::<Vec<Cell>>())))?;
+            self.diffs.push([x, y])?;
+            room_for_one(&mut self.columns).map_err(|bytes| self.refusal(bytes))?;
+            self.columns.push(i);
         }
-        let row = row(self)?;
-        self.held.push(row);
+        let end = u32::try_from(self.columns.len())
+            .map_err(|_| Error::new("a report's list holds more than 4 billion cells"))?;
+        room_for_one(&mut self.diff_ends).map_err(|bytes| self.refusal(bytes))?;
+        self.diff_ends.push(end);
         Ok(())
+    }
+
+    /// The first `rows.width()` cells of `row`'s first row, held.
+    fn keep(&mut self, row: &Packed) -> Result<()> {
+        let n = self.rows.width();
+        if self.rows.try_push_prefix_of(row, 0, n) {
+            return Ok(());
+        }
+        let (ends, text) = row.row_raw(0);
+        let bytes = self.rows.bytes() + text.len() + ends.len() * 4 + 8;
+        Err(self.refusal(bytes))
     }
 
     /// The refusal of `bytes` for this list.
@@ -1663,48 +1771,53 @@ impl Capped {
         Ok(row)
     }
 
-    /// The first `n` cells of `row`'s first row: an added or removed row.
-    fn cells_of(&self, row: &Packed, n: usize) -> Result<Vec<Cell>> {
-        let mut cells = self.row_of(n)?;
-        for i in 0..n {
-            cells.push(Cell::Value(self.text(row.cell(0, i))?));
+    /// The rows as the report's cells: an added or removed row's every cell,
+    /// a changed row's key and then its differing cells, both sides. The
+    /// packed rows go when this returns.
+    fn into_cells(self) -> Result<Vec<Vec<Cell>>> {
+        let n = self.rows.len();
+        let mut held: Vec<Vec<Cell>> = Vec::new();
+        held.try_reserve_exact(n)
+            .map_err(|_| self.refusal(n.saturating_mul(size_of::<Vec<Cell>>())))?;
+        let width = self.rows.width();
+        let changed = self.changed;
+        let mut from = 0usize;
+        for r in 0..n {
+            let mut row = self.row_of(width + usize::from(changed))?;
+            for i in 0..width {
+                row.push(Cell::Value(self.text(self.rows.cell(r, i))?));
+            }
+            if changed {
+                let to = self.diff_ends[r] as usize;
+                let mut cells: Vec<CellDiff> = Vec::new();
+                cells
+                    .try_reserve_exact(to - from)
+                    .map_err(|_| self.refusal((to - from).saturating_mul(size_of::<CellDiff>())))?;
+                for d in from..to {
+                    cells.push(CellDiff {
+                        column: self.columns[d] as usize,
+                        a: self.text(self.diffs.cell(d, 0))?,
+                        b: self.text(self.diffs.cell(d, 1))?,
+                    });
+                }
+                row.push(Cell::Diffs(cells));
+                from = to;
+            }
+            held.push(row);
         }
-        Ok(cells)
+        Ok(held)
     }
+}
 
-    /// A changed row: the key of `a`'s first row, then the compared cells
-    /// that differ between `a` and `b`, as the merge found them.
-    fn changed_row(
-        &self,
-        a: &Packed,
-        b: &Packed,
-        key_size: usize,
-        opt: &Options,
-    ) -> Result<Vec<Cell>> {
-        let mut row = self.row_of(key_size + 1)?;
-        for i in 0..key_size {
-            row.push(Cell::Value(self.text(a.cell(0, i))?));
-        }
-        let width = a.width();
-        let differ = |c: usize| {
-            a.cell_bytes(0, c) != b.cell_bytes(0, c)
-                && differs_text(a.cell(0, c), b.cell(0, c), opt)
-        };
-        let n = (key_size..width).filter(|&c| differ(c)).count();
-        let mut cells: Vec<CellDiff> = Vec::new();
-        cells
-            .try_reserve_exact(n)
-            .map_err(|_| self.refusal(n.saturating_mul(size_of::<CellDiff>())))?;
-        for c in (key_size..width).filter(|&c| differ(c)) {
-            cells.push(CellDiff {
-                column: c - key_size,
-                a: self.text(a.cell(0, c))?,
-                b: self.text(b.cell(0, c))?,
-            });
-        }
-        row.push(Cell::Diffs(cells));
-        Ok(row)
+/// Room for one more in `v`, growing as `push` would; refused, the bytes it
+/// asked for.
+fn room_for_one(v: &mut Vec<u32>) -> std::result::Result<(), usize> {
+    if v.len() < v.capacity() {
+        return Ok(());
     }
+    let extra = v.len().max(16);
+    v.try_reserve(extra)
+        .map_err(|_| (v.len() + extra).saturating_mul(size_of::<u32>()))
 }
 
 /// `text`, copied into a string asked for with `refusal`'s refusal.
@@ -1731,6 +1844,13 @@ fn copied(text: Option<&str>, refusal: impl FnOnce(usize) -> Error) -> Result<Va
 /// cap, and its keys were copied whether kept or not: none of it asked for
 /// with a refusal, so under a heap limit the join aborted in it ("memory
 /// allocation of 4096 bytes failed", the 2M-row pair at 9.5 MB).
+///
+/// The keys are held packed, as the merge reads them, and become the report's
+/// cells only in [`Dups::section`], after the merge: a key held as a `Vec` of
+/// `String`s took about 160 bytes beside the merge's buffers, where packed it
+/// is its text and 12 bytes a cell. The merge records keys in key order, so a
+/// key's row in `held` orders the keys as their text does, and the heap
+/// orders by count and row without reading a key.
 struct Dups {
     key_cols: Vec<String>,
     key_size: usize,
@@ -1738,43 +1858,17 @@ struct Dups {
     /// Whether there is a report to list them in; without one, as in
     /// `turbo`, only the counts are kept.
     listed: bool,
-    /// The best `cap + 1` so far: one past the cap, so that the section can
-    /// say it was cut short.
-    best: std::collections::BinaryHeap<Dup>,
+    /// The keys `best` points at, in the order they were recorded, and keys
+    /// pushed out of it since the last [`Dups::compact`].
+    held: Packed,
+    /// The best `cap + 1` so far, as each key's count and its row in `held`:
+    /// one past the cap, so that the section can say it was cut short. On
+    /// top, the one that goes last in the report: the fewest rows, then the
+    /// greatest key, which is the latest row.
+    best: std::collections::BinaryHeap<(std::cmp::Reverse<i64>, u32)>,
     keys: i64,
     rows: i64,
 }
-
-/// A duplicated key and its rows, ordered by how far down the report it
-/// goes: fewer rows, then the greater key. Keys are distinct within a side,
-/// so the order is total and the list the same however it was reached.
-struct Dup {
-    key: Vec<Val>,
-    count: i64,
-}
-
-impl Ord for Dup {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .count
-            .cmp(&self.count)
-            .then_with(|| compare_keys(&self.key, &other.key, self.key.len()))
-    }
-}
-
-impl PartialOrd for Dup {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for Dup {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for Dup {}
 
 /// What the duplicate-key report is, in a refusal, and the way out it has.
 const DUPLICATES: &str = "the list of duplicate keys";
@@ -1787,79 +1881,82 @@ impl Dups {
             key_size: key_cols.len(),
             cap,
             listed,
+            held: Packed::new(key_cols.len()),
             best: std::collections::BinaryHeap::new(),
             keys: 0,
             rows: 0,
         }
     }
 
+    fn refusal(bytes: usize) -> Error {
+        refused_saying(DUPLICATES, bytes, "", FEWER_DUPLICATES)
+    }
+
     /// Counts the key of `row`'s first row, seen `count` times, and keeps it
-    /// if it is among the most repeated. The room it is kept in is asked for
-    /// with a refusal.
+    /// if it is among the most repeated. Keys come in key order, each greater
+    /// than the last, as the merge reads them. The room a key is kept in is
+    /// asked for with a refusal.
     fn record(&mut self, row: &Packed, count: i64) -> Result<()> {
         self.keys += 1;
         self.rows += count;
         if !self.listed {
             return Ok(());
         }
+        debug_assert!(
+            self.held.is_empty()
+                || row.key_order(0, &self.held, self.held.len() - 1, self.key_size)
+                    == Ordering::Greater,
+            "duplicate keys recorded out of key order"
+        );
         let full = self.best.len() > self.cap;
+        // A key greater than every one held goes before the least only with
+        // more rows.
         if full
             && self
                 .best
                 .peek()
-                .is_some_and(|least| !self.goes_before(row, count, least))
+                .is_some_and(|&(std::cmp::Reverse(least), _)| count <= least)
         {
             return Ok(());
         }
-        let key = self.key_of(row)?;
-        let dup = Dup { key, count };
+        if !full && self.best.len() == self.best.capacity() {
+            let bytes = (self.best.len() + 1).saturating_mul(size_of::<(i64, u32)>());
+            self.best.try_reserve(1).map_err(|_| Self::refusal(bytes))?;
+        }
+        if !self.held.try_push_prefix_of(row, 0, self.key_size) {
+            let (_, text) = row.row_raw(0);
+            return Err(Self::refusal(
+                self.held.bytes() + text.len() + self.key_size * 4 + 8,
+            ));
+        }
+        let at = u32::try_from(self.held.len() - 1)
+            .map_err(|_| Error::new("the list of duplicate keys holds more than 4 billion"))?;
+        let dup = (std::cmp::Reverse(count), at);
         if full {
+            // The least goes; its key stays in `held` until the next compaction.
             if let Some(mut least) = self.best.peek_mut() {
                 *least = dup;
             }
-            return Ok(());
+            if self.held.len() >= 2 * self.best.len() {
+                self.compact();
+            }
+        } else {
+            self.best.push(dup);
         }
-        if self.best.len() == self.best.capacity() {
-            let bytes = (self.best.len() + 1).saturating_mul(size_of::<Dup>());
-            self.best
-                .try_reserve(1)
-                .map_err(|_| refused_saying(DUPLICATES, bytes, "", FEWER_DUPLICATES))?;
-        }
-        self.best.push(dup);
         Ok(())
     }
 
-    /// Whether `row`'s key, seen `count` times, goes before `least` in the
-    /// report: [`Dup`]'s order, read from the packed row, without a copy.
-    fn goes_before(&self, row: &Packed, count: i64, least: &Dup) -> bool {
-        match count.cmp(&least.count) {
-            Ordering::Equal => {}
-            more => return more == Ordering::Greater,
+    /// Drops the keys pushed out of the list, in place, keeping the order of
+    /// the rest. Run once as many have gone as are kept, so each key is moved
+    /// a bounded number of times and `held` stays within twice the list.
+    fn compact(&mut self) {
+        let mut best = std::mem::take(&mut self.best).into_vec();
+        best.sort_unstable_by_key(|&(_, at)| at);
+        self.held.keep_rows(best.iter().map(|&(_, at)| at as usize));
+        for (n, entry) in best.iter_mut().enumerate() {
+            entry.1 = n as u32;
         }
-        for (i, theirs) in least.key.iter().enumerate() {
-            match (row.cell(0, i), theirs.as_deref()) {
-                (None, None) => continue,
-                (None, Some(_)) => return false,
-                (Some(_), None) => return true,
-                (Some(a), Some(b)) => match a.cmp(b) {
-                    Ordering::Equal => continue,
-                    other => return other == Ordering::Less,
-                },
-            }
-        }
-        false
-    }
-
-    /// The key cells of `row`'s first row, copied with a refusal.
-    fn key_of(&self, row: &Packed) -> Result<Vec<Val>> {
-        let refusal = |bytes: usize| refused_saying(DUPLICATES, bytes, "", FEWER_DUPLICATES);
-        let mut key: Vec<Val> = Vec::new();
-        key.try_reserve_exact(self.key_size)
-            .map_err(|_| refusal(self.key_size * size_of::<Val>()))?;
-        for i in 0..self.key_size {
-            key.push(copied(row.cell(0, i), refusal)?);
-        }
-        Ok(key)
+        self.best = best.into();
     }
 
     /// The report's section, most repeated first, built with a refusal:
@@ -1872,11 +1969,19 @@ impl Dups {
         if !self.listed {
             return Ok(Section::capped(cols, Vec::new(), self.cap));
         }
+        // Most rows first, then the lesser key: the report's order.
         let best = std::mem::take(&mut self.best).into_sorted_vec();
-        let mut rows: Vec<Vec<Cell>> = crate::alloc::sized(best.len().min(self.cap), DUPLICATES)?;
-        for Dup { key, count } in best.into_iter().take(self.cap) {
-            let mut row: Vec<Cell> = crate::alloc::sized(key.len() + 1, DUPLICATES)?;
-            row.extend(key.into_iter().map(Cell::Value));
+        let held = std::mem::replace(&mut self.held, Packed::new(self.key_size));
+        let n = best.len().min(self.cap);
+        let mut rows: Vec<Vec<Cell>> = crate::alloc::sized(n, DUPLICATES)?;
+        for &(std::cmp::Reverse(count), at) in best.iter().take(n) {
+            let mut row: Vec<Cell> = crate::alloc::sized(self.key_size + 1, DUPLICATES)?;
+            for i in 0..self.key_size {
+                row.push(Cell::Value(copied(
+                    held.cell(at as usize, i),
+                    Self::refusal,
+                )?));
+            }
             row.push(Cell::Count(count));
             rows.push(row);
         }
@@ -1896,6 +2001,7 @@ pub fn available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::columns::compare_keys;
 
     /// The list of duplicate keys, kept in a heap, against the whole list
     /// sorted: the same rows in the same order, and the same cut, at caps
@@ -1910,8 +2016,15 @@ mod tests {
             // Some keys absent on purpose: a cell of neither column is a key.
             all.push((vec![first, second], i64::from(k * 7919 % 9) + 2));
         }
+        // Counts that rise through the file: every key past the cap pushes
+        // the least out, and the keys pushed out are compacted away.
+        for k in 0..400u32 {
+            all.push((vec![Some(format!("r{k:04}")), None], i64::from(k) + 2));
+        }
         let mut seen = std::collections::HashSet::new();
         all.retain(|(key, _)| seen.insert(key.clone()));
+        // Recorded in key order, as the merge reads them.
+        all.sort_by(|x, y| compare_keys(&x.0, &y.0, 2));
         let mut sorted = all.clone();
         sorted.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| compare_keys(&x.0, &y.0, 2)));
         let cols = ["k1".to_string(), "k2".to_string()];
@@ -1922,6 +2035,11 @@ mod tests {
                 row.push(key.iter().map(|v| v.as_deref())).unwrap();
                 dups.record(&row, *count).unwrap();
             }
+            assert!(
+                dups.held.len() <= 2 * (cap + 1),
+                "cap {cap}: held {}",
+                dups.held.len()
+            );
             let section = dups.section().unwrap();
             let want: Vec<Vec<Cell>> = sorted
                 .iter()
@@ -1948,9 +2066,9 @@ mod tests {
     }
 
     /// The report's row lists against what the join built before they were
-    /// copied from the packed rows: every cell decoded into a string, the
-    /// compared cells that differ kept with both sides. Absent and empty
-    /// cells, cells equal as text, and numbers within a tolerance.
+    /// held packed: every cell decoded into a string, the compared cells
+    /// that differ kept with both sides. Absent and empty cells, cells equal
+    /// as text, and numbers within a tolerance.
     #[test]
     fn the_report_rows_are_the_rows_the_cells_give() {
         let pool = [
@@ -1966,8 +2084,10 @@ mod tests {
                 tolerance,
                 ..Options::default()
             };
-            let list = Capped::new(1000, false, CHANGED);
             let (key_size, width) = (2, 4);
+            let mut added = Capped::new(1000, false, ADDED, width);
+            let mut changed = Capped::changed(1000, key_size);
+            let (mut want_added, mut want_changed) = (Vec::new(), Vec::new());
             for i in 0..pool.len().pow(3) {
                 let pick = |n: usize| pool[(i / pool.len().pow(n as u32)) % pool.len()];
                 let a_cells = [Some("k"), pick(0), pick(1), pick(2)];
@@ -1977,10 +2097,17 @@ mod tests {
                 b.push(b_cells).unwrap();
                 let (arow, brow) = (a.row(0), b.row(0));
 
-                let got = list.cells_of(&a, width).unwrap();
-                let want: Vec<Cell> = arow.iter().cloned().map(Cell::Value).collect();
-                assert_eq!(got, want, "row {i}");
+                added.push_row(&a).unwrap();
+                want_added.push(arow.iter().cloned().map(Cell::Value).collect::<Vec<_>>());
 
+                let differing: Vec<u32> = (0..width - key_size)
+                    .filter(|&i| {
+                        let c = key_size + i;
+                        a.cell_bytes(0, c) != b.cell_bytes(0, c)
+                            && differs_text(a.cell(0, c), b.cell(0, c), &opt)
+                    })
+                    .map(|i| i as u32)
+                    .collect();
                 let mut want: Vec<Cell> =
                     arow[..key_size].iter().cloned().map(Cell::Value).collect();
                 let diffs: Vec<CellDiff> = (key_size..width)
@@ -1991,39 +2118,42 @@ mod tests {
                         b: brow[c].clone(),
                     })
                     .collect();
+                if diffs.is_empty() {
+                    continue;
+                }
                 want.push(Cell::Diffs(diffs));
-                let got = list.changed_row(&a, &b, key_size, &opt).unwrap();
-                assert_eq!(got, want, "row {i}, tolerance {tolerance}");
+                changed.push_changed(&a, &b, key_size, &differing).unwrap();
+                want_changed.push(want);
             }
+            assert_eq!(added.into_cells().unwrap(), want_added);
+            assert_eq!(
+                changed.into_cells().unwrap(),
+                want_changed,
+                "tolerance {tolerance}"
+            );
         }
     }
 
-    /// A list holds one row past its cap, counts every row, and has asked
-    /// for no more room than the rows it holds; for an export, every row.
+    /// A list holds one row past its cap and counts every row; for an
+    /// export, every row.
     #[test]
     fn a_row_list_stops_one_past_its_cap_and_keeps_counting() {
         let mut row = Packed::new(1);
         row.push([Some("r")]).unwrap();
         for cap in [0, 1, 3, 4, 5, 100, 1000] {
-            let mut list = Capped::new(cap, false, ADDED);
-            let mut built = 0;
+            let mut list = Capped::new(cap, false, ADDED, 1);
             for _ in 0..1500 {
-                list.push_with(|list| {
-                    built += 1;
-                    list.cells_of(&row, 1)
-                })
-                .unwrap();
+                list.push_row(&row).unwrap();
             }
             assert_eq!(list.total, 1500);
-            assert_eq!(list.held.len(), cap + 1, "cap {cap}");
-            assert_eq!(built, cap + 1, "cap {cap}: a row past the list was built");
-            assert_eq!(list.held.capacity(), cap + 1, "cap {cap}");
+            assert_eq!(list.rows.len(), cap + 1, "cap {cap}");
+            assert_eq!(list.into_cells().unwrap().len(), cap + 1, "cap {cap}");
         }
-        let mut list = Capped::new(3, true, ADDED);
+        let mut list = Capped::new(3, true, ADDED, 1);
         for _ in 0..1500 {
-            list.push_with(|list| list.cells_of(&row, 1)).unwrap();
+            list.push_row(&row).unwrap();
         }
-        assert_eq!((list.total, list.held.len()), (1500, 1500));
+        assert_eq!((list.total, list.rows.len()), (1500, 1500));
     }
 
     /// The room the sort asks for a lower-cased row: no character's lower

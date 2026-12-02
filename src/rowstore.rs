@@ -180,6 +180,50 @@ impl Packed {
         true
     }
 
+    /// Appends the first `n` cells of another store's row, `n` being this
+    /// store's width, if the allocator has room for them: `false`, with
+    /// nothing appended, when it has not. A row's cell ends count from its
+    /// start, so a prefix of them, and of the text, is the prefix row.
+    pub fn try_push_prefix_of(&mut self, other: &Packed, row: usize, n: usize) -> bool {
+        debug_assert!(n == self.width && n <= other.width);
+        let from = other.starts[row];
+        let ends = &other.ends[row * other.width..row * other.width + n];
+        let len = ends.last().map_or(0, |e| (e & !ABSENT) as usize);
+        let text = &other.text[from..from + len];
+        if !self.try_room(text.len()) {
+            return false;
+        }
+        self.starts.push(self.text.len());
+        self.text.push_str(text);
+        self.ends.extend_from_slice(ends);
+        true
+    }
+
+    /// Keeps only the rows `keep` names, in ascending order, which become
+    /// rows `0..` in that order. Done in place, so it asks for no memory.
+    pub fn keep_rows(&mut self, keep: impl IntoIterator<Item = usize>) {
+        let w = self.width;
+        let mut text = std::mem::take(&mut self.text).into_bytes();
+        let (mut at, mut kept) = (0, 0);
+        for r in keep {
+            debug_assert!(r >= kept && r < self.starts.len());
+            // Row `r + 1` is not written before this reads it: writes go to
+            // rows `0..=kept`, and `kept <= r`.
+            let from = self.starts[r];
+            let to = self.starts.get(r + 1).copied().unwrap_or(text.len());
+            text.copy_within(from..to, at);
+            self.starts[kept] = at;
+            self.ends.copy_within(r * w..(r + 1) * w, kept * w);
+            at += to - from;
+            kept += 1;
+        }
+        text.truncate(at);
+        self.starts.truncate(kept);
+        self.ends.truncate(kept * w);
+        // Whole rows of UTF-8 laid end to end are UTF-8.
+        self.text = String::from_utf8(text).expect("whole rows of UTF-8 text are UTF-8");
+    }
+
     /// A row as it is spilled: its per-cell ends (with [`ABSENT`] flags) and
     /// its text.
     #[inline]
@@ -827,6 +871,51 @@ mod tests {
         for row in 0..whole.len() {
             assert_eq!(whole.row(row), by_cell.row(row));
             assert_eq!(whole.row_raw(row), by_cell.row_raw(row));
+        }
+        // The first n cells copied as two slices, as cell by cell.
+        for n in 1..=4 {
+            let (mut prefix, mut by_cell) = (Packed::new(n), Packed::new(n));
+            for row in [2, 0, 3, 1] {
+                assert!(prefix.try_push_prefix_of(&from, row, n));
+                by_cell.push((0..n).map(|i| from.cell(row, i))).unwrap();
+            }
+            for row in 0..4 {
+                assert_eq!(prefix.row(row), by_cell.row(row), "{n} cells");
+                assert_eq!(prefix.row_raw(row), by_cell.row_raw(row), "{n} cells");
+            }
+        }
+    }
+
+    /// Rows kept in place read back as the same rows pushed afresh, and the
+    /// store takes rows after as before.
+    #[test]
+    fn rows_kept_in_place_are_the_rows_pushed_afresh() {
+        let rows: [&[Option<&str>]; 6] = [
+            &[Some("k1"), None],
+            &[None, None],
+            &[Some("été"), Some("a,b")],
+            &[Some(""), Some("longer text here")],
+            &[Some("x"), Some("")],
+            &[Some("ü"), Some("y")],
+        ];
+        for mask in 0u32..64 {
+            let mut kept = Packed::new(2);
+            for r in rows {
+                kept.push(r.iter().copied()).unwrap();
+            }
+            let keep: Vec<usize> = (0..6).filter(|r| mask & (1 << r) != 0).collect();
+            kept.keep_rows(keep.iter().copied());
+            kept.push([Some("after"), None]).unwrap();
+            let mut fresh = Packed::new(2);
+            for &r in &keep {
+                fresh.push(rows[r].iter().copied()).unwrap();
+            }
+            fresh.push([Some("after"), None]).unwrap();
+            assert_eq!(kept.len(), fresh.len(), "mask {mask:b}");
+            assert_eq!(kept.bytes(), fresh.bytes(), "mask {mask:b}");
+            for row in 0..kept.len() {
+                assert_eq!(kept.row_raw(row), fresh.row_raw(row), "mask {mask:b}");
+            }
         }
     }
 
