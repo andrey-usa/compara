@@ -1892,6 +1892,25 @@ struct RowSink<'a> {
 }
 
 impl RowSink<'_> {
+    /// Takes back what a sweep wrote outside its own parts: B's seen bits and
+    /// the release counts. For a sweep from a guessed chunk start that turned
+    /// out to be inside a row: its parts are dropped, but a row it read from
+    /// the middle of a quoted field may carry a key B has, and that B row,
+    /// marked seen, would never be added.
+    ///
+    /// Everything is reset rather than only the wrong chunks' marks: the sweep
+    /// that is undone is the first and only one to write either, so the reset
+    /// is to the state the join started from, and the sweep that follows marks
+    /// every real row again. Called only after a wrong guess, and once every
+    /// worker of the undone sweep has finished; a sweep whose guesses were
+    /// right pays nothing.
+    fn undo(&self) {
+        for word in self.seen {
+            word.store(0, Ordering::Relaxed);
+        }
+        self.ctx.releases.restart();
+    }
+
     /// A worker's own join state: its part's counts and its row scratch.
     fn worker(&self) -> (Part, RowScratch) {
         let runs_len = self.ctx.runs.as_ref().map_or(0, Runs::len);
@@ -2071,8 +2090,12 @@ fn sweep_text(
         if let Some(swept) = sweep_checked(side, keys, whole, &guessed, key_size, opt, sink)? {
             return Ok(swept);
         }
-        // A wrong guess joined garbage rows; the garbage parts are dropped and
-        // the counted sweep re-joins the real rows into fresh ones.
+        // A wrong guess joined garbage rows; the garbage parts are dropped,
+        // what they marked in B is taken back, and the counted sweep re-joins
+        // the real rows into fresh ones.
+        if let Some(sink) = sink {
+            sink.undo();
+        }
         if dialect == Dialect::Csv {
             // The count is by quote parity, which a quote that is content
             // (`5" nail`) throws off, so its bounds are checked like the
@@ -2084,6 +2107,9 @@ fn sweep_text(
             let counted = chunk_bounds(data, from, threads, dialect, true);
             if let Some(swept) = sweep_checked(side, keys, whole, &counted, key_size, opt, sink)? {
                 return Ok(swept);
+            }
+            if let Some(sink) = sink {
+                sink.undo();
             }
             return sweep_all(side, keys, whole, &[from, data.len()], key_size, opt, sink);
         }
@@ -2708,6 +2734,8 @@ struct JoinCtx<'a> {
 /// released once. Empty where B is not released.
 struct Releases {
     left: Vec<BlockLeft>,
+    /// Each block's count as `of` set it, for `restart`.
+    start: Vec<i32>,
 }
 
 /// One block's count, on a cache line of its own: the sweep threads that
@@ -2717,7 +2745,10 @@ struct BlockLeft(std::sync::atomic::AtomicI32);
 
 impl Releases {
     fn none() -> Releases {
-        Releases { left: Vec::new() }
+        Releases {
+            left: Vec::new(),
+            start: Vec::new(),
+        }
     }
 
     /// Counts the first row of each of `bi`'s keys into its block. Counts that
@@ -2734,12 +2765,27 @@ impl Releases {
         let Ok(mut left) = alloc::sized::<BlockLeft>(blocks, "the join's release counts") else {
             return Releases::none();
         };
+        for n in &mut counts {
+            *n -= *n / RELEASE_SLACK;
+        }
         left.extend(
             counts
                 .iter()
-                .map(|&n| BlockLeft(std::sync::atomic::AtomicI32::new(n - n / RELEASE_SLACK))),
+                .map(|&n| BlockLeft(std::sync::atomic::AtomicI32::new(n))),
         );
-        Releases { left }
+        Releases {
+            left,
+            start: counts,
+        }
+    }
+
+    /// Sets every block's count back to where `of` started it: a sweep from a
+    /// wrong guess counted rows that are not A's. A block it released stays
+    /// released; its rows are faulted back in when read.
+    fn restart(&self) {
+        for (left, &n) in self.left.iter().zip(&self.start) {
+            left.0.store(n, Ordering::Relaxed);
+        }
     }
 }
 
@@ -2850,8 +2896,8 @@ impl Part {
 }
 
 /// Records a matched B row in the seen bitmap. Idempotent: the fused sweep may
-/// mark the same row from a duplicate key, and a wrong split guess may mark
-/// rows the counted sweep marks again.
+/// mark the same row from a duplicate key. What a sweep from a wrong split
+/// guess marked is taken back before the sweep is run again (`RowSink::undo`).
 fn mark_seen(seen: &[AtomicU64], row: i32) {
     let bit = row as usize;
     // An empty bitmap is a join that keeps no rows: see `join`.

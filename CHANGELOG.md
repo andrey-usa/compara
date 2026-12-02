@@ -20,6 +20,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `turbo`'s fused join (taken for a pair past half the memory, or past
+  half of `--memory`) could leave out rows added in the second file when a quoted
+  field in the first spans lines. The first file is swept from guessed row
+  starts; a start guessed inside such a field read the field's next line as
+  a row, and if that line's key was one only the second file had, the
+  second file's row was counted as found there. The sweep from the wrong
+  guess was redone, but what it had marked was not undone: the row was
+  missing from the added count and from the report's added rows. It is
+  undone now, before the sweep is run again.
 - `sortmerge` under a heap limit aborted (exit 134, "memory allocation of
   ... bytes failed") on a file whose keys repeat, under limits it starts
   under: its list of the most repeated keys copied every key, was sorted

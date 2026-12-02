@@ -270,6 +270,32 @@ impl Fixture {
         fx
     }
 
+    /// Rows whose quoted field spans two lines, the second of which reads as
+    /// a row keyed 999999 to a sweep that starts on it; that key's only real
+    /// row is in B. About 5 MB a side, so a sweep on several threads guesses
+    /// where its chunks start, and some guesses land inside a field. With
+    /// `stray`, a quote that is content (`5" nail`) comes first, so the
+    /// starts counted by quote parity are wrong too.
+    fn with_a_key_inside_quotes(stray: bool) -> Fixture {
+        let dir = std::env::temp_dir().join(format!(
+            "compara-fused-k-{}-{}",
+            std::process::id(),
+            fixture_id()
+        ));
+        fs::create_dir_all(&dir).expect("a temp directory");
+        let mut a = String::from("id,v\n");
+        if stray {
+            a.push_str("-1,5\" nail\n");
+        }
+        for i in 0..200_000 {
+            a.push_str(&format!("{i},\"text {i}\n999999,z\"\n"));
+        }
+        let b = format!("{a}999999,q\n");
+        fs::write(dir.join("a.csv"), a).expect("a.csv");
+        fs::write(dir.join("b.csv"), b).expect("b.csv");
+        Fixture(dir)
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         self.0.join(name)
     }
@@ -647,6 +673,73 @@ fn report_payload(path: &Path) -> String {
         meta.remove("seconds");
     }
     doc.to_string()
+}
+
+#[test]
+fn a_chunk_guessed_inside_a_quoted_field_hides_no_row_of_b() {
+    // A's sweep guesses its chunks' starts and joins each row into B as it
+    // goes; a start guessed inside a quoted field reads the field's second
+    // line as a row keyed 999999, which matches B's only row with that key.
+    // The guess is found wrong and A swept again from counted starts, and
+    // nothing the wrong sweep marked in B may outlive it: B's row is still
+    // added, in the count and in the report's rows, by the plan `--memory`
+    // takes and by the forced one, which also checks itself against the
+    // ordinary join. A stray quote makes the counted starts wrong as well,
+    // and the file is then swept whole, after a second undo.
+    for (stray, threads) in [
+        (false, "3"),
+        (false, "4"),
+        (false, "8"),
+        (true, "4"),
+        (true, "8"),
+    ] {
+        let fx = Fixture::with_a_key_inside_quotes(stray);
+        let args = [
+            "compare",
+            "a.csv",
+            "b.csv",
+            "-k",
+            "id",
+            "--threads",
+            threads,
+            "--no-compress",
+            "-o",
+            "report.html",
+        ];
+        let (code, out, err) = run_with(&fx.0, &args, &[]);
+        assert_eq!(
+            code, 1,
+            "ordinary run, stray {stray}, --threads {threads}: {err}"
+        );
+        assert!(
+            counts(&out).contains("added 1"),
+            "ordinary run, stray {stray}, --threads {threads}: {}",
+            counts(&out)
+        );
+        let ordinary = report_payload(&fx.path("report.html"));
+        let memory: Vec<&str> = args.iter().copied().chain(["--memory", "8M"]).collect();
+        for (how, args, env) in [
+            ("--memory 8M", &memory[..], &[("COMPARA_PHASES", "1")][..]),
+            (
+                "forced",
+                &args[..],
+                &[("COMPARA_PHASES", "1"), ("COMPARA_FUSED_JOIN", "1")][..],
+            ),
+        ] {
+            let (fcode, fout, ferr) = run_with(&fx.0, args, env);
+            assert_eq!(fcode, code, "{how}, --threads {threads}: {ferr}");
+            assert!(
+                ferr.contains("fused join"),
+                "{how}, stray {stray}, --threads {threads} did not take the fused join:\n{ferr}"
+            );
+            assert_eq!(counts(&fout), counts(&out), "{how}, --threads {threads}");
+            assert_eq!(
+                report_payload(&fx.path("report.html")),
+                ordinary,
+                "{how}, stray {stray}, --threads {threads}: the report's rows"
+            );
+        }
+    }
 }
 
 #[test]
