@@ -9,8 +9,8 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 
 - `turbo` joins a CSV pair of 256 MB or more that is on disk rather than in
-  the page cache (fewer than half of a sample of its pages resident) inside
-  the first file's read, as it already did for a pair past memory, so the
+  the page cache (most of a sample of its pages not resident) inside the
+  first file's read, as it already did for a pair past memory, so the
   join no longer waits for the last byte; a pair in the page cache keeps the
   plan it had. In that join, past memory too, each file's rows are now put
   in its index as the file is read rather than after its last byte, so the
