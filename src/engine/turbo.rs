@@ -2948,12 +2948,17 @@ impl Kept {
                 .saturating_mul(2);
             let _ = arena.try_reserve_exact(want.min(MOST));
         }
-        if arena.try_reserve(bytes.len()).is_err() || rows.try_reserve(1).is_err() {
+        if arena.try_reserve(bytes.len() + 1).is_err() || rows.try_reserve(1).is_err() {
             *on = false;
             return;
         }
         rows.push((row, arena.len()));
         arena.extend_from_slice(bytes);
+        // A file's last row may end without a newline; the next copy must
+        // not read as more of it.
+        if bytes.last() != Some(&b'\n') {
+            arena.push(b'\n');
+        }
     }
 }
 

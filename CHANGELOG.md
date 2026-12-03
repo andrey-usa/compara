@@ -33,6 +33,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- With a report (`-o`), `turbo`'s fused join (taken for a pair past half
+  the memory, or past half of `--memory`) showed the second file's last row
+  run into another row's cells when that file did not end with a newline:
+  the rows it keeps for the report are copied end to end, and a copy with
+  no newline read as the start of the next. The counts and `--json` were
+  right. A copy now always ends with a newline.
 - `turbo`'s fused join (taken for a pair past half the memory, or past
   half of `--memory`) could leave out rows added in the second file when a quoted
   field in the first spans lines. The first file is swept from guessed row

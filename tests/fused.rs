@@ -1128,3 +1128,55 @@ fn a_pair_on_disk_takes_the_fused_path_and_one_in_memory_does_not() {
     );
     assert_eq!(counts(&fout), counts(&out));
 }
+
+#[test]
+fn a_last_row_without_a_newline_is_reported_with_its_own_cells() {
+    // The fused sweep copies each changed row of B for the report, from its
+    // start to the next row's. B's last row has no newline, so its copy ends
+    // at its last cell, and A's next changed row copies its mate right after
+    // it: read back, the last cell ran on into that row ("X2" for "X").
+    let dir = std::env::temp_dir().join(format!(
+        "compara-fused-lastrow-{}-{}",
+        std::process::id(),
+        fixture_id()
+    ));
+    fs::create_dir_all(&dir).expect("a temp directory");
+    let fx = Fixture(dir);
+    fs::write(fx.path("a.csv"), "id,v\n1,x\n2,y\n").expect("a.csv");
+    fs::write(fx.path("b.csv"), "id,v\n2,Y\n1,X").expect("b.csv");
+    let args = [
+        "compare",
+        "a.csv",
+        "b.csv",
+        "-k",
+        "id",
+        "--threads",
+        "2",
+        "--no-compress",
+        "-o",
+        "report.html",
+    ];
+    let (code, out, err) = run_with(&fx.0, &args, &[]);
+    assert_eq!(code, 1, "ordinary run: {err}");
+    let ordinary = report_payload(&fx.path("report.html"));
+    assert!(ordinary.contains(r#"[0,"x","X"]"#), "{ordinary}");
+    let memory: Vec<&str> = args.iter().copied().chain(["--memory", "16"]).collect();
+    for (how, args, env) in [
+        ("--memory 16", &memory[..], &[("COMPARA_PHASES", "1")][..]),
+        (
+            "forced",
+            &args[..],
+            &[("COMPARA_PHASES", "1"), ("COMPARA_FUSED_JOIN", "1")][..],
+        ),
+    ] {
+        let (fcode, fout, ferr) = run_with(&fx.0, args, env);
+        assert_eq!(fcode, code, "{how}: {ferr}");
+        assert!(ferr.contains("fused join"), "{how}: not fused:\n{ferr}");
+        assert_eq!(counts(&fout), counts(&out), "{how}");
+        assert_eq!(
+            report_payload(&fx.path("report.html")),
+            ordinary,
+            "{how}: the report's rows"
+        );
+    }
+}
