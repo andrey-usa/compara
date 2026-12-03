@@ -66,6 +66,12 @@ All notable changes to this project are documented here. The format follows
   store's listing names are not the user's. A name is now matched in time
   proportional to its length times the pattern's, `**` across segments the
   same way, and the same names match as before.
+- A directory that symlinks reach by more than 16 paths in one walk is
+  refused (exit 2, naming the link and the first path) rather than listed
+  each time: directories that each hold two links to the next, with no loop
+  among them, reach the last by 2^depth paths, and 24 levels never finished.
+  Up to 16, a link is read like a copy of the directory, as before; a
+  partition directory linked as two partitions gives its rows under both.
 - `sortmerge` under a heap limit aborted (exit 134, "memory allocation of
   ... bytes failed") on a file whose keys repeat, under limits it starts
   under: its list of the most repeated keys copied every key, was sorted

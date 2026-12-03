@@ -736,3 +736,67 @@ fn a_glob_with_many_stars_answers_at_once() {
     let got = compare_within(&stars("a"), &one, &["-k", "id"], limit);
     assert!(got.0 == 0 && got.1.contains("1 CSV files"), "{}", got.1);
 }
+
+/// Directories that each hold two links to the next, with no loop: the last
+/// is reached by 2^depth paths, and at 24 levels the walk did not finish. A
+/// directory more links reach than the bound is refused; up to it, each
+/// link is read like a copy.
+#[cfg(unix)]
+#[test]
+fn links_that_multiply_the_paths_to_a_directory_are_refused() {
+    use std::os::unix::fs::symlink;
+    let d = scratch("fanout");
+    let one = d.0.join("one.csv");
+    std::fs::write(&one, "id,v\n1,2\n").unwrap();
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+    let limit = std::time::Duration::from_secs(10);
+    let fan = d.0.join("fan");
+    let levels: Vec<PathBuf> = (0..=24).map(|i| fan.join(format!("l{i}"))).collect();
+    for (i, level) in levels.iter().enumerate() {
+        std::fs::create_dir_all(level).unwrap();
+        if i + 1 < levels.len() {
+            for s in ["s1", "s2"] {
+                symlink(format!("../l{}", i + 1), level.join(s)).unwrap();
+            }
+        }
+    }
+    std::fs::write(levels[24].join("x.csv"), "id,v\n1,2\n").unwrap();
+    for (a, b) in [
+        (path(&levels[0]), path(&one)),
+        (path(&one), path(&levels[0])),
+    ] {
+        let got = compare_within(&a, &b, &["-k", "id"], limit);
+        assert!(
+            got.0 == 2 && got.1.contains("by 16 other paths through links"),
+            "{}",
+            got.1
+        );
+    }
+    // Sixteen links to a directory beside them: seventeen copies of its file.
+    let copies = d.0.join("copies");
+    std::fs::create_dir_all(copies.join("data")).unwrap();
+    std::fs::write(copies.join("data/x.csv"), "id,v\n1,2\n").unwrap();
+    for i in 1..=16 {
+        symlink("data", copies.join(format!("l{i:02}"))).unwrap();
+    }
+    let got = compare_within(&path(&copies), &path(&one), &["-k", "id"], limit);
+    assert!(got.0 < 2 && got.1.contains("17 CSV files"), "{}", got.1);
+    // A partition directory linked as two partitions gives its rows under
+    // both values, as two copies would.
+    let parts = d.0.join("parts");
+    std::fs::create_dir_all(&parts).unwrap();
+    for region in ["eu", "us"] {
+        symlink("../copies/data", parts.join(format!("region={region}"))).unwrap();
+    }
+    let both = d.0.join("both.csv");
+    std::fs::write(&both, "id,v,region\n1,2,eu\n1,2,us\n").unwrap();
+    let got = compare_within(&path(&parts), &path(&both), &["-k", "id,region"], limit);
+    assert_eq!(got.0, 0, "{}", got.1);
+    symlink("data", copies.join("l17")).unwrap();
+    let got = compare_within(&path(&copies), &path(&one), &["-k", "id"], limit);
+    assert!(
+        got.0 == 2 && got.1.contains("by 16 other paths through links"),
+        "{}",
+        got.1
+    );
+}

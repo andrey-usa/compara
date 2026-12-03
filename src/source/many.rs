@@ -25,6 +25,7 @@
 //! empty files. A Delta or Iceberg table is refused: its directory holds
 //! files of versions that are no longer the table.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -491,14 +492,43 @@ fn delta_files(spec: &str, table: &Path, log: &Path, version: Option<u64>) -> Re
 /// nesting to the same.
 const MAX_WALK_DEPTH: usize = 128;
 
+/// The most paths through links that may reach one directory in a walk. A
+/// link to a directory reads it like a copy, under the link's name (a
+/// partition directory linked as two partitions gives its rows under both
+/// values), but directories that each hold two links to the next reach the
+/// last one by 2^depth paths with no loop in them. With this bound the paths
+/// to a directory grow by at most this many at each level that links reach,
+/// where two links a level doubled them.
+const MAX_LINKS_TO_A_DIR: usize = 16;
+
+/// What tells two paths to the same directory apart from two directories.
+#[cfg(unix)]
+type DirId = (u64, u64);
+#[cfg(not(unix))]
+type DirId = PathBuf;
+
+#[cfg(unix)]
+fn dir_id(_path: &Path, meta: &std::fs::Metadata) -> Option<DirId> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn dir_id(path: &Path, _meta: &std::fs::Metadata) -> Option<DirId> {
+    std::fs::canonicalize(path).ok()
+}
+
 /// Every file under `root`, with its path relative to it. The walk keeps its
 /// own stack, so depth costs no thread stack, and lists one directory at a
 /// time, so it holds one directory open whatever the depth. Symlinks are
 /// followed, so a linked file or directory is read; a linked directory that
-/// is one of its own ancestors is refused, as is a tree deeper than
-/// `MAX_WALK_DEPTH`, rather than listing files over and over.
+/// is one of its own ancestors is refused, as are a directory more than
+/// `MAX_LINKS_TO_A_DIR` links reach and a tree deeper than `MAX_WALK_DEPTH`,
+/// rather than listing files over and over.
 fn walk(root: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
     let mut dirs: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
+    // Per directory a link reached: how many links did, and the first.
+    let mut linked: HashMap<DirId, (usize, String)> = HashMap::new();
     while let Some((dir, relative, depth)) = dirs.pop() {
         let entries = std::fs::read_dir(&dir)
             .map_err(|e| Error::new(format!("cannot list {}: {e}", dir.display())))?;
@@ -525,6 +555,22 @@ fn walk(root: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
                                  name a directory without it",
                                 root.display()
                             )));
+                        }
+                        if let Some(id) = dir_id(&path, &m) {
+                            let (links, first) =
+                                linked.entry(id).or_insert_with(|| (0, rel.clone()));
+                            *links += 1;
+                            if *links > MAX_LINKS_TO_A_DIR {
+                                return Err(Error::new(format!(
+                                    "{}: {rel} links to a directory the walk has reached by \
+                                     {MAX_LINKS_TO_A_DIR} other paths through links already \
+                                     (the first: {first}), and each path reads its files again; \
+                                     links that lead to more links multiply the paths at every \
+                                     level, so remove the extra links or name the linked \
+                                     directory itself",
+                                    root.display()
+                                )));
+                            }
                         }
                         true
                     }
