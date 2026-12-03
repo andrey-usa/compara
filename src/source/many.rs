@@ -37,29 +37,23 @@ pub(crate) fn is_pattern(s: &str) -> bool {
     s.contains(['*', '?', '['])
 }
 
-/// Whether one path segment matches one pattern segment: `*` any run of
-/// characters, `?` one, `[abc]`, `[a-z]` and `[!a]` a class. Neither `*` nor
-/// `?` matches a leading `.`, as in a shell.
-fn segment_matches(pattern: &[char], name: &[char]) -> bool {
-    if name.first() == Some(&'.') && pattern.first() != Some(&'.') {
-        return false;
-    }
-    fn go(p: &[char], n: &[char]) -> bool {
-        match p.first() {
-            None => n.is_empty(),
-            Some('*') => (0..=n.len()).any(|i| go(&p[1..], &n[i..])),
-            Some('?') => !n.is_empty() && go(&p[1..], &n[1..]),
-            Some('[') => {
-                let Some(close) = p.iter().skip(2).position(|&c| c == ']').map(|i| i + 2) else {
-                    return n.first() == Some(&'[') && go(&p[1..], &n[1..]);
-                };
-                let Some(&c) = n.first() else {
-                    return false;
-                };
-                let (negate, class) = match p[1] {
-                    '!' | '^' => (true, &p[2..close]),
-                    _ => (false, &p[1..close]),
-                };
+/// One element of a pattern segment: a character, `?`, a class, or `*`.
+enum Token {
+    Char(char),
+    One,
+    /// `[abc]`, `[a-z]`, `[!a]`: whether negated, and what is between the
+    /// brackets.
+    Class(bool, Vec<char>),
+    Star,
+}
+
+impl Token {
+    /// Whether this token, one that is not `*`, matches the character `c`.
+    fn hits(&self, c: char) -> bool {
+        match self {
+            Token::Char(x) => *x == c,
+            Token::One => true,
+            Token::Class(negate, class) => {
                 let mut hit = false;
                 let mut i = 0;
                 while i < class.len() {
@@ -71,34 +65,153 @@ fn segment_matches(pattern: &[char], name: &[char]) -> bool {
                         i += 1;
                     }
                 }
-                hit != negate && go(&p[close + 1..], &n[1..])
+                hit != *negate
             }
-            Some(&c) => n.first() == Some(&c) && go(&p[1..], &n[1..]),
+            Token::Star => false,
         }
     }
-    go(pattern, name)
+}
+
+/// A pattern segment as tokens. A `[` with no `]` after the character that
+/// follows it is a plain `[`; so a `]` right after `[` belongs to the class,
+/// and `[!]` is an empty class negated, any character.
+fn tokens(segment: &str) -> Vec<Token> {
+    let p: Vec<char> = segment.chars().collect();
+    let mut out = Vec::with_capacity(p.len());
+    let mut i = 0;
+    while i < p.len() {
+        let (token, len) = match p[i] {
+            '*' => (Token::Star, 1),
+            '?' => (Token::One, 1),
+            '[' => match p[i..].iter().skip(2).position(|&c| c == ']') {
+                Some(at) => {
+                    let close = i + 2 + at;
+                    let class = match p[i + 1] {
+                        '!' | '^' => Token::Class(true, p[i + 2..close].to_vec()),
+                        _ => Token::Class(false, p[i + 1..close].to_vec()),
+                    };
+                    (class, close + 1 - i)
+                }
+                None => (Token::Char('['), 1),
+            },
+            c => (Token::Char(c), 1),
+        };
+        out.push(token);
+        i += len;
+    }
+    out
+}
+
+/// Whether one path segment matches one pattern segment: `*` any run of
+/// characters, `?` one, `[abc]`, `[a-z]` and `[!a]` a class. Neither `*` nor
+/// `?` matches a leading `.`, as in a shell.
+///
+/// One star is remembered at a time: when what follows it stops matching,
+/// the star takes one more character and the rest is tried again from there.
+/// A later star never needs an earlier one to take more, since anything the
+/// earlier could take the later can, so this is the whole search, in
+/// O(pattern x name) steps; trying every split, star by star, took
+/// exponential time (`*a*a*a*a*a*a*a*a*a*a*b*` against sixty `a`s did not
+/// finish).
+fn segment_matches(pattern: &[Token], name: &str) -> bool {
+    if name.starts_with('.') && !matches!(pattern.first(), Some(Token::Char('.'))) {
+        return false;
+    }
+    // Positions are byte offsets into `name`, always at a character's start.
+    let (mut p, mut n) = (0, 0);
+    // The pattern position after the last star seen, and where in the name
+    // that star's run ends.
+    let mut star: Option<(usize, usize)> = None;
+    while let Some(c) = name[n..].chars().next() {
+        match pattern.get(p) {
+            Some(Token::Star) => {
+                p += 1;
+                star = Some((p, n));
+                continue;
+            }
+            Some(t) if t.hits(c) => {
+                p += 1;
+                n += c.len_utf8();
+                continue;
+            }
+            _ => {}
+        }
+        let Some((after, end)) = star else {
+            return false;
+        };
+        let taken = name[end..].chars().next().map_or(1, char::len_utf8);
+        p = after;
+        n = end + taken;
+        star = Some((after, n));
+    }
+    pattern[p..].iter().all(|t| matches!(t, Token::Star))
+}
+
+/// One segment of a compiled pattern.
+enum Segment {
+    /// `**`: any number of path segments, none included.
+    AnyDepth,
+    Name(Vec<Token>),
+}
+
+/// A glob pattern taken apart once, to be matched against many paths.
+pub(crate) struct Glob(Vec<Segment>);
+
+impl Glob {
+    pub(crate) fn new(pattern: &str) -> Glob {
+        Glob(
+            pattern
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(|s| match s {
+                    "**" => Segment::AnyDepth,
+                    _ => Segment::Name(tokens(s)),
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether `path` matches, segment by segment, `**` taking any number of
+    /// them: the search `segment_matches` makes over characters, here over
+    /// segments, with no copy of the path.
+    pub(crate) fn matches(&self, path: &str) -> bool {
+        let mut names = path.split('/').filter(|s| !s.is_empty());
+        let mut p = 0;
+        let mut star = None;
+        loop {
+            let mut rest = names.clone();
+            let Some(name) = rest.next() else {
+                break;
+            };
+            match self.0.get(p) {
+                Some(Segment::AnyDepth) => {
+                    p += 1;
+                    star = Some((p, names.clone()));
+                    continue;
+                }
+                Some(Segment::Name(tokens)) if segment_matches(tokens, name) => {
+                    p += 1;
+                    names = rest;
+                    continue;
+                }
+                _ => {}
+            }
+            let Some((after, mut end)) = star.take() else {
+                return false;
+            };
+            end.next();
+            p = after;
+            names = end.clone();
+            star = Some((after, end));
+        }
+        self.0[p..].iter().all(|s| matches!(s, Segment::AnyDepth))
+    }
 }
 
 /// Whether `path` matches `pattern`, segment by segment; `**` is any number of
 /// segments, none included.
 pub(crate) fn glob_matches(pattern: &str, path: &str) -> bool {
-    let split = |s: &str| -> Vec<Vec<char>> {
-        s.split('/')
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().collect())
-            .collect()
-    };
-    let (p, n) = (split(pattern), split(path));
-    fn go(p: &[Vec<char>], n: &[Vec<char>]) -> bool {
-        match p.first() {
-            None => n.is_empty(),
-            Some(seg) if seg.len() == 2 && seg[0] == '*' && seg[1] == '*' => {
-                (0..=n.len()).any(|i| go(&p[1..], &n[i..]))
-            }
-            Some(seg) => !n.is_empty() && segment_matches(seg, &n[0]) && go(&p[1..], &n[1..]),
-        }
-    }
-    go(&p, &n)
+    Glob::new(pattern).matches(path)
 }
 
 /// The part of a pattern before its first segment with a glob character: the
@@ -311,12 +424,13 @@ pub(super) fn local_files(spec: &str) -> Result<Option<LocalParts>> {
     } else {
         ""
     };
+    let glob = pattern.map(Glob::new);
     let mut files: Vec<(String, PathBuf)> = Vec::with_capacity(found.len());
     for (relative, full) in found {
-        let keep = match pattern {
+        let keep = match &glob {
             // Matched against the spec as written, so `./x/*.csv` and
             // `x/*.csv` both work.
-            Some(p) => glob_matches(p, &format!("{base}{relative}")),
+            Some(g) => g.matches(&format!("{base}{relative}")),
             None => !hidden(&relative),
         };
         if !keep {
@@ -1318,6 +1432,127 @@ mod tests {
         assert!(!glob_matches("x/*", "x/.hidden"));
         assert!(glob_matches("x/.*", "x/.hidden"));
         assert!(glob_matches("bucket/pre*/**", "bucket/prefix/a/b"));
+    }
+
+    /// The matcher before it was linear, kept as the reference: every split
+    /// of the name, star by star.
+    fn reference_segment(pattern: &[char], name: &[char]) -> bool {
+        if name.first() == Some(&'.') && pattern.first() != Some(&'.') {
+            return false;
+        }
+        fn go(p: &[char], n: &[char]) -> bool {
+            match p.first() {
+                None => n.is_empty(),
+                Some('*') => (0..=n.len()).any(|i| go(&p[1..], &n[i..])),
+                Some('?') => !n.is_empty() && go(&p[1..], &n[1..]),
+                Some('[') => {
+                    let Some(close) = p.iter().skip(2).position(|&c| c == ']').map(|i| i + 2)
+                    else {
+                        return n.first() == Some(&'[') && go(&p[1..], &n[1..]);
+                    };
+                    let Some(&c) = n.first() else {
+                        return false;
+                    };
+                    let (negate, class) = match p[1] {
+                        '!' | '^' => (true, &p[2..close]),
+                        _ => (false, &p[1..close]),
+                    };
+                    let mut hit = false;
+                    let mut i = 0;
+                    while i < class.len() {
+                        if i + 2 < class.len() && class[i + 1] == '-' {
+                            hit |= class[i] <= c && c <= class[i + 2];
+                            i += 3;
+                        } else {
+                            hit |= class[i] == c;
+                            i += 1;
+                        }
+                    }
+                    hit != negate && go(&p[close + 1..], &n[1..])
+                }
+                Some(&c) => n.first() == Some(&c) && go(&p[1..], &n[1..]),
+            }
+        }
+        go(pattern, name)
+    }
+
+    fn reference_glob(pattern: &str, path: &str) -> bool {
+        let split = |s: &str| -> Vec<Vec<char>> {
+            s.split('/')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().collect())
+                .collect()
+        };
+        let (p, n) = (split(pattern), split(path));
+        fn go(p: &[Vec<char>], n: &[Vec<char>]) -> bool {
+            match p.first() {
+                None => n.is_empty(),
+                Some(seg) if seg.len() == 2 && seg[0] == '*' && seg[1] == '*' => {
+                    (0..=n.len()).any(|i| go(&p[1..], &n[i..]))
+                }
+                Some(seg) => !n.is_empty() && reference_segment(seg, &n[0]) && go(&p[1..], &n[1..]),
+            }
+        }
+        go(&p, &n)
+    }
+
+    /// The linear matcher and the reference agree on random patterns and
+    /// paths made of the characters that mean something to either: stars,
+    /// `**`, classes with ranges and negation, unclosed brackets, leading
+    /// dots, and a character of two bytes.
+    #[test]
+    fn the_matcher_agrees_with_trying_every_split() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |below: usize| {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((z ^ (z >> 31)) % below as u64) as usize
+        };
+        let pattern_pieces = [
+            "a", "b", ".", "*", "*", "?", "[", "]", "!", "^", "-", "/", "/", "**", "[a-b]", "[!a]",
+            "[]a]", "*a", "a*", "é", "?é", "[a-é]",
+        ];
+        let name_pieces = ["a", "a", "b", ".", "-", "[", "]", "!", "é", "/", "/"];
+        let (mut cases, mut matched) = (0, 0);
+        for _ in 0..400_000 {
+            let pattern: String = (0..next(9))
+                .map(|_| pattern_pieces[next(pattern_pieces.len())])
+                .collect();
+            let path: String = (0..next(11))
+                .map(|_| name_pieces[next(name_pieces.len())])
+                .collect();
+            let want = reference_glob(&pattern, &path);
+            assert_eq!(glob_matches(&pattern, &path), want, "{pattern:?} {path:?}");
+            cases += 1;
+            matched += usize::from(want);
+        }
+        // Not a test of nothing: some of the cases match.
+        assert!(matched > 10_000, "{matched} of {cases} matched");
+    }
+
+    /// Patterns that made the old matcher try every split: many stars and
+    /// no match, in one segment and across segments.
+    #[test]
+    fn a_pattern_with_many_stars_answers_at_once() {
+        let started = std::time::Instant::now();
+        let stars = format!("d/{}b*", "*a".repeat(30));
+        assert!(!glob_matches(&stars, &format!("d/{}", "a".repeat(200))));
+        assert!(glob_matches(&stars, &format!("d/{}b", "a".repeat(200))));
+        let deep = format!("{}x", "**/".repeat(30));
+        assert!(!glob_matches(&deep, &format!("{}y", "a/".repeat(100))));
+        assert!(glob_matches(&deep, &format!("{}x", "a/".repeat(100))));
+        let both = format!("{}*a*a*a*a*b", "**/*a*/".repeat(12));
+        assert!(!glob_matches(
+            &both,
+            &format!("{}a", "aaaaaaaa/".repeat(40))
+        ));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

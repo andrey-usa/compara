@@ -60,6 +60,12 @@ All notable changes to this project are documented here. The format follows
   a word, and the run could answer exit 0 on the rest. A symlink back to a
   directory that holds it is refused too: one such link read every file
   under it 41 times, two of them never finished.
+- A glob (`compare 'exports/*a*b*.csv' ...`, or a pattern after an object
+  storage prefix) took time exponential in its stars: `*a*a*a*a*a*a*a*a*a*a*b*`
+  against one file name of sixty characters did not finish, and an object
+  store's listing names are not the user's. A name is now matched in time
+  proportional to its length times the pattern's, `**` across segments the
+  same way, and the same names match as before.
 - `sortmerge` under a heap limit aborted (exit 134, "memory allocation of
   ... bytes failed") on a file whose keys repeat, under limits it starts
   under: its list of the most repeated keys copied every key, was sorted

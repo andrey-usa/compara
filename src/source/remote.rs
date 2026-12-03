@@ -423,13 +423,14 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
             return Err(many::refuse_table(spec, &found));
         }
     }
+    let glob = pattern.map(many::Glob::new);
     let mut objects: Vec<object_store::ObjectMeta> = listed
         .into_iter()
         .filter(|m| {
             m.size > 0
-                && match (&delta_files, pattern) {
+                && match (&delta_files, &glob) {
                     (Some(set), _) => set.contains(&relative(m)),
-                    (None, Some(p)) => many::glob_matches(p, m.location.as_ref()),
+                    (None, Some(g)) => g.matches(m.location.as_ref()),
                     (None, None) => !many::hidden(&relative(m)),
                 }
         })

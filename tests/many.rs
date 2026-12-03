@@ -686,3 +686,53 @@ fn a_symlink_back_up_the_tree_is_refused_and_one_across_it_followed() {
     let got = compare(&path(&across), &path(&one), &["-k", "id"]);
     assert!(got.0 < 2 && got.1.contains("2 CSV files"), "{}", got.1);
 }
+
+/// Exit code and stderr of a comparison that must end within `limit`.
+fn compare_within(a: &str, b: &str, args: &[&str], limit: std::time::Duration) -> (i32, String) {
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_compara"))
+        .args(["compare", a, b])
+        .args(args)
+        .arg("--summary")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("compare {a} {b} was still running after {limit:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+    (status.code().unwrap_or(-1), stderr)
+}
+
+/// A pattern with many stars against a long name: trying every way to split
+/// the name among the stars did not finish (ten stars, sixty characters).
+#[test]
+fn a_glob_with_many_stars_answers_at_once() {
+    let d = scratch("stars");
+    let one = d.0.join("one.csv");
+    std::fs::write(&one, "id,v\n1,2\n").unwrap();
+    std::fs::create_dir_all(d.0.join("g")).unwrap();
+    std::fs::write(
+        d.0.join("g").join(format!("{}.csv", "a".repeat(56))),
+        "id,v\n1,2\n",
+    )
+    .unwrap();
+    let one = one.to_string_lossy().into_owned();
+    let limit = std::time::Duration::from_secs(10);
+    let stars = |last: &str| format!("{}/g/{}*{last}*", d.0.display(), "*a".repeat(10));
+    let got = compare_within(&stars("b"), &one, &["-k", "id"], limit);
+    assert!(got.0 == 2 && got.1.contains("no files match"), "{}", got.1);
+    let got = compare_within(&stars("a"), &one, &["-k", "id"], limit);
+    assert!(got.0 == 0 && got.1.contains("1 CSV files"), "{}", got.1);
+}
