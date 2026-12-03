@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-03
+
 ### Changed
 
 - `turbo` joins a CSV pair of 256 MB or more that is on disk rather than in
