@@ -2714,43 +2714,84 @@ fn word(ty: i64, v: &[u8]) -> [u8; 8] {
 // Nested string leaves, for a Delta Lake checkpoint
 // ---------------------------------------------------------------------------
 
-/// A leaf of a nested schema: its path of names from the root, its physical
-/// type, and the definition and repetition levels it can reach.
+/// The most names a path in a nested schema may have. A Delta checkpoint of
+/// a table compara reads nests four (`add.stats_parsed.minValues.<column>`,
+/// its data files being flat), and the log's JSON commits are held to 128
+/// (serde_json's recursion limit), so its checkpoints are held to the same.
+const MAX_SCHEMA_DEPTH: usize = 128;
+
+/// A leaf of a nested schema: its index among the leaves, which is its column
+/// in each row group, and the definition and repetition levels it can reach.
+#[derive(Clone, Copy)]
 struct NestedLeaf {
-    path: Vec<String>,
+    index: usize,
     max_def: u32,
     max_rep: u32,
 }
 
-/// Walks a schema list in its depth-first order, giving each leaf its path
-/// and levels. `at` is the next element; `parents` the path so far.
+/// The leaf each of `paths` names in a schema list, which holds a tree in
+/// depth-first order: `None` for a path that names no leaf. The walk keeps
+/// its own stack of open groups, one per level, so a schema nested past any
+/// writer costs a refusal at `MAX_SCHEMA_DEPTH`, not the thread's stack; and
+/// it matches each leaf as it passes, so no leaf's path is copied.
 fn nested_leaves(
     elements: &[(String, i64, i64)],
-    at: &mut usize,
-    parents: &mut Vec<String>,
-    def: u32,
-    rep: u32,
-    out: &mut Vec<NestedLeaf>,
-) {
-    let Some((name, repetition, children)) = elements.get(*at).cloned() else {
-        return;
-    };
-    *at += 1;
-    let def = def + u32::from(repetition == 1 || repetition == 2);
-    let rep = rep + u32::from(repetition == 2);
-    parents.push(name);
-    if children > 0 {
-        for _ in 0..children {
-            nested_leaves(elements, at, parents, def, rep, out);
+    paths: &[&[&str]],
+    name: &str,
+) -> Result<Vec<Option<NestedLeaf>>> {
+    let mut found = vec![None; paths.len()];
+    let mut leaves = 0usize;
+    // Per open group, the root's first: the children it has still to give,
+    // and the levels its path reaches. `names` is the path to the element.
+    let root_children = elements.first().map_or(0, |e| e.2);
+    let mut open: Vec<(i64, u32, u32)> = vec![(root_children, 0, 0)];
+    let mut names: Vec<&str> = Vec::new();
+    let mut at = 1usize;
+    while let Some(group) = open.last_mut() {
+        if group.0 <= 0 {
+            open.pop();
+            if !open.is_empty() {
+                names.pop();
+            }
+            continue;
         }
-    } else {
-        out.push(NestedLeaf {
-            path: parents.clone(),
-            max_def: def,
-            max_rep: rep,
-        });
+        group.0 -= 1;
+        let Some((element, repetition, children)) = elements.get(at) else {
+            return fail(
+                "the parquet schema lists fewer elements than its groups say they hold",
+                name,
+            );
+        };
+        at += 1;
+        if names.len() == MAX_SCHEMA_DEPTH {
+            return fail(
+                &format!(
+                    "the parquet schema nests deeper than {MAX_SCHEMA_DEPTH} levels, past any \
+                     Delta checkpoint of a table compara reads"
+                ),
+                name,
+            );
+        }
+        let def = group.1 + u32::from(*repetition == 1 || *repetition == 2);
+        let rep = group.2 + u32::from(*repetition == 2);
+        names.push(element);
+        if *children > 0 {
+            open.push((*children, def, rep));
+            continue;
+        }
+        for (slot, want) in found.iter_mut().zip(paths) {
+            if slot.is_none() && want.iter().copied().eq(names.iter().copied()) {
+                *slot = Some(NestedLeaf {
+                    index: leaves,
+                    max_def: def,
+                    max_rep: rep,
+                });
+            }
+        }
+        leaves += 1;
+        names.pop();
     }
-    parents.pop();
+    Ok(found)
 }
 
 /// A column chunk as the nested reader needs it: codec, values, dictionary
@@ -2846,23 +2887,14 @@ pub(crate) fn nested_strings(
             _ => t.skip(ty)?,
         }
     }
-    let mut leaves = Vec::new();
-    let (mut at, mut parents) = (1usize, Vec::new());
-    let root_children = elements.first().map_or(0, |e| e.2);
-    for _ in 0..root_children {
-        nested_leaves(&elements, &mut at, &mut parents, 0, 0, &mut leaves);
-    }
+    let leaves = nested_leaves(&elements, paths, name)?;
     let rows: usize = groups
         .iter()
         .map(|g| g.first().map_or(0, |c| c.1.max(0) as usize))
         .sum();
     let mut out = Vec::with_capacity(paths.len());
-    for want in paths {
-        let Some((index, leaf)) = leaves
-            .iter()
-            .enumerate()
-            .find(|(_, l)| l.path.iter().map(String::as_str).eq(want.iter().copied()))
-        else {
+    for leaf in leaves {
+        let Some(leaf) = leaf else {
             out.push(vec![None; rows]);
             continue;
         };
@@ -2871,7 +2903,7 @@ pub(crate) fn nested_strings(
         }
         let mut values = Vec::with_capacity(rows);
         for g in &groups {
-            let Some(&(codec, count, dict_at, data_at, size)) = g.get(index) else {
+            let Some(&(codec, count, dict_at, data_at, size)) = g.get(leaf.index) else {
                 return fail("a row group is missing a column", name);
             };
             nested_chunk(
@@ -3682,5 +3714,92 @@ mod tests {
                 None => assert!(!got, "round {round}"),
             }
         }
+    }
+
+    /// A schema list: the root, then `groups` optional groups each holding
+    /// the next, then an optional leaf named `leaf`.
+    fn chain(groups: usize) -> Vec<(String, i64, i64)> {
+        let mut elements = vec![("schema".to_string(), 0, 1)];
+        elements.extend((0..groups).map(|_| ("g".to_string(), 1, 1)));
+        elements.push(("leaf".to_string(), 1, 0));
+        elements
+    }
+
+    #[test]
+    fn a_schema_at_the_depth_limit_is_walked_and_one_level_past_it_refused() {
+        let mut path = vec!["g"; MAX_SCHEMA_DEPTH - 1];
+        path.push("leaf");
+        let found = nested_leaves(&chain(MAX_SCHEMA_DEPTH - 1), &[&path], "t").unwrap();
+        let leaf = found[0].expect("the leaf at the limit");
+        assert_eq!((leaf.index, leaf.max_def, leaf.max_rep), (0, 128, 0));
+        for groups in [MAX_SCHEMA_DEPTH, 80_000] {
+            let err = nested_leaves(&chain(groups), &[&path], "t")
+                .err()
+                .expect("refused");
+            assert!(err.to_string().contains("deeper than 128"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_group_counting_more_children_than_the_schema_lists_is_refused_at_once() {
+        // The root claims 2^62 children and the schema lists one: a walk that
+        // counted the children rather than the elements would never end.
+        let elements = vec![
+            ("schema".to_string(), 0, 1 << 62),
+            ("leaf".to_string(), 1, 0),
+        ];
+        let err = nested_leaves(&elements, &[&["leaf"]], "t")
+            .err()
+            .expect("refused");
+        assert!(err.to_string().contains("fewer elements"), "{err}");
+        let mut short = chain(3);
+        short.pop();
+        assert!(nested_leaves(&short, &[&["g"]], "t").is_err());
+    }
+
+    #[test]
+    fn leaves_are_found_by_their_whole_path_with_their_column_and_levels() {
+        // add {path, deletionVector {storageType}, tags (map)}, metaData
+        // {schemaString}, in a checkpoint's shape.
+        let e = |n: &str, r: i64, c: i64| (n.to_string(), r, c);
+        let elements = vec![
+            e("schema", 0, 2),
+            e("add", 1, 3),
+            e("path", 1, 0),
+            e("deletionVector", 1, 1),
+            e("storageType", 0, 0),
+            e("tags", 1, 1),
+            e("key_value", 2, 2),
+            e("key", 0, 0),
+            e("value", 1, 0),
+            e("metaData", 1, 1),
+            e("schemaString", 1, 0),
+        ];
+        let paths: [&[&str]; 7] = [
+            &["add", "path"],
+            &["add", "deletionVector", "storageType"],
+            &["metaData", "schemaString"],
+            &["add", "tags", "key_value", "value"],
+            &["add"],
+            &["path"],
+            &["add", "path", "more"],
+        ];
+        let found = nested_leaves(&elements, &paths, "t").unwrap();
+        let got: Vec<_> = found
+            .iter()
+            .map(|l| l.map(|l| (l.index, l.max_def, l.max_rep)))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                Some((0, 2, 0)),
+                Some((1, 2, 0)),
+                Some((4, 2, 0)),
+                Some((3, 4, 1)),
+                None,
+                None,
+                None,
+            ]
+        );
     }
 }

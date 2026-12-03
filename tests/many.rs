@@ -608,3 +608,81 @@ fn delta_tables_are_read_at_a_version() {
         got.1
     );
 }
+
+/// A directory as deep as the walk goes is read, one level deeper is refused
+/// with the limit named, on either side; a walk that recursed once a level
+/// spent the stack of the thread it ran on.
+#[test]
+fn a_tree_deeper_than_the_walk_goes_is_refused_on_either_side() {
+    let d = scratch("deep");
+    let one = d.0.join("one.csv");
+    std::fs::write(&one, "id,v\n1,2\n").unwrap();
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+    for (levels, read) in [(128, true), (129, false), (400, false)] {
+        let root = d.0.join(format!("t{levels}"));
+        let mut leaf = root.clone();
+        for _ in 0..levels {
+            leaf.push("d");
+        }
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::write(leaf.join("x.csv"), "id,v\n1,2\n").unwrap();
+        for (a, b) in [(path(&root), path(&one)), (path(&one), path(&root))] {
+            let got = compare(&a, &b, &["-k", "id"]);
+            if read {
+                assert_eq!(got.0, 0, "{levels} levels: {}", got.1);
+            } else {
+                assert!(
+                    got.0 == 2 && got.1.contains("nest deeper than 128 levels"),
+                    "{levels} levels: {}",
+                    got.1
+                );
+            }
+        }
+    }
+}
+
+/// A link back up the tree is refused rather than read over and over: one
+/// link to its own directory read the files 41 times (until the system's
+/// limit on links followed), two of them never finished. A link elsewhere is
+/// still followed.
+#[cfg(unix)]
+#[test]
+fn a_symlink_back_up_the_tree_is_refused_and_one_across_it_followed() {
+    use std::os::unix::fs::symlink;
+    let d = scratch("links");
+    let one = d.0.join("one.csv");
+    std::fs::write(&one, "id,v\n1,2\n").unwrap();
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+    let tree = |name: &str| {
+        let root = d.0.join(name);
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::write(root.join("a/x.csv"), "id,v\n1,2\n").unwrap();
+        root
+    };
+    let itself = tree("itself");
+    symlink(".", itself.join("a/s1")).unwrap();
+    symlink(".", itself.join("a/s2")).unwrap();
+    let up = tree("up");
+    symlink("..", up.join("b/up")).unwrap();
+    // a/to-b -> b, b/to-a -> a: no link names its own ancestor on disk, but
+    // following them goes round for ever.
+    let cycle = tree("cycle");
+    symlink("../b", cycle.join("a/to-b")).unwrap();
+    symlink("../a", cycle.join("b/to-a")).unwrap();
+    for root in [&itself, &up, &cycle] {
+        for (a, b) in [(path(root), path(&one)), (path(&one), path(root))] {
+            let got = compare(&a, &b, &["-k", "id"]);
+            assert!(
+                got.0 == 2 && got.1.contains("links back to a directory that holds it"),
+                "{a} {b}: {}",
+                got.1
+            );
+        }
+    }
+    // A link to a directory beside it is read like a copy of it.
+    let across = tree("across");
+    symlink("../a", across.join("b/copy")).unwrap();
+    let got = compare(&path(&across), &path(&one), &["-k", "id"]);
+    assert!(got.0 < 2 && got.1.contains("2 CSV files"), "{}", got.1);
+}

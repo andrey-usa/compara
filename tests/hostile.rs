@@ -528,3 +528,69 @@ fn a_very_wide_table_is_not_quadratic_in_its_columns() {
         started.elapsed()
     );
 }
+
+/// A directory of this test's own, removed when it goes out of scope.
+struct ScratchDir(PathBuf);
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A Parquet footer whose schema is `groups` optional groups, each holding
+/// the next, above one optional leaf: the shape of a Delta checkpoint's
+/// schema, nested as deep as asked.
+fn nested_schema(groups: usize) -> Vec<u8> {
+    let zigzag = |n: i64| varint(((n << 1) ^ (n >> 63)) as u64);
+    // FileMetaData field 2, a list of SchemaElement structs.
+    let mut meta = vec![0x29, 0xFC];
+    meta.extend(varint(groups as u64 + 2));
+    // The root: name (field 4), num_children (field 5).
+    meta.extend([0x48, 6]);
+    meta.extend(b"schema");
+    meta.push(0x15);
+    meta.extend(zigzag(1));
+    meta.push(0x00);
+    for _ in 0..groups {
+        // repetition_type (field 3) optional, name, num_children 1.
+        meta.push(0x35);
+        meta.extend(zigzag(1));
+        meta.extend([0x18, 1, b'g', 0x15]);
+        meta.extend(zigzag(1));
+        meta.push(0x00);
+    }
+    meta.push(0x35);
+    meta.extend(zigzag(1));
+    meta.extend([0x18, 1, b'v', 0x00]);
+    meta.push(0x00);
+    with_footer(&meta)
+}
+
+#[test]
+fn a_delta_checkpoint_nested_past_any_writer_is_refused_on_either_side() {
+    // A checkpoint's schema walked by recursion: 20,000 levels overflowed the
+    // thread that opens B, 80,000 the main thread that opens A.
+    let csv = Scratch::new("one.csv", b"id,v\n1,2\n");
+    for groups in [20_000, 80_000] {
+        let table = ScratchDir(std::env::temp_dir().join(format!(
+            "compara-hostile-{}-delta-{groups}",
+            std::process::id()
+        )));
+        let log = table.0.join("_delta_log");
+        std::fs::create_dir_all(&log).expect("make the log");
+        std::fs::write(
+            log.join("00000000000000000000.checkpoint.parquet"),
+            nested_schema(groups),
+        )
+        .expect("write the checkpoint");
+        for (a, b) in [(&table.0, &csv.0), (&csv.0, &table.0)] {
+            let err = refused(
+                &[Path::new("compare"), a, b],
+                &["-k", "id"],
+                Duration::from_secs(20),
+            );
+            assert!(err.contains("nests deeper than 128 levels"), "{err}");
+        }
+    }
+}

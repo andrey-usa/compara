@@ -42,6 +42,18 @@ All notable changes to this project are documented here. The format follows
   guess was redone, but what it had marked was not undone: the row was
   missing from the added count and from the report's added rows. It is
   undone now, before the sweep is run again.
+- A Delta table whose checkpoint's schema nests thousands of levels deep
+  aborted (exit 134, stack overflow): 20,000 levels on the second input,
+  80,000 on the first. A schema is now walked without recursion and refused
+  past 128 levels (exit 2), the nesting the log's JSON commits are held to,
+  and a group that claims more children than the schema lists is refused at
+  once rather than counted out for hours.
+- A directory compared as one table (`compare dir/ ...`) whose tree nests
+  past 128 levels is refused (exit 2, naming the limit) rather than walked
+  by recursion; files below the system's longest path were left out without
+  a word, and the run could answer exit 0 on the rest. A symlink back to a
+  directory that holds it is refused too: one such link read every file
+  under it 41 times, two of them never finished.
 - `sortmerge` under a heap limit aborted (exit 134, "memory allocation of
   ... bytes failed") on a file whose keys repeat, under limits it starts
   under: its list of the most repeated keys copied every key, was sorted

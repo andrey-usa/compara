@@ -300,7 +300,7 @@ pub(super) fn local_files(spec: &str) -> Result<Option<LocalParts>> {
         return Ok(None);
     };
     let mut found: Vec<(String, PathBuf)> = Vec::new();
-    walk(&root, "", &mut found)?;
+    walk(&root, &mut found)?;
     if pattern.is_none()
         && let Some(found) = table_format(found.iter().map(|f| f.0.as_str()))
     {
@@ -311,18 +311,28 @@ pub(super) fn local_files(spec: &str) -> Result<Option<LocalParts>> {
     } else {
         ""
     };
-    let mut files: Vec<(String, PathBuf)> = found
-        .into_iter()
-        .filter(|(relative, full)| {
-            let keep = match pattern {
-                // Matched against the spec as written, so `./x/*.csv` and
-                // `x/*.csv` both work.
-                Some(p) => glob_matches(p, &format!("{base}{relative}")),
-                None => !hidden(relative),
-            };
-            keep && std::fs::metadata(full).is_ok_and(|m| m.len() > 0)
-        })
-        .collect();
+    let mut files: Vec<(String, PathBuf)> = Vec::with_capacity(found.len());
+    for (relative, full) in found {
+        let keep = match pattern {
+            // Matched against the spec as written, so `./x/*.csv` and
+            // `x/*.csv` both work.
+            Some(p) => glob_matches(p, &format!("{base}{relative}")),
+            None => !hidden(&relative),
+        };
+        if !keep {
+            continue;
+        }
+        // An empty file is passed over, as is one gone since the listing; one
+        // that cannot be looked at (a path too long for the system) is not
+        // left out without a word.
+        match std::fs::metadata(&full) {
+            Ok(m) if m.len() > 0 => files.push((relative, full)),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(Error::new(format!("cannot read {}: {e}", full.display())));
+            }
+            _ => {}
+        }
+    }
     if files.is_empty() {
         return Err(Error::new(match pattern {
             Some(_) => format!("no files match {spec}"),
@@ -361,27 +371,104 @@ fn delta_files(spec: &str, table: &Path, log: &Path, version: Option<u64>) -> Re
     Ok((files?, format!(", Delta version {}", plan.version)))
 }
 
-/// Every file under `dir`, with its path relative to the walk's root.
-fn walk(dir: &Path, relative: &str, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| Error::new(format!("cannot list {}: {e}", dir.display())))?;
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let rel = if relative.is_empty() {
-            name.clone()
-        } else {
-            format!("{relative}/{name}")
-        };
-        let path = entry.path();
-        // Followed through symlinks: a linked file or directory is read.
-        match std::fs::metadata(&path) {
-            Ok(m) if m.is_dir() => walk(&path, &rel, out)?,
-            Ok(m) if m.is_file() => out.push((rel, path)),
-            _ => {}
+/// The most directories a walk goes down below its root. Partition
+/// directories nest one level a column, and a tree past this is a symlink
+/// loop or built to be one; the Delta log and checkpoint readers hold their
+/// nesting to the same.
+const MAX_WALK_DEPTH: usize = 128;
+
+/// Every file under `root`, with its path relative to it. The walk keeps its
+/// own stack, so depth costs no thread stack, and lists one directory at a
+/// time, so it holds one directory open whatever the depth. Symlinks are
+/// followed, so a linked file or directory is read; a linked directory that
+/// is one of its own ancestors is refused, as is a tree deeper than
+/// `MAX_WALK_DEPTH`, rather than listing files over and over.
+fn walk(root: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
+    let mut dirs: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
+    while let Some((dir, relative, depth)) = dirs.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| Error::new(format!("cannot list {}: {e}", dir.display())))?;
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if relative.is_empty() {
+                name
+            } else {
+                format!("{relative}/{name}")
+            };
+            let path = entry.path();
+            // The entry's own type comes with the listing; only a link costs
+            // a look at what it names, and one that names nothing is passed
+            // over.
+            let kind = entry.file_type()?;
+            let is_dir = if kind.is_symlink() {
+                match std::fs::metadata(&path) {
+                    Ok(m) if m.is_dir() => {
+                        if loops_back(&path, depth + 1) {
+                            return Err(Error::new(format!(
+                                "{}: {rel} links back to a directory that holds it, so \
+                                 its files would be read over and over; remove the link or \
+                                 name a directory without it",
+                                root.display()
+                            )));
+                        }
+                        true
+                    }
+                    Ok(m) if m.is_file() => false,
+                    _ => continue,
+                }
+            } else if kind.is_dir() {
+                true
+            } else if kind.is_file() {
+                false
+            } else {
+                continue;
+            };
+            if !is_dir {
+                out.push((rel, path));
+                continue;
+            }
+            if depth == MAX_WALK_DEPTH {
+                return Err(Error::new(format!(
+                    "{}: its directories nest deeper than {MAX_WALK_DEPTH} levels, under {}; \
+                     name a directory nearer the files",
+                    root.display(),
+                    rel.split('/').next().unwrap_or_default()
+                )));
+            }
+            dirs.push((path, rel, depth + 1));
         }
     }
     Ok(())
+}
+
+/// Whether the directory `link` reaches is one of the `depth` directories
+/// above it in the walk: the walk's root and those between. Only a linked
+/// directory can be, so only one is asked.
+fn loops_back(link: &Path, depth: usize) -> bool {
+    link.ancestors()
+        .skip(1)
+        .take(depth)
+        .any(|above| same_dir(above, link))
+}
+
+/// Whether two paths name the same directory, links followed.
+#[cfg(unix)]
+fn same_dir(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// Whether two paths name the same directory, links followed.
+#[cfg(not(unix))]
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// What a part holds, by its first bytes.
