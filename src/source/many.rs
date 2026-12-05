@@ -700,6 +700,10 @@ pub(crate) struct Combined {
     /// Per Parquet part: where it starts, its metadata, its name, and its
     /// partition values.
     footers: Vec<(u64, Vec<u8>, String, Vec<String>)>,
+    /// Each part's name and where it starts in the joined file, in part order:
+    /// what maps a line the joined file's reader names back to the part it
+    /// falls in.
+    starts: Vec<(String, u64)>,
     pub(crate) parts: usize,
     /// The table's partition columns, from its paths.
     partitions: Vec<String>,
@@ -718,6 +722,7 @@ impl Combined {
             first: String::new(),
             header: None,
             footers: Vec::new(),
+            starts: Vec::new(),
             parts: 0,
             partitions: Vec::new(),
         };
@@ -974,6 +979,7 @@ impl Combined {
             }
             return Ok(());
         }
+        self.starts.push((name.to_string(), base));
         let mut head = vec![0u8; len.min(64 << 10) as usize];
         read_at(&self.file, &mut head, base)?;
         if let Some(c) = compression(&head) {
@@ -1127,6 +1133,11 @@ impl Combined {
         self.file.set_len(self.end)?;
         self.file.flush()?;
         Ok(self.end)
+    }
+
+    /// Each part's name and start byte in the joined file, in part order.
+    pub(crate) fn part_starts(&self) -> &[(String, u64)] {
+        &self.starts
     }
 
     /// One line for stderr: how many parts became how much.

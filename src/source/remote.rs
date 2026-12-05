@@ -193,6 +193,7 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
                     human((size as f64 / secs.max(1e-3)) as u64)
                 )],
                 held: None,
+                parts: Vec::new(),
             });
         }
     };
@@ -205,6 +206,7 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
         temps: vec![temp],
         steps: Vec::new(),
         held: None,
+        parts: Vec::new(),
     };
     file.set_len(size)?;
     let tail_at = tail_at.unwrap_or(size - tail.len() as u64);
@@ -455,6 +457,7 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
         temps: vec![temp],
         steps: Vec::new(),
         held: None,
+        parts: Vec::new(),
     };
     let label = |m: &object_store::ObjectMeta| format!("{root}{}", m.location.as_ref());
 

@@ -55,6 +55,10 @@ pub struct Source {
     /// The in-memory file `path` names, when the input was expanded into one;
     /// it goes when the [`Source`] does.
     held: Option<File>,
+    /// For a directory or glob read as one joined file: each part's name and
+    /// where it starts in that file, in part order. Empty for a single file.
+    /// Read only to name the part a reader's error line falls in.
+    parts: Vec<(String, u64)>,
 }
 
 impl Drop for Source {
@@ -160,6 +164,114 @@ pub fn reads_file(spec: &str, file: &Path) -> bool {
     !is_remote(spec) && spec != "-" && many::would_read(spec, file)
 }
 
+/// The line numbers a reader's message names, in the order they appear.
+fn named_lines(msg: &str) -> Vec<usize> {
+    let bytes = msg.as_bytes();
+    let mut lines = Vec::new();
+    let mut i = 0;
+    while i + 5 <= bytes.len() {
+        if &bytes[i..i + 5] == b"line " {
+            let num = i + 5;
+            let mut j = num;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > num
+                && let Ok(n) = msg[num..j].parse::<usize>()
+            {
+                lines.push(n);
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    lines
+}
+
+/// The start line (1-based) of each part in the joined file, read only as far
+/// as `max_line`. `parts` are `(name, start byte)` in part order.
+fn part_start_lines(
+    path: &Path,
+    parts: &[(String, u64)],
+    max_line: usize,
+) -> Option<Vec<(String, usize)>> {
+    let mut parts: Vec<&(String, u64)> = parts.iter().collect();
+    parts.sort_by_key(|&&(_, base)| base);
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut starts = Vec::with_capacity(parts.len());
+    let (mut idx, mut line, mut pos) = (0, 1usize, 0u64);
+    let mut buf = [0u8; 64 << 10];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        let end = pos + n as u64;
+        while idx < parts.len() && parts[idx].1 < end {
+            let base = (parts[idx].1 - pos) as usize;
+            let extra = buf[..base].iter().filter(|&&b| b == b'\n').count();
+            starts.push((parts[idx].0.clone(), line + extra));
+            idx += 1;
+        }
+        line += buf[..n].iter().filter(|&&b| b == b'\n').count();
+        pos = end;
+        if line > max_line {
+            break;
+        }
+    }
+    Some(starts)
+}
+
+/// The part line `n` falls in, and the line it starts on, from `starts`.
+fn locate(starts: &[(String, usize)], n: usize) -> Option<(&str, usize)> {
+    let mut best: Option<&(String, usize)> = None;
+    for s in starts {
+        if s.1 <= n {
+            best = Some(s);
+        } else {
+            break;
+        }
+    }
+    best.map(|(name, at)| (name.as_str(), *at))
+}
+
+/// `msg` with every `line N` a reader names turned into `line M of <part>`,
+/// where `M` is `N`'s line within the part it falls in. `None` when the
+/// message names no line, so the caller leaves it as it is.
+fn map_part_lines(msg: &str, path: &Path, parts: &[(String, u64)]) -> Option<String> {
+    let lines = named_lines(msg);
+    let max = lines.into_iter().max()?;
+    let starts = part_start_lines(path, parts, max)?;
+    let bytes = msg.as_bytes();
+    let mut out = String::with_capacity(msg.len() + 16);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"line ") {
+            let num = i + 5;
+            let mut j = num;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > num
+                && let Ok(n) = msg[num..j].parse::<usize>()
+                && let Some((name, at)) = locate(&starts, n)
+            {
+                out.push_str("line ");
+                out.push_str(&(n - at + 1).to_string());
+                out.push_str(" of ");
+                out.push_str(name);
+                i = j;
+                continue;
+            }
+        }
+        let ch = msg[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Some(out)
+}
+
 impl Source {
     /// Opens `spec` -- a path, `-` or a URL -- as a local file.
     pub fn open(spec: &str, want: &Want) -> Result<Source> {
@@ -189,6 +301,7 @@ impl Source {
                 temps: Vec::new(),
                 steps: Vec::new(),
                 held: None,
+                parts: Vec::new(),
             }
         };
         source.ready()
@@ -257,6 +370,29 @@ impl Source {
             .to_string()
     }
 
+    /// `e` with this source's local file named as the user gave it, and a line
+    /// the reader names in a joined file turned into the part it falls in and
+    /// its line there. A run with no error pays nothing: the joined file is
+    /// read only when the message names a line. A message about the other side
+    /// is left alone, so a line is mapped once.
+    pub fn explain(&self, e: Error) -> Error {
+        let from = self.path().display().to_string();
+        if self.path() == Path::new(self.spec()) || !e.mentions(&from) {
+            return e;
+        }
+        let name = if self.spec() == "-" {
+            "standard input".to_string()
+        } else {
+            self.spec().to_string()
+        };
+        let e = e.renamed(&from, &name);
+        if self.parts.is_empty() {
+            return e;
+        }
+        let (path, parts) = (self.path.clone(), self.parts.clone());
+        e.map_message(|msg| map_part_lines(msg, &path, &parts))
+    }
+
     /// The files of a local directory or glob, in path order, as one.
     fn local_many(spec: &str, files: Vec<(String, PathBuf)>, note: &str) -> Result<Source> {
         let started = Instant::now();
@@ -273,6 +409,7 @@ impl Source {
             temps: vec![temp],
             steps: Vec::new(),
             held: None,
+            parts: Vec::new(),
         };
         let total: u64 = files
             .iter()
@@ -285,6 +422,7 @@ impl Source {
             combined.append_file(&file.display().to_string(), file, values)?;
         }
         combined.finish()?;
+        source.parts = combined.part_starts().to_vec();
         source.steps.push(format!(
             "{}{note} in {:.1}s",
             combined.note(),
@@ -309,6 +447,7 @@ impl Source {
             temps: vec![temp],
             steps: Vec::new(),
             held: None,
+            parts: Vec::new(),
         };
         let mut out = BufWriter::with_capacity(1 << 20, crate::memory::WriteBehind::new(file));
         let n = std::io::copy(input, &mut out)
@@ -1635,6 +1774,7 @@ mod tests {
             temps: Vec::new(),
             steps: Vec::new(),
             held: None,
+            parts: Vec::new(),
         };
         assert_eq!(s("s3://b/dir/a.csv").name(), "a.csv");
         assert_eq!(

@@ -164,6 +164,23 @@ impl Error {
             ..self
         }
     }
+
+    /// The same error with its message replaced by what `f` returns for it,
+    /// when it returns one; its kind and hint kept. Used to name the part a
+    /// combined file's line falls in, on the way out.
+    pub(crate) fn map_message(self, f: impl Fn(&str) -> Option<String>) -> Self {
+        let mapped = f(&self.message).map(Cow::Owned);
+        match mapped {
+            Some(message) => Error { message, ..self },
+            None => self,
+        }
+    }
+
+    /// Whether the message names `needle`: the local file a reader read, so a
+    /// caller can tell which side's error it is before renaming it.
+    pub(crate) fn mentions(&self, needle: &str) -> bool {
+        !needle.is_empty() && self.message.contains(needle)
+    }
 }
 
 /// Said with every URL in it shown without a credential ([`crate::redact`]):

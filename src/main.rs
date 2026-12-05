@@ -845,17 +845,7 @@ fn print_env() {
 /// `standard input` for `-`, else the file or URL (`eg.gz`), so a message
 /// about an empty or binary input points at something they can find.
 fn as_given(e: Error, sources: &[&Source]) -> Error {
-    sources.iter().fold(e, |e, s| {
-        if s.path() == Path::new(s.spec()) {
-            return e;
-        }
-        let name = if s.spec() == "-" {
-            "standard input".to_string()
-        } else {
-            s.spec().to_string()
-        };
-        e.renamed(&s.path().display().to_string(), &name)
-    })
+    sources.iter().fold(e, |e, s| s.explain(e))
 }
 
 /// `n rows`, or `1 row`.

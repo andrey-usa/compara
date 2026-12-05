@@ -428,6 +428,32 @@ fn a_json_part_that_ends_inside_a_row_is_refused_with_its_line() {
     }
 }
 
+/// A reader error in an unpartitioned directory of JSON parts names a line of
+/// the joined file, which can be in a later part than the one at fault. The
+/// error names the part and the line within that part.
+#[test]
+fn a_json_error_in_a_later_part_names_the_part_and_its_line() {
+    let d = scratch("joined-line");
+    let dir = d.0.join("parts");
+    std::fs::create_dir_all(&dir).unwrap();
+    let part = |n: usize| dir.join(format!("part-{n}.json"));
+    std::fs::write(part(0), "{\"id\":0,\"v\":\"a\"}\n{\"id\":1,\"v\":\"b\"}\n").unwrap();
+    // The second part's second row is not a JSON object: the fault is here, on
+    // line 4 of the joined file but line 2 of this part.
+    std::fs::write(part(1), "{\"id\":2,\"v\":\"c\"}\noops\n").unwrap();
+    std::fs::write(part(2), "{\"id\":4,\"v\":\"e\"}\n").unwrap();
+    let side = dir.to_string_lossy().into_owned();
+    let got = compare(&side, &side, &["-k", "id"]);
+    assert_eq!(got.0, 2, "{}", got.1);
+    // The part is named by its path as the system spells it: `\` between
+    // the directories on Windows.
+    let line = format!(
+        "line 2 of {} (\"oops\") is not a JSON object",
+        part(1).display()
+    );
+    assert!(got.1.contains(&line), "{}", got.1);
+}
+
 /// `name=value` directories are columns: keyed on one, rows that repeat a key
 /// in different partitions are different rows, and the answer is the one a
 /// flat file holding the column gives -- for Parquet, CSV and JSON parts,
