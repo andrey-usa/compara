@@ -1650,6 +1650,38 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Whether this file system actually drops a mapped file's pages when it is
+    /// advised to (`POSIX_FADV_DONTNEED`), measured the same way the residency
+    /// test measures its own file: a separate file of the same length, mapped
+    /// through `Slab::map` (whose byte-order-mark read and `Sequential` readahead
+    /// fault a few pages back in, exactly as in the test), evicted, and asked
+    /// `mincore` again. tmpfs has no disk to evict to and overlayfs keeps a
+    /// mapped file's pages resident where a backing file system would drop them,
+    /// so a probe that stays resident means the cold half cannot be told from the
+    /// warm one here. A probe that reads back as not resident means eviction took,
+    /// so the caller's cold-half assertion is meaningful.
+    #[cfg(target_os = "linux")]
+    fn evicts_pages(existing: &std::path::Path, len: usize) -> bool {
+        use std::os::fd::AsRawFd;
+        let path = existing.with_extension(format!("evict-{}", std::process::id()));
+        let probe: Vec<u8> = (0..len as u32).map(|i| b'a' + (i % 26) as u8).collect();
+        if std::fs::write(&path, &probe).is_err() {
+            let _ = std::fs::remove_file(&path);
+            return false;
+        }
+        let evicts = (|| {
+            let file = std::fs::File::open(&path).ok()?;
+            file.sync_all().ok()?;
+            // Safety: a valid descriptor; the call only drops clean cached pages.
+            unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+            let slab = Slab::map(&path).ok()?;
+            let (have, _) = slab.resident_pages(64)?;
+            Some(have <= 2)
+        })();
+        let _ = std::fs::remove_file(&path);
+        evicts.unwrap_or(false)
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn resident_pages_tells_a_file_on_disk_from_one_in_memory() {
@@ -1673,12 +1705,26 @@ mod tests {
                 && fs.assume_init().f_type == libc::TMPFS_MAGIC
         };
         let slab = Slab::map(&path).expect("the mapping");
+        // A file system may keep a mapped file's pages resident whatever it is
+        // advised: tmpfs has no disk to evict to, and overlayfs reports a page
+        // resident after `POSIX_FADV_DONTNEED` where a backing file system would
+        // drop it. Probe with a separate file: map it, evict it, and ask again.
+        // If pages stay resident, this file system does not evict, and the cold
+        // half cannot be told from the warm one here -- skip it with a note.
+        // The in-memory assertion below still holds on every file system.
+        let evicts = evicts_pages(&path, text.len());
         let (have, asked) = slab.resident_pages(64).expect("a mapped file");
         assert_eq!(asked, 64);
-        if !in_memory {
+        if !in_memory && evicts {
             assert!(
                 have <= 2,
                 "{have} of {asked} sampled pages in memory after eviction"
+            );
+        } else if !in_memory {
+            eprintln!(
+                "note: file system does not evict pages after DONTNEED \
+                 ({have} of {asked} sampled pages resident); skipping the \
+                 cold-half assertion"
             );
         }
         assert_eq!(slab.data(), &text[..]);
