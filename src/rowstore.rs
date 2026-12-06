@@ -66,6 +66,18 @@ impl Packed {
         let _ = self.starts.try_reserve(more);
     }
 
+    /// Room for `bytes` of text, so a store filled to a byte budget never
+    /// reallocates its text as it grows. A growing `Vec`'s realloc copies to a
+    /// new block or extends in place depending on the heap layout, which
+    /// depends on how the threads interleaved, so a batch grown to its budget
+    /// by doubling made the threaded instruction count wobble by a few tenths
+    /// of a percent; sized once, the count is the same on every run. The
+    /// row-indexed buffers grow with the rows, and their copies are small
+    /// beside the text.
+    pub fn reserve_text(&mut self, bytes: usize) {
+        let _ = self.text.try_reserve(bytes.saturating_sub(self.text.len()));
+    }
+
     /// Room for one more row of up to `text` bytes, if the allocator has it:
     /// `false` when it has not, with nothing taken. Amortised as pushing is,
     /// so a row that fits what is already there costs three comparisons.

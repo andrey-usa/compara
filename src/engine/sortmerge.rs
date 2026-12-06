@@ -277,6 +277,16 @@ fn stream_into(
         .collect();
     let key_size = opt.key.len();
     let halves = room_halves(&index, opt.ignore_case);
+    // A batch's text is sized once, from the file (bounded by the budget), so
+    // filling it never reallocates its store as it grows: a growing `Vec`'s
+    // realloc copies to a new block or extends in place with the heap layout,
+    // which depends on how the threads interleaved, and that was part of the
+    // threaded count's wobble at 50k. The file's bytes bound a side's text; the
+    // budget bounds a batch's.
+    let file_len = std::fs::metadata(path)
+        .map(|m| m.len() as usize)
+        .unwrap_or(budget);
+    let text_room = file_len.min(budget);
 
     // Sorts a full batch and writes it as the run numbered `n`. The order and
     // the write buffer are asked for with a refusal: under a heap limit they
@@ -319,6 +329,7 @@ fn stream_into(
 
         let mut read = || -> Result<(Packed, i64)> {
             let mut batch = Packed::new(width);
+            batch.reserve_text(text_room);
             let mut rows = 0i64;
             let mut sent = false;
             // Batches at the spiller, not back yet.
@@ -332,7 +343,11 @@ fn stream_into(
                         *out -= 1;
                         b
                     }
-                    Err(_) => Packed::new(width),
+                    Err(_) => {
+                        let mut next = Packed::new(width);
+                        next.reserve_text(text_room);
+                        next
+                    }
                 };
                 let full = std::mem::replace(batch, next);
                 batch.clear();
