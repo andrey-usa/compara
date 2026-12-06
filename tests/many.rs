@@ -826,3 +826,114 @@ fn links_that_multiply_the_paths_to_a_directory_are_refused() {
         got.1
     );
 }
+
+/// A directory link: a junction on Windows (no privilege needed, so it runs
+/// under the runner's rights), a symlink elsewhere.
+#[cfg(windows)]
+fn link_dir(link: &Path, target: &Path) {
+    let out = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "mklink /J {link:?}: {out:?}");
+}
+
+#[cfg(unix)]
+fn link_dir(link: &Path, target: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+/// A glob is not refused for links under a directory its pattern can never
+/// reach. `g/*/*.csv` with 17 links to one empty directory under `g/other`
+/// answered exit 0 before the link bound, exit 2 after it (the walk was not
+/// pruned by the pattern); the walk now descends only where the pattern can
+/// still match, so the empty links are never followed. A pattern that does
+/// reach the links is still refused past the bound.
+#[test]
+fn a_glob_is_pruned_by_the_pattern() {
+    let d = scratch("prune");
+    let one = d.0.join("one.csv");
+    std::fs::write(&one, "id,v\n1,2\n").unwrap();
+    let fwd = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let g = d.0.join("g");
+    let empty = d.0.join("emptyd");
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::create_dir_all(g.join("other")).unwrap();
+    for i in 1..=17 {
+        link_dir(&g.join("other").join(format!("l{i}")), &empty);
+    }
+    std::fs::create_dir_all(g.join("want")).unwrap();
+    std::fs::write(g.join("want").join("a.csv"), "id,v\n1,2\n").unwrap();
+    let one = fwd(&one);
+    let got = compare(&format!("{}/g/*/*.csv", fwd(&d.0)), &one, &["-k", "id"]);
+    assert!(got.0 == 0 && got.1.contains("1 CSV files"), "{}", got.1);
+    // Reaching the links, the bound still refuses.
+    let got = compare(
+        &format!("{}/g/other/*/*.csv", fwd(&d.0)),
+        &one,
+        &["-k", "id"],
+    );
+    assert!(
+        got.0 == 2 && got.1.contains("by 16 other paths through links"),
+        "{}",
+        got.1
+    );
+}
+
+/// A walk that lists too many entries through links is refused, where the
+/// per-directory bound alone still listed 201,700 copies: 16 links to each of
+/// six nested directories, a hundred files in the last. An honest layout
+/// under the budget is read, not refused.
+#[test]
+fn a_walk_that_lists_too_much_through_links_is_refused() {
+    let d = scratch("linkbudget");
+    let one = d.0.join("one.csv");
+    std::fs::write(&one, "id,v\n1,2\n").unwrap();
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+    let limit = std::time::Duration::from_secs(30);
+    let r = d.0.join("r");
+    std::fs::create_dir_all(&r).unwrap();
+    // Built with `push`, so the separator is the platform's own: a `/` in a
+    // junction target would be read by mklink as a switch.
+    let mut levels: Vec<PathBuf> = Vec::new();
+    let mut cur = r.clone();
+    for i in 1..=6 {
+        cur.push(format!("d{i}"));
+        levels.push(cur.clone());
+    }
+    for lv in &levels {
+        std::fs::create_dir_all(lv).unwrap();
+    }
+    for i in 0..100 {
+        std::fs::write(
+            levels[5].join(format!("f{i}.csv")),
+            format!("id,v\n{i},2\n"),
+        )
+        .unwrap();
+    }
+    for (k, lv) in levels.iter().enumerate() {
+        for j in 0..16 {
+            link_dir(&r.join(format!("l{k}_{j}")), lv);
+        }
+    }
+    let got = compare_within(&path(&r), &path(&one), &["-k", "id"], limit);
+    assert!(
+        got.0 == 2 && got.1.contains("directory entries through links"),
+        "{}",
+        got.1
+    );
+    // An honest layout: two links to a data directory of fifty files.
+    let h = d.0.join("honest");
+    let data = h.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    for i in 0..50 {
+        std::fs::write(data.join(format!("f{i}.csv")), format!("id,v\n{i},2\n")).unwrap();
+    }
+    for name in ["eu", "us"] {
+        link_dir(&h.join(name), &data);
+    }
+    let got = compare_within(&path(&h), &path(&one), &["-k", "id"], limit);
+    assert!(got.0 < 2 && got.1.contains("150 CSV files"), "{}", got.1);
+}

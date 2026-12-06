@@ -172,6 +172,43 @@ impl Glob {
         )
     }
 
+    /// Whether some path that begins with `names` could match: the walk
+    /// descends only into a directory the pattern's segments can still match,
+    /// so a link under a literal prefix the pattern can never reach is not
+    /// followed. The same search as [`Glob::matches`] over segments, but the
+    /// names may stop at any point: the segments left are matched by the rest
+    /// of the path, and any name segment matches some name, so a prefix that
+    /// can be consumed is a directory worth descending into. `**` matches any
+    /// number of segments, so a pattern with one is never pruned.
+    fn could_prefix(&self, names: &[&str]) -> bool {
+        let (mut p, mut n) = (0, 0);
+        // The segment after the last `**` seen, and how many names it has
+        // taken so far.
+        let mut star: Option<(usize, usize)> = None;
+        while n < names.len() {
+            match self.0.get(p) {
+                Some(Segment::AnyDepth) => {
+                    p += 1;
+                    star = Some((p, n));
+                    continue;
+                }
+                Some(Segment::Name(tokens)) if segment_matches(tokens, names[n]) => {
+                    p += 1;
+                    n += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            let Some((after, end)) = star.take() else {
+                return false;
+            };
+            p = after;
+            n = end + 1;
+            star = Some((after, n));
+        }
+        true
+    }
+
     /// Whether `path` matches, segment by segment, `**` taking any number of
     /// them: the search `segment_matches` makes over characters, here over
     /// segments, with no copy of the path.
@@ -413,19 +450,19 @@ pub(super) fn local_files(spec: &str) -> Result<Option<LocalParts>> {
     } else {
         return Ok(None);
     };
-    let mut found: Vec<(String, PathBuf)> = Vec::new();
-    walk(&root, &mut found)?;
-    if pattern.is_none()
-        && let Some(found) = table_format(found.iter().map(|f| f.0.as_str()))
-    {
-        return Err(refuse_table(spec, &found));
-    }
     let base = if pattern.is_some() {
         literal_prefix(spec)
     } else {
         ""
     };
     let glob = pattern.map(Glob::new);
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    walk(&root, glob.as_ref(), base, &mut found)?;
+    if pattern.is_none()
+        && let Some(found) = table_format(found.iter().map(|f| f.0.as_str()))
+    {
+        return Err(refuse_table(spec, &found));
+    }
     let mut files: Vec<(String, PathBuf)> = Vec::with_capacity(found.len());
     for (relative, full) in found {
         let keep = match &glob {
@@ -501,6 +538,18 @@ const MAX_WALK_DEPTH: usize = 128;
 /// where two links a level doubled them.
 const MAX_LINKS_TO_A_DIR: usize = 16;
 
+/// The most directory entries a walk lists through links, added up over the
+/// whole walk. The per-directory bound above caps the paths to one directory,
+/// but links that lead to more links still multiply the listings: 2,016 links
+/// (16 to each of 126 nested directories) listed 201,700 copies in about
+/// 17 s. This caps the whole walk instead. The number is set from what an
+/// honest layout reaches through links, measured on this box: a 10-partition
+/// table of 200 files with three partitions linked to the data lists 600
+/// entries through links (800 copies in all), and a `latest` alias of 200
+/// files lists 200 (400 in all). A few thousand leaves such layouts untouched
+/// and refuses the multiplying ones.
+const MAX_LINK_LISTED: usize = 4096;
+
 /// What tells two paths to the same directory apart from two directories.
 #[cfg(unix)]
 type DirId = (u64, u64);
@@ -523,17 +572,37 @@ fn dir_id(path: &Path, _meta: &std::fs::Metadata) -> Option<DirId> {
 /// time, so it holds one directory open whatever the depth. Symlinks are
 /// followed, so a linked file or directory is read; a linked directory that
 /// is one of its own ancestors is refused, as are a directory more than
-/// `MAX_LINKS_TO_A_DIR` links reach and a tree deeper than `MAX_WALK_DEPTH`,
-/// rather than listing files over and over.
-fn walk(root: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
-    let mut dirs: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
+/// `MAX_LINKS_TO_A_DIR` links reach, a walk that lists more than
+/// `MAX_LINK_LISTED` entries through links, and a tree deeper than
+/// `MAX_WALK_DEPTH`, rather than listing files over and over.
+///
+/// When `pattern` is given the walk is pruned by it: a directory is descended
+/// into only where a prefix of the pattern's segments can still match, so a
+/// link under a literal prefix the pattern can never reach (the `other` of
+/// `g/*/*.csv` holding links to an empty directory) is not followed and does
+/// not refuse the walk. `base` is the pattern's literal prefix, prepended to a
+/// relative path to match it as written.
+fn walk(
+    root: &Path,
+    pattern: Option<&Glob>,
+    base: &str,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
+    // A directory to list: its path, its path relative to the root, how deep
+    // it is, and whether the path to it went through a link.
+    let mut dirs: Vec<(PathBuf, String, usize, bool)> =
+        vec![(root.to_path_buf(), String::new(), 0, false)];
     // Per directory a link reached: how many links did, and the first.
     let mut linked: HashMap<DirId, (usize, String)> = HashMap::new();
-    while let Some((dir, relative, depth)) = dirs.pop() {
+    // Entries listed in directories the walk reached through links, so far.
+    let mut link_listed: usize = 0;
+    while let Some((dir, relative, depth, via_link)) = dirs.pop() {
         let entries = std::fs::read_dir(&dir)
             .map_err(|e| Error::new(format!("cannot list {}: {e}", dir.display())))?;
+        let mut listed: usize = 0;
         for entry in entries {
             let entry = entry?;
+            listed += 1;
             let name = entry.file_name().to_string_lossy().into_owned();
             let rel = if relative.is_empty() {
                 name
@@ -545,48 +614,60 @@ fn walk(root: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
             // a look at what it names, and one that names nothing is passed
             // over.
             let kind = entry.file_type()?;
-            let is_dir = if kind.is_symlink() {
+            let (is_dir, meta) = if kind.is_symlink() {
                 match std::fs::metadata(&path) {
-                    Ok(m) if m.is_dir() => {
-                        if loops_back(&path, depth + 1) {
-                            return Err(Error::new(format!(
-                                "{}: {rel} links back to a directory that holds it, so \
-                                 its files would be read over and over; remove the link or \
-                                 name a directory without it",
-                                root.display()
-                            )));
-                        }
-                        if let Some(id) = dir_id(&path, &m) {
-                            let (links, first) =
-                                linked.entry(id).or_insert_with(|| (0, rel.clone()));
-                            *links += 1;
-                            if *links > MAX_LINKS_TO_A_DIR {
-                                return Err(Error::new(format!(
-                                    "{}: {rel} links to a directory the walk has reached by \
-                                     {MAX_LINKS_TO_A_DIR} other paths through links already \
-                                     (the first: {first}), and each path reads its files again; \
-                                     links that lead to more links multiply the paths at every \
-                                     level, so remove the extra links or name the linked \
-                                     directory itself",
-                                    root.display()
-                                )));
-                            }
-                        }
-                        true
-                    }
-                    Ok(m) if m.is_file() => false,
+                    Ok(m) if m.is_dir() => (true, Some(m)),
+                    Ok(m) if m.is_file() => (false, Some(m)),
                     _ => continue,
                 }
             } else if kind.is_dir() {
-                true
+                (true, None)
             } else if kind.is_file() {
-                false
+                (false, None)
             } else {
                 continue;
             };
             if !is_dir {
                 out.push((rel, path));
                 continue;
+            }
+            // Prune by the pattern: descend only where a prefix of its
+            // segments can still match the path so far.
+            if let Some(g) = pattern {
+                let full = format!("{base}{rel}");
+                let names: Vec<&str> = full.split('/').filter(|s| !s.is_empty()).collect();
+                if !g.could_prefix(&names) {
+                    continue;
+                }
+            }
+            // A linked directory is one the walk reaches again; the checks
+            // that keep that bounded run only when it is descended into.
+            let via_link = via_link || kind.is_symlink();
+            if kind.is_symlink() {
+                let m = meta.expect("a linked directory was looked at");
+                if loops_back(&path, depth + 1) {
+                    return Err(Error::new(format!(
+                        "{}: {rel} links back to a directory that holds it, so \
+                         its files would be read over and over; remove the link or \
+                         name a directory without it",
+                        root.display()
+                    )));
+                }
+                if let Some(id) = dir_id(&path, &m) {
+                    let (links, first) = linked.entry(id).or_insert_with(|| (0, rel.clone()));
+                    *links += 1;
+                    if *links > MAX_LINKS_TO_A_DIR {
+                        return Err(Error::new(format!(
+                            "{}: {rel} links to a directory the walk has reached by \
+                             {MAX_LINKS_TO_A_DIR} other paths through links already \
+                             (the first: {first}), and each path reads its files again; \
+                             links that lead to more links multiply the paths at every \
+                             level, so remove the extra links or name the linked \
+                             directory itself",
+                            root.display()
+                        )));
+                    }
+                }
             }
             if depth == MAX_WALK_DEPTH {
                 return Err(Error::new(format!(
@@ -596,7 +677,22 @@ fn walk(root: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
                     rel.split('/').next().unwrap_or_default()
                 )));
             }
-            dirs.push((path, rel, depth + 1));
+            dirs.push((path, rel, depth + 1, via_link));
+        }
+        // A directory reached through links lists its entries once more for
+        // every path that reaches it; cap the total, not just the paths to one.
+        if via_link {
+            link_listed += listed;
+            if link_listed > MAX_LINK_LISTED {
+                return Err(Error::new(format!(
+                    "{}: the walk has listed {link_listed} directory entries through \
+                     links (past the {MAX_LINK_LISTED} it reads that way), under {}; links \
+                     that lead to more links multiply the listings at every level, so \
+                     remove the extra links or name the linked directory itself",
+                    root.display(),
+                    relative.split('/').next().unwrap_or_default()
+                )));
+            }
         }
     }
     Ok(())
@@ -1469,6 +1565,122 @@ pub(crate) fn read_at(file: &File, mut buf: &mut [u8], mut at: u64) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tiny deterministic generator, so a failing case can be replayed.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn rand_name(rng: &mut Rng) -> String {
+        const ALPHA: &[u8] = b"abcxyz01";
+        let len = 1 + rng.below(3);
+        (0..len)
+            .map(|_| ALPHA[rng.below(ALPHA.len())] as char)
+            .collect()
+    }
+
+    /// A random tree under `dir`: directories and files, no links.
+    fn rand_tree(rng: &mut Rng, dir: &Path, depth: usize) {
+        let n = 1 + rng.below(3);
+        for i in 0..n {
+            let name = format!("{}{}", rand_name(rng), i);
+            let path = dir.join(&name);
+            if depth > 0 && rng.below(2) == 0 {
+                std::fs::create_dir(&path).unwrap();
+                rand_tree(rng, &path, depth - 1);
+            } else {
+                let ext = match rng.below(3) {
+                    0 => ".csv",
+                    1 => ".txt",
+                    _ => "",
+                };
+                std::fs::write(path.with_extension(ext), "id,v\n1,2\n").unwrap();
+            }
+        }
+    }
+
+    fn rand_segment(rng: &mut Rng) -> String {
+        if rng.below(5) == 0 {
+            return "**".to_string();
+        }
+        let mut s = String::new();
+        for _ in 0..rng.below(3) {
+            match rng.below(6) {
+                0 => s.push('*'),
+                1 => s.push('?'),
+                2 => s.push_str(match rng.below(3) {
+                    0 => "[ab]",
+                    1 => "[!a]",
+                    _ => "[a-c]",
+                }),
+                _ => s.push(rand_name(rng).chars().next().unwrap()),
+            }
+        }
+        if s.is_empty() {
+            s.push('*');
+        }
+        s
+    }
+
+    fn rand_pattern(rng: &mut Rng) -> String {
+        (0..1 + rng.below(4))
+            .map(|_| rand_segment(rng))
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    /// The pruned walk finds the same files as the unpruned one, on random
+    /// trees and patterns: pruning only skips a directory a prefix of the
+    /// pattern can never match, so no file the pattern matches is lost.
+    #[test]
+    fn the_pruned_walk_agrees_with_the_unpruned() {
+        let root = std::env::temp_dir().join(format!("compara-prune-diff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut rng = Rng(0x9e3779b97f4a7c15);
+        let mut cases = 0u32;
+        for t in 0..100 {
+            let tree = root.join(format!("t{t}"));
+            std::fs::create_dir(&tree).unwrap();
+            rand_tree(&mut rng, &tree, 3);
+            // The unpruned walk: every file, in path order.
+            let mut all = Vec::new();
+            walk(&tree, None, "", &mut all).unwrap();
+            let all: Vec<String> = all.into_iter().map(|(r, _)| r).collect();
+            for _ in 0..100 {
+                let pattern = rand_pattern(&mut rng);
+                let base = literal_prefix(&pattern);
+                let glob = Glob::new(&pattern);
+                let mut pruned = Vec::new();
+                walk(&tree, Some(&glob), base, &mut pruned).unwrap();
+                let got: Vec<String> = pruned
+                    .into_iter()
+                    .map(|(r, _)| r)
+                    .filter(|r| glob.matches(&format!("{base}{r}")))
+                    .collect();
+                let want: Vec<String> = all
+                    .iter()
+                    .filter(|r| glob.matches(&format!("{base}{r}")))
+                    .cloned()
+                    .collect();
+                assert_eq!(got, want, "pattern {pattern:?} in tree {t}");
+                cases += 1;
+            }
+        }
+        assert!(cases >= 10_000, "only {cases} cases");
+        std::fs::remove_dir_all(&root).ok();
+    }
 
     #[test]
     fn globs_match_like_a_shell() {
