@@ -187,6 +187,42 @@ jobs:
           name: dist-${{ matrix.target }}
           path: dist/
 
+  # One glibc arena under a heap limit is the common case in a memory-capped
+  # container (T-0069: contain() -> RLIMIT_DATA -> mallopt(M_ARENA_MAX,1)). This
+  # A/B holds its cost to 2% on the bench runner, each release: the same binary
+  # run with glibc's default arenas (`base`) and with one arena forced
+  # (`base_am1`, GLIBC_TUNABLES=glibc.malloc.arena_max=1), on 10M-row CSV,
+  # auto/sortmerge at t4/t16, interleaved, the inputs dropped from the page cache
+  # before each run. Fails if one arena is over 2% slower than the default on any
+  # config (scripts/arena_gate.py). It is not a dependency of `publish`: a
+  # wall-time bound on a shared runner can be tripped by noise, so a red run is
+  # for the lead to read, not a hard block on the release.
+  arena-gate:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          persist-credentials: false
+      # The rustc rust-toolchain.toml names; the table records it.
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.13"
+      - name: Build the release binary and the generator
+        run: cargo build --release --locked --bin compara --bin compara-gen-data
+      - name: One arena vs default arenas (10M rows, auto/sortmerge t4/t16)
+        run: |
+          python3 scripts/arena_gate.py --bin target/release/compara \
+            --gen target/release/compara-gen-data --rows 10m --memory 8g --runs 7 \
+            --work "$RUNNER_TEMP/arena" --delete --json arena-gate.json | tee -a "$GITHUB_STEP_SUMMARY"
+          code=${PIPESTATUS[0]}
+          exit "$code"
+
   publish:
     needs: [plan, build]
     if: needs.plan.outputs.publish == 'true'
