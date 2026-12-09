@@ -634,7 +634,7 @@ const PROOF_BACKOFF: usize = 64;
 fn row_end(ix: &RowIndex, row: i32, size: usize) -> usize {
     let next = row as usize + 1;
     if next < ix.row_at.len() {
-        ix.row_at[next] as usize
+        ix.row_at.get(next) as usize
     } else {
         size
     }
@@ -770,19 +770,27 @@ fn table_slots(rows: usize) -> usize {
 }
 
 /// The heap one side's key index reserves for `rows` rows, at the least: an
-/// offset (8 bytes), a hash (4), its check (1), a first row (4) and a count
-/// (4) per row, and a 4-byte slot per table entry. The report, the changed
-/// cells and the sweep's own buffers come on top, so a pair this says does
-/// not fit cannot.
-fn index_bytes(rows: u64) -> u64 {
-    rows.saturating_mul(21)
+/// offset (`width` bytes: 4 below 4 GiB, 5 below 1 TiB, 8 above), a hash (4),
+/// its check (1), a first row (4) and a count (4) per row, and a 4-byte slot per
+/// table entry. The report, the changed cells and the sweep's own buffers come
+/// on top, so a pair this says does not fit cannot.
+fn index_bytes(rows: u64, width: u8) -> u64 {
+    rows.saturating_mul(13 + u64::from(width))
         .saturating_add((table_slots(rows as usize) as u64).saturating_mul(4))
 }
 
 /// Refuses, as out of memory, a pair whose two key indexes alone need more
 /// than `heap`; `about` says whether the other side's count is an estimate.
-fn refuse_over(heap: u64, rows: u64, theirs: u64, about: &str) -> Result<()> {
-    let need = index_bytes(rows).saturating_add(index_bytes(theirs));
+/// `rows_w` and `theirs_w` are the offset widths of the two files.
+fn refuse_over(
+    heap: u64,
+    rows: u64,
+    theirs: u64,
+    rows_w: u8,
+    theirs_w: u8,
+    about: &str,
+) -> Result<()> {
+    let need = index_bytes(rows, rows_w).saturating_add(index_bytes(theirs, theirs_w));
     if need <= heap {
         return Ok(());
     }
@@ -805,16 +813,21 @@ const UNCOUNTED: u64 = u64::MAX;
 /// disk without building an index it must throw away. The counts are exact, so
 /// a refused pair is one whose indexes could not have been built. The first
 /// side to finish records its count and builds while the other still reads.
+///
+/// The offset width is the wider of the two files': the closure is shared by
+/// both sides and cannot tell which one is asking, so the wider is used for
+/// both, which overstates the need rather than understates it.
 fn fits_counted(
     heap: Option<u64>,
     first: &AtomicU64,
+    width: u8,
 ) -> Option<impl Fn(usize) -> Result<()> + Sync + '_> {
     let heap = heap?;
     Some(move |rows: usize| {
         let rows = rows as u64;
         match first.compare_exchange(UNCOUNTED, rows, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => Ok(()),
-            Err(theirs) => refuse_over(heap, rows, theirs, ""),
+            Err(theirs) => refuse_over(heap, rows, theirs, width, width, ""),
         }
     })
 }
@@ -942,22 +955,25 @@ fn row_ends(text: &[u8], from: usize, hi: usize, delimiter: u8, end: u8) -> usiz
 /// eighteen seconds.
 fn fits_estimated<'t>(
     heap: Option<u64>,
-    own: &'t [u8],
+    own_len: u64,
     other: &'t [u8],
     delimiter: u8,
 ) -> Option<impl Fn(usize) -> Result<()> + Sync + 't> {
     let heap = heap?;
+    let (own_w, other_w) = (Offsets::width(own_len), Offsets::width(other.len() as u64));
     Some(move |rows: usize| {
         let rows = rows as u64;
-        let by_size = (rows as u128 * other.len() as u128 / own.len().max(1) as u128)
+        let by_size = (rows as u128 * other.len() as u128 / own_len.max(1) as u128)
             .min(u64::MAX as u128) as u64;
-        if refuse_over(heap, rows, by_size, "about ").is_ok() {
+        if refuse_over(heap, rows, by_size, own_w, other_w, "about ").is_ok() {
             return Ok(());
         }
         refuse_over(
             heap,
             rows,
             by_size.min(rows_about(other, delimiter)),
+            own_w,
+            other_w,
             "about ",
         )
     })
@@ -1097,13 +1113,132 @@ fn stream_chunk() -> usize {
         .unwrap_or(STREAM_CHUNK)
 }
 
+/// Where each row starts, as a byte offset into the mapped file, in the
+/// narrowest width the file's size allows: `u32` below 4 GiB, five bytes below
+/// 1 TiB, `u64` above. The width is chosen once, from the mapping's length, so
+/// a row's offset never overflows its width; a file that grows past a width
+/// while it is being read cannot happen (the mapping is fixed).
+///
+/// A row offset is 8 bytes in the old build, one per row a side; at a hundred
+/// million rows that is 800 MB a side, and the five-byte width halves most of
+/// it. The offset is not in the probe's chain (the slot, the tag and the check
+/// byte are), so narrowing it costs the warm path nothing.
+#[derive(Debug)]
+enum Offsets {
+    Narrow(Vec<u32>),
+    Mid(Vec<u8>),
+    Wide(Vec<u64>),
+}
+
+impl Offsets {
+    /// The width for a file `len` bytes long.
+    fn width(len: u64) -> u8 {
+        if len <= u64::from(u32::MAX) {
+            4
+        } else if len <= 1 << 40 {
+            5
+        } else {
+            8
+        }
+    }
+
+    /// Room for `n` offsets of width `width`, or an error if it cannot be had.
+    fn sized(width: u8, n: usize, what: &str) -> Result<Self> {
+        let v = match width {
+            4 => Offsets::Narrow(alloc::sized(n, what)?),
+            5 => Offsets::Mid(alloc::sized(n * 5, what)?),
+            _ => Offsets::Wide(alloc::sized(n, what)?),
+        };
+        Ok(v)
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Offsets::Narrow(v) => v.len(),
+            Offsets::Mid(v) => v.len() / 5,
+            Offsets::Wide(v) => v.len(),
+        }
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        match self {
+            Offsets::Narrow(v) => v.capacity(),
+            Offsets::Mid(v) => v.capacity() / 5,
+            Offsets::Wide(v) => v.capacity(),
+        }
+    }
+
+    /// The offset of row `row`.
+    #[inline]
+    fn get(&self, row: usize) -> u64 {
+        match self {
+            Offsets::Narrow(v) => u64::from(v[row]),
+            Offsets::Mid(v) => {
+                let b = &v[row * 5..row * 5 + 5];
+                u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0])
+            }
+            Offsets::Wide(v) => v[row],
+        }
+    }
+
+    /// Appends `at`, which must fit the width (the caller chose the width from
+    /// the same file the offsets come from).
+    #[cfg(test)]
+    #[inline]
+    fn push(&mut self, at: u64) -> Result<()> {
+        debug_assert!(self.capacity() > self.len(), "offsets have room");
+        match self {
+            Offsets::Narrow(v) => v.push(at as u32),
+            Offsets::Mid(v) => {
+                let i = v.len();
+                v.extend_from_slice(&at.to_le_bytes()[..5]);
+                debug_assert_eq!(v.len(), i + 5);
+            }
+            Offsets::Wide(v) => v.push(at),
+        }
+        Ok(())
+    }
+
+    /// Appends `ats`, which must fit the width (the caller chose the width from
+    /// the same file the offsets come from). One match for the whole slice, so
+    /// a chunk's rows are narrowed without a dispatch a row.
+    #[inline]
+    fn extend(&mut self, ats: &[u64]) {
+        match self {
+            Offsets::Narrow(v) => v.extend(ats.iter().map(|&at| at as u32)),
+            Offsets::Mid(v) => {
+                for &at in ats {
+                    v.extend_from_slice(&at.to_le_bytes()[..5]);
+                }
+            }
+            Offsets::Wide(v) => v.extend_from_slice(ats),
+        }
+    }
+
+    /// [`alloc::room`] for the offsets.
+    fn room(&mut self, extra: usize, what: &str) -> Result<()> {
+        match self {
+            Offsets::Narrow(v) => alloc::room(v, extra, what),
+            Offsets::Mid(v) => alloc::room(v, extra * 5, what),
+            Offsets::Wide(v) => alloc::room(v, extra, what),
+        }
+    }
+}
+
+impl PartialEq for Offsets {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && (0..self.len()).all(|r| self.get(r) == other.get(r))
+    }
+}
+
 /// An open-addressing index over one file's rows, keyed on the composite key.
 ///
 /// Everything is a primitive array: where each row is, its key hash, and a table
 /// of key numbers masked into a power-of-two slot count. Collisions are resolved
 /// by comparing the key bytes, so the hash only has to be fast and spread.
 struct RowIndex {
-    row_at: Vec<u64>,
+    row_at: Offsets,
     // One stored hash per row: the full hash folded to 32 bits (see `Chunk`).
     row_hash: Vec<u32>,
     /// One more byte of each row's hash, for the insertion and the probe
@@ -1260,23 +1395,30 @@ impl RowIndex {
         // A chunk's two lists are already `row_at` and `row_hash` for its rows:
         // every row the sweep saw, in file order. So the first chunk's are taken
         // over rather than copied, and the rest appended a slice at a time, each
-        // chunk released as soon as it has been. With one chunk that is no copy
-        // at all where there used to be two pushes a row into a second pair of
-        // lists the size of the file.
-        let (mut row_at, mut row_hash, mut row_check) = match chunks.first_mut() {
-            Some(c) => (
-                std::mem::take(&mut c.at),
-                std::mem::take(&mut c.hash),
-                std::mem::take(&mut c.check),
-            ),
-            None => (Vec::new(), Vec::new(), Vec::new()),
+        // chunk released as soon as it has been. The offsets are narrowed to the
+        // file's width as they are taken over (`Offsets`); the hashes and checks
+        // are copied in parallel, as before.
+        let width = Offsets::width(side.slab.data().len() as u64);
+        // Sized to every row at once, as the hashes and checks are below: no
+        // list of the index is grown by a reallocation, whose cost varies with
+        // where the allocator finds room.
+        let mut row_at = Offsets::sized(width, total, "one offset per row")?;
+        let (mut row_hash, mut row_check) = match chunks.first_mut() {
+            Some(c) => {
+                row_at.extend(&c.at);
+                (std::mem::take(&mut c.hash), std::mem::take(&mut c.check))
+            }
+            None => (Vec::new(), Vec::new()),
         };
-        grow_copy(&mut row_at, total, "one offset per row")?;
         grow_copy(&mut row_hash, total, "one hash per row")?;
         grow_copy(&mut row_check, total, "one hash check per row")?;
-        // The rest are copied in, each by a thread of its own and released
-        // as soon as it has been: at 150M rows that is 1.8 GB, which on one
-        // thread was a second or more of every index's build.
+        // The rest are copied in, the hashes and checks each by a thread of its
+        // own and released as soon as it has been: at 150M rows that is 1.8 GB,
+        // which on one thread was a second or more of every index's build. The
+        // offsets are appended in file order on this thread (a sequential copy,
+        // not the random access the probe does), each chunk released as soon as
+        // it is copied, so the sweep's buffers do not sit in memory alongside
+        // the finished offsets.
         let mut checks: Vec<Vec<u8>> = Vec::new();
         let (ats, hashes): (Vec<Vec<u64>>, Vec<Vec<u32>>) = chunks
             .drain(..)
@@ -1286,7 +1428,9 @@ impl RowIndex {
                 (c.at, c.hash)
             })
             .unzip();
-        append_in_parallel(&mut row_at, ats)?;
+        for part in ats {
+            row_at.extend(&part);
+        }
         append_in_parallel(&mut row_hash, hashes)?;
         append_in_parallel(&mut row_check, checks)?;
         drop(chunks);
@@ -1535,7 +1679,12 @@ impl RowIndex {
                             if fits.is_some_and(|fits| fits(rows).is_err()) {
                                 return stopped(Ok(None));
                             }
-                            idx.insert(RowIndex::trailing(rows, sink.is_some(), opt.row_lists)?)
+                            idx.insert(RowIndex::trailing(
+                                rows,
+                                Offsets::width(data.len() as u64),
+                                sink.is_some(),
+                                opt.row_lists,
+                            )?)
                         }
                     };
                     let base = idx.row_at.len();
@@ -1585,14 +1734,14 @@ impl RowIndex {
     /// An empty index for about `rows` rows, which [`RowIndex::insert_chunk`]
     /// fills: the table, the position width and the lists sized as `build`
     /// sizes them for that many, and grown if there turn out to be more.
-    fn trailing(rows: usize, track_later: bool, keep_dup_keys: bool) -> Result<Self> {
+    fn trailing(rows: usize, width: u8, track_later: bool, keep_dup_keys: bool) -> Result<Self> {
         let cap = table_slots(rows);
         let pos_bits = pos_bits_for(rows)?;
         // A few percent over the estimate, so a close one does not double
         // the lists for their last rows.
         let room = rows + rows / 16;
         Ok(RowIndex {
-            row_at: alloc::sized(room, "one offset per row")?,
+            row_at: Offsets::sized(width, room, "one offset per row")?,
             row_hash: alloc::sized(room, "one hash per row")?,
             row_check: alloc::sized(room, "one hash check per row")?,
             table: empty_table(cap)?,
@@ -1634,14 +1783,14 @@ impl RowIndex {
             self.pos_mask = pos_mask_of(bits);
             self.retable(self.table.len())?;
         }
-        alloc::room(&mut self.row_at, chunk.at.len(), "one offset per row")?;
+        self.row_at.room(chunk.at.len(), "one offset per row")?;
         alloc::room(&mut self.row_hash, chunk.hash.len(), "one hash per row")?;
         alloc::room(
             &mut self.row_check,
             chunk.check.len(),
             "one hash check per row",
         )?;
-        self.row_at.extend_from_slice(&chunk.at);
+        self.row_at.extend(&chunk.at);
         self.row_hash.extend_from_slice(&chunk.hash);
         self.row_check.extend_from_slice(&chunk.check);
         drop(chunk);
@@ -1668,7 +1817,7 @@ impl RowIndex {
         probe: &mut [Field],
         mine: &mut [Field],
     ) -> Result<()> {
-        let at = self.row_at[row as usize];
+        let at = self.row_at.get(row as usize);
         let hash = self.row_hash[row as usize];
 
         let mut slot = self.slot(hash);
@@ -1988,8 +2137,9 @@ impl RowIndex {
                         && self.row_check[candidate] == self.row_check[row]
                     {
                         // Taken as the same key now, proved below.
-                        side.slab.will_need(self.row_at[row] as usize, PAGE);
-                        side.slab.will_need(self.row_at[candidate] as usize, PAGE);
+                        side.slab.will_need(self.row_at.get(row) as usize, PAGE);
+                        side.slab
+                            .will_need(self.row_at.get(candidate) as usize, PAGE);
                         alloc::push(&mut matched, (row, candidate), "a matched row")?;
                         let n = out.counts.entry(candidate as i32).or_insert(1);
                         *n += 1;
@@ -2015,15 +2165,15 @@ impl RowIndex {
         // stored hash is 32 bits, and then the serial insertion, which
         // proves each match before it takes it, has the answer.
         for &(row, candidate) in &matched {
-            side.keys_at(self.row_at[row], key_size, &mut mine);
-            side.keys_at(self.row_at[candidate], key_size, &mut probe);
+            side.keys_at(self.row_at.get(row), key_size, &mut mine);
+            side.keys_at(self.row_at.get(candidate), key_size, &mut probe);
             if !(0..key_size).all(|i| same(&side.slab, probe[i], &side.slab, mine[i], opt)) {
                 out.unproven = true;
                 return Ok(out);
             }
         }
         for candidate in repeated {
-            side.keys_at(self.row_at[candidate], key_size, &mut probe);
+            side.keys_at(self.row_at.get(candidate), key_size, &mut probe);
             if let Some(values) = dup_values(side, &probe[..key_size], opt)? {
                 alloc::push(&mut out.dup_values, (candidate as i32, values), DUP_VALUES)?;
             }
@@ -2032,11 +2182,11 @@ impl RowIndex {
     }
 
     fn fields_of(&self, side: &Side, row: i32, out: &mut [Field]) {
-        side.fields_at(self.row_at[row as usize], out);
+        side.fields_at(self.row_at.get(row as usize), out);
     }
 
     fn keys_of(&self, side: &Side, row: i32, key_size: usize, out: &mut [Field]) {
-        side.keys_at(self.row_at[row as usize], key_size, out);
+        side.keys_at(self.row_at.get(row as usize), key_size, out);
     }
 
     fn slot(&self, hash: u32) -> usize {
@@ -2180,7 +2330,7 @@ impl RowIndex {
             return false;
         };
         let data = side.slab.data();
-        let lo = self.row_at[candidate as usize] as usize;
+        let lo = self.row_at.get(candidate as usize) as usize;
         let end = row_end(self, candidate, data.len());
         json_rows_match(parser, bytes, data, lo, end)
     }
@@ -2192,7 +2342,7 @@ impl RowIndex {
     /// a truncation of one: without it `12,3` would match a row opening `12,34`.
     fn row_matches(&self, side: &Side, candidate: i32, bytes: &[u8], delimiter: u8) -> bool {
         let data = side.slab.data();
-        let from = self.row_at[candidate as usize] as usize;
+        let from = self.row_at.get(candidate as usize) as usize;
         let Some(to) = from.checked_add(bytes.len()) else {
             return false;
         };
@@ -3161,7 +3311,7 @@ impl Releases {
             return Releases::none();
         };
         for &row in &bi.first_row {
-            counts[(bi.row_at[row as usize] as usize) >> RELEASE_BLOCK_SHIFT] += 1;
+            counts[(bi.row_at.get(row as usize) as usize) >> RELEASE_BLOCK_SHIFT] += 1;
         }
         let Ok(mut left) = alloc::sized::<BlockLeft>(blocks, "the join's release counts") else {
             return Releases::none();
@@ -3197,7 +3347,7 @@ fn matched_b(ctx: &JoinCtx, scratch: &mut RowScratch, mate: i32) {
     if ctx.releases.left.is_empty() {
         return;
     }
-    let block = (ctx.bi.row_at[mate as usize] as usize) >> RELEASE_BLOCK_SHIFT;
+    let block = (ctx.bi.row_at.get(mate as usize) as usize) >> RELEASE_BLOCK_SHIFT;
     if block != scratch.block {
         settle_b(ctx, scratch);
         scratch.block = block;
@@ -3361,7 +3511,7 @@ fn join_row(
             ) {
                 Some((mate, _)) => {
                     let bd = ctx.b.slab.data();
-                    let b_lo = ctx.bi.row_at[mate as usize] as usize;
+                    let b_lo = ctx.bi.row_at.get(mate as usize) as usize;
                     let b_hi = row_end(ctx.bi, mate, bd.len());
                     if runs.matches(data, &scratch.spans, bd, b_lo, b_hi, delimiter) {
                         Fast::Proved(mate)
@@ -3399,7 +3549,7 @@ fn join_row(
         ) {
             Some((mate, _)) => {
                 let bd = ctx.b.slab.data();
-                let b_lo = ctx.bi.row_at[mate as usize] as usize;
+                let b_lo = ctx.bi.row_at.get(mate as usize) as usize;
                 let b_hi = row_end(ctx.bi, mate, bd.len());
                 if json_rows_match_at(pa, data, from, end, bd, b_lo, b_hi) {
                     Fast::Proved(mate)
@@ -3654,7 +3804,7 @@ fn keep_a(ctx: &JoinCtx, out: &mut Part, row: i32, from: usize, end: usize) {
 fn keep_b(ctx: &JoinCtx, out: &mut Part, row: i32) {
     let data = ctx.b.slab.data();
     let (from, end) = (
-        ctx.bi.row_at[row as usize] as usize,
+        ctx.bi.row_at.get(row as usize) as usize,
         row_end(ctx.bi, row, data.len()),
     );
     let kept = &mut out.kept;
@@ -3834,7 +3984,7 @@ fn join(
                 &mut out,
                 &mut scratch,
                 row,
-                ai.row_at[row as usize] as usize,
+                ai.row_at.get(row as usize) as usize,
                 row_end(ai, row, data_len),
                 hash,
                 ai.row_check[row as usize],
@@ -4408,7 +4558,7 @@ fn fused_join<'x>(
                 &mut neg,
                 &mut scratch,
                 -1,
-                ai.row_at[row as usize] as usize,
+                ai.row_at.get(row as usize) as usize,
                 row_end(&ai, row, data_len),
                 ai.row_hash[row as usize],
                 ai.row_check[row as usize],
@@ -4662,7 +4812,7 @@ fn fused_picks(
                 &mut part,
                 &mut scratch,
                 row as i32,
-                ai.row_at[row] as usize,
+                ai.row_at.get(row) as usize,
                 row_end(ai, row as i32, data_len),
                 ai.row_hash[row],
                 ai.row_check[row],
@@ -4774,7 +4924,7 @@ fn compare_fused(
         [a.slab.dialect(), b.slab.dialect()],
         heap,
     )
-    .then(|| fits_estimated(heap, b.slab.data(), a.slab.data(), a_delimiter))
+    .then(|| fits_estimated(heap, b.slab.data().len() as u64, a.slab.data(), a_delimiter))
     .flatten();
     // While B's rows are inserted, on one thread, nothing reads the disk: A's
     // sweep cannot start until B's index is whole. So the reads A's sweep will
@@ -5425,7 +5575,14 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
     // each, so the whole machine is busy rather than half of it.
     let per_file = (total / 2).max(1);
     let first = AtomicU64::new(UNCOUNTED);
-    let fits = fits_counted(crate::memory::heap_limit(), &first);
+    // Unknown size (Parquet): the widest offset, as before.
+    let width = Offsets::width(
+        a_input
+            .text_bytes()
+            .max(b_input.text_bytes())
+            .unwrap_or(u64::MAX),
+    );
+    let fits = fits_counted(crate::memory::heap_limit(), &first, width);
     let json_text = a_input.is_json() != b_input.is_json();
     let prepare = |input: Input, tag: &'static str| -> Result<(Side, RowIndex)> {
         let mut side = input.project(&wanted, key_size, per_file)?;
@@ -5663,6 +5820,50 @@ fn render_row(slab: &Slab, fields: &[Field]) -> Vec<String> {
 }
 
 #[cfg(test)]
+mod offset_tests {
+    use super::*;
+
+    #[test]
+    fn width_follows_the_file_size() {
+        assert_eq!(Offsets::width(0), 4);
+        assert_eq!(Offsets::width(u64::from(u32::MAX)), 4);
+        // A file just over 4 GiB needs five bytes, not eight.
+        assert_eq!(Offsets::width(u64::from(u32::MAX) + 1), 5);
+        assert_eq!(Offsets::width(1 << 40), 5);
+        assert_eq!(Offsets::width((1 << 40) + 1), 8);
+    }
+
+    #[test]
+    fn offsets_round_trip_at_every_width() {
+        // A value past 4 GiB is what a five-byte offset is for; one past 1 TiB
+        // needs eight. Each width must hold the values it is chosen for.
+        let cases: [(u8, u64); 3] = [(4, u64::from(u32::MAX)), (5, (1 << 40) - 1), (8, 1 << 50)];
+        for (width, top) in cases {
+            let mut offsets = Offsets::sized(width, 3, "test").unwrap();
+            for at in [0, 1, top] {
+                offsets.push(at).unwrap();
+            }
+            assert_eq!(offsets.len(), 3);
+            assert_eq!(offsets.get(0), 0);
+            assert_eq!(offsets.get(1), 1);
+            assert_eq!(offsets.get(2), top, "width {width}");
+        }
+    }
+
+    #[test]
+    fn a_file_just_over_four_gib_keeps_its_high_offsets() {
+        // The boundary the width is chosen at: 4 GiB + 1 is five bytes, and an
+        // offset above 4 GiB must survive the narrowing.
+        let width = Offsets::width((1u64 << 32) + 1);
+        assert_eq!(width, 5);
+        let high = (1u64 << 32) + 0x1_0000_0000 - 1;
+        let mut offsets = Offsets::sized(width, 1, "test").unwrap();
+        offsets.push(high).unwrap();
+        assert_eq!(offsets.get(0), high);
+    }
+}
+
+#[cfg(test)]
 mod fit_tests {
     use super::*;
 
@@ -5688,11 +5889,11 @@ mod fit_tests {
 
     #[test]
     fn the_second_sweep_to_finish_refuses_on_both_exact_counts() {
-        let need = index_bytes(2_000_000) + index_bytes(200_000);
+        let need = index_bytes(2_000_000, 4) + index_bytes(200_000, 4);
         for (first, second) in [(2_000_000, 200_000), (200_000, 2_000_000)] {
             let fits_at = |heap: u64| {
                 let counted = AtomicU64::new(UNCOUNTED);
-                let fits = fits_counted(Some(heap), &counted).unwrap();
+                let fits = fits_counted(Some(heap), &counted, 4).unwrap();
                 assert!(fits(first).is_ok(), "the first side never refuses");
                 fits(second)
             };
@@ -5708,7 +5909,10 @@ mod fit_tests {
             );
         }
         let counted = AtomicU64::new(UNCOUNTED);
-        assert!(fits_counted(None, &counted).is_none(), "no limit, no check");
+        assert!(
+            fits_counted(None, &counted, 4).is_none(),
+            "no limit, no check"
+        );
     }
 
     /// `rows` CSV rows `id,"note",x`, the note `lines` lines of `seg` bytes.
@@ -5770,8 +5974,8 @@ mod fit_tests {
         let b = text(200_000, 20, b'\n');
         let a = quoted(20_000, 10, 18);
         assert!(a.len().abs_diff(b.len()) < b.len() / 10);
-        let truth = index_bytes(200_000) + index_bytes(20_000);
-        let fits = fits_estimated(Some(truth + (1 << 20)), &b, &a, b',').unwrap();
+        let truth = index_bytes(200_000, 4) + index_bytes(20_000, 4);
+        let fits = fits_estimated(Some(truth + (1 << 20)), b.len() as u64, &a, b',').unwrap();
         assert!(fits(200_000).is_ok());
     }
 
@@ -5809,14 +6013,14 @@ mod fit_tests {
         // B: 200,000 rows of 20 bytes; A: the same 4 MB in 20,000 rows of 200.
         let b = text(200_000, 20, b'\n');
         let a = text(20_000, 200, b'\n');
-        let truth = index_bytes(200_000) + index_bytes(20_000);
-        let by_size = index_bytes(200_000) * 2;
+        let truth = index_bytes(200_000, 4) + index_bytes(20_000, 4);
+        let by_size = index_bytes(200_000, 4) * 2;
         assert!(truth + (1 << 20) < by_size);
         // Between the truth and the size proportion: the indexes fit.
-        let fits = fits_estimated(Some(truth + (1 << 20)), &b, &a, b',').unwrap();
+        let fits = fits_estimated(Some(truth + (1 << 20)), b.len() as u64, &a, b',').unwrap();
         assert!(fits(200_000).is_ok());
         // Below the truth: refused, A's rows estimated from its row ends.
-        let fits = fits_estimated(Some(truth - (1 << 20)), &b, &a, b',').unwrap();
+        let fits = fits_estimated(Some(truth - (1 << 20)), b.len() as u64, &a, b',').unwrap();
         let err = fits(200_000).unwrap_err().to_string();
         let theirs: u64 = err
             .split("and about ")
@@ -5827,11 +6031,32 @@ mod fit_tests {
         assert!(theirs.abs_diff(20_000) < 200, "{err}");
         // The other way round, B of the longer rows: the size proportion is
         // already the smaller and decides, as before.
-        let fits = fits_estimated(Some(truth + (1 << 20)), &a, &b, b',').unwrap();
+        let fits = fits_estimated(Some(truth + (1 << 20)), a.len() as u64, &b, b',').unwrap();
         assert!(fits(20_000).is_ok());
         assert!(
-            fits_estimated(None, &b, &a, b',').is_none(),
+            fits_estimated(None, b.len() as u64, &a, b',').is_none(),
             "no limit, no check"
+        );
+    }
+
+    #[test]
+    fn the_estimate_counts_each_files_own_offset_width() {
+        // A file over 1 TiB has eight-byte offsets, a small one four. The
+        // need must use each file's width: the reverse understates it and
+        // would let a pair through whose indexes cannot both be built.
+        let other = text(200_000, 20, b'\n');
+        let own_len = (1u64 << 40) + 1;
+        let rows: usize = 200_000;
+        let by_size = (rows as u128 * other.len() as u128 / own_len as u128) as u64;
+        let need = index_bytes(rows as u64, 8) + index_bytes(by_size, 4);
+        let swapped = index_bytes(rows as u64, 4) + index_bytes(by_size, 8);
+        assert!(swapped < need, "{swapped} < {need}");
+        let fits = fits_estimated(Some(need), own_len, &other, b',').unwrap();
+        assert!(fits(rows).is_ok());
+        let fits = fits_estimated(Some(need - 1), own_len, &other, b',').unwrap();
+        assert!(
+            fits(rows).is_err(),
+            "the wider file's need is not understated"
         );
     }
 }
@@ -6317,7 +6542,7 @@ mod check_tests {
                     ),
                     None
                 );
-                side.fields_at(idx.row_at[row], &mut fields);
+                side.fields_at(idx.row_at.get(row), &mut fields);
                 assert_eq!(
                     idx.lookup(
                         &side,
