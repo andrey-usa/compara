@@ -342,15 +342,21 @@ fn a_csv_pair_too_big_for_the_heap_is_compared_by_spilling() {
             .map(|(c, _)| c.to_string())
             .unwrap_or(out)
     };
+    // About 7 MB below the two indexes' counted need (96.9 MB with four-byte
+    // offsets: 17 bytes a row and a 16 MB table a side), and far enough above
+    // the sweeps' own lists that the first index's build does not run out
+    // before the second sweep's count is checked: probed at 80 to 95 MB, three
+    // runs each, that check refused every run; at 100 MB the pair passes it.
+    const TIGHT_KB: u64 = 90 * 1024;
     let free = run(None, "auto");
-    let tight = run(Some(100 * 1024), "auto");
+    let tight = run(Some(TIGHT_KB), "auto");
     let err = String::from_utf8_lossy(&tight.stderr);
     assert_eq!(free.status.code(), tight.status.code(), "{err}");
     assert_eq!(counts(&free), counts(&tight), "{err}");
     assert!(err.contains("sortmerge"), "{err}");
     assert!(String::from_utf8_lossy(&tight.stdout).contains("sortmerge"));
     // Refused once both sweeps have counted their rows, before the second index
-    // is built: the two indexes alone need about 108 MB here, from the counts.
+    // is built: the two indexes alone need about 97 MB here, from the counts.
     assert!(
         err.contains("indexing 2,000,"),
         "refused late, not after the sweep: {err}"
@@ -363,7 +369,7 @@ fn a_csv_pair_too_big_for_the_heap_is_compared_by_spilling() {
         "{roomy:?}"
     );
     assert_eq!(counts(&free), counts(&roomy));
-    let named = run(Some(100 * 1024), "turbo");
+    let named = run(Some(TIGHT_KB), "turbo");
     assert_eq!(named.status.code(), Some(2), "{:?}", named);
     assert!(String::from_utf8_lossy(&named.stderr).contains("out of memory"));
     let _ = std::fs::remove_dir_all(&dir);

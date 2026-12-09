@@ -695,28 +695,6 @@ fn prefetch_slot(part: &[u32], slot: usize) {
 /// into the room `out` already has for all of them, and releasing each as soon
 /// as it is copied. Errs, `out` untouched, if that room is short or a copy
 /// cannot finish.
-/// [`alloc::grow`] that copies into a fresh buffer rather than reallocating in
-/// place, so the cost is the same on every run.
-///
-/// `alloc::grow` is `try_reserve_exact`, and whether the allocator extends the
-/// vector where it is or copies it to a new block depends on the heap layout --
-/// which depends on how the threads interleaved. That made the threaded
-/// instruction count wobble by ~0.4%: a run that got the copy paid for it, a
-/// run that did not did not. Copying to an exact-size buffer every time makes
-/// the count the same on every run. Used where the vector already holds rows
-/// (the sweep's first chunk) and is about to be filled to a known total.
-fn grow_copy<T: Copy + Default>(v: &mut Vec<T>, total: usize, what: &str) -> Result<()> {
-    if v.capacity() >= total {
-        return Ok(());
-    }
-    let len = v.len();
-    let mut fresh = alloc::sized(total, what)?;
-    fresh.resize(len, T::default());
-    fresh[..len].copy_from_slice(v);
-    *v = fresh;
-    Ok(())
-}
-
 fn append_in_parallel<T: Copy + Send>(out: &mut Vec<T>, parts: Vec<Vec<T>>) -> Result<()> {
     let adding: usize = parts.iter().map(Vec::len).sum();
     if out.capacity() - out.len() < adding {
@@ -1392,47 +1370,39 @@ impl RowIndex {
         } else {
             (1u32 << pos_bits) - 1
         };
-        // A chunk's two lists are already `row_at` and `row_hash` for its rows:
-        // every row the sweep saw, in file order. So the first chunk's are taken
-        // over rather than copied, and the rest appended a slice at a time, each
-        // chunk released as soon as it has been. The offsets are narrowed to the
-        // file's width as they are taken over (`Offsets`); the hashes and checks
-        // are copied in parallel, as before.
+        // A chunk's lists hold its rows' offsets, hashes and checks in file
+        // order, so each list of the index is the chunks' lists end to end. Each
+        // is made at its exact size and filled one list at a time, every chunk's
+        // part released as soon as it is copied, the offsets first: they are
+        // the widest part of a chunk, so the build holds at most the new offsets
+        // beside the whole sweep, never two of its lists beside it. Copied, not
+        // the first chunk's lists reallocated to the total: whether a
+        // reallocation extends in place or moves depends on where the allocator
+        // finds room, which made the threaded instruction count wobble by 0.4%.
+        // The offsets are narrowed to the file's width (`Offsets`) as they are
+        // copied, in file order on this thread; the hashes and checks are copied
+        // by a thread a chunk, as before.
         let width = Offsets::width(side.slab.data().len() as u64);
-        // Sized to every row at once, as the hashes and checks are below: no
-        // list of the index is grown by a reallocation, whose cost varies with
-        // where the allocator finds room.
         let mut row_at = Offsets::sized(width, total, "one offset per row")?;
-        let (mut row_hash, mut row_check) = match chunks.first_mut() {
-            Some(c) => {
-                row_at.extend(&c.at);
-                (std::mem::take(&mut c.hash), std::mem::take(&mut c.check))
-            }
-            None => (Vec::new(), Vec::new()),
-        };
-        grow_copy(&mut row_hash, total, "one hash per row")?;
-        grow_copy(&mut row_check, total, "one hash check per row")?;
-        // The rest are copied in, the hashes and checks each by a thread of its
-        // own and released as soon as it has been: at 150M rows that is 1.8 GB,
-        // which on one thread was a second or more of every index's build. The
-        // offsets are appended in file order on this thread (a sequential copy,
-        // not the random access the probe does), each chunk released as soon as
-        // it is copied, so the sweep's buffers do not sit in memory alongside
-        // the finished offsets.
-        let mut checks: Vec<Vec<u8>> = Vec::new();
-        let (ats, hashes): (Vec<Vec<u64>>, Vec<Vec<u32>>) = chunks
-            .drain(..)
-            .skip(1)
-            .map(|c| {
-                checks.push(c.check);
-                (c.at, c.hash)
-            })
-            .unzip();
-        for part in ats {
-            row_at.extend(&part);
+        for c in &mut chunks {
+            row_at.extend(&std::mem::take(&mut c.at));
         }
-        append_in_parallel(&mut row_hash, hashes)?;
-        append_in_parallel(&mut row_check, checks)?;
+        let mut row_hash = alloc::sized(total, "one hash per row")?;
+        append_in_parallel(
+            &mut row_hash,
+            chunks
+                .iter_mut()
+                .map(|c| std::mem::take(&mut c.hash))
+                .collect(),
+        )?;
+        let mut row_check = alloc::sized(total, "one hash check per row")?;
+        append_in_parallel(
+            &mut row_check,
+            chunks
+                .iter_mut()
+                .map(|c| std::mem::take(&mut c.check))
+                .collect(),
+        )?;
         drop(chunks);
         let mut idx = RowIndex {
             row_at,
@@ -2688,12 +2658,17 @@ fn sweep_checked(
 }
 
 /// A cheap estimate of how many rows start in `data[begin..stop]`, to pre-size
-/// a chunk's lists so the sweep's per-row push never reallocates (see the
+/// a chunk's lists so the sweep's per-row push does not reallocate (see the
 /// sweep). Newlines in a bounded sample of the range, scaled to the whole
-/// range, then half again on top: a quoted field may hold a newline, so the
-/// sample overcounts and the lists over-reserve rather than grow, and the
-/// margin covers sampling noise on data whose rows are not all one size. The
-/// exact count is what the sweep pushes; this only sizes the buffers.
+/// range, then a sixteenth on top for sampling noise on data whose rows are
+/// not all one size; a quoted field may hold a newline, so the sample
+/// overcounts rather than under. The exact count is what the sweep pushes; this
+/// only sizes the buffers. The margin is small because it is reserved by both
+/// files' sweeps at once and is still held while the first index is built:
+/// half again on top was 6.5 bytes more a row on each side, and under a heap
+/// limit that was the difference between the fit check's early refusal and
+/// running out inside the first build. A range whose rows run shorter than its
+/// sample grows by doubling, as an unsized list would.
 fn chunk_rows_estimate(data: &[u8], begin: usize, stop: usize) -> usize {
     // 32 KiB settles a row size to a few percent on any file big enough to be
     // chunked, and costs far less than the reallocs it prevents.
@@ -2704,13 +2679,11 @@ fn chunk_rows_estimate(data: &[u8], begin: usize, stop: usize) -> usize {
         return 0;
     }
     let newlines = count_byte(data, begin, begin + take, b'\n');
-    newlines
+    let rows = newlines
         .saturating_mul(len)
         .saturating_div(take)
-        .saturating_add(1)
-        .saturating_mul(3)
-        .saturating_div(2)
-        .saturating_add(1)
+        .saturating_add(1);
+    rows.saturating_add(rows / 16).saturating_add(1)
 }
 
 /// One chunk per pair of `bounds`, each returned with the offset its sweep
@@ -5872,19 +5845,6 @@ mod fit_tests {
         let mut line = vec![b'x'; len];
         line[len - 1] = end;
         line.repeat(rows)
-    }
-
-    #[test]
-    fn grow_copy_keeps_the_rows_and_leaves_no_slack() {
-        let mut v: Vec<u64> = (0..7).collect();
-        grow_copy(&mut v, 100, "test").unwrap();
-        assert_eq!(v, (0..7).collect::<Vec<_>>());
-        assert!(v.capacity() >= 100);
-        // A capacity already past the total is left alone.
-        let cap = v.capacity();
-        grow_copy(&mut v, 50, "test").unwrap();
-        assert_eq!(v.capacity(), cap);
-        assert_eq!(v, (0..7).collect::<Vec<_>>());
     }
 
     #[test]
