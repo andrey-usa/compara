@@ -33,12 +33,15 @@ tokens; it is held to the growth bound and to one more:
            It holds whatever the base: against a base that read spaced rows
            at twice the cost, growth alone would let most of that back in.
 
-Counts repeat to about 0.03% between runs (threads and the per-process hash
-keys included), so the bounds hold on a busy shared runner. The hash keys
-are fixed (COMPARA_HASH_SEED) all the same, and sortmerge's batch is made
-small (COMPARA_SORTMERGE_BATCH_BYTES, 4 MiB) so that both sizes take its
-spill and merge path: at its default batch the small file is sorted in
-memory and the large one spilled, a step in cost per row that is not a
+turbo's counts repeat to about 0.01% between runs (threads and the
+per-process hash keys included), so its bounds hold on a busy shared
+runner. sortmerge's counts vary by a few tenths of a percent: its batch
+spill and merge depend on the run, not only on the bytes, so its bounds
+are looser than the count alone suggests. The hash keys are fixed
+(COMPARA_HASH_SEED) all the same, and sortmerge's batch is made small
+(COMPARA_SORTMERGE_BATCH_BYTES, 4 MiB) so that both sizes take its spill
+and merge path: at its default batch the small file is sorted in memory
+and the large one spilled, a step in cost per row that is not a
 regression.
 
 Prints a Markdown table (for $GITHUB_STEP_SUMMARY), headed by the rustc that

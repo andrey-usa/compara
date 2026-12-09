@@ -695,6 +695,28 @@ fn prefetch_slot(part: &[u32], slot: usize) {
 /// into the room `out` already has for all of them, and releasing each as soon
 /// as it is copied. Errs, `out` untouched, if that room is short or a copy
 /// cannot finish.
+/// [`alloc::grow`] that copies into a fresh buffer rather than reallocating in
+/// place, so the cost is the same on every run.
+///
+/// `alloc::grow` is `try_reserve_exact`, and whether the allocator extends the
+/// vector where it is or copies it to a new block depends on the heap layout --
+/// which depends on how the threads interleaved. That made the threaded
+/// instruction count wobble by ~0.4%: a run that got the copy paid for it, a
+/// run that did not did not. Copying to an exact-size buffer every time makes
+/// the count the same on every run. Used where the vector already holds rows
+/// (the sweep's first chunk) and is about to be filled to a known total.
+fn grow_copy<T: Copy + Default>(v: &mut Vec<T>, total: usize, what: &str) -> Result<()> {
+    if v.capacity() >= total {
+        return Ok(());
+    }
+    let len = v.len();
+    let mut fresh = alloc::sized(total, what)?;
+    fresh.resize(len, T::default());
+    fresh[..len].copy_from_slice(v);
+    *v = fresh;
+    Ok(())
+}
+
 fn append_in_parallel<T: Copy + Send>(out: &mut Vec<T>, parts: Vec<Vec<T>>) -> Result<()> {
     let adding: usize = parts.iter().map(Vec::len).sum();
     if out.capacity() - out.len() < adding {
@@ -1249,10 +1271,9 @@ impl RowIndex {
             ),
             None => (Vec::new(), Vec::new(), Vec::new()),
         };
-        let rest = total - row_at.len();
-        alloc::grow(&mut row_at, rest, "one offset per row")?;
-        alloc::grow(&mut row_hash, rest, "one hash per row")?;
-        alloc::grow(&mut row_check, rest, "one hash check per row")?;
+        grow_copy(&mut row_at, total, "one offset per row")?;
+        grow_copy(&mut row_hash, total, "one hash per row")?;
+        grow_copy(&mut row_check, total, "one hash check per row")?;
         // The rest are copied in, each by a thread of its own and released
         // as soon as it has been: at 150M rows that is 1.8 GB, which on one
         // thread was a second or more of every index's build.
@@ -2470,8 +2491,8 @@ fn sweep_all(
     opt: &Options,
     sink: Option<&RowSink<'_>>,
 ) -> Result<(Vec<Chunk>, Vec<Part>)> {
-    let mut chunks = Vec::new();
-    let mut fparts = Vec::new();
+    let mut chunks = Vec::with_capacity(bounds.len() - 1);
+    let mut fparts = Vec::with_capacity(bounds.len() - 1);
     for r in sweep_chunks(side, keys, whole, bounds, key_size, opt, sink) {
         let (chunk, _, fpart) = r?;
         chunks.push(chunk);
@@ -2516,6 +2537,32 @@ fn sweep_checked(
     Ok(Some((chunks, fparts)))
 }
 
+/// A cheap estimate of how many rows start in `data[begin..stop]`, to pre-size
+/// a chunk's lists so the sweep's per-row push never reallocates (see the
+/// sweep). Newlines in a bounded sample of the range, scaled to the whole
+/// range, then half again on top: a quoted field may hold a newline, so the
+/// sample overcounts and the lists over-reserve rather than grow, and the
+/// margin covers sampling noise on data whose rows are not all one size. The
+/// exact count is what the sweep pushes; this only sizes the buffers.
+fn chunk_rows_estimate(data: &[u8], begin: usize, stop: usize) -> usize {
+    // 32 KiB settles a row size to a few percent on any file big enough to be
+    // chunked, and costs far less than the reallocs it prevents.
+    const SAMPLE: usize = 32 << 10;
+    let len = stop.saturating_sub(begin);
+    let take = len.min(SAMPLE);
+    if take == 0 {
+        return 0;
+    }
+    let newlines = count_byte(data, begin, begin + take, b'\n');
+    newlines
+        .saturating_mul(len)
+        .saturating_div(take)
+        .saturating_add(1)
+        .saturating_mul(3)
+        .saturating_div(2)
+        .saturating_add(1)
+}
+
 /// One chunk per pair of `bounds`, each returned with the offset its sweep
 /// stopped at (the start of the first row past its boundary, or the end of the
 /// file) and, when the fused join is running, the worker's own joined part.
@@ -2557,10 +2604,17 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
     let hash_keys = keyhash::keys();
     in_parallel(parts, |i| {
         let (begin, stop) = (bounds[i], bounds[i + 1]);
+        // Pre-sized from the chunk's own bytes so the per-row push never
+        // reallocates. A growing Vec's realloc cost -- and whether the
+        // allocator can extend it in place rather than copy -- depends on the
+        // heap layout, which depends on how the threads interleaved; that was
+        // the source of the threaded count's ~0.4% wobble at 50k. Sized from a
+        // newline sample, the count no longer depends on the interleaving.
+        let room = chunk_rows_estimate(data, begin, stop);
         let mut chunk = Chunk {
-            at: Vec::new(),
-            hash: Vec::new(),
-            check: Vec::new(),
+            at: alloc::sized(room, "one offset per row")?,
+            hash: alloc::sized(room, "one hash per row")?,
+            check: alloc::sized(room, "one hash check per row")?,
         };
         // The fused join's counts live in the worker that joined them: no
         // lock, no sharing, just returned with the chunk.
@@ -5617,6 +5671,19 @@ mod fit_tests {
         let mut line = vec![b'x'; len];
         line[len - 1] = end;
         line.repeat(rows)
+    }
+
+    #[test]
+    fn grow_copy_keeps_the_rows_and_leaves_no_slack() {
+        let mut v: Vec<u64> = (0..7).collect();
+        grow_copy(&mut v, 100, "test").unwrap();
+        assert_eq!(v, (0..7).collect::<Vec<_>>());
+        assert!(v.capacity() >= 100);
+        // A capacity already past the total is left alone.
+        let cap = v.capacity();
+        grow_copy(&mut v, 50, "test").unwrap();
+        assert_eq!(v.capacity(), cap);
+        assert_eq!(v, (0..7).collect::<Vec<_>>());
     }
 
     #[test]
