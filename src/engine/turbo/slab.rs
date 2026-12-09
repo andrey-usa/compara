@@ -517,6 +517,21 @@ impl Iterator for LogicalBytes<'_> {
 }
 
 impl LogicalBytes<'_> {
+    /// [`Iterator::next`] of a nested value's reading, its mode known.
+    #[inline(always)]
+    fn next_of_nested(&mut self) -> Option<u8> {
+        if self.pending_at < self.pending_len {
+            let b = self.pending[self.pending_at as usize];
+            self.pending_at += 1;
+            return Some(b);
+        }
+        let b = *self.raw.get(self.at)?;
+        self.at += 1;
+        self.next_nested(b)
+    }
+}
+
+impl LogicalBytes<'_> {
     /// One byte of a nested JSON value's text, `b` being the next as written.
     ///
     /// Two writers of the same records space them differently -- `jq .`
@@ -690,10 +705,38 @@ fn same_escaped(a: &Slab, x: Field, b: &Slab, y: Field) -> bool {
 /// it; read as written, `{"a": [1, 2]}` in a CSV cell differed from the same
 /// value in an NDJSON file, which is read past its spacing. A JSON string is
 /// left alone: its file says it is a string, not an object.
+///
+/// The answer is "equal as written, or JSON and equal as JSON". The second is
+/// asked first, in one pass over the cell that undoes its CSV quotes,
+/// validates it and compares its JSON reading with the nested value's as it
+/// goes ([`read_json_text`]); it stops at the first byte that differs, and
+/// then only the first is left to ask, which needs no validation: text that is
+/// JSON and equal as written is already spelled as the nested value reads, so
+/// it is equal as JSON too. Read as four passes (unquote into a copy,
+/// validate, read as JSON, compare), a cell of 27 bytes cost about 4,900
+/// instructions, and the pair of an NDJSON file with nested values and a CSV
+/// file with them as text 27% more than its columns without them.
 fn nested_and_text(ns: &Slab, n: Field, ts: &Slab, t: Field) -> bool {
-    // Text already spelled as the nested value reads is that value, JSON or
-    // not (the reading of JSON so spelled is itself), and told without a
-    // copy; spaced text is told from it within a few bytes.
+    let mut nested = ns.logical(n);
+    let raw = ts.raw(t);
+    let read = if ts.mode(t) == Mode::Csv {
+        read_json_text(CsvText::new(raw), &mut nested)
+    } else {
+        read_json_text(PlainText::new(raw), &mut nested)
+    };
+    match read {
+        Read::Json if nested.next().is_none() => true,
+        Read::TooDeep => nested_and_text_copied(ns, n, ts, t),
+        _ => ns.logical(n).eq(ts.logical(t)),
+    }
+}
+
+/// [`nested_and_text`] by a copy of the cell, validated, then read as JSON:
+/// for a cell nested deeper than [`read_json_text`] keeps count of, and the
+/// reference its tests compare it with.
+#[cold]
+#[inline(never)]
+fn nested_and_text_copied(ns: &Slab, n: Field, ts: &Slab, t: Field) -> bool {
     if ns.logical(n).eq(ts.logical(t)) {
         return true;
     }
@@ -703,6 +746,457 @@ fn nested_and_text(ns: &Slab, n: Field, ts: &Slab, t: Field) -> bool {
     match json_text(&text) {
         Some(json) => ns.logical(n).eq(LogicalBytes::new(json, Mode::Nested)),
         None => false,
+    }
+}
+
+/// A text cell's value a byte at a time, its CSV quotes undone: what
+/// [`Slab::logical`] gives for it, as a type of its own for each way the
+/// bytes are written, so that [`read_json_text`] is compiled for each and
+/// reads a byte without an indirect call. Read through a `dyn FnMut`, the
+/// same one pass cost 10% more than the four it replaced.
+trait TextBytes: Copy {
+    fn next(&mut self) -> Option<u8>;
+}
+
+/// A cell whose bytes are its value: a Parquet string, an unquoted CSV field,
+/// a quoted one without a doubled quote.
+#[derive(Clone, Copy)]
+struct PlainText<'a> {
+    raw: &'a [u8],
+    at: usize,
+}
+
+impl<'a> PlainText<'a> {
+    fn new(raw: &'a [u8]) -> Self {
+        PlainText { raw, at: 0 }
+    }
+}
+
+impl TextBytes for PlainText<'_> {
+    #[inline(always)]
+    fn next(&mut self) -> Option<u8> {
+        let b = *self.raw.get(self.at)?;
+        self.at += 1;
+        Some(b)
+    }
+}
+
+/// A quoted CSV field with a doubled quote, or text after its closing one, as
+/// [`LogicalBytes`] reads `Mode::Csv`.
+#[derive(Clone, Copy)]
+struct CsvText<'a> {
+    raw: &'a [u8],
+    at: usize,
+    closed: bool,
+}
+
+impl<'a> CsvText<'a> {
+    fn new(raw: &'a [u8]) -> Self {
+        CsvText {
+            raw,
+            at: 0,
+            closed: false,
+        }
+    }
+}
+
+impl TextBytes for CsvText<'_> {
+    #[inline(always)]
+    fn next(&mut self) -> Option<u8> {
+        let b = *self.raw.get(self.at)?;
+        self.at += 1;
+        if b != b'"' || self.closed {
+            return Some(b);
+        }
+        if self.raw.get(self.at) == Some(&b'"') {
+            self.at += 1;
+            return Some(b);
+        }
+        self.closed = true;
+        let b = *self.raw.get(self.at)?;
+        self.at += 1;
+        Some(b)
+    }
+}
+
+/// Where [`read_json_text`] puts the bytes of a cell's JSON reading.
+trait JsonOut {
+    /// Takes the next byte; `false` stops the read.
+    fn put(&mut self, b: u8) -> bool;
+}
+
+/// A nested value's reading, compared a byte at a time.
+impl JsonOut for LogicalBytes<'_> {
+    #[inline(always)]
+    fn put(&mut self, b: u8) -> bool {
+        self.next_of_nested() == Some(b)
+    }
+}
+
+/// The reading itself, for [`text_as_json`]'s tests.
+impl JsonOut for Vec<u8> {
+    fn put(&mut self, b: u8) -> bool {
+        self.push(b);
+        true
+    }
+}
+
+/// How [`read_json_text`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Read {
+    /// The cell is one JSON object or array, space aside, and every byte of
+    /// its reading was taken.
+    Json,
+    /// The cell is not JSON, or the output stopped the read.
+    Stopped,
+    /// Nested deeper than [`MAX_DEPTH`]: not answered here.
+    TooDeep,
+}
+
+/// How deep [`read_json_text`] keeps count of the open brackets, one bit
+/// each. A cell deeper than this is read the long way.
+const MAX_DEPTH: u32 = 64;
+
+/// A text cell's JSON reading, put to `out` as it is read: the bytes
+/// [`text_as_json`] gives, `Read::Json` where it gives some. In one pass, the
+/// cell's CSV quotes undone by `text`, validated by RFC 8259's grammar as
+/// [`one_json_value`] does and read as [`LogicalBytes::next_nested`] reads a
+/// valid value: space between tokens dropped (in valid JSON it never parts two
+/// numbers or literals), each string's characters in one spelling.
+#[inline(always)]
+fn read_json_text<T: TextBytes, O: JsonOut>(mut text: T, out: &mut O) -> Read {
+    macro_rules! put {
+        ($b:expr) => {
+            if !out.put($b) {
+                return Read::Stopped;
+            }
+        };
+    }
+    macro_rules! next {
+        () => {
+            match text.next() {
+                Some(b) => b,
+                None => return Read::Stopped,
+            }
+        };
+    }
+    // The open brackets, innermost in bit 0: set for an object.
+    let (mut objects, mut depth) = (0u64, 0u32);
+    let mut b = match skip_space(&mut text) {
+        Some(b @ (b'{' | b'[')) => b,
+        _ => return Read::Stopped,
+    };
+    loop {
+        // `b` starts a value.
+        let mut after = None;
+        match b {
+            b'{' | b'[' => {
+                if depth == MAX_DEPTH {
+                    return Read::TooDeep;
+                }
+                put!(b);
+                let object = b == b'{';
+                objects = (objects << 1) | u64::from(object);
+                depth += 1;
+                let Some(c) = skip_space(&mut text) else {
+                    return Read::Stopped;
+                };
+                if c == if object { b'}' } else { b']' } {
+                    put!(c);
+                    objects >>= 1;
+                    depth -= 1;
+                } else if object {
+                    if c != b'"' || !read_name(&mut text, out) {
+                        return Read::Stopped;
+                    }
+                    b = match skip_space(&mut text) {
+                        Some(b) => b,
+                        None => return Read::Stopped,
+                    };
+                    continue;
+                } else {
+                    b = c;
+                    continue;
+                }
+            }
+            b'"' => {
+                put!(b);
+                if !read_string(&mut text, out) {
+                    return Read::Stopped;
+                }
+            }
+            b'-' | b'0'..=b'9' => match read_number(&mut text, out, b) {
+                Some(next) => after = next,
+                None => return Read::Stopped,
+            },
+            b't' | b'f' | b'n' => {
+                let literal: &[u8] = match b {
+                    b't' => b"true",
+                    b'f' => b"false",
+                    _ => b"null",
+                };
+                put!(b);
+                for &l in &literal[1..] {
+                    if next!() != l {
+                        return Read::Stopped;
+                    }
+                    put!(l);
+                }
+            }
+            _ => return Read::Stopped,
+        }
+        // Past a value: a comma, or the close of the bracket it is in.
+        loop {
+            let c = match after.take() {
+                Some(c) if !is_space(c) => Some(c),
+                _ => skip_space(&mut text),
+            };
+            if depth == 0 {
+                return if c.is_none() {
+                    Read::Json
+                } else {
+                    Read::Stopped
+                };
+            }
+            let object = objects & 1 == 1;
+            match c {
+                Some(b',') => {
+                    put!(b',');
+                    if object {
+                        if skip_space(&mut text) != Some(b'"') || !read_name(&mut text, out) {
+                            return Read::Stopped;
+                        }
+                    }
+                    b = match skip_space(&mut text) {
+                        Some(b) => b,
+                        None => return Read::Stopped,
+                    };
+                    break;
+                }
+                Some(c @ (b'}' | b']')) if (c == b'}') == object => {
+                    put!(c);
+                    objects >>= 1;
+                    depth -= 1;
+                }
+                _ => return Read::Stopped,
+            }
+        }
+    }
+}
+
+/// The first byte of `text` past space.
+#[inline(always)]
+fn skip_space<T: TextBytes>(text: &mut T) -> Option<u8> {
+    loop {
+        let b = text.next()?;
+        if !is_space(b) {
+            return Some(b);
+        }
+    }
+}
+
+/// A member's name, its opening quote just read, and the colon after it.
+#[inline(always)]
+fn read_name<T: TextBytes, O: JsonOut>(text: &mut T, out: &mut O) -> bool {
+    out.put(b'"') && read_string(text, out) && skip_space(text) == Some(b':') && out.put(b':')
+}
+
+/// The rest of a string, its opening quote read and put: its escapes JSON's
+/// own and no control character as itself, as [`json_string_end`] has them,
+/// each character put in the spelling [`LogicalBytes::nested_escape`] gives.
+#[inline(always)]
+fn read_string<T: TextBytes, O: JsonOut>(text: &mut T, out: &mut O) -> bool {
+    loop {
+        let Some(b) = text.next() else {
+            return false;
+        };
+        match b {
+            b'"' => return out.put(b),
+            b'\\' => {
+                if !read_escape(text, out) {
+                    return false;
+                }
+            }
+            0..=0x1F => return false,
+            _ => {
+                if !out.put(b) {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+/// A string's escape, its backslash read. Out of line: few strings hold one.
+#[inline(never)]
+fn read_escape<T: TextBytes, O: JsonOut>(text: &mut T, out: &mut O) -> bool {
+    let Some(e) = text.next() else {
+        return false;
+    };
+    let cp = match e {
+        b'"' | b'\\' | b'b' | b'f' | b'n' | b'r' | b't' => return out.put(b'\\') && out.put(e),
+        b'/' => return out.put(b'/'),
+        b'u' => {
+            let Some(hi) = read_hex4(text) else {
+                return false;
+            };
+            let mut cp = hi;
+            if (0xD800..=0xDBFF).contains(&hi) {
+                // A surrogate pair is one code point written as two escapes;
+                // anything else after a high one is read again as itself.
+                let save = *text;
+                match (text.next(), text.next(), read_hex4(text)) {
+                    (Some(b'\\'), Some(b'u'), Some(lo)) if (0xDC00..=0xDFFF).contains(&lo) => {
+                        cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                    }
+                    _ => *text = save,
+                }
+            }
+            cp
+        }
+        _ => return false,
+    };
+    let short = match cp {
+        0x22 => b'"',
+        0x5C => b'\\',
+        0x08 => b'b',
+        0x0C => b'f',
+        0x0A => b'n',
+        0x0D => b'r',
+        0x09 => b't',
+        0..=0x1F => {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let (hi, lo) = (HEX[(cp >> 4) as usize], HEX[(cp & 0xF) as usize]);
+            return [b'\\', b'u', b'0', b'0', hi, lo]
+                .iter()
+                .all(|&b| out.put(b));
+        }
+        _ => {
+            let (buf, n) = utf8_of(cp);
+            return buf[..n].iter().all(|&b| out.put(b));
+        }
+    };
+    out.put(b'\\') && out.put(short)
+}
+
+/// Four hex digits, either case, as the value they spell.
+#[inline(always)]
+fn read_hex4<T: TextBytes>(text: &mut T) -> Option<u32> {
+    let mut cp = 0u32;
+    for _ in 0..4 {
+        cp = cp * 16 + (text.next()? as char).to_digit(16)?;
+    }
+    Some(cp)
+}
+
+/// A code point's bytes as [`LogicalBytes::hold`] encodes it, a lone
+/// surrogate included.
+fn utf8_of(cp: u32) -> ([u8; 4], usize) {
+    let mut buf = [0u8; 4];
+    let n = match cp {
+        0..=0x7F => {
+            buf[0] = cp as u8;
+            1
+        }
+        0x80..=0x7FF => {
+            buf[0] = 0xC0 | (cp >> 6) as u8;
+            buf[1] = 0x80 | (cp & 0x3F) as u8;
+            2
+        }
+        0x800..=0xFFFF => {
+            buf[0] = 0xE0 | (cp >> 12) as u8;
+            buf[1] = 0x80 | ((cp >> 6) & 0x3F) as u8;
+            buf[2] = 0x80 | (cp & 0x3F) as u8;
+            3
+        }
+        _ => {
+            buf[0] = 0xF0 | (cp >> 18) as u8;
+            buf[1] = 0x80 | ((cp >> 12) & 0x3F) as u8;
+            buf[2] = 0x80 | ((cp >> 6) & 0x3F) as u8;
+            buf[3] = 0x80 | (cp & 0x3F) as u8;
+            4
+        }
+    };
+    (buf, n)
+}
+
+/// A number, its first byte `first` read: `-`, then `0` or digits not led by
+/// one, then a fraction and an exponent, each optional, as
+/// [`json_number_end`] has it. `Some` of the byte read past it.
+#[inline(always)]
+fn read_number<T: TextBytes, O: JsonOut>(
+    text: &mut T,
+    out: &mut O,
+    first: u8,
+) -> Option<Option<u8>> {
+    if !out.put(first) {
+        return None;
+    }
+    let mut lead = first;
+    if first == b'-' {
+        lead = text.next().filter(u8::is_ascii_digit)?;
+        if !out.put(lead) {
+            return None;
+        }
+    }
+    let mut c = text.next();
+    if lead != b'0' {
+        while let Some(d) = c.filter(u8::is_ascii_digit) {
+            if !out.put(d) {
+                return None;
+            }
+            c = text.next();
+        }
+    }
+    if c == Some(b'.') {
+        if !out.put(b'.') {
+            return None;
+        }
+        c = read_digits(text, out)?;
+    }
+    if let Some(e @ (b'e' | b'E')) = c {
+        if !out.put(e) {
+            return None;
+        }
+        let mut s = text.next();
+        if let Some(sign @ (b'+' | b'-')) = s {
+            if !out.put(sign) {
+                return None;
+            }
+            s = text.next();
+        }
+        let d = s.filter(u8::is_ascii_digit)?;
+        if !out.put(d) {
+            return None;
+        }
+        c = read_digits_after(text, out)?;
+    }
+    Some(c)
+}
+
+/// One digit or more, put; `Some` of the byte read past them.
+#[inline(always)]
+fn read_digits<T: TextBytes, O: JsonOut>(text: &mut T, out: &mut O) -> Option<Option<u8>> {
+    let d = text.next().filter(u8::is_ascii_digit)?;
+    if !out.put(d) {
+        return None;
+    }
+    read_digits_after(text, out)
+}
+
+/// Any digits, put; `Some` of the byte read past them.
+#[inline(always)]
+fn read_digits_after<T: TextBytes, O: JsonOut>(text: &mut T, out: &mut O) -> Option<Option<u8>> {
+    loop {
+        let c = text.next();
+        match c.filter(u8::is_ascii_digit) {
+            Some(d) => {
+                if !out.put(d) {
+                    return None;
+                }
+            }
+            None => return Some(c),
+        }
     }
 }
 
@@ -1424,6 +1918,229 @@ mod tests {
             Some(nested)
         );
         assert_eq!(text_as_json(&slab, f), None, "a nested field reads itself");
+    }
+
+    /// A small deterministic generator for the tests below: xorshift64*.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
+            of[self.below(of.len())]
+        }
+    }
+
+    /// JSON text, sometimes not quite JSON: spaced at random, strings spelled
+    /// with and without escapes, numbers and literals now and then malformed.
+    fn json_like(r: &mut Rng, depth: u32, out: &mut String) {
+        const SPACE: &[&str] = &["", "", "", " ", "  ", "\t", "\n", "\r\n"];
+        const STRS: &[&str] = &[
+            "",
+            "a",
+            "t",
+            "x}{",
+            "a b",
+            r#"q\"q"#,
+            r"\\",
+            r"\/",
+            "/",
+            r"\u00e9",
+            "\u{e9}",
+            r"\ud83d\ude00",
+            r"\uD83D\uDE00",
+            r"\ud800",
+            r"\ud800x",
+            r"\ud800\u0041",
+            r"\udc00",
+            r"\u0022",
+            r"\u005c",
+            r"\u001f",
+            r"\u0008",
+            r"\b\f\n\r\t",
+            r"\x",
+            r"\u12",
+            r"\uZZZZ",
+            "\t",
+            "\u{1}",
+            "\u{7f}",
+            "😀",
+            "{",
+            "]",
+            ",",
+            ":",
+        ];
+        const NUMS: &[&str] = &[
+            "0", "1", "-1", "-0", "10", "1.5", "0.25", "1e5", "1E+5", "2e-3", "-12.5E7", "01",
+            "1.", "-", ".5", "1e", "1e+", "+1", "0x1",
+        ];
+        const LITS: &[&str] = &["true", "false", "null", "tru", "nul", "True", "truex"];
+        let sp = |r: &mut Rng, out: &mut String| out.push_str(r.pick(SPACE));
+        let x = r.below(10);
+        if depth >= 3 || (depth > 0 && x < 5) {
+            match r.below(3) {
+                0 => {
+                    out.push('"');
+                    for _ in 0..r.below(3) {
+                        out.push_str(r.pick(STRS));
+                    }
+                    out.push('"');
+                }
+                1 => out.push_str(r.pick(NUMS)),
+                _ => out.push_str(r.pick(LITS)),
+            }
+            return;
+        }
+        let object = r.below(2) == 0;
+        out.push(if object { '{' } else { '[' });
+        for k in 0..r.below(4) {
+            sp(r, out);
+            if k > 0 {
+                out.push(',');
+                sp(r, out);
+            }
+            if object {
+                out.push('"');
+                out.push_str(r.pick(STRS));
+                out.push('"');
+                sp(r, out);
+                out.push(':');
+                sp(r, out);
+            }
+            json_like(r, depth + 1, out);
+        }
+        sp(r, out);
+        out.push(if object { '}' } else { ']' });
+    }
+
+    /// `text` with one byte dropped, changed or added, or cut short.
+    fn mutated(r: &mut Rng, text: &str) -> String {
+        let mut b = text.as_bytes().to_vec();
+        let at = r.below(b.len() + 1);
+        const ODD: &[u8] = b"{}[],:\" \\x0e-.";
+        match r.below(4) {
+            0 if at < b.len() => {
+                b.remove(at);
+            }
+            1 if at < b.len() => b[at] = ODD[r.below(ODD.len())],
+            2 => b.insert(at, ODD[r.below(ODD.len())]),
+            _ => b.truncate(at),
+        }
+        String::from_utf8_lossy(&b).into_owned()
+    }
+
+    /// `text` as a CSV file holds it in a cell, and its field: quoted with
+    /// its quotes doubled, sometimes with text after the closing quote.
+    fn csv_cell(r: &mut Rng, text: &str) -> (Slab, Field) {
+        if r.below(8) == 0 {
+            // `"ab"cd`: the field is everything past the opening quote.
+            let cut = r.below(text.len() + 1);
+            let cut = (0..=cut)
+                .rev()
+                .find(|&c| text.is_char_boundary(c))
+                .unwrap_or(0);
+            let raw = format!("{}\"{}", text[..cut].replace('"', "\"\""), &text[cut..]);
+            let len = raw.len() as u64;
+            return (
+                Slab::owned(raw.into_bytes(), Dialect::Csv),
+                pack(0, len, true),
+            );
+        }
+        let raw = text.replace('"', "\"\"");
+        let len = raw.len() as u64;
+        let escaped = raw.contains('"');
+        (
+            Slab::owned(raw.into_bytes(), Dialect::Csv),
+            pack(0, len, escaped),
+        )
+    }
+
+    #[test]
+    fn a_text_cell_read_as_json_in_one_pass_reads_as_the_copy_does() {
+        let mut r = Rng(0x9E37_79B9_7F4A_7C15);
+        let (mut json, mut equal) = (0, 0);
+        for _ in 0..200_000 {
+            let mut value = String::new();
+            json_like(&mut r, 0, &mut value);
+            // The nested side: the same value respaced or compacted, another
+            // value, or the cell's text itself.
+            let mut other = String::new();
+            json_like(&mut r, 0, &mut other);
+            let nested_text = match r.below(4) {
+                0 => value.clone(),
+                1 => value.split_whitespace().collect::<Vec<_>>().join(""),
+                2 => other,
+                _ => value.replace(' ', "\n  "),
+            };
+            let text = match r.below(3) {
+                0 => mutated(&mut r, &value),
+                1 => format!(" {value}\n"),
+                _ => value.clone(),
+            };
+            let (ns, n) = member(&nested_text);
+            let (ts, t) = if r.below(3) == 0 {
+                let len = text.len() as u64;
+                (
+                    Slab::owned(text.clone().into_bytes(), Dialect::Raw),
+                    pack(0, len, false),
+                )
+            } else {
+                csv_cell(&mut r, &text)
+            };
+            let want = nested_and_text_copied(&ns, n, &ts, t);
+            assert_eq!(
+                nested_and_text(&ns, n, &ts, t),
+                want,
+                "{nested_text:?} vs {text:?}"
+            );
+            assert_eq!(
+                same_bytes(&ns, n, &ts, t),
+                want,
+                "{nested_text:?} vs {text:?}"
+            );
+            assert_eq!(
+                same_bytes(&ts, t, &ns, n),
+                want,
+                "{text:?} vs {nested_text:?}"
+            );
+            // The reading itself, as the copy reads it.
+            let mut read = Vec::new();
+            let got = match ts.mode(t) {
+                Mode::Csv => read_json_text(CsvText::new(ts.raw(t)), &mut read),
+                _ => read_json_text(PlainText::new(ts.raw(t)), &mut read),
+            };
+            let reference = text_as_json(&ts, t);
+            assert_eq!((got == Read::Json).then_some(read), reference, "{text:?}");
+            json += usize::from(reference.is_some());
+            equal += usize::from(want);
+        }
+        // The inputs reach both answers, and JSON and not.
+        assert!(
+            json > 50_000 && equal > 20_000,
+            "json {json}, equal {equal}"
+        );
+    }
+
+    #[test]
+    fn a_text_cell_deeper_than_the_one_pass_counts_is_read_the_long_way() {
+        for depth in [63, 64, 65, 200] {
+            let value = format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+            let spaced = format!("{} 1 {}", "[ ".repeat(depth), " ]".repeat(depth));
+            let (ns, n) = member(&value);
+            let raw = Slab::owned(spaced.clone().into_bytes(), Dialect::Raw);
+            let t = pack(0, spaced.len() as u64, false);
+            assert!(same_bytes(&ns, n, &raw, t), "depth {depth}");
+            let changed = spaced.replacen('1', "2", 1);
+            let raw = Slab::owned(changed.clone().into_bytes(), Dialect::Raw);
+            assert!(!same_bytes(&ns, n, &raw, t), "depth {depth}");
+        }
     }
 
     #[test]
