@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- serde 1.0.230: 1.0.229, which the lockfile had, was yanked upstream.
+
 ## [0.9.1] - 2026-12-03
 
 ### Changed
