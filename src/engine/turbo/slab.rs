@@ -717,9 +717,27 @@ fn same_escaped(a: &Slab, x: Field, b: &Slab, y: Field) -> bool {
 /// instructions, and the pair of an NDJSON file with nested values and a CSV
 /// file with them as text 27% more than its columns without them.
 fn nested_and_text(ns: &Slab, n: Field, ts: &Slab, t: Field) -> bool {
-    let mut nested = ns.logical(n);
     let raw = ts.raw(t);
-    let read = if ts.mode(t) == Mode::Csv {
+    let csv = ts.mode(t) == Mode::Csv;
+    // Written alike, as two files from one writer are: the cell is equal
+    // where it is JSON (the two readings are of the same bytes), and as
+    // written where not, so only the grammar is left to check, on the nested
+    // value's own bytes, which need no quote undone.
+    let written = ns.raw(n);
+    let alike = if csv {
+        CsvText::new(raw).is(written)
+    } else {
+        raw == written
+    };
+    if alike {
+        return match is_json_text(written) {
+            Some(true) => true,
+            Some(false) => ns.logical(n).eq(ts.logical(t)),
+            None => nested_and_text_copied(ns, n, ts, t),
+        };
+    }
+    let mut nested = ns.logical(n);
+    let read = if csv {
         read_json_text(CsvText::new(raw), &mut nested)
     } else {
         read_json_text(PlainText::new(raw), &mut nested)
@@ -816,6 +834,158 @@ impl TextBytes for CsvText<'_> {
         let b = *self.raw.get(self.at)?;
         self.at += 1;
         Some(b)
+    }
+}
+
+impl CsvText<'_> {
+    /// Whether the cell's value is `bytes`: the cell is `bytes` with each
+    /// quote doubled. A word at a time up to the next quote, as JSON text has
+    /// one every few bytes; a byte at a time, as [`Self::next`] reads, for
+    /// the last word.
+    #[inline(always)]
+    fn is(mut self, bytes: &[u8]) -> bool {
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        let (raw, mut at) = (self.raw, 0);
+        while let (Some(w), Some(r)) = (bytes.get(at..at + 8), raw.get(self.at..self.at + 8)) {
+            let (w, r) = (word(w), word(r));
+            // The first quote of `w` is exact: a borrow only reaches the
+            // bytes above the lowest zero.
+            let q = w ^ (ONES * u64::from(b'"'));
+            let quotes = q.wrapping_sub(ONES) & !q & (ONES << 7);
+            if quotes == 0 {
+                if w != r {
+                    return false;
+                }
+                at += 8;
+                self.at += 8;
+                continue;
+            }
+            // Up to and with the quote, and the quote doubled.
+            let k = (quotes.trailing_zeros() / 8) as usize;
+            let upto = u64::MAX >> (8 * (7 - k));
+            if (w ^ r) & upto != 0 || raw.get(self.at + k + 1) != Some(&b'"') {
+                return false;
+            }
+            at += k + 1;
+            self.at += k + 2;
+        }
+        bytes[at..].iter().all(|&b| self.next() == Some(b)) && self.next().is_none()
+    }
+}
+
+/// Eight bytes, the first the lowest.
+#[inline(always)]
+fn word(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes(bytes.try_into().expect("eight bytes"))
+}
+
+/// Whether `text` is one JSON object or array, space around it aside: what
+/// [`json_text`] asks of [`one_json_value`], read in place, the open brackets
+/// one bit each rather than on a stack on the heap. `None` for text nested
+/// deeper than [`MAX_DEPTH`].
+fn is_json_text(text: &[u8]) -> Option<bool> {
+    let n = text.len();
+    let mut at = 0;
+    let space = |at: &mut usize| {
+        while *at < n && is_space(text[*at]) {
+            *at += 1;
+        }
+    };
+    // A member's name and its colon, `at` at the name's quote; past the
+    // space after the colon.
+    let name = |at: &mut usize| -> bool {
+        if text.get(*at) != Some(&b'"') {
+            return false;
+        }
+        match json_string_end(text, *at) {
+            Some(end) => *at = end,
+            None => return false,
+        }
+        space(at);
+        if text.get(*at) != Some(&b':') {
+            return false;
+        }
+        *at += 1;
+        space(at);
+        true
+    };
+    // The open brackets, innermost in bit 0: set for an object.
+    let (mut objects, mut depth) = (0u64, 0u32);
+    space(&mut at);
+    if !matches!(text.get(at), Some(b'{' | b'[')) {
+        return Some(false);
+    }
+    loop {
+        // `at` starts a value.
+        let Some(&b) = text.get(at) else {
+            return Some(false);
+        };
+        match b {
+            b'{' | b'[' => {
+                if depth == MAX_DEPTH {
+                    return None;
+                }
+                let object = b == b'{';
+                objects = (objects << 1) | u64::from(object);
+                depth += 1;
+                at += 1;
+                space(&mut at);
+                if text.get(at) == Some(if object { &b'}' } else { &b']' }) {
+                    at += 1;
+                    objects >>= 1;
+                    depth -= 1;
+                } else {
+                    if object && !name(&mut at) {
+                        return Some(false);
+                    }
+                    continue;
+                }
+            }
+            b'"' => match json_string_end(text, at) {
+                Some(end) => at = end,
+                None => return Some(false),
+            },
+            b'-' | b'0'..=b'9' => match json_number_end(text, at) {
+                Some(end) => at = end,
+                None => return Some(false),
+            },
+            b't' | b'f' | b'n' => {
+                let literal: &[u8] = match b {
+                    b't' => b"true",
+                    b'f' => b"false",
+                    _ => b"null",
+                };
+                if !text[at..].starts_with(literal) {
+                    return Some(false);
+                }
+                at += literal.len();
+            }
+            _ => return Some(false),
+        }
+        // Past a value: a comma, or the close of the bracket it is in.
+        loop {
+            space(&mut at);
+            if depth == 0 {
+                return Some(at == n);
+            }
+            let object = objects & 1 == 1;
+            match text.get(at) {
+                Some(b',') => {
+                    at += 1;
+                    space(&mut at);
+                    if object && !name(&mut at) {
+                        return Some(false);
+                    }
+                    break;
+                }
+                Some(&c @ (b'}' | b']')) if (c == b'}') == object => {
+                    at += 1;
+                    objects >>= 1;
+                    depth -= 1;
+                }
+                _ => return Some(false),
+            }
+        }
     }
 }
 
@@ -962,10 +1132,9 @@ fn read_json_text<T: TextBytes, O: JsonOut>(mut text: T, out: &mut O) -> Read {
             match c {
                 Some(b',') => {
                     put!(b',');
-                    if object {
-                        if skip_space(&mut text) != Some(b'"') || !read_name(&mut text, out) {
-                            return Read::Stopped;
-                        }
+                    if object && (skip_space(&mut text) != Some(b'"') || !read_name(&mut text, out))
+                    {
+                        return Read::Stopped;
                     }
                     b = match skip_space(&mut text) {
                         Some(b) => b,
@@ -2126,6 +2295,53 @@ mod tests {
             json > 50_000 && equal > 20_000,
             "json {json}, equal {equal}"
         );
+    }
+
+    #[test]
+    fn json_text_read_in_place_is_json_by_the_same_grammar() {
+        let mut r = Rng(0x2545_F491_4F6C_DD1D);
+        let mut json = 0;
+        for _ in 0..200_000 {
+            let mut value = String::new();
+            json_like(&mut r, 0, &mut value);
+            let text = match r.below(3) {
+                0 => mutated(&mut r, &value),
+                1 => format!("\t{value} "),
+                _ => value,
+            };
+            let want = json_text(text.as_bytes()).is_some();
+            assert_eq!(is_json_text(text.as_bytes()), Some(want), "{text:?}");
+            json += usize::from(want);
+        }
+        assert!(json > 50_000, "json {json}");
+        let deep = |d: usize| format!("{}{}", "[".repeat(d), "]".repeat(d));
+        assert_eq!(is_json_text(deep(64).as_bytes()), Some(true));
+        assert_eq!(is_json_text(deep(65).as_bytes()), None);
+    }
+
+    #[test]
+    fn a_csv_cell_is_its_value_with_each_quote_doubled() {
+        let mut r = Rng(0x0123_4567_89AB_CDEF);
+        let mut alike = 0;
+        for _ in 0..200_000 {
+            let mut value = String::new();
+            json_like(&mut r, 0, &mut value);
+            let other = match r.below(3) {
+                0 => mutated(&mut r, &value),
+                _ => value.clone(),
+            };
+            let (slab, f) = csv_cell(&mut r, &other);
+            let want = slab.logical(f).eq(value.bytes());
+            let got = CsvText::new(slab.raw(f)).is(value.as_bytes());
+            // Text after a closing quote is left to the long way: a cell
+            // that is not its value with each quote doubled is never alike.
+            let tail = String::from_utf8_lossy(slab.raw(f))
+                .replace("\"\"", "")
+                .contains('"');
+            assert!(got == want || (tail && !got), "{value:?} vs {other:?}");
+            alike += usize::from(got);
+        }
+        assert!(alike > 50_000, "alike {alike}");
     }
 
     #[test]
