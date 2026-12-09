@@ -421,12 +421,15 @@ fn hash_field(
         let owned = owned.unwrap_or_default();
         h = hash_bytes(owned.as_bytes(), h, mul);
         len = owned.len() as u64;
-    } else if let Some(json) = json_text.then(|| slab::text_as_json(slab, f)).flatten() {
+    } else if let Some((json, json_len)) = json_text
+        .then(|| slab::hash_as_json(slab, f, h, mul))
+        .flatten()
+    {
         // A pair of JSON and CSV or Parquet: a text cell that is one JSON
         // object or array may equal a nested value, which is read past its
         // spacing, so it is hashed as read that way; see `same_bytes`.
-        h = hash_bytes(&json, h, mul);
-        len = json.len() as u64;
+        h = json;
+        len = json_len;
     } else if !field::is_escaped(f) {
         // Nothing to unescape, so the bytes are the value and eight of them can
         // be taken at a time. See `hash_bytes`.
