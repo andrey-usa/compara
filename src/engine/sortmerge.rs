@@ -34,6 +34,7 @@ use crate::contract::{Cell, CellDiff, ColumnStat, Counts, EngineResult, Section,
 use crate::error::{Error, Result};
 use crate::options::Options;
 use crate::phases::Phases;
+use crate::report::{Checked, PackedRow, PayloadHead, ReportSections, Rows};
 use crate::rowstore::{Joined, Packed};
 use crate::sections::{ExportDir, assemble, export_headers, finish_export};
 use crate::source::WorkDir;
@@ -84,8 +85,13 @@ fn batch_bytes(opt: &Options, held: u64) -> usize {
     }
 }
 
-pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResult> {
-    compare_after(a_path, b_path, opt, 0)
+pub fn compare(
+    a_path: &Path,
+    b_path: &Path,
+    opt: &Options,
+    want_packed: bool,
+) -> Result<EngineResult> {
+    compare_after(a_path, b_path, opt, 0, want_packed)
 }
 
 /// [`compare`], in a process where the engine that ran before it left `held`
@@ -100,6 +106,7 @@ pub(crate) fn compare_after(
     b_path: &Path,
     opt: &Options,
     held: u64,
+    want_packed: bool,
 ) -> Result<EngineResult> {
     let budget = batch_bytes(opt, held);
     let a_header = read_header(a_path, opt)?;
@@ -162,15 +169,43 @@ pub(crate) fn compare_after(
         join(ca, cb)?
     };
     // The cursors, their runs' buffers and the read-ahead threads are gone
-    // here: the report's cells are built in the room they had.
-    let joined = merged.joined()?;
+    // here: the report's rows are built in the room they had, packed, and the
+    // cells are decoded only for an engine that has to hand them on.
+    let packed = want_packed && opt.row_lists && opt.export_dir.is_none();
+    let (joined, packed) = if packed {
+        let packed = merged.into_packed(&opt.key, &resolved.compared);
+        (None, Some(packed))
+    } else {
+        (Some(merged.joined()?), None)
+    };
     phases.mark("merge join");
 
     let meta = resolved.meta(&opt.key, a_header.len(), b_header.len());
     let (dup_a, dup_b) = (dup_a.section()?, dup_b.section()?);
-    let out = assemble(meta, joined, dup_a, dup_b, opt, &resolved.compared);
+    let out = match joined {
+        Some(joined) => assemble(meta, joined, dup_a, dup_b, opt, &resolved.compared)?,
+        None => {
+            let packed = packed.expect("a packed join");
+            let counts = packed.counts;
+            let columns = packed.columns.clone();
+            // The rows travel packed: the report is built from them. The
+            // sections here stay empty, so no cell is decoded for a report
+            // that never reads them; `--json` reads the counts alone.
+            EngineResult {
+                meta,
+                counts,
+                columns,
+                changed: Section::empty(opt.key.clone()),
+                added: Section::empty(Vec::new()),
+                removed: Section::empty(Vec::new()),
+                dup_a,
+                dup_b,
+                packed: Some(packed),
+            }
+        }
+    };
     drop(guard);
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1583,6 +1618,107 @@ impl Merged {
             changed_written: exporting,
         })
     }
+
+    /// The same join, its rows still packed: the report is built straight from
+    /// them, so no `Vec<Vec<Cell>>` is ever held beside the merge's buffers.
+    /// Each list's packed rows go as the report writes that list.
+    fn into_packed(self, key: &[String], compared: &[String]) -> PackedReport {
+        let Merged {
+            counts,
+            columns,
+            changed,
+            added,
+            removed,
+            exporting: _,
+        } = self;
+        let mut rows = key.to_vec();
+        rows.extend(compared.iter().cloned());
+        let mut both = key.to_vec();
+        for c in compared {
+            both.push(format!("{c} (A)"));
+            both.push(format!("{c} (B)"));
+        }
+        PackedReport {
+            counts,
+            columns,
+            changed: PackedList::new(changed, key.to_vec()),
+            added: PackedList::new(added, rows.clone()),
+            removed: PackedList::new(removed, rows),
+            both,
+        }
+    }
+}
+
+/// A join whose report rows are still packed: the report is built from these,
+/// one list written and freed before the next.
+#[derive(Debug)]
+pub struct PackedReport {
+    pub counts: Counts,
+    pub columns: Vec<ColumnStat>,
+    pub changed: PackedList,
+    pub added: PackedList,
+    pub removed: PackedList,
+    both: Vec<String>,
+}
+
+impl PackedReport {
+    /// The report's own facts, for the payload's head.
+    pub fn head<'a>(&'a self, meta: &'a crate::contract::Meta) -> PayloadHead<'a> {
+        PayloadHead {
+            meta,
+            counts: &self.counts,
+            columns: &self.columns,
+        }
+    }
+
+    /// The lists as the report writes them; the duplicate lists come from the
+    /// engine, which owns them.
+    pub fn sections<'a>(&'a self, dup_a: &'a Section, dup_b: &'a Section) -> ReportSections<'a> {
+        ReportSections {
+            changed: Rows::Packed(&self.changed),
+            added: Rows::Packed(&self.added),
+            removed: Rows::Packed(&self.removed),
+            dup_a: Rows::Cells(dup_a),
+            dup_b: Rows::Cells(dup_b),
+        }
+    }
+
+    /// The columns of the added and removed rows' export files, and of the
+    /// changed rows'.
+    pub fn export_cols(&self) -> (Vec<String>, Vec<String>) {
+        (self.added.cols.clone(), self.both.clone())
+    }
+}
+
+/// One list of the report, its rows still packed.
+#[derive(Debug)]
+pub struct PackedList {
+    cap: Capped,
+    cols: Vec<String>,
+}
+
+impl PackedList {
+    fn new(cap: Capped, cols: Vec<String>) -> Self {
+        PackedList { cap, cols }
+    }
+}
+
+impl PackedRow for PackedList {
+    fn len(&self) -> usize {
+        self.cap.rows.len()
+    }
+
+    fn cols(&self) -> &[String] {
+        &self.cols
+    }
+
+    fn truncated(&self) -> bool {
+        self.cap.truncated()
+    }
+
+    fn write_row(&self, i: usize, out: &mut Checked<'_>) -> std::io::Result<()> {
+        self.cap.write_row(i, out)
+    }
 }
 
 /// Copies the cursor's row into `into`, which is left empty past the end.
@@ -1637,6 +1773,7 @@ fn skip_key(
 /// ones that abort: a pair whose every key repeats, with a report, ended in
 /// "memory allocation of 1572864 bytes failed" -- the added rows' list
 /// doubling past 32,768 rows -- at `ulimit -d` 10-28 MB.
+#[derive(Debug)]
 struct Capped {
     /// The rows held: an added or removed row whole, a changed row's key.
     rows: Packed,
@@ -1806,6 +1943,57 @@ impl Capped {
             held.push(row);
         }
         Ok(held)
+    }
+
+    /// Whether the list held more rows than the report shows.
+    fn truncated(&self) -> bool {
+        self.total > self.cap as i64
+    }
+
+    /// One row as the payload writes it, straight from the packed rows: an
+    /// added or removed row's every cell, a changed row's key and then its
+    /// differing cells with both sides. The same JSON [`Capped::into_cells`]
+    /// gives, without the cells.
+    fn write_row(&self, r: usize, out: &mut Checked<'_>) -> std::io::Result<()> {
+        let width = self.rows.width();
+        out.write_all(b"[")?;
+        for i in 0..width {
+            if i > 0 {
+                out.write_all(b",")?;
+            }
+            write_json_text(self.rows.cell(r, i), out)?;
+        }
+        if self.changed {
+            let to = self.diff_ends[r] as usize;
+            let from = if r == 0 {
+                0
+            } else {
+                self.diff_ends[r - 1] as usize
+            };
+            out.write_all(b",[")?;
+            for d in from..to {
+                if d > from {
+                    out.write_all(b",")?;
+                }
+                out.write_all(b"[")?;
+                serde_json::to_writer(&mut *out, &(self.columns[d] as usize))?;
+                out.write_all(b",")?;
+                write_json_text(self.diffs.cell(d, 0), out)?;
+                out.write_all(b",")?;
+                write_json_text(self.diffs.cell(d, 1), out)?;
+                out.write_all(b"]")?;
+            }
+            out.write_all(b"]")?;
+        }
+        out.write_all(b"]")
+    }
+}
+
+/// An absent cell as `null`, a present one as the JSON string it is.
+fn write_json_text(text: Option<&str>, out: &mut Checked<'_>) -> std::io::Result<()> {
+    match text {
+        Some(s) => serde_json::to_writer(&mut *out, &s).map_err(std::io::Error::other),
+        None => out.write_all(b"null"),
     }
 }
 

@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- With a report (`-o`), `sortmerge` builds the report's payload straight from
+  the rows it kept packed, without decoding them into cells first, so the
+  report itself takes less heap: a pair whose every key repeats is written
+  from 56 MB where it was refused below 96, and a 2M-row pair from 26 MB
+  where it was refused below 38. The report's bytes are unchanged.
+
 ### Fixed
 
 - serde 1.0.230: 1.0.229, which the lockfile had, was yanked upstream.

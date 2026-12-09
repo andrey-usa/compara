@@ -176,7 +176,7 @@ impl Serialize for Meta {
 }
 
 /// What an engine produces, before the run's own facts are attached.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct EngineResult {
     pub meta: EngineMeta,
     pub counts: Counts,
@@ -186,6 +186,17 @@ pub struct EngineResult {
     pub removed: Section,
     pub dup_a: Section,
     pub dup_b: Section,
+    /// The report's rows still packed, for an engine that kept them that way.
+    /// The CLI writes its report from these; [`crate::compare`] ignores them.
+    pub packed: Option<crate::engine::sortmerge::PackedReport>,
+}
+
+impl EngineResult {
+    /// The report's rows still packed, taken out: the engine that built them
+    /// has no more use for them once the result is handed on.
+    pub fn take_packed(&mut self) -> Option<crate::engine::sortmerge::PackedReport> {
+        self.packed.take()
+    }
 }
 
 /// A finished comparison.

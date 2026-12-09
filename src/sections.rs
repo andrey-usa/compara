@@ -47,6 +47,7 @@ pub fn sections(
         removed: Section::capped(cols, joined.removed, opt.max_rows),
         dup_a,
         dup_b,
+        packed: None,
     }
 }
 

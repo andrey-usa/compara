@@ -5,9 +5,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use compara::contract::{CellDiff, CompareResult};
-use compara::engine::compare;
+use compara::engine::{compare, compare_packed};
 use compara::options::{Engine, Options};
 use compara::render;
+use compara::report::render_packed;
 
 /// Each test gets its own directory: they run in parallel and each cleans up
 /// after itself, so a shared one would be deleted out from under a sibling.
@@ -168,4 +169,48 @@ fn a_cell_diff_serialises_as_a_triple() {
         serde_json::to_string(&diff).expect("json"),
         r#"[2,"x",null]"#
     );
+}
+
+/// `sortmerge` keeps a report's rows packed and writes the payload from them
+/// (`render_packed`); the report must be the one its rows as cells give
+/// (`render`), byte for byte, compressed or not.
+#[test]
+fn a_packed_report_is_the_report_of_its_cells() {
+    let (_, dir) = sample();
+    let (a, b) = (dir.join("a.csv"), dir.join("b.csv"));
+    let mut opt = Options::with_key(["id"]);
+    opt.engine = Engine::SortMerge.label().to_string();
+    let (result, packed) = compare_packed(&a, &b, &mut opt.clone()).expect("compare");
+    let packed = packed.expect("sortmerge keeps the report's rows packed");
+    let mut cells = compare(&a, &b, &mut opt).expect("compare");
+    cells.meta = result.meta.clone();
+    for compress in [false, true] {
+        let want = render(&cells, compress).expect("render");
+        let got = render_packed(
+            &packed.head(&result.meta),
+            packed.sections(&result.dup_a, &result.dup_b),
+            compress,
+        )
+        .expect("render_packed");
+        assert!(
+            got == want,
+            "compress {compress}: the packed report differs from its cells' report \
+             ({} bytes vs {}); first differing byte at {:?}",
+            got.len(),
+            want.len(),
+            got.bytes().zip(want.bytes()).position(|(x, y)| x != y)
+        );
+    }
+    let (_, body) = payload(
+        &render_packed(
+            &packed.head(&result.meta),
+            packed.sections(&result.dup_a, &result.dup_b),
+            false,
+        )
+        .expect("render_packed"),
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&body).expect("the payload is one JSON object");
+    assert_eq!(parsed["counts"]["changed"], 1);
+    fs::remove_dir_all(dir).ok();
 }

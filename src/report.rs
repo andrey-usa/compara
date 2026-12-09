@@ -11,10 +11,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use flate2::write::GzEncoder;
 use flate2::{Compress, Compression, Crc, FlushCompress, Status};
-use std::io::Write;
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::contract::CompareResult;
+use crate::contract::{ColumnStat, CompareResult, Counts, Meta, Section};
 use crate::error::{Error, Result};
 
 const TEMPLATE: &str = include_str!("report.html");
@@ -31,7 +31,7 @@ const TEMPLATE: &str = include_str!("report.html");
 /// structure did not fit and how big it was. The serialiser's own error is
 /// discarded once `failed` is set -- it will be a write error describing the
 /// symptom, and the cause is here.
-struct Checked<'a> {
+pub struct Checked<'a> {
     out: &'a mut Vec<u8>,
     what: &'static str,
     failed: Option<Error>,
@@ -75,12 +75,152 @@ fn payload_json(result: &CompareResult) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// A report row that writes itself, still held packed.
+pub trait PackedRow {
+    /// How many rows the list holds.
+    fn len(&self) -> usize;
+    /// Whether the list holds none.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// The columns the section's rows are headed by.
+    fn cols(&self) -> &[String];
+    /// Whether the list held more rows than the report shows.
+    fn truncated(&self) -> bool;
+    /// One row, as the JSON the cells would give.
+    fn write_row(&self, i: usize, out: &mut Checked<'_>) -> std::io::Result<()>;
+}
+
+/// One section of the report: decoded into cells, or still packed.
+pub enum Rows<'a> {
+    Cells(&'a Section),
+    Packed(&'a (dyn PackedRow + 'a)),
+}
+
+/// The report's five lists, as rows that may still be packed.
+pub struct ReportSections<'a> {
+    pub changed: Rows<'a>,
+    pub added: Rows<'a>,
+    pub removed: Rows<'a>,
+    pub dup_a: Rows<'a>,
+    pub dup_b: Rows<'a>,
+}
+
+/// The payload's head: the run's own facts, before the embedded row lists.
+/// Written field by field, in [`CompareResult`]'s order, as the opening of the
+/// payload's one object.
+pub struct PayloadHead<'a> {
+    pub meta: &'a Meta,
+    pub counts: &'a Counts,
+    pub columns: &'a [ColumnStat],
+}
+
+/// The payload as JSON, the sections last.
+///
+/// The sections go last so that a list still held packed is written and freed
+/// before the next is written: the payload's buffer then takes the room the
+/// decoded cells would have needed, beside it.
+fn payload_json_packed(head: &PayloadHead<'_>, sections: &ReportSections<'_>) -> Result<Vec<u8>> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut refused: Option<Error> = None;
+    {
+        let mut writer = Checked::new(&mut buf, "the report payload");
+        let mut step = |f: &mut dyn FnMut(&mut Checked<'_>) -> std::io::Result<()>| {
+            if refused.is_none()
+                && let Err(e) = f(&mut writer)
+            {
+                refused = writer
+                    .failed
+                    .take()
+                    .or(Some(Error::new("the report payload")));
+                let _ = e;
+            }
+        };
+        // The head's fields open the object the sections then join; the
+        // object is closed once, after the last section.
+        step(&mut |w| {
+            w.write_all(b"{\"meta\":")?;
+            serde_json::to_writer(&mut *w, head.meta).map_err(io::Error::other)?;
+            w.write_all(b",\"counts\":")?;
+            serde_json::to_writer(&mut *w, head.counts).map_err(io::Error::other)?;
+            w.write_all(b",\"columns\":")?;
+            serde_json::to_writer(&mut *w, head.columns).map_err(io::Error::other)
+        });
+        for (name, rows) in [
+            ("changed", &sections.changed),
+            ("added", &sections.added),
+            ("removed", &sections.removed),
+            ("dup_a", &sections.dup_a),
+            ("dup_b", &sections.dup_b),
+        ] {
+            step(&mut |w| write_section(w, name, rows));
+        }
+        step(&mut |w| w.write_all(b"}"));
+    }
+    match refused {
+        Some(e) => Err(e),
+        None => Ok(buf),
+    }
+}
+
+/// One section: `"name":{"cols":[...],"rows":[...],"truncated":bool}`.
+fn write_section(out: &mut Checked<'_>, name: &str, rows: &Rows<'_>) -> std::io::Result<()> {
+    let (cols, truncated): (&[String], bool) = match rows {
+        Rows::Cells(s) => (&s.cols, s.truncated),
+        Rows::Packed(p) => (p.cols(), p.truncated()),
+    };
+    out.write_all(b",\"")?;
+    out.write_all(name.as_bytes())?;
+    out.write_all(b"\":{\"cols\":")?;
+    serde_json::to_writer(&mut *out, cols).map_err(std::io::Error::other)?;
+    out.write_all(b",\"rows\":[")?;
+    match rows {
+        Rows::Cells(s) => {
+            for (i, row) in s.rows.iter().enumerate() {
+                if i > 0 {
+                    out.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut *out, row).map_err(std::io::Error::other)?;
+            }
+        }
+        Rows::Packed(p) => {
+            for i in 0..p.len() {
+                if i > 0 {
+                    out.write_all(b",")?;
+                }
+                p.write_row(i, out)?;
+            }
+        }
+    }
+    out.write_all(b"],\"truncated\":")?;
+    out.write_all(if truncated { b"true}" } else { b"false}" })
+}
+
 /// Renders the report.
 ///
 /// Pass `compress = false` to embed plain JSON instead of the gzip payload.
 pub fn render(result: &CompareResult, compress: bool) -> Result<String> {
     let raw = payload_json(result)?;
+    let title = escape_html(&format!("{} → {}", result.meta.a.name, result.meta.b.name));
+    render_payload(raw, &title, compress)
+}
 
+/// The report for sections some of which are still packed.
+///
+/// The public [`render`] and [`Section`] are unchanged: this is the route an
+/// engine that kept its rows packed takes, and it writes the same JSON.
+pub fn render_packed(
+    head: &PayloadHead<'_>,
+    sections: ReportSections<'_>,
+    compress: bool,
+) -> Result<String> {
+    let raw = payload_json_packed(head, &sections)?;
+    let title = escape_html(&format!("{} → {}", head.meta.a.name, head.meta.b.name));
+    render_payload(raw, &title, compress)
+}
+
+/// The template around a finished payload.
+fn render_payload(raw: Vec<u8>, title: &str, compress: bool) -> Result<String> {
     let (payload, mode) = if compress {
         // Level 6, not 9: on the largest report this cap allows, level 9 buys
         // 1.3% of file size for 121% more compression time. The size invariant
@@ -96,7 +236,6 @@ pub fn render(result: &CompareResult, compress: bool) -> Result<String> {
     };
     drop(raw);
 
-    let title = escape_html(&format!("{} → {}", result.meta.a.name, result.meta.b.name));
     // Each slot is looked for in the template, in the order the template has
     // them, never in text already put in: replacing them one after another
     // found a slot inside a file name, so `x__PAYLOAD__.csv` took the payload
@@ -104,7 +243,7 @@ pub fn render(result: &CompareResult, compress: bool) -> Result<String> {
     // front, because the payload is the whole of the file's size and a buffer
     // grown by doubling aborts on the growth that does not fit.
     let slots = [
-        ("__TITLE__", title.as_str()),
+        ("__TITLE__", title),
         ("__MODE__", mode),
         ("__PAYLOAD__", payload.as_str()),
     ];

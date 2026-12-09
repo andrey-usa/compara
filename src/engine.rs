@@ -28,6 +28,36 @@ use crate::options::{Engine, Options};
 /// # Ok::<(), compara::Error>(())
 /// ```
 pub fn compare(a_path: &Path, b_path: &Path, opt: &mut Options) -> Result<CompareResult> {
+    let (result, _packed) = compare_inner(a_path, b_path, opt, false)?;
+    Ok(result)
+}
+
+/// [`compare`], with the report's rows still packed where the engine kept them
+/// that way.
+///
+/// The CLI writes its report from these: the payload is built straight from the
+/// packed rows, so no `Vec<Vec<Cell>>` is held beside the engine's buffers. The
+/// public [`compare`] decodes them into cells, as it always did.
+pub fn compare_packed(
+    a_path: &Path,
+    b_path: &Path,
+    opt: &mut Options,
+) -> Result<(
+    CompareResult,
+    Option<crate::engine::sortmerge::PackedReport>,
+)> {
+    compare_inner(a_path, b_path, opt, true)
+}
+
+fn compare_inner(
+    a_path: &Path,
+    b_path: &Path,
+    opt: &mut Options,
+    want_packed: bool,
+) -> Result<(
+    CompareResult,
+    Option<crate::engine::sortmerge::PackedReport>,
+)> {
     opt.validate()?;
     for path in [a_path, b_path] {
         if !path.is_file() {
@@ -51,8 +81,9 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &mut Options) -> Result<Compar
     // Parquet pair no longer always takes the columnar path, so which reader
     // actually ran is known only where the choice was made. Saying `parquet`
     // for a run that fell through to `turbo` would claim a path it did not take.
-    let (result, label) = run(requested, engine, a_path, b_path, opt)?;
+    let (mut result, label) = run(requested, engine, a_path, b_path, opt, want_packed)?;
     let seconds = (start.elapsed().as_millis() as f64) / 1000.0;
+    let packed = result.take_packed();
 
     let meta = Meta {
         engine_meta: result.meta,
@@ -63,16 +94,19 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &mut Options) -> Result<Compar
         generated: Local::now().to_rfc3339_opts(SecondsFormat::Secs, false),
         options: opt.clone(),
     };
-    Ok(CompareResult {
-        meta,
-        counts: result.counts,
-        columns: result.columns,
-        changed: result.changed,
-        added: result.added,
-        removed: result.removed,
-        dup_a: result.dup_a,
-        dup_b: result.dup_b,
-    })
+    Ok((
+        CompareResult {
+            meta,
+            counts: result.counts,
+            columns: result.columns,
+            changed: result.changed,
+            added: result.added,
+            removed: result.removed,
+            dup_a: result.dup_a,
+            dup_b: result.dup_b,
+        },
+        packed,
+    ))
 }
 
 /// Runs the comparison, and reports the engine label the run actually earned.
@@ -82,6 +116,7 @@ fn run(
     a: &Path,
     b: &Path,
     opt: &Options,
+    want_packed: bool,
 ) -> Result<(EngineResult, String)> {
     // Parquet is not a text format and is not read as one. Two Parquet files go
     // to the columnar path, which never materialises a row: it joins on the key
@@ -177,7 +212,7 @@ handles more of the format, could not read them either: {turbo_err}"
     };
     let result = match engine {
         Engine::Turbo => turbo::compare(a, b, opt),
-        Engine::SortMerge => sortmerge::compare(a, b, opt),
+        Engine::SortMerge => sortmerge::compare(a, b, opt, want_packed),
         Engine::Native => native::compare(a, b, opt),
         Engine::Auto => unreachable!("auto is resolved before this point"),
     };
@@ -211,7 +246,7 @@ handles more of the format, could not read them either: {turbo_err}"
             eprintln!("note: {said}; comparing with the {other} engine");
             crate::alloc::hold_reserve();
             let result = match other {
-                Engine::SortMerge => sortmerge::compare_after(a, b, opt, held()),
+                Engine::SortMerge => sortmerge::compare_after(a, b, opt, held(), want_packed),
                 _ => native::compare(a, b, opt),
             };
             result
@@ -243,7 +278,7 @@ handles more of the format, could not read them either: {turbo_err}"
             );
             crate::memory::release_free();
             crate::alloc::hold_reserve();
-            sortmerge::compare_after(a, b, opt, held())
+            sortmerge::compare_after(a, b, opt, held(), want_packed)
                 .map(|r| (r, Engine::SortMerge.label().to_string()))
                 .map_err(|e| e.context_unless_input("the sortmerge engine failed: "))
         }

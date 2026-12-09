@@ -23,7 +23,7 @@ use crate::options::Options;
 /// time in the allocator and most of their memory on its bookkeeping: `native`
 /// took 27 s and 2.9 GB for a pair of a million rows. Here a row costs its
 /// text and four bytes a cell.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Packed {
     width: usize,
     text: String,
@@ -197,6 +197,17 @@ impl Packed {
         self.text.push_str(text);
         self.ends.extend_from_slice(ends);
         true
+    }
+
+    /// The first `n` rows, as a store of the same width. Done in place, so it
+    /// asks for no memory: the rows are already laid end to end.
+    pub fn prefix(&self, n: usize) -> Packed {
+        let mut out = Packed::new(self.width);
+        let end = self.starts.get(n).copied().unwrap_or(self.text.len());
+        out.text.push_str(&self.text[..end]);
+        out.ends.extend_from_slice(&self.ends[..n * self.width]);
+        out.starts.extend_from_slice(&self.starts[..n]);
+        out
     }
 
     /// Keeps only the rows `keep` names, in ascending order, which become

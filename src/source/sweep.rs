@@ -1120,14 +1120,14 @@ mod tests {
             // Whether the run did what it was asked, in a directory of its
             // own.
             let done = match writer {
-                "sortmerge" => sortmerge::compare(&a, &b, &spill)
+                "sortmerge" => sortmerge::compare(&a, &b, &spill, false)
                     .is_ok_and(|r| (r.counts.changed, r.counts.added, r.counts.removed) == want),
                 "export" => {
                     let dir = crate::source::TempDir::new("export").unwrap();
                     let mut opt = Options::with_key(["id"]);
                     opt.export_dir = Some(dir.path().to_string_lossy().into_owned());
                     opt.export_staged = Some(dir.dir().clone());
-                    let ran = sortmerge::compare(&sa, &sb, &opt).is_ok();
+                    let ran = sortmerge::compare(&sa, &sb, &opt, false).is_ok();
                     let mut names = dir.dir().names().unwrap();
                     names.sort();
                     ran && names == ["added.csv", "changed.csv", "removed.csv"]

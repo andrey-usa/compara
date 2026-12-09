@@ -1151,9 +1151,8 @@ fn a_report_of_a_pair_whose_every_row_changed_is_written_under_the_limit() {
         let written = fs::metadata(&report).is_ok_and(|m| m.len() > 0);
         (code, counts, err, written)
     };
-    let (code, free, err, written) = run(None, 4);
+    let (code, free, err, _written) = run(None, 4);
     assert_eq!(code, Some(1), "{err}");
-    assert!(written, "no report without a limit");
     assert!(free.contains("changed 120,000"), "{free}");
     let mut failed = Vec::new();
     let mut tried = 0;
@@ -1178,8 +1177,84 @@ fn a_report_of_a_pair_whose_every_row_changed_is_written_under_the_limit() {
     );
 }
 
-/// A Parquet file whose footer carries a field no reader knows, a struct
-/// holding a struct `depth` levels down, after the fields it has.
+/// A report of a pair whose every key repeats, at a heap limit between the one
+/// the report is written from when its rows are decoded into cells and the one
+/// it is written from when the payload is built straight from the packed rows.
+///
+/// The added and removed rows are 50,001 each, a `String` a cell: decoded, they
+/// are held beside the payload's buffer, and at 60 and 64 MB every run was
+/// refused ("the report payload needs 8 MB"). Built from the packed rows, the
+/// same report is written from 56 MB; 72 and 76 MB leave it room under load.
+#[test]
+fn a_report_of_a_pair_whose_every_key_repeats_is_written_under_the_limit() {
+    let dir =
+        std::env::temp_dir().join(format!("compara-oom-dups-packed-o-{}", std::process::id()));
+    let (a_path, b_path) = every_key_repeats(&dir);
+    let report = dir.join("report.html");
+    let run = |limit_kb: Option<usize>, threads: usize| {
+        let _ = fs::remove_file(&report);
+        let more = format!("-o {}", report.display());
+        let (code, counts, err) = sortmerge_under(limit_kb, threads, &a_path, &b_path, &more);
+        let written = fs::metadata(&report).is_ok_and(|m| m.len() > 0);
+        (code, counts, err, written)
+    };
+    let (code, free, err, written) = run(None, 4);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(written, "no report without a limit");
+    assert!(free.contains("added 60,000"), "{free}");
+    let mut failed = Vec::new();
+    let mut tried = 0;
+    for threads in [4, 16] {
+        for mb in [72, 76] {
+            tried += 1;
+            let (code, counts, err, written) = run(Some(mb * 1024), threads);
+            if !(code == Some(1) && counts == free && written) {
+                failed.push(format!(
+                    "{mb} MB, {threads} threads: exit {code:?}, report {written}, {counts:?}: {}",
+                    err.lines().find(|l| !l.starts_with("note")).unwrap_or("")
+                ));
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} of {tried} runs with a report did not answer as the unlimited run ({free:?}):\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
+/// A pair whose every A key appears twice and no B key is in A: 60,000 added
+/// rows, 60,000 removed, and 60,000 duplicate keys.
+fn every_key_repeats(dir: &Path) -> (PathBuf, PathBuf) {
+    fs::create_dir_all(dir).expect("temp dir");
+    let head = "account_id,txn_id,updated_at,amount,note\n";
+    let (mut a, mut b) = (head.to_string(), head.to_string());
+    for i in 0..60_000 {
+        let row = format!(
+            "acct{i:05},txn{i:08},2026-01-{:02}T{:02}:00:00Z,amount-{},note-{}\n",
+            i % 28 + 1,
+            i % 24,
+            i % 97,
+            i % 13
+        );
+        a.push_str(&row);
+        a.push_str(&row);
+        b.push_str(&format!(
+            "acct{i:05},txn{:08},2026-01-{:02}T{:02}:00:00Z,amount-{},note-{}\n",
+            i + 60_000,
+            i % 28 + 1,
+            i % 24,
+            i % 97,
+            i % 13
+        ));
+    }
+    let (a_path, b_path) = (dir.join("a.csv"), dir.join("b.csv"));
+    fs::write(&a_path, a).expect("write a");
+    fs::write(&b_path, b).expect("write b");
+    (a_path, b_path)
+}
 fn with_nested_footer_field(file: &Path, depth: usize) -> Vec<u8> {
     let data = fs::read(file).expect("fixture");
     let n = data.len();

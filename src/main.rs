@@ -18,7 +18,7 @@ use compara::error::{Error, Result};
 #[global_allocator]
 static ALLOCATOR: compara::hugepages::HugePages = compara::hugepages::HugePages;
 use compara::source::{Source, Want};
-use compara::{Options, compare, parse_list, profiles, render};
+use compara::{Options, parse_list, profiles, render};
 
 /// The agent skill: what an agent reads to use compara (`compara skill`).
 const SKILL_MD: &str = include_str!("../skills/compara/SKILL.md");
@@ -576,7 +576,8 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
         }
     }
 
-    let mut result = compare(a.path(), b.path(), &mut opt).map_err(|e| as_given(e, &[&a, &b]))?;
+    let (mut result, packed) = compara::engine::compare_packed(a.path(), b.path(), &mut opt)
+        .map_err(|e| as_given(e, &[&a, &b]))?;
     for (meta, source) in [(&mut result.meta.a, &a), (&mut result.meta.b, &b)] {
         if source.path() != Path::new(source.spec()) {
             meta.name = source.name();
@@ -587,7 +588,14 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
 
     let mut written: Option<(String, u64)> = None;
     if let Some(out_path) = report {
-        let html = render(&result, !args.flag("no-compress"))?;
+        let html = match packed.as_ref() {
+            Some(p) => {
+                let sections = p.sections(&result.dup_a, &result.dup_b);
+                let head = p.head(&result.meta);
+                compara::report::render_packed(&head, sections, !args.flag("no-compress"))?
+            }
+            None => render(&result, !args.flag("no-compress"))?,
+        };
         if report_to_stdout {
             let mut out = std::io::stdout().lock();
             out.write_all(html.as_bytes())
