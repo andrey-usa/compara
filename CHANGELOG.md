@@ -8,14 +8,27 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- An output that cannot be written (`-o`, `--json`, an export: a directory,
+  a read-only file, one another program holds open) is refused before any
+  input is read, with the message the write would give, not after the whole
+  compare.
+- An error in a directory or prefix of JSON parts read as one table names
+  the part and the line in it, not a line of the parts joined end to end,
+  which could be in a later part than the one at fault.
 - With a report (`-o`), `sortmerge` builds the report's payload straight from
   the rows it kept packed, without decoding them into cells first, so the
-  report itself takes less heap: a pair whose every key repeats is written
-  from 56 MB where it was refused below 96, and a 2M-row pair from 26 MB
-  where it was refused below 38. The report's bytes are unchanged.
+  report itself takes less heap, and a report under a heap limit
+  (`ulimit -d`, or a container's) is written under lower limits than
+  before. The report's bytes are unchanged.
 
 ### Fixed
 
+- A glob over a directory tree (`compare 'g/*/*.csv' ...`) was refused
+  (exit 2) when symlinks led more than 16 ways into a directory the pattern
+  could never match. The walk now enters only directories a prefix of the
+  pattern can still match. A walk that lists more than 4,096 entries
+  through symlinks in all is refused (exit 2, naming the count), where
+  2,016 links could list 201,700 copies of the same files.
 - serde 1.0.230: 1.0.229, which the lockfile had, was yanked upstream.
 
 ## [0.9.1] - 2026-12-03
