@@ -38,6 +38,11 @@ All notable changes to this project are documented here. The format follows
   pattern can still match. A walk that lists more than 4,096 entries
   through symlinks in all is refused (exit 2, naming the count), where
   2,016 links could list 201,700 copies of the same files.
+- With a report (`-o`) under a heap limit (`ulimit -d`, or a container's),
+  compressing the report could abort (exit 134) where the room for the
+  compressor ran out; it is refused now (exit 2), naming what did not fit.
+  The room is the allocator's own answer, so a report it can compress is
+  never refused for it.
 - serde 1.0.230: 1.0.229, which the lockfile had, was yanked upstream.
 
 ## [0.9.1] - 2026-12-03
