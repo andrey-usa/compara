@@ -125,6 +125,91 @@ pub fn refuse_link(path: &Path) -> Result<()> {
     }
 }
 
+/// Refuses, before any input is read, an output that cannot be written: a
+/// directory, a read-only file, a file another program holds open without
+/// sharing it the way a write needs, or a name in a directory that takes no
+/// new file and names no file yet. The write checks all of this again, so a
+/// file that turns unwritable between the probe and the write still fails
+/// there with the same message; the probe only spares a run that could never
+/// have written the name the cost of a compare.
+///
+/// `dir_must_exist` is set for a plain output (`-o`, `--json`): a name whose
+/// directory is missing is refused here. An export's directory is created
+/// after this runs, so its files are probed only when they already exist.
+pub fn probe(dest: &Path, dir_must_exist: bool) -> Result<()> {
+    #[cfg(windows)]
+    if names_a_device(dest) {
+        return Ok(());
+    }
+    match fs::symlink_metadata(dest) {
+        Ok(meta) if meta.is_dir() => Err(Error::new(format!(
+            "cannot write {}: it is a directory; name a file",
+            dest.display()
+        ))),
+        // A FIFO or a device named directly is written as it is; opening one
+        // here could block, so the write is left to say if it cannot.
+        Ok(meta) if !meta.is_file() => Ok(()),
+        Ok(_) => {
+            OpenOptions::new()
+                .write(true)
+                .open(dest)
+                .map_err(|e| match e.kind() {
+                    io::ErrorKind::PermissionDenied => Error::new(format!(
+                        "cannot write {}: {e}; the file is write-protected, and compara \
+                         replaces what is at the name: make it writable or name another file",
+                        dest.display()
+                    )),
+                    _ if held_open(&e) => Error::new(format!(
+                        "cannot write {}: {e}; another program has it open: close it there \
+                         and run again, or name another file",
+                        dest.display()
+                    )),
+                    _ => cannot(dest, &e),
+                })?;
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if !dir_must_exist {
+                return Ok(());
+            }
+            let dir = match dest.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            if !dir.is_dir() {
+                return Err(Error::new(format!(
+                    "cannot write {}: the directory {} does not exist; create it first",
+                    dest.display(),
+                    dir.display()
+                )));
+            }
+            for n in 0..16 {
+                let temp = dir.join(format!(".compara-probe-{}-{n}", std::process::id()));
+                match OpenOptions::new().write(true).create_new(true).open(&temp) {
+                    Ok(_) => {
+                        let _ = fs::remove_file(&temp);
+                        return Ok(());
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        return Err(Error::new(format!(
+                            "cannot write {}: cannot make a file beside it to write into ({e}); \
+                             compara writes there and moves the file into place, so the directory \
+                             must be writable",
+                            dest.display()
+                        )));
+                    }
+                }
+            }
+            Err(Error::new(format!(
+                "cannot write {}: no free temporary name beside it",
+                dest.display()
+            )))
+        }
+        Err(e) => Err(cannot(dest, &e)),
+    }
+}
+
 impl Output {
     /// Opens `dest` for writing, as described in the module comment.
     pub fn create(dest: &Path) -> Result<Output> {

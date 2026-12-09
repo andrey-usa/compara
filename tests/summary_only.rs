@@ -539,3 +539,106 @@ fn a_read_only_output_is_not_replaced() {
     assert!(still_read_only);
     assert_eq!(files(&fx.0), ["r.json"]);
 }
+
+// The three refusals below use an input that is not there, so a run that read
+// its inputs before it checked the output would fail on the input, not on the
+// output: the output message appearing at all proves the probe ran first.
+
+/// An output another program holds open without sharing write is refused
+/// before any input is read, with the write-time message and the name.
+#[cfg(windows)]
+#[test]
+fn a_held_open_output_is_refused_before_any_input_is_read() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const READ: u32 = 1; // FILE_SHARE_READ, no write, no delete
+    let fx = Fixture::new();
+    fs::write(fx.path("r.html"), b"the old report").unwrap();
+    let holder = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(READ)
+        .open(fx.path("r.html"))
+        .unwrap();
+    let args = [
+        "compare",
+        "missing.csv",
+        "b.csv",
+        "-k",
+        "account_id,txn_id",
+        "-o",
+        "r.html",
+    ];
+    let (code, _, err) = run(&fx.0, &args);
+    drop(holder);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("another program has it open"), "{err}");
+    assert!(err.contains("r.html"), "{err}");
+    assert_eq!(fs::read(fx.path("r.html")).unwrap(), b"the old report");
+}
+
+/// A read-only output is refused before any input is read, with the
+/// write-time message and the name.
+#[cfg(windows)]
+#[test]
+fn a_read_only_output_is_refused_before_any_input_is_read() {
+    let fx = Fixture::new();
+    let dest = fx.path("r.json");
+    fs::write(&dest, b"{}").unwrap();
+    let mut perm = fs::metadata(&dest).unwrap().permissions();
+    perm.set_readonly(true);
+    fs::set_permissions(&dest, perm.clone()).unwrap();
+    let args = [
+        "compare",
+        "missing.csv",
+        "b.csv",
+        "-k",
+        "account_id,txn_id",
+        "--json",
+        "r.json",
+    ];
+    let (code, _, err) = run(&fx.0, &args);
+    let kept = fs::read(&dest).unwrap();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perm.set_readonly(false);
+    fs::set_permissions(&dest, perm).unwrap();
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("write-protected"), "{err}");
+    assert!(err.contains("r.json"), "{err}");
+    assert_eq!(kept, b"{}");
+}
+
+/// A name in a directory that takes no new file, with no file there yet, is
+/// refused before any input is read: nothing can be made beside it and there
+/// is nothing to write in place.
+#[cfg(unix)]
+#[test]
+fn an_output_in_a_directory_that_takes_no_new_file_is_refused_before_any_input() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new();
+    let dir = fx.path("locked");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    // A user the modes do not bind (root) may add to it: nothing to show.
+    let binds = fs::write(dir.join("probe"), b"").is_err();
+    let args = [
+        "compare",
+        "missing.csv",
+        "b.csv",
+        "-k",
+        "account_id,txn_id",
+        "-o",
+        "locked/r.html",
+    ];
+    let (code, _, err) = run(&fx.0, &args);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    if binds {
+        assert_eq!(code, 2, "{err}");
+        assert!(err.contains("must be writable"), "{err}");
+        assert!(err.contains("r.html"), "{err}");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            0,
+            "the probe left a file behind"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

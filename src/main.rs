@@ -712,6 +712,10 @@ fn check_outputs(args: &Args, inputs: [(&str, &str); 2]) -> Result<()> {
                     "{shown}: {e}, or write to standard output with `{shown} -`"
                 ))
             })?;
+            // A name that cannot be written is refused here, before any input
+            // is read, so the refusal costs no compare; the write checks again.
+            compara::output::probe(Path::new(v), true)
+                .map_err(|e| Error::new(format!("{shown}: {e}")))?;
             outputs.push((shown, PathBuf::from(v)));
         }
     }
@@ -721,6 +725,10 @@ fn check_outputs(args: &Args, inputs: [(&str, &str); 2]) -> Result<()> {
         for name in ["added.csv", "removed.csv", "changed.csv"] {
             let file = dir.join(name);
             compara::output::refuse_link(&file)
+                .map_err(|e| Error::new(format!("--export-dir: {e}")))?;
+            // The export directory is created after this runs, so only a file
+            // already there is probed; a missing one is left to the write.
+            compara::output::probe(&file, false)
                 .map_err(|e| Error::new(format!("--export-dir: {e}")))?;
             outputs.push(("--export-dir", file));
         }
