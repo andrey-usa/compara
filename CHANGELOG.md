@@ -8,6 +8,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- A CSV cell or Parquet string that holds JSON text, compared with the
+  nested value of a JSON file, is read once, its quotes undone, checked and
+  compared as it is read, where it was copied and read four times; the same
+  for such a cell in a key, which is hashed as it is read. The answers are
+  unchanged.
+- `turbo` keeps each row's place in a file in 4, 5 or 8 bytes, as the
+  file's size needs, where it kept 8, and builds its index lists at their
+  exact size, one at a time: an index takes less memory, and a pair too big
+  for the heap is still refused by the counted need before an index is built.
 - An output that cannot be written (`-o`, `--json`, an export: a directory,
   a read-only file, one another program holds open) is refused before any
   input is read, with the message the write would give, not after the whole
