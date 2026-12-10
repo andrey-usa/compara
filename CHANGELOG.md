@@ -43,6 +43,13 @@ All notable changes to this project are documented here. The format follows
   compressor ran out; it is refused now (exit 2), naming what did not fit.
   The room is the allocator's own answer, so a report it can compress is
   never refused for it.
+- With a report (`-o`) under a heap limit, `turbo`'s join (and `pqdiff`'s,
+  for Parquet pairs) could abort (exit 134, "memory allocation of 524288
+  bytes failed") growing its lists of the rows the report shows; it is
+  refused now (exit 2), naming the list.
+  A list the cap (`--max-rows`) bounds is allocated for no more than the cap
+  allows, where its last doubling took room for 65,536 rows at the default
+  50,001.
 - serde 1.0.230: 1.0.229, which the lockfile had, was yanked upstream.
 
 ## [0.9.1] - 2026-12-03
