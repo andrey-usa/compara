@@ -267,11 +267,101 @@ const SET_UP_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 /// and raw mappings do not, the thread starting a new one does not wait for
 /// its own, and a thread not at work here (see [`RUNNING`]) does not wait:
 /// one being set up, or one a library started that never starts one here.
+///
+/// Waiting covers the allocations that come after a start is counted, not
+/// those already under way: one that passed here a moment before can land
+/// after [`fits`] has looked, on room it did not see taken. Measured: a
+/// Parquet pair, 200,000 rows against 100,000, at 16 threads under a limit
+/// in a 20 KB band, aborted in 25 of 140 runs, the lanes already started
+/// each growing a megabyte of row handles; counted, in none. So an
+/// allocation of [`FLIGHT_FROM`] or more is counted in [`IN_FLIGHT`] until
+/// it returns, which the [`Flight`] given back here marks, and a start
+/// looks at the room only once none are under way ([`flights_landed`]).
 #[inline]
-pub fn wait_for_set_up() {
+pub fn wait_for_set_up(size: usize) -> Flight {
+    if size >= FLIGHT_FROM {
+        return take_off();
+    }
     if SETTING_UP.load(std::sync::atomic::Ordering::Relaxed) != 0 {
         wait_for_set_up_slowly();
     }
+    Flight(false)
+}
+
+/// The size from which an allocation under way is counted. A larger one can
+/// be anything -- a megabyte of row handles, the measured case -- and is rare
+/// enough among allocations that counting it costs nothing that shows. A
+/// smaller one grows a heap by at most itself and the C library's 128 KB of
+/// padding, and the 256 KB of [`SET_UP`] mostly has that to spare: of 435
+/// starts measured, 434 took at most their stack and 144 KB (the alternate
+/// stack, 12 KB, and at times the thread's first heap, 132 KB); the other saw
+/// 792 KB more taken during its set-up, an allocation under way. Counting
+/// every allocation would close the rest of the gap, at a shared counter
+/// that every thread touches twice per allocation.
+const FLIGHT_FROM: usize = 64 << 10;
+
+/// Allocations of [`FLIGHT_FROM`] or more under way on threads that wait for
+/// a set-up (see [`RUNNING`]): past [`wait_for_set_up`] with no start
+/// counted, and not yet returned.
+static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// An allocation under way, counted in [`IN_FLIGHT`] until dropped, or not
+/// counted at all.
+#[must_use]
+pub struct Flight(bool);
+
+impl Drop for Flight {
+    #[inline]
+    fn drop(&mut self) {
+        if self.0 {
+            IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// A large allocation's way past the gate: counted first, then let go only
+/// if no start is counted -- in that order, and a start's in the other
+/// ([`Starting::begin`], then [`flights_landed`]), so that of the two at
+/// least one sees the other. Otherwise it waits for the set-up, as any
+/// allocation does, and tries again.
+#[inline(never)]
+fn take_off() -> Flight {
+    if !waits_here() {
+        return Flight(false);
+    }
+    loop {
+        IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if SETTING_UP.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            return Flight(true);
+        }
+        IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        wait_for_set_up_slowly();
+    }
+}
+
+/// Waits, in a start already counted, until no allocation that passed the
+/// gate before it is still under way, so that what [`fits`] reads is what
+/// is in use. Nothing under way waits for this start: an allocation under
+/// way is inside the C library, which does not call back here.
+fn flights_landed() {
+    let mut turns = 0u32;
+    while IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        if turns < YIELDS {
+            turns += 1;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(NAP);
+        }
+    }
+}
+
+/// Whether this thread's allocations wait for a set-up: it is at work here
+/// and not starting one itself.
+fn waits_here() -> bool {
+    // `try_with`: during this thread's own teardown the flag is gone, and an
+    // allocation then has nothing to wait for that it could not race anyway.
+    !STARTING.try_with(std::cell::Cell::get).unwrap_or(true)
+        && RUNNING.try_with(std::cell::Cell::get).unwrap_or(false)
 }
 
 #[cold]
@@ -281,11 +371,7 @@ fn wait_for_set_up_slowly() {
 
 /// [`wait_for_set_up`]'s wait, bounded at `most`.
 fn wait_for_set_up_within(most: std::time::Duration) {
-    // `try_with`: during this thread's own teardown the flag is gone, and an
-    // allocation then has nothing to wait for that it could not race anyway.
-    if STARTING.try_with(std::cell::Cell::get).unwrap_or(true)
-        || !RUNNING.try_with(std::cell::Cell::get).unwrap_or(false)
-    {
+    if !waits_here() {
         return;
     }
     let since = std::time::Instant::now();
@@ -321,7 +407,8 @@ impl Starting {
     fn begin() -> Self {
         let was = STARTING.replace(true);
         RUNNING.set(true);
-        SETTING_UP.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        // SeqCst, against an allocation's count of itself (see `take_off`).
+        SETTING_UP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Starting { was, counted: true }
     }
 
@@ -453,6 +540,7 @@ where
     let stack = stack_size(work);
     let _one = one_start();
     let mut starting = Starting::begin();
+    flights_landed();
     match fits(stack) {
         None => {
             drop(starting);
@@ -499,6 +587,7 @@ where
     let stack = stack_size(Work::Input);
     let _one = one_start();
     let mut starting = Starting::begin();
+    flights_landed();
     match fits(stack) {
         None => {
             drop(starting);
@@ -723,6 +812,62 @@ mod tests {
         assert!(waited >= Duration::from_millis(30), "{waited:?}");
         assert!(waited < Duration::from_secs(60), "{waited:?}");
         assert_eq!(SETTING_UP.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    /// A start looks at the room only once the large allocations already
+    /// under way have returned: one that passed the gate a moment before the
+    /// start was counted would otherwise land on room the start counted as
+    /// free. One that comes after the start is counted waits for its set-up.
+    #[test]
+    fn a_start_looks_at_the_room_once_allocations_under_way_have_landed() {
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        use std::time::Duration;
+        let _one = setting_up_test();
+        // Flags, not channels: the allocation under way must not allocate.
+        static AT: AtomicU8 = AtomicU8::new(0);
+        static LANDED: AtomicBool = AtomicBool::new(false);
+        AT.store(0, Ordering::Release);
+        LANDED.store(false, Ordering::Release);
+        let under_way = std::thread::spawn(|| {
+            RUNNING.set(true);
+            let flight = wait_for_set_up(FLIGHT_FROM);
+            AT.store(1, Ordering::Release);
+            while AT.load(Ordering::Acquire) != 2 {
+                std::hint::spin_loop();
+            }
+            LANDED.store(true, Ordering::Release);
+            drop(flight);
+        });
+        while AT.load(Ordering::Acquire) != 1 {
+            std::thread::yield_now();
+        }
+        let start = std::thread::spawn(|| {
+            let starting = Starting::begin();
+            flights_landed();
+            let seen = LANDED.load(Ordering::Acquire);
+            // Counted now: a large allocation waits for the set-up.
+            let later = std::thread::spawn(|| {
+                RUNNING.set(true);
+                drop(wait_for_set_up(FLIGHT_FROM));
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(
+                !later.is_finished(),
+                "a large allocation went ahead of a set-up"
+            );
+            drop(starting);
+            later.join().unwrap();
+            seen
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        AT.store(2, Ordering::Release);
+        under_way.join().unwrap();
+        assert!(
+            start.join().unwrap(),
+            "the start looked at the room before the allocation under way landed"
+        );
+        assert_eq!(IN_FLIGHT.load(Ordering::Acquire), 0);
+        assert_eq!(SETTING_UP.load(Ordering::Acquire), 0);
     }
 
     /// No way out of starting a thread leaves it counted as being set up:
