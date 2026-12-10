@@ -57,6 +57,12 @@ All notable changes to this project are documented here. The format follows
   (exit 2), naming what did not fit. A removed or added row's values are
   moved into the report rather than copied, so such a report also needs
   less heap. The report's rows and their order are unchanged.
+- Under a heap limit, starting a thread could abort the run (exit 134,
+  "failed to allocate an alternative stack") when another thread's large
+  allocation, already under way as the room for the new thread was looked
+  at, landed after it and took that room. A thread is now started only once
+  such allocations have landed, and is refused if the room is then not
+  there, its work done by the thread that asked for it.
 - serde 1.0.230: 1.0.229, which the lockfile had, was yanked upstream.
 
 ## [0.9.1] - 2026-12-03
