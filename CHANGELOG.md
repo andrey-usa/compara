@@ -50,6 +50,13 @@ All notable changes to this project are documented here. The format follows
   A list the cap (`--max-rows`) bounds is allocated for no more than the cap
   allows, where its last doubling took room for 65,536 rows at the default
   50,001.
+- With a report (`-o`) of a Parquet pair under a heap limit, building the
+  report's rows could abort (exit 134, "memory allocation of 10 bytes
+  failed": a value, once the room kept for small allocations was spent;
+  or of a row's 640 bytes, or of a sort's 1.2 MB); it is refused now
+  (exit 2), naming what did not fit. A removed or added row's values are
+  moved into the report rather than copied, so such a report also needs
+  less heap. The report's rows and their order are unchanged.
 - serde 1.0.230: 1.0.229, which the lockfile had, was yanked upstream.
 
 ## [0.9.1] - 2026-12-03
