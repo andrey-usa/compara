@@ -117,6 +117,74 @@ fn value_of(c: Look<'_>, opt: &Options) -> Val {
     Some(text)
 }
 
+/// [`value_of`] that refuses rather than aborting when there is no room: the
+/// values the report holds. There are up to `cap + 1` of them a column and
+/// each is its own few bytes, so at a heap limit the run meets the ceiling in
+/// one of these loops; unchecked, that was "memory allocation of 10 bytes
+/// failed" and exit 134 once the small-allocation reserve was spent on them
+/// (`crate::alloc`). The comparison keeps [`value_of`], whose strings are
+/// dropped as soon as they are compared, as turbo keeps its `cell_text`.
+///
+/// Trimming and lowercasing work in place on the one checked string rather
+/// than making a second; only a value that is not ASCII is lowercased into a
+/// new string, as `to_lowercase` has to.
+fn value_checked(c: Look<'_>, opt: &Options, what: &str) -> Result<Val> {
+    if c.null || c.bytes.is_empty() {
+        return Ok(None);
+    }
+    let mut text = match c.kind {
+        Some(kind) => {
+            let mut out: Vec<u8> = alloc::sized(24, what)?;
+            kind.write(u64::from_le_bytes(c.bytes.try_into().unwrap()), &mut out);
+            String::from_utf8(out).unwrap_or_default()
+        }
+        None => match std::str::from_utf8(c.bytes) {
+            Ok(s) => alloc::string(s, what)?,
+            // Replacing what is not UTF-8 allocates on its own; it is reached
+            // only by such input, which is not what a budget is tight for.
+            Err(_) => String::from_utf8_lossy(c.bytes).into_owned(),
+        },
+    };
+    if opt.trim {
+        let t = text.trim();
+        let (from, to) = (t.as_ptr() as usize - text.as_ptr() as usize, t.len());
+        text.truncate(from + to);
+        text.drain(..from);
+    }
+    if opt.ignore_case {
+        if text.is_ascii() {
+            text.make_ascii_lowercase();
+        } else {
+            text = text.to_lowercase();
+        }
+    }
+    if text.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(text))
+}
+
+/// The order a stable sort of `rows` by `cmp` puts them in, as their indices.
+///
+/// `sort_by` is a merge sort with a scratch copy of what it sorts, allocated
+/// with no failure path: for a report's 50,001 removed rows of 20 columns
+/// that was 1.2 MB, and once the values were checked it was the allocation
+/// that met the heap limit ("memory allocation of 1200024 bytes failed").
+/// An unstable sort works in place, and with the index as the last key no
+/// two entries are equal, so its order is the stable one. The indices are
+/// the one allocation, and a checked one.
+fn stable_order<T>(rows: &[T], what: &str, cmp: impl Fn(&T, &T) -> Ordering) -> Result<Vec<u32>> {
+    let mut order: Vec<u32> = alloc::sized(rows.len(), what)?;
+    order.extend(0..rows.len() as u32);
+    order.sort_unstable_by(|&i, &j| cmp(&rows[i as usize], &rows[j as usize]).then(i.cmp(&j)));
+    Ok(order)
+}
+
+/// What a report value's refusal names, by the list it was for.
+const CHANGED_CELL: &str = "a changed cell the report shows";
+const REPORT_CELL: &str = "a cell of an added or removed row the report shows";
+const REPORT_KEY: &str = "a key the report shows";
+
 // `absent` and `same` run for every key cell the index and the join touch, and
 // were calls: the compiler kept them out of line because the normalising half
 // allocates. The common case is a null check and a byte compare, so that is what
@@ -1082,7 +1150,7 @@ impl Listed {
         }
         let mut order: Vec<u32> = alloc::sized(found.len(), "the export's row order")?;
         order.extend(0..found.len() as u32);
-        order.sort_by(|&x, &y| {
+        let by_key = |x: u32, y: u32| {
             for k in &keys {
                 match (k.get(x as usize), k.get(y as usize)) {
                     (None, None) => continue,
@@ -1095,7 +1163,11 @@ impl Listed {
                 }
             }
             Ordering::Equal
-        });
+        };
+        // In place, as `stable_order` sorts: the index as the last key makes
+        // the unstable sort's order the stable one, without `sort_by`'s
+        // scratch copy of every row's index.
+        order.sort_unstable_by(|&x, &y| by_key(x, y).then(x.cmp(&y)));
         let keys = keys
             .iter()
             .map(|k| k.permuted(&order))
@@ -2054,7 +2126,9 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
                 }
                 out.bits[p >> 6] |= 1u64 << (p & 63);
                 if out.held.len() <= cap {
-                    out.held.push((p, value_of(x, opt), value_of(y, opt)));
+                    let xv = value_checked(x, opt, CHANGED_CELL)?;
+                    let yv = value_checked(y, opt, CHANGED_CELL)?;
+                    out.held.push((p, xv, yv));
                 }
             }
 
@@ -2062,18 +2136,16 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
             // column's value, and this is the only time this column is in
             // memory.
             out.added_vals = alloc::sized(added_held.len(), "the added rows the report shows")?;
-            out.added_vals.extend(
-                added_held
-                    .iter()
-                    .map(|&r| value_of(b_col.at(r as usize), opt)),
-            );
+            for &r in added_held {
+                out.added_vals
+                    .push(value_checked(b_col.at(r as usize), opt, REPORT_CELL)?);
+            }
             out.removed_vals =
                 alloc::sized(removed_held.len(), "the removed rows the report shows")?;
-            out.removed_vals.extend(
-                removed_held
-                    .iter()
-                    .map(|&r| value_of(a_col.at(r as usize), opt)),
-            );
+            for &r in removed_held {
+                out.removed_vals
+                    .push(value_checked(a_col.at(r as usize), opt, REPORT_CELL)?);
+            }
             if let Some((added_list, removed_list)) = &export_lists {
                 out.export_added = added_list.cells(&b_col, |r| r, opt)?;
                 out.export_removed = removed_list.cells(&a_col, |r| r, opt)?;
@@ -2268,10 +2340,21 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
     }
 
     // --- the report -------------------------------------------------------
-    let key_values = |s: &KeySide<'_>, row: i32| -> Vec<Val> {
-        (0..key_size)
-            .map(|j| value_of(s.col[j].at(row as usize), opt))
-            .collect()
+    // Every list below is sized before it is filled and every value is
+    // checked: these are the report's rows, up to `cap + 1` a section, and at
+    // a heap limit the last of them is where the ceiling is met.
+    let key_values = |s: &KeySide<'_>, row: i32, room: usize| -> Result<Vec<Val>> {
+        let mut out = alloc::sized(key_size + room, "a report row")?;
+        for col in &s.col[..key_size] {
+            out.push(value_checked(col.at(row as usize), opt, REPORT_KEY)?);
+        }
+        Ok(out)
+    };
+    // A row's values as the report's cells, with room for `room` more.
+    let to_cells = |r: Vec<Val>, room: usize| -> Result<Vec<Cell>> {
+        let mut out = alloc::sized(r.len() + room, "a report row")?;
+        out.extend(r.into_iter().map(Cell::Value));
+        Ok(out)
     };
 
     // Nothing is decoded when the caller asked for no rows. The counts above are
@@ -2279,44 +2362,50 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
     // mask, not the length of anything kept -- so this only drops what a report
     // would have shown.
     let keep: &[usize] = if opt.row_lists { &keep } else { &[] };
-    let mut rows: Vec<(Vec<Val>, Vec<CellDiff>)> = keep
-        .iter()
-        .map(|&p| (key_values(&a_keys, pair_a[p]), Vec::new()))
-        .collect();
+    let mut rows: Vec<(Vec<Val>, Vec<CellDiff>)> =
+        alloc::sized(keep.len(), "the changed rows the report shows")?;
+    for &p in keep {
+        rows.push((key_values(&a_keys, pair_a[p], 0)?, Vec::new()));
+    }
     for (c, out) in cols.iter_mut().enumerate() {
         for (p, x, y) in std::mem::take(&mut out.held) {
             if let Ok(i) = keep.binary_search(&p) {
-                rows[i].1.push(CellDiff {
+                let diff = CellDiff {
                     column: c,
                     a: x,
                     b: y,
-                });
+                };
+                alloc::push(&mut rows[i].1, diff, "a changed row's cells")?;
             }
         }
     }
-    rows.sort_by(|x, y| compare_keys(&x.0, &y.0, key_size));
+    let order = stable_order(&rows, "the changed rows the report shows", |x, y| {
+        compare_keys(&x.0, &y.0, key_size)
+    })?;
     // Not truncated here: `Section::capped` takes the cap and reads the one
     // extra row as the signal that there were more.
-    let changed_rows: Vec<Vec<Cell>> = rows
-        .into_iter()
-        .map(|(key, diffs)| {
-            let mut row: Vec<Cell> = key.into_iter().map(Cell::Value).collect();
-            row.push(Cell::Diffs(diffs));
-            row
-        })
-        .collect();
+    let mut changed_rows: Vec<Vec<Cell>> =
+        alloc::sized(rows.len(), "the changed rows the report shows")?;
+    for i in order {
+        let (key, diffs) = std::mem::take(&mut rows[i as usize]);
+        let mut row = to_cells(key, 1)?;
+        row.push(Cell::Diffs(diffs));
+        changed_rows.push(row);
+    }
 
-    let full_row = |s: &KeySide<'_>, row: i32, at: usize, from_b: bool| -> Vec<Val> {
-        let mut out = key_values(s, row);
-        out.reserve(nc);
-        for c in &cols {
-            out.push(if from_b {
-                c.added_vals[at].clone()
+    // Each column's value of a kept row is read once, so it is moved out of
+    // the column rather than copied.
+    let mut full_row = |s: &KeySide<'_>, row: i32, at: usize, from_b: bool| -> Result<Vec<Val>> {
+        let mut out = key_values(s, row, nc)?;
+        for c in cols.iter_mut() {
+            let vals = if from_b {
+                &mut c.added_vals
             } else {
-                c.removed_vals[at].clone()
-            });
+                &mut c.removed_vals
+            };
+            out.push(std::mem::take(&mut vals[at]));
         }
-        out
+        Ok(out)
     };
     const NONE: &[i32] = &[];
     let (keep_added, keep_removed) = if opt.row_lists {
@@ -2324,51 +2413,57 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
     } else {
         (NONE, NONE)
     };
-    let mut added_rows: Vec<Vec<Val>> = keep_added
-        .iter()
-        .enumerate()
-        .map(|(i, &r)| full_row(&b_keys, r, i, true))
-        .collect();
-    let mut removed_rows: Vec<Vec<Val>> = keep_removed
-        .iter()
-        .enumerate()
-        .map(|(i, &r)| full_row(&a_keys, r, i, false))
-        .collect();
-    added_rows.sort_by(|x, y| compare_keys(x, y, key_size));
-    removed_rows.sort_by(|x, y| compare_keys(x, y, key_size));
+    let mut added_rows: Vec<Vec<Val>> =
+        alloc::sized(keep_added.len(), "the added rows the report shows")?;
+    for (i, &r) in keep_added.iter().enumerate() {
+        added_rows.push(full_row(&b_keys, r, i, true)?);
+    }
+    let mut removed_rows: Vec<Vec<Val>> =
+        alloc::sized(keep_removed.len(), "the removed rows the report shows")?;
+    for (i, &r) in keep_removed.iter().enumerate() {
+        removed_rows.push(full_row(&a_keys, r, i, false)?);
+    }
+    // Sorted by key as they are made cells, each row moved, not copied.
+    let all_cells = |mut rows: Vec<Vec<Val>>, what: &str| -> Result<Vec<Vec<Cell>>> {
+        let order = stable_order(&rows, what, |x, y| compare_keys(x, y, key_size))?;
+        let mut out = alloc::sized(rows.len(), what)?;
+        for i in order {
+            out.push(to_cells(std::mem::take(&mut rows[i as usize]), 0)?);
+        }
+        Ok(out)
+    };
+    let added_rows = all_cells(added_rows, "the added rows the report shows")?;
+    let removed_rows = all_cells(removed_rows, "the removed rows the report shows")?;
 
-    let to_cells = |r: Vec<Val>| -> Vec<Cell> { r.into_iter().map(Cell::Value).collect() };
-
-    let dup_section = |s: &KeySide<'_>, ix: &Index| -> Section {
-        let mut all: Vec<(Vec<Val>, i64)> = if ix.extra.is_empty() {
-            Vec::new()
-        } else {
-            ix.firsts
-                .iter()
-                .filter(|&&r| ix.extra[r as usize] > 0)
-                .map(|&r| (key_values(s, r), 1 + ix.extra[r as usize] as i64))
-                .collect()
-        };
-        all.sort_by(|x, y| {
+    let dup_section = |s: &KeySide<'_>, ix: &Index| -> Result<Section> {
+        let mut all: Vec<(Vec<Val>, i64)> = Vec::new();
+        if !ix.extra.is_empty() {
+            for &r in &ix.firsts {
+                if ix.extra[r as usize] > 0 {
+                    let row = (key_values(s, r, 0)?, 1 + ix.extra[r as usize] as i64);
+                    alloc::push(&mut all, row, "the duplicated keys the report shows")?;
+                }
+            }
+        }
+        let order = stable_order(&all, "the duplicated keys the report shows", |x, y| {
             y.1.cmp(&x.1)
                 .then_with(|| compare_keys(&x.0, &y.0, key_size))
-        });
+        })?;
         let total = all.len();
-        all.truncate(cap.min(total));
         let mut cols_out = opt.key.clone();
         cols_out.push("count".to_string());
-        Section {
-            cols: cols_out,
-            rows: all
-                .into_iter()
-                .map(|(k, n)| {
-                    let mut row: Vec<Cell> = k.into_iter().map(Cell::Value).collect();
-                    row.push(Cell::Count(n));
-                    row
-                })
-                .collect(),
-            truncated: total > cap,
+        let mut rows = alloc::sized(cap.min(total), "the duplicated keys the report shows")?;
+        for &i in order.iter().take(cap) {
+            let (k, n) = std::mem::take(&mut all[i as usize]);
+            let mut row = to_cells(k, 1)?;
+            row.push(Cell::Count(n));
+            rows.push(row);
         }
+        Ok(Section {
+            cols: cols_out,
+            rows,
+            truncated: total > cap,
+        })
     };
     let empty_dups = || {
         let mut cols_out = opt.key.clone();
@@ -2376,7 +2471,7 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
         Section::capped(cols_out, Vec::new(), cap)
     };
     let (dup_a, dup_b) = if opt.row_lists {
-        (dup_section(&a_keys, &ai), dup_section(&b_keys, &bi))
+        (dup_section(&a_keys, &ai)?, dup_section(&b_keys, &bi)?)
     } else {
         (empty_dups(), empty_dups())
     };
@@ -2402,8 +2497,8 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
         counts,
         columns,
         changed: changed_rows,
-        added: added_rows.into_iter().map(to_cells).collect(),
-        removed: removed_rows.into_iter().map(to_cells).collect(),
+        added: added_rows,
+        removed: removed_rows,
         changed_a: Vec::new(),
         changed_b: Vec::new(),
         changed_written: false,

@@ -1435,3 +1435,56 @@ fn the_report_lists_of_a_join_refuse_at_the_heap_limit_rather_than_abort() {
         "no run was refused growing a report list"
     );
 }
+
+/// pqdiff's report of a Parquet pair is written, or refused, at a heap limit
+/// rather than aborted. The report's values were a `String` a cell made with
+/// no failure path, and its rows lists collected and sorted the same way: with
+/// 90,000 rows removed (the report keeps 50,001, twenty columns each), every
+/// run from 88 to 144 MB ended on signal 6 at 4 threads ("memory allocation of
+/// 640 bytes failed", a removed row's cells; "of 10 bytes", a value once the
+/// small-allocation reserve was spent on its neighbours; "of 1200024 bytes",
+/// the sort's scratch copy of the rows).
+#[test]
+fn the_report_of_a_parquet_pair_refuses_at_the_heap_limit_rather_than_abort() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-pq-report-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    // B is the first 10,000 rows of A's recipe, so the rest of A's 100,000
+    // are removed.
+    for rows in ["100k", "10k"] {
+        let made = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+            .args(["--rows", rows, "--format", "parquet", "--out-dir"])
+            .arg(&dir)
+            .output()
+            .expect("gen-data");
+        assert!(made.status.success(), "{made:?}");
+    }
+    let (a, b) = (dir.join("100k_a.parquet"), dir.join("10k_b.parquet"));
+    let out_flag = format!("--threads 4 -o {}", dir.join("r.html").display());
+
+    let mut failed = Vec::new();
+    let mut report_refused = 0;
+    for cap_mb in (80..=152).step_by(8) {
+        let run = run_script(cap_mb * 1024, &a, &b, &out_flag);
+        match run.code {
+            Some(0 | 1) => {}
+            Some(2) if run.stderr.contains("out of memory") && run.stderr.contains("needs") => {
+                report_refused += usize::from(run.stderr.contains("report"));
+            }
+            _ => failed.push(format!(
+                "{cap_mb} MB: exit {:?}{}: {}",
+                run.code,
+                if run.hung { " (hung)" } else { "" },
+                run.stderr.trim()
+            )),
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} runs neither answered nor refused:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+    // A scan that never met the report's rows tests nothing.
+    assert!(report_refused > 0, "no run was refused building the report");
+}
