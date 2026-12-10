@@ -1375,3 +1375,63 @@ fn the_deepest_parquet_footer_is_read_on_an_engine_s_stack_under_a_heap_limit() 
         failed.join("\n")
     );
 }
+
+/// The report's lists of rows are grown under the heap limit, with a refusal
+/// where they cannot be, rather than aborted. turbo's join kept each part's
+/// first `--max-rows + 1` changed and removed rows in a list grown a doubling
+/// at a time with no failure path, and merged the parts' lists the same way:
+/// with every row of a 150,000-row pair changed, every run from 10.75 to 11.9
+/// MB of heap ended on signal 6 ("memory allocation of 524288 bytes failed",
+/// the default cap's 50,001 picks doubling to room for 65,536), where the runs
+/// either side refused.
+#[test]
+fn the_report_lists_of_a_join_refuse_at_the_heap_limit_rather_than_abort() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-picks-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    const HEADER: &str = "account_id,txn_id,amount,updated_at\n";
+    let (mut a, mut b) = (String::from(HEADER), String::from(HEADER));
+    for i in 0..150_000 {
+        let key = format!("a{},t{i}", i % 9_999);
+        a.push_str(&format!("{key},{}.{},2026-01-01\n", i % 977, i % 97));
+        b.push_str(&format!("{key},{}.{},2026-01-01\n", i % 977, (i + 1) % 97));
+    }
+    let (a_path, b_path) = (dir.join("a.csv"), dir.join("b.csv"));
+    fs::write(&a_path, a).expect("write a");
+    fs::write(&b_path, b).expect("write b");
+    let out_flag = format!(
+        "--engine turbo --threads 4 -o {}",
+        dir.join("r.html").display()
+    );
+
+    let mut failed = Vec::new();
+    let mut lists_refused = 0;
+    // 128 KB steps from where the index is refused to well past the band
+    // that aborted: the lists' last doubling is half a megabyte.
+    for cap_kb in (4 * 1024..=20 * 1024).step_by(128) {
+        let run = run_script(cap_kb, &a_path, &b_path, &out_flag);
+        match run.code {
+            Some(0 | 1) => {}
+            Some(2) if run.stderr.contains("out of memory") && run.stderr.contains("needs") => {
+                lists_refused += usize::from(run.stderr.contains("the report's list of"));
+            }
+            _ => failed.push(format!(
+                "{cap_kb} KB: exit {:?}{}: {}",
+                run.code,
+                if run.hung { " (hung)" } else { "" },
+                run.stderr.trim()
+            )),
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} runs neither answered nor refused:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+    // A scan that never met the lists' growth tests nothing.
+    assert!(
+        lists_refused > 0,
+        "no run was refused growing a report list"
+    );
+}

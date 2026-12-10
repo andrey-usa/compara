@@ -898,14 +898,33 @@ struct Capped {
 }
 
 impl Capped {
-    fn push(&mut self, row: i32, cap: usize) {
-        self.total += 1;
-        // One past the cap, so a section can still report that it was truncated.
-        if self.held.len() <= cap {
-            self.held.push(row);
+    /// Several lists as one, in the order given: every list's total, and the
+    /// first `cap + 1` of their rows -- one past the cap, so a section can
+    /// still report that it was truncated. Sized once, from what the lists
+    /// hold, rather than doubled into.
+    fn merged<'p>(
+        cap: usize,
+        what: &str,
+        lists: impl Iterator<Item = (&'p [i32], i64)> + Clone,
+    ) -> Result<Capped> {
+        let held: usize = lists.clone().map(|(rows, _)| rows.len()).sum();
+        let most = held.min(cap.saturating_add(1));
+        let mut out = Capped {
+            held: alloc::sized(most, what)?,
+            total: 0,
+        };
+        for (rows, total) in lists {
+            let room = most - out.held.len();
+            out.held.extend_from_slice(&rows[..rows.len().min(room)]);
+            out.total += total;
         }
+        Ok(out)
     }
 }
+
+/// What a refusal names for the report's row lists.
+const REMOVED_LIST: &str = "the report's list of removed rows";
+const ADDED_LIST: &str = "the report's list of added rows";
 
 // ---------------------------------------------------------------------------
 // The export: every listed row, as text
@@ -1591,7 +1610,7 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
             if mate < 0 {
                 out.total += 1;
                 if out.held.len() <= cap {
-                    out.held.push(row);
+                    alloc::push_upto(&mut out.held, row, cap.saturating_add(1), REMOVED_LIST)?;
                 }
                 if exporting {
                     alloc::push(&mut out.all, row, "the removed rows")?;
@@ -1620,7 +1639,7 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
             }
             out.total += 1;
             if out.held.len() <= cap {
-                out.held.push(row);
+                alloc::push_upto(&mut out.held, row, cap.saturating_add(1), ADDED_LIST)?;
             }
             if exporting {
                 alloc::push(&mut out.all, row, "the added rows")?;
@@ -1649,20 +1668,24 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
 
     phases.mark("match sweep (par)");
 
-    let mut added = Capped::default();
+    let mut added = Capped::merged(
+        cap,
+        ADDED_LIST,
+        b_parts.iter().map(|p| (p.held.as_slice(), p.total)),
+    )?;
     let mut added_found: Vec<usize> = Vec::new();
     for p in &b_parts {
-        for &row in &p.held {
-            added.push(row, cap);
-        }
-        added.total += p.total - p.held.len() as i64;
         alloc::room(&mut added_found, p.all.len(), "the added rows")?;
         added_found.extend(p.all.iter().map(|&r| r as usize));
     }
 
     let mut pair_a: Vec<i32> = Vec::new();
     let mut pair_b: Vec<i32> = Vec::new();
-    let mut removed = Capped::default();
+    let removed = Capped::merged(
+        cap,
+        REMOVED_LIST,
+        a_parts.iter().map(|p| (p.held.as_slice(), p.total)),
+    )?;
     let mut removed_found: Vec<usize> = Vec::new();
     {
         let total: usize = a_parts.iter().map(|p| p.pa.len()).sum();
@@ -1671,10 +1694,6 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
         for p in &a_parts {
             pair_a.extend_from_slice(&p.pa);
             pair_b.extend_from_slice(&p.pb);
-            for &row in &p.held {
-                removed.push(row, cap);
-            }
-            removed.total += p.total - p.held.len() as i64;
             alloc::room(&mut removed_found, p.all.len(), "the removed rows")?;
             removed_found.extend(p.all.iter().map(|&r| r as usize));
         }

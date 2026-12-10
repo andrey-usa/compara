@@ -311,6 +311,39 @@ pub fn room<T>(v: &mut Vec<T>, extra: usize, what: &str) -> Result<()> {
     })
 }
 
+/// Room for one more entry in a vector that never holds more than `most`.
+///
+/// [`room`] doubles, and a list the report cap bounds at `cap + 1` doubled
+/// past its bound: the default cap's 50,001 picks took room for 65,536, and
+/// that last doubling was the allocation that met the heap limit. This
+/// doubles up to `most` and then grows to `most` exactly, so such a list is
+/// never allocated past what it can hold. With `most` at `usize::MAX` it is
+/// [`room`] for one entry.
+#[cold]
+#[inline(never)]
+pub fn room_upto<T>(v: &mut Vec<T>, most: usize, what: &str) -> Result<()> {
+    let len = v.len();
+    // A few entries at least: a list that takes one row usually takes more.
+    let want = len
+        .saturating_mul(2)
+        .max(16)
+        .min(most)
+        .max(len.saturating_add(1));
+    v.try_reserve_exact(want - len)
+        .map_err(|_| refuse(what, want.saturating_mul(size_of::<T>())))
+}
+
+/// `vec.push(value)` for a vector that never holds more than `most`, grown by
+/// [`room_upto`]: returns instead of aborting, and never has room past `most`.
+#[inline]
+pub fn push_upto<T>(v: &mut Vec<T>, value: T, most: usize, what: &str) -> Result<()> {
+    if v.len() == v.capacity() {
+        room_upto(v, most, what)?;
+    }
+    v.push(value);
+    Ok(())
+}
+
 /// [`room`] for a hash map: space for `extra` more entries, amortised.
 pub fn map_room<K, V, S>(
     m: &mut std::collections::HashMap<K, V, S>,
