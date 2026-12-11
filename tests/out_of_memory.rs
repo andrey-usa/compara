@@ -1542,3 +1542,95 @@ fn the_threads_results_of_a_sweep_refuse_at_the_heap_limit_rather_than_abort() {
     // A scan that never reached the sweep's own lists tests nothing.
     assert!(sweep_refused > 0, "no run was refused in the sweep");
 }
+
+/// `pqdiff`'s export files are refused, not aborted, at the heap limit. Each
+/// lane encoded its block of rows into a buffer that grew by doubling with no
+/// refusal, every lane at once, and for 100,000 rows removed from 200,000
+/// that growth ("memory allocation of 4194304 bytes failed") ended on signal
+/// 6 in about half the runs from 182 to 208 MB, nearly every one at 4
+/// threads from 190 to 198.
+#[test]
+fn the_export_of_a_parquet_pair_refuses_at_the_heap_limit_rather_than_abort() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-pq-export-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    for rows in ["200k", "100k"] {
+        let made = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+            .args(["--rows", rows, "--format", "parquet", "--out-dir"])
+            .arg(&dir)
+            .output()
+            .expect("gen-data");
+        assert!(made.status.success(), "{made:?}");
+    }
+    let (a, b) = (dir.join("200k_a.parquet"), dir.join("100k_b.parquet"));
+    let export = dir.join("x");
+    let out_flag = format!(
+        "--threads 4 -o {} --export-dir {}",
+        dir.join("r.html").display(),
+        export.display()
+    );
+    export_band(&dir, &a, &b, &export, &out_flag, &[188, 192, 196, 200]);
+}
+
+/// The export files of a CSV pair are written at a heap limit where the run
+/// aborted before. Every added and removed row's cells were copied, a
+/// `String` each, before the file was written: for 90,000 rows removed from
+/// 100,000, every run from 154 to 218 MB ended on signal 6 ("memory
+/// allocation of 480 bytes failed"), and all of them now answer.
+#[test]
+fn the_export_of_a_csv_pair_is_written_at_the_heap_limit_rather_than_abort() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-csv-export-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    for rows in ["100k", "10k"] {
+        let made = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+            .args(["--rows", rows, "--out-dir"])
+            .arg(&dir)
+            .output()
+            .expect("gen-data");
+        assert!(made.status.success(), "{made:?}");
+    }
+    let (a, b) = (dir.join("100k_a.csv"), dir.join("10k_b.csv"));
+    let export = dir.join("x");
+    let out_flag = format!(
+        "--threads 4 -o {} --export-dir {}",
+        dir.join("r.html").display(),
+        export.display()
+    );
+    export_band(&dir, &a, &b, &export, &out_flag, &[160, 184, 208]);
+}
+
+/// Runs `a` against `b` with `out_flag` at each of `caps_mb`: every run must
+/// answer, or refuse naming what needed the room, and at least one must get
+/// as far as the export (written, or refused for it). Removes `dir`.
+fn export_band(dir: &Path, a: &Path, b: &Path, export: &Path, out_flag: &str, caps_mb: &[usize]) {
+    let mut failed = Vec::new();
+    let mut exported = 0;
+    for &cap_mb in caps_mb {
+        let _ = fs::remove_dir_all(export);
+        let run = run_script(cap_mb * 1024, a, b, out_flag);
+        match run.code {
+            Some(0 | 1) => exported += usize::from(export.join("removed.csv").is_file()),
+            Some(2) if run.stderr.contains("out of memory") && run.stderr.contains("needs") => {
+                exported += usize::from(run.stderr.contains("export"));
+            }
+            _ => failed.push(format!(
+                "{cap_mb} MB: exit {:?}{}: {}",
+                run.code,
+                if run.hung { " (hung)" } else { "" },
+                run.stderr
+                    .lines()
+                    .find(|l| !l.starts_with("note"))
+                    .unwrap_or("")
+            )),
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+    assert!(
+        failed.is_empty(),
+        "{} of {} runs neither answered nor refused:\n{}",
+        failed.len(),
+        caps_mb.len(),
+        failed.join("\n")
+    );
+    // A scan that never reached the export tests nothing.
+    assert!(exported > 0, "no run got as far as the export files");
+}

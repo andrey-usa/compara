@@ -51,6 +51,7 @@ use crate::options::Options;
 use crate::parallel;
 use crate::parquet;
 use crate::phases::Phases;
+use crate::report::Checked;
 use crate::rowstore::Joined;
 use crate::sections::{ExportDir, export_headers, sections};
 
@@ -164,21 +165,8 @@ fn value_checked(c: Look<'_>, opt: &Options, what: &str) -> Result<Val> {
     Ok(Some(text))
 }
 
-/// The order a stable sort of `rows` by `cmp` puts them in, as their indices.
-///
-/// `sort_by` is a merge sort with a scratch copy of what it sorts, allocated
-/// with no failure path: for a report's 50,001 removed rows of 20 columns
-/// that was 1.2 MB, and once the values were checked it was the allocation
-/// that met the heap limit ("memory allocation of 1200024 bytes failed").
-/// An unstable sort works in place, and with the index as the last key no
-/// two entries are equal, so its order is the stable one. The indices are
-/// the one allocation, and a checked one.
-fn stable_order<T>(rows: &[T], what: &str, cmp: impl Fn(&T, &T) -> Ordering) -> Result<Vec<u32>> {
-    let mut order: Vec<u32> = alloc::sized(rows.len(), what)?;
-    order.extend(0..rows.len() as u32);
-    order.sort_unstable_by(|&i, &j| cmp(&rows[i as usize], &rows[j as usize]).then(i.cmp(&j)));
-    Ok(order)
-}
+/// What an export block's refusal names.
+const EXPORT_BLOCK: &str = "a block of an export file's rows";
 
 /// What a report value's refusal names, by the list it was for.
 const CHANGED_CELL: &str = "a changed cell the report shows";
@@ -1048,6 +1036,16 @@ impl Cells {
         self.get(i).unwrap_or_default()
     }
 
+    /// The bytes of cells `lo..hi` together.
+    fn span(&self, lo: usize, hi: usize) -> usize {
+        let end = |i: usize| (self.ends[i] & !ABSENT_CELL) as usize;
+        match (lo, hi) {
+            (_, 0) => 0,
+            (0, _) => end(hi - 1),
+            _ => end(hi - 1) - end(lo - 1),
+        }
+    }
+
     /// The same cells, cell `order[i]` as cell `i`.
     fn permuted(&self, order: &[u32]) -> Result<Cells> {
         let mut out = Cells {
@@ -1164,7 +1162,7 @@ impl Listed {
             }
             Ordering::Equal
         };
-        // In place, as `stable_order` sorts: the index as the last key makes
+        // In place, as `alloc::stable_order` sorts: the index as the last key makes
         // the unstable sort's order the stable one, without `sort_by`'s
         // scratch copy of every row's index.
         order.sort_unstable_by(|&x, &y| by_key(x, y).then(x.cmp(&y)));
@@ -1209,19 +1207,38 @@ impl Listed {
         let mut file = w
             .into_inner()
             .map_err(|e| Error::new(format!("cannot write {}: {e}", path.display())))?;
+        // A block's text is held until its turn to be written, on every lane
+        // at once: a few megabytes each, that grew by doubling with no
+        // refusal, and under a heap limit that was where the export aborted
+        // ("memory allocation of 4194304 bytes failed"). It is asked for
+        // up front, as the block's cell bytes and a separator a field, and
+        // only quoting grows it from there, checked.
         let encode = |block: usize| -> Result<Vec<u8>> {
             let lo = block * ROWS;
             let hi = (lo + ROWS).min(self.order.len());
-            let mut enc = csv::Writer::from_writer(Vec::new());
+            let fields = self.keys.iter().chain(cols.iter().copied());
+            let bytes = fields.map(|c| c.span(lo, hi)).sum::<usize>() + (hi - lo) * header.len();
+            let mut text: Vec<u8> = alloc::sized(bytes, EXPORT_BLOCK)?;
+            let mut sink = Checked::new(&mut text, EXPORT_BLOCK);
+            let mut enc = csv::Writer::from_writer(&mut sink);
             let mut record: Vec<&[u8]> = Vec::with_capacity(header.len());
+            let mut wrote = Ok(());
             for i in lo..hi {
                 record.clear();
                 record.extend(self.keys.iter().map(|k| k.field(i)));
                 record.extend(cols.iter().map(|c| c.field(i)));
-                enc.write_record(&record)?;
+                wrote = enc.write_record(&record);
+                if wrote.is_err() {
+                    break;
+                }
             }
-            enc.into_inner()
-                .map_err(|e| Error::new(format!("cannot write {}: {e}", path.display())))
+            let flushed = wrote.and_then(|()| enc.flush().map_err(csv::Error::from));
+            drop(enc);
+            if let Some(refused) = sink.refused() {
+                return Err(refused);
+            }
+            flushed.map_err(|e| Error::new(format!("cannot write {}: {e}", path.display())))?;
+            Ok(text)
         };
         let blocks = self.order.len().div_ceil(ROWS);
         let wave = threads.max(1);
@@ -2379,7 +2396,7 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
             }
         }
     }
-    let order = stable_order(&rows, "the changed rows the report shows", |x, y| {
+    let order = alloc::stable_order(&rows, "the changed rows the report shows", |x, y| {
         compare_keys(&x.0, &y.0, key_size)
     })?;
     // Not truncated here: `Section::capped` takes the cap and reads the one
@@ -2425,7 +2442,7 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
     }
     // Sorted by key as they are made cells, each row moved, not copied.
     let all_cells = |mut rows: Vec<Vec<Val>>, what: &str| -> Result<Vec<Vec<Cell>>> {
-        let order = stable_order(&rows, what, |x, y| compare_keys(x, y, key_size))?;
+        let order = alloc::stable_order(&rows, what, |x, y| compare_keys(x, y, key_size))?;
         let mut out = alloc::sized(rows.len(), what)?;
         for i in order {
             out.push(to_cells(std::mem::take(&mut rows[i as usize]), 0)?);
@@ -2445,7 +2462,7 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
                 }
             }
         }
-        let order = stable_order(&all, "the duplicated keys the report shows", |x, y| {
+        let order = alloc::stable_order(&all, "the duplicated keys the report shows", |x, y| {
             y.1.cmp(&x.1)
                 .then_with(|| compare_keys(&x.0, &y.0, key_size))
         })?;

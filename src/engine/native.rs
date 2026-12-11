@@ -44,9 +44,9 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
     let (a, b) = (a?, b?);
     phases.mark("read (2 ways)");
 
-    let dup_a = a.duplicate_section();
-    let dup_b = b.duplicate_section();
-    let joined = join(&a, &b, opt);
+    let dup_a = a.duplicate_section()?;
+    let dup_b = b.duplicate_section()?;
+    let joined = join(&a, &b, opt)?;
     phases.mark("join");
     let meta = resolved.meta(&opt.key, a_header.len(), b_header.len());
     let out = assemble(meta, joined, dup_a, dup_b, opt, &resolved.compared);

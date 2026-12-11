@@ -39,12 +39,17 @@ pub struct Checked<'a> {
 }
 
 impl<'a> Checked<'a> {
-    fn new(out: &'a mut Vec<u8>, what: &'static str) -> Self {
+    pub(crate) fn new(out: &'a mut Vec<u8>, what: &'static str) -> Self {
         Checked {
             out,
             what,
             failed: None,
         }
+    }
+
+    /// The refusal a write met, if one did: the cause of the write error.
+    pub(crate) fn refused(&mut self) -> Option<Error> {
+        self.failed.take()
     }
 }
 

@@ -406,6 +406,60 @@ pub fn val(v: Option<&str>, what: &str) -> Result<crate::contract::Val> {
     }
 }
 
+/// The order a stable sort of `rows` by `cmp` puts them in, as their indices.
+///
+/// `sort_by` is a merge sort with a scratch copy of what it sorts, allocated
+/// with no failure path: for a report's 50,001 removed rows of 20 columns
+/// that was 1.2 MB, and once the values were checked it was the allocation
+/// that met the heap limit ("memory allocation of 1200024 bytes failed").
+/// An unstable sort works in place, and with the index as the last key no
+/// two entries are equal, so its order is the stable one. The indices are
+/// the one allocation, and a checked one.
+pub fn stable_order<T>(
+    rows: &[T],
+    what: &str,
+    cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
+) -> Result<Vec<u32>> {
+    let mut order: Vec<u32> = sized(rows.len(), what)?;
+    order.extend(0..rows.len() as u32);
+    order.sort_unstable_by(|&i, &j| cmp(&rows[i as usize], &rows[j as usize]).then(i.cmp(&j)));
+    Ok(order)
+}
+
+/// `rows.sort_by(cmp)`, the same order, with a checked list of indices (four
+/// bytes a row) in place of the stable sort's unchecked copy of the rows.
+pub fn sort_stable<T>(
+    rows: &mut [T],
+    what: &str,
+    cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
+) -> Result<()> {
+    let mut order = stable_order(rows, what, cmp)?;
+    in_order(&mut order, |i, j| rows.swap(i, j));
+    Ok(())
+}
+
+/// Puts rows in `order` (row `i` becomes the one at `order[i]`) by swaps,
+/// following each cycle of the permutation once, so nothing is copied out:
+/// `swap(i, j)` swaps rows `i` and `j` of every list kept in step. `order` is
+/// spent marking what is in place.
+pub fn in_order(order: &mut [u32], mut swap: impl FnMut(usize, usize)) {
+    const PLACED: u32 = u32::MAX;
+    for start in 0..order.len() {
+        let mut at = start;
+        // Row `at` wants the one at `order[at]`; swapping it in leaves the
+        // row `start` began with at `from`, which is where the cycle goes on.
+        while order[at] != PLACED {
+            let from = order[at] as usize;
+            order[at] = PLACED;
+            if from == start {
+                break;
+            }
+            swap(at, from);
+            at = from;
+        }
+    }
+}
+
 /// [`grow`] as a method, for the sites that read better that way.
 pub trait TryGrow {
     /// Room for `extra` more entries, or a refusal naming `what`.
@@ -601,5 +655,48 @@ mod tests {
             e.to_string().starts_with("out of memory: pairs needs "),
             "{e}"
         );
+    }
+
+    /// The orders without the stable sort's scratch are the stable sort's:
+    /// rows with many ties (every key repeats eight to sixty times), already
+    /// in order, in reverse, and of every length up to past a small sort's.
+    #[test]
+    fn the_orders_without_scratch_are_the_stable_sorts() {
+        let mut seed = 7u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        let mut cases: Vec<Vec<(u32, u32)>> = Vec::new();
+        for n in [0, 1, 2, 3, 17, 20, 21, 64, 65, 300, 4096, 50_001] {
+            for distinct in [1, 8, n.max(1)] {
+                cases.push((0..n).map(|i| (next() % distinct, i)).collect());
+            }
+            cases.push((0..n).map(|i| (i / 3, i)).collect());
+            cases.push((0..n).map(|i| (u32::MAX - i / 5, i)).collect());
+        }
+        for rows in cases {
+            // The second field is the row's place: equal keys must keep it.
+            let cmp = |x: &(u32, u32), y: &(u32, u32)| x.0.cmp(&y.0);
+            let mut want = rows.clone();
+            want.sort_by(cmp);
+            let order = stable_order(&rows, "rows", cmp).unwrap();
+            let by_order: Vec<_> = order.iter().map(|&i| rows[i as usize]).collect();
+            assert_eq!(by_order, want, "{} rows", rows.len());
+            let mut got = rows.clone();
+            sort_stable(&mut got, "rows", cmp).unwrap();
+            assert_eq!(got, want, "{} rows", rows.len());
+            // Two lists kept in step by one order.
+            let mut order = stable_order(&rows, "rows", cmp).unwrap();
+            let (mut keys, mut places): (Vec<u32>, Vec<u32>) = rows.iter().copied().unzip();
+            in_order(&mut order, |i, j| {
+                keys.swap(i, j);
+                places.swap(i, j);
+            });
+            let stepped: Vec<_> = keys.into_iter().zip(places).collect();
+            assert_eq!(stepped, want, "{} rows", rows.len());
+        }
     }
 }

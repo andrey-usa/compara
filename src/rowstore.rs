@@ -576,7 +576,7 @@ impl RowStore {
     }
 
     /// The duplicate-key list: most duplicated first, then by key.
-    pub fn duplicate_section(&self) -> Section {
+    pub fn duplicate_section(&self) -> Result<Section> {
         let mut entries: Vec<(Vec<Val>, u32)> = self
             .counts
             .iter()
@@ -589,8 +589,11 @@ impl RowStore {
                 (key, count)
             })
             .collect();
-        entries
-            .sort_by(|(x, xn), (y, yn)| yn.cmp(xn).then_with(|| compare_keys(x, y, self.key_size)));
+        crate::alloc::sort_stable(
+            &mut entries,
+            "the duplicate keys' order",
+            |(x, xn), (y, yn)| yn.cmp(xn).then_with(|| compare_keys(x, y, self.key_size)),
+        )?;
 
         let truncated = entries.len() > self.max_rows;
         entries.truncate(self.max_rows);
@@ -605,11 +608,11 @@ impl RowStore {
 
         let mut cols = self.key.clone();
         cols.push("count".to_string());
-        Section {
+        Ok(Section {
             cols,
             rows,
             truncated,
-        }
+        })
     }
 
     /// The compared column names this store was built for.
@@ -633,7 +636,7 @@ pub struct Joined {
 }
 
 /// The full outer join of two stores on the composite key.
-pub fn join(a: &RowStore, b: &RowStore, opt: &Options) -> Joined {
+pub fn join(a: &RowStore, b: &RowStore, opt: &Options) -> Result<Joined> {
     let key_size = opt.key.len();
     let nc = a.compared.len();
 
@@ -692,9 +695,9 @@ pub fn join(a: &RowStore, b: &RowStore, opt: &Options) -> Joined {
         })
         .collect();
 
-    sort_by_key_cells(&mut added, key_size);
-    sort_by_key_cells(&mut removed, key_size);
-    sort_changed_together(&mut changed, &mut changed_a, &mut changed_b, key_size);
+    sort_by_key_cells(&mut added, key_size, "the added rows' order")?;
+    sort_by_key_cells(&mut removed, key_size, "the removed rows' order")?;
+    sort_changed_together(&mut changed, &mut changed_a, &mut changed_b, key_size)?;
 
     let counts = Counts {
         a_rows: a.rows(),
@@ -712,7 +715,7 @@ pub fn join(a: &RowStore, b: &RowStore, opt: &Options) -> Joined {
         b_dup_rows: b.duplicate_rows(),
     };
 
-    Joined {
+    Ok(Joined {
         counts,
         columns,
         changed,
@@ -721,7 +724,7 @@ pub fn join(a: &RowStore, b: &RowStore, opt: &Options) -> Joined {
         changed_a,
         changed_b,
         changed_written: false,
-    }
+    })
 }
 
 /// What one range of A's rows contributes to the join.
@@ -826,8 +829,10 @@ fn to_cells(row: &[Val]) -> Vec<Cell> {
     row.iter().map(|v| Cell::Value(v.clone())).collect()
 }
 
-fn sort_by_key_cells(rows: &mut [Vec<Cell>], key_size: usize) {
-    rows.sort_by(|x, y| {
+/// Sorts rows by their key cells, as `sort_by` would: see
+/// [`crate::alloc::sort_stable`] for why not with `sort_by`.
+fn sort_by_key_cells(rows: &mut [Vec<Cell>], key_size: usize, what: &str) -> Result<()> {
+    crate::alloc::sort_stable(rows, what, |x, y| {
         for i in 0..key_size {
             let ord = match (x[i].value(), y[i].value()) {
                 (None, None) => std::cmp::Ordering::Equal,
@@ -840,30 +845,27 @@ fn sort_by_key_cells(rows: &mut [Vec<Cell>], key_size: usize) {
             }
         }
         std::cmp::Ordering::Equal
-    });
+    })
 }
 
 /// Sorts changed rows by key while keeping the parallel A and B row lists in
-/// step, which `--export-dir` relies on.
+/// step, which `--export-dir` relies on: one checked order, put into all
+/// three lists by swaps, where a copy of each list was made before.
 fn sort_changed_together(
-    changed: &mut Vec<Vec<Cell>>,
-    changed_a: &mut Vec<Vec<Val>>,
-    changed_b: &mut Vec<Vec<Val>>,
+    changed: &mut [Vec<Cell>],
+    changed_a: &mut [Vec<Val>],
+    changed_b: &mut [Vec<Val>],
     key_size: usize,
-) {
-    let mut idx: Vec<usize> = (0..changed.len()).collect();
-    idx.sort_by(|&p, &q| compare_keys(&changed_a[p], &changed_a[q], key_size));
-
-    *changed = reorder(std::mem::take(changed), &idx);
-    *changed_a = reorder(std::mem::take(changed_a), &idx);
-    *changed_b = reorder(std::mem::take(changed_b), &idx);
-}
-
-fn reorder<T>(mut items: Vec<T>, idx: &[usize]) -> Vec<T> {
-    let mut slots: Vec<Option<T>> = items.drain(..).map(Some).collect();
-    idx.iter()
-        .map(|&i| slots[i].take().expect("each index used once"))
-        .collect()
+) -> Result<()> {
+    let mut order = crate::alloc::stable_order(changed_a, "the changed rows' order", |x, y| {
+        compare_keys(x, y, key_size)
+    })?;
+    crate::alloc::in_order(&mut order, |i, j| {
+        changed.swap(i, j);
+        changed_a.swap(i, j);
+        changed_b.swap(i, j);
+    });
+    Ok(())
 }
 
 #[cfg(test)]

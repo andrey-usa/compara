@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::contract::{Cell, EngineMeta, EngineResult, Section, Val};
+use crate::contract::{Cell, EngineMeta, EngineResult, Section};
 use crate::error::{Error, Result};
 use crate::options::Options;
 use crate::output::Output;
@@ -133,45 +133,53 @@ pub fn finish_export(w: csv::Writer<Output>, path: &Path) -> Result<()> {
 
 fn export(dir: &ExportDir, joined: &Joined, opt: &Options, compared: &[String]) -> Result<()> {
     let (cols, both) = export_headers(opt, compared);
-    write_cells(dir, "added.csv", &cols, &joined.added)?;
-    write_cells(dir, "removed.csv", &cols, &joined.removed)?;
+    write_rows(dir, "added.csv", &cols, joined.added.iter(), |row, i| {
+        row.get(i).and_then(Cell::value)
+    })?;
+    write_rows(
+        dir,
+        "removed.csv",
+        &cols,
+        joined.removed.iter(),
+        |row, i| row.get(i).and_then(Cell::value),
+    )?;
 
     if joined.changed_written {
         return Ok(());
     }
+    // A changed row is its key, then each compared column's A and B values.
     let key_size = opt.key.len();
-    let rows: Vec<Vec<Val>> = joined
-        .changed_a
-        .iter()
-        .zip(&joined.changed_b)
-        .map(|(ar, br)| {
-            let mut row: Vec<Val> = ar[..key_size].to_vec();
-            for i in 0..compared.len() {
-                row.push(ar[key_size + i].clone());
-                row.push(br[key_size + i].clone());
-            }
-            row
-        })
-        .collect();
-    write_rows(dir, "changed.csv", &both, &rows)
+    let pairs = joined.changed_a.iter().zip(&joined.changed_b);
+    write_rows(dir, "changed.csv", &both, pairs, |(ar, br), i| {
+        let at = match i.checked_sub(key_size) {
+            None => ar.get(i),
+            Some(m) if m / 2 < compared.len() => [ar, br][m % 2].get(key_size + m / 2),
+            Some(_) => None,
+        };
+        at.and_then(Option::as_deref)
+    })
 }
 
-fn write_cells(dir: &ExportDir, name: &str, header: &[String], rows: &[Vec<Cell>]) -> Result<()> {
-    let values: Vec<Vec<Val>> = rows
-        .iter()
-        .map(|row| row.iter().map(|c| c.value().map(str::to_string)).collect())
-        .collect();
-    write_rows(dir, name, header, &values)
-}
-
-/// Writes an uncapped export file from rows of values.
-fn write_rows(dir: &ExportDir, name: &str, header: &[String], rows: &[Vec<Val>]) -> Result<()> {
+/// Writes an uncapped export file, a row at a time from the lists the join
+/// made: `field(row, i)` is the row's `i`th field, `None` written empty.
+///
+/// The rows were copied first, every cell into a `String` of its own, with
+/// no refusal: for a 100,000-row file against 10,000, 90,000 removed rows of
+/// 20 cells, and under a heap limit the copy was where the export aborted
+/// ("memory allocation of 480 bytes failed", every run from 154 to 218 MB).
+fn write_rows<'a, R: Copy>(
+    dir: &ExportDir,
+    name: &str,
+    header: &[String],
+    rows: impl Iterator<Item = R>,
+    field: impl Fn(R, usize) -> Option<&'a str>,
+) -> Result<()> {
     let mut w = dir.file(name, header)?;
     let mut record: Vec<&str> = Vec::with_capacity(header.len());
     for row in rows {
         record.clear();
         for i in 0..header.len() {
-            record.push(row.get(i).and_then(Option::as_deref).unwrap_or(""));
+            record.push(field(row, i).unwrap_or(""));
         }
         w.write_record(&record)?;
     }

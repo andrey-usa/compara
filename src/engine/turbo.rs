@@ -4429,10 +4429,12 @@ where
         let (start, len) = spans[pick * key_size + col];
         (len != ABSENT_KEY).then(|| &bytes[start..start + len as usize])
     };
-    // Stable, so rows with equal keys stay in file order.
+    // Rows with equal keys stay in file order: the index is the last key, so
+    // the sort is done in place, without `sort_by`'s unchecked scratch copy
+    // of every row's index (see `alloc::stable_order`).
     let mut order: Vec<u32> = alloc::sized(picks.len(), "the changed-row order")?;
     order.extend(0..picks.len() as u32);
-    order.sort_by(|&p, &q| {
+    order.sort_unstable_by(|&p, &q| {
         for col in 0..key_size {
             let ord = match (key_at(p as usize, col), key_at(q as usize, col)) {
                 (None, None) => continue,
@@ -4444,7 +4446,7 @@ where
                 return ord;
             }
         }
-        std::cmp::Ordering::Equal
+        p.cmp(&q)
     });
 
     let report_rows = opt.max_rows.saturating_add(1);
@@ -5222,29 +5224,19 @@ fn sort_rows<T>(rows: &mut [T], key: impl Fn(&T) -> &[Val], key_size: usize) {
 ///
 /// The stable sort asks for a scratch copy with no refusal: with a report,
 /// under a heap limit, it was what `turbo` aborted on ("memory allocation of
-/// ... bytes failed", the 200k-row pair at 20-22 MB). The unstable one asks
-/// for nothing, but does not take the runs that rows in a file's order come
-/// in: on a pair whose keys all repeat it cost 9% more instructions. So rows
-/// already in order are left as they are; otherwise the room the stable
-/// sort's copy takes is asked for first, with `try_reserve`, and given back
-/// for it, in a phase where no other thread is asking for any; and only
-/// without that room are the rows sorted in place, unstably.
+/// ... bytes failed", the 200k-row pair at 20-22 MB). Asking for that room
+/// first, with `try_reserve`, and giving it back for the sort was no
+/// guarantee: freeing a block that size raises the C library's mmap
+/// threshold, so the sort's own request for it is served from the heap,
+/// which needs more than the probe did, and it still aborted ("memory
+/// allocation of 480000 bytes failed", the 100,000-row file against 10,000
+/// at 68 MB). The unstable sort asks for nothing. Rows already in order, as a file's often are, are left as they
+/// are.
 fn sort_distinct<T>(rows: &mut [T], cmp: impl Fn(&T, &T) -> std::cmp::Ordering) {
     if rows.is_sorted_by(|x, y| cmp(x, y).is_lt()) {
         return;
     }
-    // What the standard library's stable sort takes: half the rows, or all of
-    // them up to 8 MB, and at least a small sort's worth.
-    let n = rows.len();
-    let full = (8_000_000 / size_of::<T>().max(1)).min(n);
-    let scratch = (n - n / 2).max(full).saturating_add(64);
-    let mut room: Vec<T> = Vec::new();
-    if room.try_reserve_exact(scratch).is_ok() {
-        drop(room);
-        rows.sort_by(cmp);
-    } else {
-        rows.sort_unstable_by(cmp);
-    }
+    rows.sort_unstable_by(cmp);
 }
 
 /// What a repeated key's values are, in a refusal.
