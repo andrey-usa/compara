@@ -63,6 +63,12 @@ All notable changes to this project are documented here. The format follows
   at, landed after it and took that room. A thread is now started only once
   such allocations have landed, and is refused if the room is then not
   there, its work done by the thread that asked for it.
+- Under a heap limit, turbo could abort the run (exit 134, "memory
+  allocation of 1568 bytes failed") once a sweep's chunks were done, growing
+  the list their threads' results were gathered in (a 200,000-row pair at
+  16 threads, about 6.3 MB). That list, the threads', and the lists the
+  chunks are then gathered into are now sized before the sweep starts, and
+  refused (exit 2) if they do not fit.
 - serde 1.0.230: 1.0.229, which the lockfile had, was yanked upstream.
 
 ## [0.9.1] - 2026-12-03
