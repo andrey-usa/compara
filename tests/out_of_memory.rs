@@ -1488,3 +1488,57 @@ fn the_report_of_a_parquet_pair_refuses_at_the_heap_limit_rather_than_abort() {
     // A scan that never met the report's rows tests nothing.
     assert!(report_refused > 0, "no run was refused building the report");
 }
+
+/// turbo's sweep of a 200,000-row pair at 16 threads is refused, not aborted,
+/// once its chunks are in hand. The list the threads' results were collected
+/// in grew as they came back, and that growth -- one entry to four, "memory
+/// allocation of 1568 bytes failed" -- was the first allocation after every
+/// chunk was swept: from 6,288 to 6,384 KB of heap, 8 of this scan's 12 runs
+/// there ended on signal 6, and the runs either side refused.
+#[test]
+fn the_threads_results_of_a_sweep_refuse_at_the_heap_limit_rather_than_abort() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-sweep-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let made = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+        .args(["--rows", "200k", "--out-dir"])
+        .arg(&dir)
+        .output()
+        .expect("gen-data");
+    assert!(made.status.success(), "{made:?}");
+    let (a, b) = (dir.join("200k_a.csv"), dir.join("200k_b.csv"));
+    let out_flag = format!(
+        "--engine turbo --threads 16 -o {}",
+        dir.join("r.html").display()
+    );
+
+    let mut failed = Vec::new();
+    let mut sweep_refused = 0;
+    // 32 KB steps across the band, three times: where a run lands in it
+    // depends on how the threads interleaved.
+    for _ in 0..3 {
+        for cap_kb in (6000..=7000).step_by(32) {
+            let run = run_script(cap_kb, &a, &b, &out_flag);
+            match run.code {
+                Some(0 | 1) => {}
+                Some(2) if run.stderr.contains("out of memory") && run.stderr.contains("needs") => {
+                    sweep_refused += usize::from(run.stderr.contains("per row"));
+                }
+                _ => failed.push(format!(
+                    "{cap_kb} KB: exit {:?}{}: {}",
+                    run.code,
+                    if run.hung { " (hung)" } else { "" },
+                    run.stderr.lines().next().unwrap_or("")
+                )),
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} runs neither answered nor refused:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+    // A scan that never reached the sweep's own lists tests nothing.
+    assert!(sweep_refused > 0, "no run was refused in the sweep");
+}

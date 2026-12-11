@@ -725,7 +725,7 @@ fn append_in_parallel<T: Copy + Send>(out: &mut Vec<T>, parts: Vec<Vec<T>>) -> R
                 slot.write(*value);
             }
             Ok(())
-        });
+        })?;
         for d in done {
             d?;
         }
@@ -1578,8 +1578,7 @@ impl RowIndex {
                 // One chunk, on this worker: `sweep_chunks` runs a single
                 // pair of bounds on the calling thread.
                 let one = sweep_chunks(side, keys, whole, &[begin, end], key_size, opt, sink)
-                    .pop()
-                    .expect("one result for one chunk");
+                    .and_then(|mut one| one.pop().expect("one result for one chunk"));
                 let one = one.map(|(rows, at, part)| (rows, at == end, part));
                 if send.send((i, one)).is_err() {
                     break;
@@ -1913,7 +1912,7 @@ impl RowIndex {
                     .and_then(|mut p| p.take())
                     .ok_or_else(|| Error::new("an index region taken twice"))?;
                 this.insert_region(side, key_size, opt, r, regions, shift, part, firsts)
-            })
+            })?
         };
         let mut regions_out = Vec::with_capacity(outs.len());
         for out in outs {
@@ -1977,7 +1976,7 @@ impl RowIndex {
                     }
                 }
                 Ok(())
-            });
+            })?;
             for d in done {
                 d?;
             }
@@ -2000,7 +1999,7 @@ impl RowIndex {
                     .ok_or_else(|| Error::new("an index region taken twice"))?;
                 rows_to_positions(part, pos_mask, &words, &before);
                 Ok(())
-            });
+            })?;
             for d in done {
                 d?;
             }
@@ -2442,19 +2441,30 @@ impl RowSink<'_> {
 /// Runs `each` over `0..parts` on that many threads, collecting what they return
 /// in order. A thread that cannot be spawned is not a failure: it is the same
 /// work, done here.
-fn in_parallel<T, F>(parts: usize, each: F) -> Vec<Result<T>>
+///
+/// Both lists -- the threads started and what they return -- are sized before
+/// the first thread starts. Grown as the results came in, the list of results
+/// was the first allocation after every part's work was done, and at 16
+/// threads under a heap limit its growth from one entry to four ("memory
+/// allocation of 1568 bytes failed") aborted the process with the sweep's
+/// chunks in hand (the 200,000-row pair at `ulimit -d` 6.3 MB). Sized first, a
+/// heap limit refuses them with no thread running, so nothing is left to join.
+fn in_parallel<T, F>(parts: usize, each: F) -> Result<Vec<Result<T>>>
 where
     T: Send,
     F: Fn(usize) -> Result<T> + Sync,
 {
+    let mut out: Vec<Result<T>> = alloc::sized(parts.max(1), "the list of the threads' results")?;
     if parts <= 1 {
-        return vec![each(0)];
+        out.push(each(0));
+        return Ok(out);
     }
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (1..parts)
-            .map(|i| parallel::spawn_at(scope, &each, i))
-            .collect();
-        let mut out = vec![each(0)];
+    std::thread::scope(|scope| -> Result<()> {
+        let mut handles = alloc::sized(parts - 1, "the list of the threads started")?;
+        for i in 1..parts {
+            handles.push(parallel::spawn_at(scope, &each, i));
+        }
+        out.push(each(0));
         for handle in handles {
             out.push(
                 handle
@@ -2462,8 +2472,9 @@ where
                     .unwrap_or_else(|_| Err(Error::new("a comparison worker panicked"))),
             );
         }
-        out
-    })
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 /// Maps `items` into an owned `Vec` across `threads` threads, in order.
@@ -2569,7 +2580,7 @@ fn sweep_text(
     }
     let dialect = side.slab.dialect();
     if dialect == Dialect::Csv || (dialect == Dialect::Json && json_framed(data)) {
-        let guessed = chunk_bounds(data, from, threads, dialect, false);
+        let guessed = chunk_bounds(data, from, threads, dialect, false)?;
         if let Some(swept) = sweep_checked(side, keys, whole, &guessed, key_size, opt, sink)? {
             return Ok(swept);
         }
@@ -2587,7 +2598,7 @@ fn sweep_text(
             // file at four threads. Where they don't hold either, the file
             // is swept as one chunk, which starts at a real row and so
             // needs no bound.
-            let counted = chunk_bounds(data, from, threads, dialect, true);
+            let counted = chunk_bounds(data, from, threads, dialect, true)?;
             if let Some(swept) = sweep_checked(side, keys, whole, &counted, key_size, opt, sink)? {
                 return Ok(swept);
             }
@@ -2597,8 +2608,20 @@ fn sweep_text(
             return sweep_all(side, keys, whole, &[from, data.len()], key_size, opt, sink);
         }
     }
-    let bounds = chunk_bounds(data, from, threads, dialect, true);
+    let bounds = chunk_bounds(data, from, threads, dialect, true)?;
     sweep_all(side, keys, whole, &bounds, key_size, opt, sink)
+}
+
+/// The lists a sweep's chunks and joined parts are gathered into, one entry a
+/// chunk, sized before the sweep starts. Made after it, they were the first
+/// allocations with every chunk in hand, the heap at its fullest, and at 16
+/// threads under a heap limit the parts' list ("memory allocation of 2496
+/// bytes failed") aborted the process where the sweep itself had fitted.
+fn swept_lists(parts: usize) -> Result<(Vec<Chunk>, Vec<Part>)> {
+    Ok((
+        alloc::sized(parts, "the list of a sweep's chunks")?,
+        alloc::sized(parts, "the list of a sweep's joined parts")?,
+    ))
 }
 
 /// Sweeps the chunks `bounds` gives, taking each bound as a real row start.
@@ -2611,9 +2634,8 @@ fn sweep_all(
     opt: &Options,
     sink: Option<&RowSink<'_>>,
 ) -> Result<(Vec<Chunk>, Vec<Part>)> {
-    let mut chunks = Vec::with_capacity(bounds.len() - 1);
-    let mut fparts = Vec::with_capacity(bounds.len() - 1);
-    for r in sweep_chunks(side, keys, whole, bounds, key_size, opt, sink) {
+    let (mut chunks, mut fparts) = swept_lists(bounds.len() - 1)?;
+    for r in sweep_chunks(side, keys, whole, bounds, key_size, opt, sink)? {
         let (chunk, _, fpart) = r?;
         chunks.push(chunk);
         if let Some(p) = fpart {
@@ -2639,9 +2661,8 @@ fn sweep_checked(
     sink: Option<&RowSink<'_>>,
 ) -> Result<Option<(Vec<Chunk>, Vec<Part>)>> {
     let parts = bounds.len() - 1;
-    let mut swept = sweep_chunks(side, keys, whole, bounds, key_size, opt, sink).into_iter();
-    let mut chunks = Vec::with_capacity(parts);
-    let mut fparts = Vec::with_capacity(parts);
+    let (mut chunks, mut fparts) = swept_lists(parts)?;
+    let mut swept = sweep_chunks(side, keys, whole, bounds, key_size, opt, sink)?.into_iter();
     for i in 0..parts {
         // Chunk i started at a real row: chunk 0 by construction, and every
         // later one because the loop only gets here past the check below.
@@ -2689,6 +2710,7 @@ fn chunk_rows_estimate(data: &[u8], begin: usize, stop: usize) -> usize {
 /// One chunk per pair of `bounds`, each returned with the offset its sweep
 /// stopped at (the start of the first row past its boundary, or the end of the
 /// file) and, when the fused join is running, the worker's own joined part.
+/// `Err` when the heap has no room for the list they are returned in.
 #[allow(clippy::type_complexity)]
 fn sweep_chunks(
     side: &Side,
@@ -2698,7 +2720,7 @@ fn sweep_chunks(
     key_size: usize,
     opt: &Options,
     sink: Option<&RowSink<'_>>,
-) -> Vec<Result<(Chunk, usize, Option<Part>)>> {
+) -> Result<Vec<Result<(Chunk, usize, Option<Part>)>>> {
     // Chosen once for the file, so that a pair with no JSON reading of text
     // keys asks nothing more of a row than it did.
     if side.slab.json_text() {
@@ -2719,7 +2741,7 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
     key_size: usize,
     opt: &Options,
     sink: Option<&RowSink<'_>>,
-) -> Vec<Result<(Chunk, usize, Option<Part>)>> {
+) -> Result<Vec<Result<(Chunk, usize, Option<Part>)>>> {
     let data = side.slab.data();
     let parts = bounds.len() - 1;
     // Asked once for the file rather than once a row (see `key_hash_plain`).
@@ -2872,7 +2894,7 @@ fn sweep_columnar(
             chunk.check.push(check_of(h));
         }
         Ok(chunk)
-    });
+    })?;
     results.into_iter().collect()
 }
 
@@ -2898,13 +2920,13 @@ fn chunk_bounds(
     threads: usize,
     dialect: Dialect,
     counted: bool,
-) -> Vec<usize> {
+) -> Result<Vec<usize>> {
     let end = data.len();
     // Uncounted, a CSV split is walked like a JSON one: to the next newline,
     // whatever the quotes say. That is a guess, and `sweep_text` checks it.
     let quoted = dialect == Dialect::Csv && counted;
     if threads <= 1 || end - from < CHUNKING_THRESHOLD {
-        return vec![from, end];
+        return Ok(vec![from, end]);
     }
     let nominal: Vec<usize> = (1..threads)
         .map(|i| from + (end - from) * i / threads)
@@ -2918,7 +2940,7 @@ fn chunk_bounds(
                 .filter(|&at| at > from && at < end),
         );
         bounds.push(end);
-        return bounds;
+        return Ok(bounds);
     }
     let indent = if array { json_row_indent(data) } else { None };
 
@@ -2943,7 +2965,7 @@ fn chunk_bounds(
         edges.extend_from_slice(&nominal);
         let each = in_parallel(nominal.len(), |i| {
             Ok(count_byte(data, edges[i], edges[i + 1], b'"'))
-        });
+        })?;
         let mut running = 0usize;
         each.into_iter()
             .map(|r| {
@@ -2978,7 +3000,7 @@ fn chunk_bounds(
         }
     }
     bounds.push(end);
-    bounds
+    Ok(bounds)
 }
 
 /// The first JSON row start at or after `at`, as a guess: the next line whose
@@ -5354,7 +5376,7 @@ fn json_keys_after_the_first(
     if rows != usize::MAX {
         return json_later_keys(slab, 0, data.len(), array, first, rows, &budget());
     }
-    let bounds = chunk_bounds(data, 0, opt.thread_budget(), Dialect::Json, true);
+    let bounds = chunk_bounds(data, 0, opt.thread_budget(), Dialect::Json, true)?;
     if bounds.len() <= 2 {
         return json_later_keys(slab, 0, data.len(), array, first, usize::MAX, &budget());
     }
@@ -5369,7 +5391,7 @@ fn json_keys_after_the_first(
             usize::MAX,
             &shared,
         )
-    });
+    })?;
     // Each piece holds, and is charged for, the names new to it, so a name
     // that is in every piece is charged once a piece: were a piece to refuse
     // on that count, whether a file is refused would depend on the cores
