@@ -10,10 +10,11 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use crate::columns::{compare_keys, differs};
+use crate::columns::differs_text;
 use crate::contract::{Cell, CellDiff, ColumnStat, Counts, Section, Val};
 use crate::error::{Error, Result};
 use crate::options::Options;
+use crate::sections::{ExportDir, export_headers, write_rows};
 
 /// Rows of text cells, laid end to end in one buffer.
 ///
@@ -101,10 +102,44 @@ impl Packed {
 
     /// Appends one row: a cell per column, `None` where there is no value.
     pub fn push<'a>(&mut self, cells: impl IntoIterator<Item = Option<&'a str>>) -> Result<()> {
+        self.push_in::<false>(cells, "")
+    }
+
+    /// [`Packed::push`] with every buffer grown through a check, so a row
+    /// there is no room for is refused as out of memory, naming `what`, where
+    /// `push` would abort. For a store that is all a run holds of a file and
+    /// grows with it (`native`), not one filled to a budget sized beforehand.
+    /// The buffers grow as `push` grows them, so a row that fits one fits the
+    /// other.
+    pub fn push_checked<'a>(
+        &mut self,
+        cells: impl IntoIterator<Item = Option<&'a str>>,
+        what: &str,
+    ) -> Result<()> {
+        self.push_in::<true>(cells, what)
+    }
+
+    #[inline(always)]
+    fn push_in<'a, const CHECKED: bool>(
+        &mut self,
+        cells: impl IntoIterator<Item = Option<&'a str>>,
+        what: &str,
+    ) -> Result<()> {
         let start = self.text.len();
+        if CHECKED {
+            crate::alloc::room(&mut self.starts, 1, what)?;
+            crate::alloc::room(&mut self.ends, self.width, what)?;
+        }
         self.starts.push(start);
         for cell in cells {
             if let Some(s) = cell {
+                if CHECKED
+                    && self.text.capacity() - self.text.len() < s.len()
+                    && self.text.try_reserve(s.len()).is_err()
+                {
+                    let need = self.text.len().saturating_add(s.len());
+                    return Err(crate::alloc::refuse(what, need));
+                }
                 self.text.push_str(s);
             }
             let end = self.text.len() - start;
@@ -125,8 +160,29 @@ impl Packed {
         cells: impl IntoIterator<Item = Option<&'a str>>,
         opt: &Options,
     ) -> Result<()> {
+        self.push_normalised_in::<false>(cells, opt, "")
+    }
+
+    /// [`Packed::push_normalised`] through [`Packed::push_checked`].
+    pub fn push_normalised_checked<'a>(
+        &mut self,
+        cells: impl IntoIterator<Item = Option<&'a str>>,
+        opt: &Options,
+        what: &str,
+    ) -> Result<()> {
+        self.push_normalised_in::<true>(cells, opt, what)
+    }
+
+    #[inline(always)]
+    fn push_normalised_in<'a, const CHECKED: bool>(
+        &mut self,
+        cells: impl IntoIterator<Item = Option<&'a str>>,
+        opt: &Options,
+        what: &str,
+    ) -> Result<()> {
         if !opt.trim && !opt.ignore_case {
-            return self.push(cells.into_iter().map(|c| c.filter(|s| !s.is_empty())));
+            return self
+                .push_in::<CHECKED>(cells.into_iter().map(|c| c.filter(|s| !s.is_empty())), what);
         }
         let normalised: Vec<Option<Cow<'_, str>>> = cells
             .into_iter()
@@ -141,7 +197,7 @@ impl Packed {
                 (!s.is_empty()).then_some(s)
             })
             .collect();
-        self.push(normalised.iter().map(|c| c.as_deref()))
+        self.push_in::<CHECKED>(normalised.iter().map(|c| c.as_deref()), what)
     }
 
     /// Appends a copy of another store's row, or refuses it as out of memory.
@@ -465,18 +521,20 @@ impl KeyIndex {
             .try_reserve(keys.saturating_sub(self.hashes.len()));
     }
 
-    /// Records `row` as the first holder of a key `find` did not find.
-    fn insert(&mut self, hash: u64, row: usize) {
-        self.hashes.push(hash);
+    /// Records `row` as the first holder of a key `find` did not find, or
+    /// refuses, naming `what`, when the index has no room to grow.
+    fn insert(&mut self, hash: u64, row: usize, what: &str) -> Result<()> {
+        crate::alloc::push(&mut self.hashes, hash, what)?;
         if self.hashes.len() * 2 > self.slots.len() {
             let size = (self.slots.len() * 2).max(1024);
-            self.slots = vec![0; size];
+            self.slots = crate::alloc::filled(0, size, what)?;
             for (r, &h) in self.hashes.iter().enumerate() {
                 Self::place(&mut self.slots, h, r);
             }
         } else {
             Self::place(&mut self.slots, hash, row);
         }
+        Ok(())
     }
 
     fn place(slots: &mut [u64], hash: u64, row: usize) {
@@ -504,10 +562,15 @@ pub struct RowStore {
     /// Each key's row in `rows`.
     index: KeyIndex,
     total: i64,
+    /// What a refusal to grow names: the rows, and the key index.
+    what: [&'static str; 2],
 }
 
 impl RowStore {
-    pub fn new(opt: &Options, compared: &[String]) -> Self {
+    /// An empty store. Every structure in it grows through a check, so a file
+    /// that does not fit is refused naming `what`: its rows (`what[0]`), or
+    /// its key index (`what[1]`).
+    pub fn new(opt: &Options, compared: &[String], what: [&'static str; 2]) -> Self {
         RowStore {
             key: opt.key.clone(),
             compared: compared.to_vec(),
@@ -517,6 +580,7 @@ impl RowStore {
             counts: Vec::new(),
             index: KeyIndex::default(),
             total: 0,
+            what,
         }
     }
 
@@ -537,7 +601,8 @@ impl RowStore {
         opt: &Options,
     ) -> Result<()> {
         self.total += 1;
-        self.rows.push_normalised(cells, opt)?;
+        self.rows
+            .push_normalised_checked(cells, opt, self.what[0])?;
         let last = self.rows.len() - 1;
         let (rows, ks) = (&self.rows, self.key_size);
         let hash = rows.key_hash(last, ks);
@@ -545,8 +610,8 @@ impl RowStore {
             self.counts[first] += 1;
             self.rows.pop();
         } else {
-            self.index.insert(hash, last);
-            self.counts.push(1);
+            self.index.insert(hash, last, self.what[1])?;
+            crate::alloc::push(&mut self.counts, 1, self.what[1])?;
         }
         Ok(())
     }
@@ -576,48 +641,66 @@ impl RowStore {
     }
 
     /// The duplicate-key list: most duplicated first, then by key.
+    ///
+    /// Ordered as row numbers, and only the rows shown become values: every
+    /// duplicated key was copied out first, a `String` a cell, and sorted as
+    /// copies.
     pub fn duplicate_section(&self) -> Result<Section> {
-        let mut entries: Vec<(Vec<Val>, u32)> = self
-            .counts
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| **c > 1)
-            .map(|(row, &count)| {
-                let key = (0..self.key_size)
-                    .map(|i| self.rows.cell(row, i).map(str::to_string))
-                    .collect();
-                (key, count)
-            })
-            .collect();
-        crate::alloc::sort_stable(
-            &mut entries,
-            "the duplicate keys' order",
-            |(x, xn), (y, yn)| yn.cmp(xn).then_with(|| compare_keys(x, y, self.key_size)),
-        )?;
-
-        let truncated = entries.len() > self.max_rows;
-        entries.truncate(self.max_rows);
-        let rows = entries
-            .into_iter()
-            .map(|(key, count)| {
-                let mut out: Vec<Cell> = key.into_iter().map(Cell::Value).collect();
-                out.push(Cell::Count(i64::from(count)));
-                out
-            })
-            .collect();
+        let what = "the duplicate keys";
+        let dups = self.duplicate_keys() as usize;
+        let mut entries: Vec<u32> = crate::alloc::sized(dups, what)?;
+        entries.extend(
+            self.counts
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| **c > 1)
+                .map(|(row, _)| row as u32),
+        );
+        let (rows, ks) = (&self.rows, self.key_size);
+        let shown = in_key_order(&mut entries, self.max_rows, |&x, &y| {
+            let (x, y) = (x as usize, y as usize);
+            self.counts[y]
+                .cmp(&self.counts[x])
+                .then_with(|| rows.key_order(x, rows, y, ks))
+                .then(x.cmp(&y))
+        });
+        let mut out: Vec<Vec<Cell>> = crate::alloc::sized(shown.len(), what)?;
+        for &row in shown {
+            let row = row as usize;
+            let mut cells: Vec<Cell> = crate::alloc::sized(ks + 1, what)?;
+            for i in 0..ks {
+                cells.push(Cell::Value(crate::alloc::val(rows.cell(row, i), what)?));
+            }
+            cells.push(Cell::Count(i64::from(self.counts[row])));
+            out.push(cells);
+        }
 
         let mut cols = self.key.clone();
         cols.push("count".to_string());
         Ok(Section {
             cols,
-            rows,
-            truncated,
+            rows: out,
+            truncated: dups > self.max_rows,
         })
     }
 
     /// The compared column names this store was built for.
     pub fn compared(&self) -> &[String] {
         &self.compared
+    }
+}
+
+/// Sorts `list` by `cmp` far enough that its first `keep` entries are the
+/// least, in order, and returns them: what a capped list shows. `cmp` must
+/// be a total order (a row number as its last key makes it one).
+fn in_key_order<T>(list: &mut [T], keep: usize, cmp: impl Fn(&T, &T) -> Ordering) -> &[T] {
+    if keep < list.len() {
+        list.select_nth_unstable_by(keep, &cmp);
+        list[..keep].sort_unstable_by(cmp);
+        &list[..keep]
+    } else {
+        list.sort_unstable_by(cmp);
+        list
     }
 }
 
@@ -635,8 +718,32 @@ pub struct Joined {
     pub changed_written: bool,
 }
 
+/// The full outer join of two stores on the composite key, as row numbers.
+///
+/// The report's rows and the export files are made from these. The join
+/// copied every added, removed and changed row out of the stores first, a
+/// `String` a cell and both whole sides of each changed row, with no refusal:
+/// under a heap limit that copy was where the engine aborted, and it was most
+/// of what a run held beside the stores. A row costs four or
+/// eight bytes here, in lists grown through [`crate::alloc`], and only the
+/// rows the report shows become values ([`Join::into_joined`]); the export
+/// files are written from the stores ([`Join::export`]).
+pub struct Join<'s> {
+    a: &'s RowStore,
+    b: &'s RowStore,
+    counts: Counts,
+    columns: Vec<ColumnStat>,
+    /// A's rows whose key B lacks, in key order: all of them for an export,
+    /// else the report's cap and one more.
+    removed: Vec<u32>,
+    /// B's rows whose key A lacks, the same.
+    added: Vec<u32>,
+    /// Matched rows that differ, A's row and B's, the same.
+    changed: Vec<(u32, u32)>,
+}
+
 /// The full outer join of two stores on the composite key.
-pub fn join(a: &RowStore, b: &RowStore, opt: &Options) -> Result<Joined> {
+pub fn join<'s>(a: &'s RowStore, b: &'s RowStore, opt: &Options) -> Result<Join<'s>> {
     let key_size = opt.key.len();
     let nc = a.compared.len();
 
@@ -644,7 +751,7 @@ pub fn join(a: &RowStore, b: &RowStore, opt: &Options) -> Result<Joined> {
     // their own, so contiguous ranges of rows are joined at once and their
     // parts put together in order. Nearly all of the time is waiting on
     // memory -- B's rows are visited in A's order -- which is what threads
-    // overlap. The sections are sorted by key below, so the order the parts
+    // overlap. The lists are sorted by key below, so the order the parts
     // arrive in cannot show.
     let ways = if a.rows.len().max(b.rows.len()) < 1 << 16 {
         1
@@ -653,38 +760,42 @@ pub fn join(a: &RowStore, b: &RowStore, opt: &Options) -> Result<Joined> {
     };
     let parts = in_ranges(a.rows.len(), ways, |range| join_range(a, b, opt, range));
     let added_parts = in_ranges(b.rows.len(), ways, |range| {
-        range
-            .filter(|&rb| {
-                let hash = b.rows.key_hash(rb, key_size);
-                a.index
-                    .find(hash, |r| a.rows.key_eq(r, &b.rows, rb, key_size))
-                    .is_none()
-            })
-            .map(|rb| to_cells(&b.rows.row(rb)))
-            .collect::<Vec<_>>()
+        let mut added = Vec::new();
+        for rb in range {
+            let hash = b.rows.key_hash(rb, key_size);
+            if a.index
+                .find(hash, |r| a.rows.key_eq(r, &b.rows, rb, key_size))
+                .is_none()
+            {
+                crate::alloc::push(&mut added, rb as u32, "the added rows")?;
+            }
+        }
+        Ok(added)
     });
 
     let mut changed_per = vec![0i64; nc];
     let mut blanked_per = vec![0i64; nc];
     let mut filled_per = vec![0i64; nc];
-    let mut changed: Vec<Vec<Cell>> = Vec::new();
-    let mut changed_a: Vec<Vec<Val>> = Vec::new();
-    let mut changed_b: Vec<Vec<Val>> = Vec::new();
-    let mut removed: Vec<Vec<Cell>> = Vec::new();
+    let mut changed_parts = Vec::with_capacity(parts.len());
+    let mut removed_parts = Vec::with_capacity(parts.len());
     let mut matched = 0i64;
     for part in parts {
+        let part = part?;
         for i in 0..nc {
             changed_per[i] += part.changed_per[i];
             blanked_per[i] += part.blanked_per[i];
             filled_per[i] += part.filled_per[i];
         }
-        changed.extend(part.changed);
-        changed_a.extend(part.changed_a);
-        changed_b.extend(part.changed_b);
-        removed.extend(part.removed);
+        changed_parts.push(part.changed);
+        removed_parts.push(part.removed);
         matched += part.matched;
     }
-    let mut added: Vec<Vec<Cell>> = added_parts.into_iter().flatten().collect();
+    let mut changed = concat(changed_parts, "the changed rows")?;
+    let mut removed = concat(removed_parts, "the removed rows")?;
+    let mut added = concat(
+        added_parts.into_iter().collect::<Result<Vec<_>>>()?,
+        "the added rows",
+    )?;
 
     let columns = (0..nc)
         .map(|i| ColumnStat {
@@ -695,9 +806,27 @@ pub fn join(a: &RowStore, b: &RowStore, opt: &Options) -> Result<Joined> {
         })
         .collect();
 
-    sort_by_key_cells(&mut added, key_size, "the added rows' order")?;
-    sort_by_key_cells(&mut removed, key_size, "the removed rows' order")?;
-    sort_changed_together(&mut changed, &mut changed_a, &mut changed_b, key_size)?;
+    // An export writes every row in key order; a report shows the first
+    // `max_rows`, so only those, and one more to say the cap was reached,
+    // need be put in order.
+    let ordered = if opt.export_dir.is_some() {
+        usize::MAX
+    } else {
+        opt.max_rows.saturating_add(1)
+    };
+    let (ar, br) = (&a.rows, &b.rows);
+    in_key_order(&mut removed, ordered, |&x, &y| {
+        ar.key_order(x as usize, ar, y as usize, key_size)
+            .then(x.cmp(&y))
+    });
+    in_key_order(&mut added, ordered, |&x, &y| {
+        br.key_order(x as usize, br, y as usize, key_size)
+            .then(x.cmp(&y))
+    });
+    in_key_order(&mut changed, ordered, |&(x, _), &(y, _)| {
+        ar.key_order(x as usize, ar, y as usize, key_size)
+            .then(x.cmp(&y))
+    });
 
     let counts = Counts {
         a_rows: a.rows(),
@@ -715,16 +844,148 @@ pub fn join(a: &RowStore, b: &RowStore, opt: &Options) -> Result<Joined> {
         b_dup_rows: b.duplicate_rows(),
     };
 
-    Ok(Joined {
+    Ok(Join {
+        a,
+        b,
         counts,
         columns,
-        changed,
-        added,
         removed,
-        changed_a,
-        changed_b,
-        changed_written: false,
+        added,
+        changed,
     })
+}
+
+impl Join<'_> {
+    /// Writes the uncapped export files, a row at a time from the stores.
+    pub fn export(&self, dir: &ExportDir, opt: &Options, compared: &[String]) -> Result<()> {
+        let (cols, both) = export_headers(opt, compared);
+        let (a, b) = (&self.a.rows, &self.b.rows);
+        write_rows(
+            dir,
+            "added.csv",
+            &cols,
+            self.added.iter().copied(),
+            |r, i| b.cell(r as usize, i),
+        )?;
+        write_rows(
+            dir,
+            "removed.csv",
+            &cols,
+            self.removed.iter().copied(),
+            |r, i| a.cell(r as usize, i),
+        )?;
+        // A changed row is its key, then each compared column's A and B values.
+        let key_size = opt.key.len();
+        write_rows(
+            dir,
+            "changed.csv",
+            &both,
+            self.changed.iter().copied(),
+            |(ra, rb), i| match i.checked_sub(key_size) {
+                None => a.cell(ra as usize, i),
+                Some(m) if m / 2 < compared.len() && m % 2 == 0 => {
+                    a.cell(ra as usize, key_size + m / 2)
+                }
+                Some(m) if m / 2 < compared.len() => b.cell(rb as usize, key_size + m / 2),
+                Some(_) => None,
+            },
+        )
+    }
+
+    /// The report's share of the join: the rows each section shows, and one
+    /// more where there are more, as values. Each through [`crate::alloc`].
+    pub fn into_joined(self, opt: &Options) -> Result<Joined> {
+        let (a, b) = (self.a, self.b);
+        // The cap and one more, which says it was reached: the lists are in
+        // order at least that far, all the way for an export.
+        let shown = |n: usize| n.min(opt.max_rows.saturating_add(1));
+        let removed = values_of(
+            &a.rows,
+            &self.removed[..shown(self.removed.len())],
+            "a removed row",
+        )?;
+        let added = values_of(
+            &b.rows,
+            &self.added[..shown(self.added.len())],
+            "an added row",
+        )?;
+        let pairs = &self.changed[..shown(self.changed.len())];
+        let mut changed: Vec<Vec<Cell>> = crate::alloc::sized(pairs.len(), "the changed rows")?;
+        for &(ra, rb) in pairs {
+            changed.push(changed_row(a, b, ra as usize, rb as usize, opt)?);
+        }
+        Ok(Joined {
+            counts: self.counts,
+            columns: self.columns,
+            changed,
+            added,
+            removed,
+            changed_a: Vec::new(),
+            changed_b: Vec::new(),
+            changed_written: false,
+        })
+    }
+}
+
+/// `rows`' rows `which`, each a cell per column.
+fn values_of(rows: &Packed, which: &[u32], what: &str) -> Result<Vec<Vec<Cell>>> {
+    let mut out: Vec<Vec<Cell>> = crate::alloc::sized(which.len(), what)?;
+    for &row in which {
+        let mut cells: Vec<Cell> = crate::alloc::sized(rows.width(), what)?;
+        for i in 0..rows.width() {
+            cells.push(Cell::Value(crate::alloc::val(
+                rows.cell(row as usize, i),
+                what,
+            )?));
+        }
+        out.push(cells);
+    }
+    Ok(out)
+}
+
+/// A changed row as the report shows it: A's key, then the cells that differ.
+fn changed_row(
+    a: &RowStore,
+    b: &RowStore,
+    ra: usize,
+    rb: usize,
+    opt: &Options,
+) -> Result<Vec<Cell>> {
+    let what = "a changed row";
+    let key_size = a.key_size;
+    let mut cells: Vec<CellDiff> = Vec::new();
+    for i in 0..a.compared.len() {
+        let (x, y) = (a.rows.cell(ra, key_size + i), b.rows.cell(rb, key_size + i));
+        if x != y && differs_text(x, y, opt) {
+            let diff = CellDiff {
+                column: i,
+                a: crate::alloc::val(x, what)?,
+                b: crate::alloc::val(y, what)?,
+            };
+            crate::alloc::push(&mut cells, diff, what)?;
+        }
+    }
+    let mut row: Vec<Cell> = crate::alloc::sized(key_size + 1, what)?;
+    for i in 0..key_size {
+        row.push(Cell::Value(crate::alloc::val(a.rows.cell(ra, i), what)?));
+    }
+    row.push(Cell::Diffs(cells));
+    Ok(row)
+}
+
+/// The parts' lists end to end, in part order.
+fn concat<T>(mut parts: Vec<Vec<T>>, what: &str) -> Result<Vec<T>> {
+    let total: usize = parts.iter().map(Vec::len).sum();
+    let Some(first) = parts.first_mut() else {
+        return Ok(Vec::new());
+    };
+    let mut all = std::mem::take(first);
+    let more = total - all.len();
+    crate::alloc::grow(&mut all, more, what)?;
+    for part in parts.into_iter().skip(1) {
+        all.extend(part);
+    }
+    Ok(all)
 }
 
 /// What one range of A's rows contributes to the join.
@@ -732,14 +993,12 @@ struct Part {
     changed_per: Vec<i64>,
     blanked_per: Vec<i64>,
     filled_per: Vec<i64>,
-    changed: Vec<Vec<Cell>>,
-    changed_a: Vec<Vec<Val>>,
-    changed_b: Vec<Vec<Val>>,
-    removed: Vec<Vec<Cell>>,
+    changed: Vec<(u32, u32)>,
+    removed: Vec<u32>,
     matched: i64,
 }
 
-fn join_range(a: &RowStore, b: &RowStore, opt: &Options, rows: Range<usize>) -> Part {
+fn join_range(a: &RowStore, b: &RowStore, opt: &Options, rows: Range<usize>) -> Result<Part> {
     let key_size = opt.key.len();
     let nc = a.compared.len();
     let mut out = Part {
@@ -747,8 +1006,6 @@ fn join_range(a: &RowStore, b: &RowStore, opt: &Options, rows: Range<usize>) -> 
         blanked_per: vec![0; nc],
         filled_per: vec![0; nc],
         changed: Vec::new(),
-        changed_a: Vec::new(),
-        changed_b: Vec::new(),
         removed: Vec::new(),
         matched: 0,
     };
@@ -758,21 +1015,19 @@ fn join_range(a: &RowStore, b: &RowStore, opt: &Options, rows: Range<usize>) -> 
             .index
             .find(hash, |r| b.rows.key_eq(r, &a.rows, ra, key_size));
         let Some(rb) = found else {
-            out.removed.push(to_cells(&a.rows.row(ra)));
+            crate::alloc::push(&mut out.removed, ra as u32, "the removed rows")?;
             continue;
         };
         out.matched += 1;
 
-        let mut cells: Vec<CellDiff> = Vec::new();
+        let mut differ = false;
         for i in 0..nc {
-            // Equal text is never a difference, with or without a tolerance,
-            // so only the cells that differ as text become values.
+            // Equal text is never a difference, with or without a tolerance.
             if a.rows.cell_bytes(ra, key_size + i) == b.rows.cell_bytes(rb, key_size + i) {
                 continue;
             }
             let (x, y) = (a.rows.cell(ra, key_size + i), b.rows.cell(rb, key_size + i));
-            let (x, y) = (x.map(str::to_string), y.map(str::to_string));
-            if differs(&x, &y, opt) {
+            if differs_text(x, y, opt) {
                 if y.is_none() {
                     out.blanked_per[i] += 1;
                 }
@@ -780,26 +1035,14 @@ fn join_range(a: &RowStore, b: &RowStore, opt: &Options, rows: Range<usize>) -> 
                     out.filled_per[i] += 1;
                 }
                 out.changed_per[i] += 1;
-                cells.push(CellDiff {
-                    column: i,
-                    a: x,
-                    b: y,
-                });
+                differ = true;
             }
         }
-        if !cells.is_empty() {
-            let (ar, br) = (a.rows.row(ra), b.rows.row(rb));
-            let mut row: Vec<Cell> = ar[..key_size]
-                .iter()
-                .map(|v| Cell::Value(v.clone()))
-                .collect();
-            row.push(Cell::Diffs(cells));
-            out.changed.push(row);
-            out.changed_a.push(ar);
-            out.changed_b.push(br);
+        if differ {
+            crate::alloc::push(&mut out.changed, (ra as u32, rb as u32), "the changed rows")?;
         }
     }
-    out
+    Ok(out)
 }
 
 /// `f` over `0..n` split into `ways` contiguous ranges, each on a thread of
@@ -823,49 +1066,6 @@ fn in_ranges<T: Send>(n: usize, ways: usize, f: impl Fn(Range<usize>) -> T + Syn
         }
         out
     })
-}
-
-fn to_cells(row: &[Val]) -> Vec<Cell> {
-    row.iter().map(|v| Cell::Value(v.clone())).collect()
-}
-
-/// Sorts rows by their key cells, as `sort_by` would: see
-/// [`crate::alloc::sort_stable`] for why not with `sort_by`.
-fn sort_by_key_cells(rows: &mut [Vec<Cell>], key_size: usize, what: &str) -> Result<()> {
-    crate::alloc::sort_stable(rows, what, |x, y| {
-        for i in 0..key_size {
-            let ord = match (x[i].value(), y[i].value()) {
-                (None, None) => std::cmp::Ordering::Equal,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (Some(a), Some(b)) => a.cmp(b),
-            };
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
-            }
-        }
-        std::cmp::Ordering::Equal
-    })
-}
-
-/// Sorts changed rows by key while keeping the parallel A and B row lists in
-/// step, which `--export-dir` relies on: one checked order, put into all
-/// three lists by swaps, where a copy of each list was made before.
-fn sort_changed_together(
-    changed: &mut [Vec<Cell>],
-    changed_a: &mut [Vec<Val>],
-    changed_b: &mut [Vec<Val>],
-    key_size: usize,
-) -> Result<()> {
-    let mut order = crate::alloc::stable_order(changed_a, "the changed rows' order", |x, y| {
-        compare_keys(x, y, key_size)
-    })?;
-    crate::alloc::in_order(&mut order, |i, j| {
-        changed.swap(i, j);
-        changed_a.swap(i, j);
-        changed_b.swap(i, j);
-    });
-    Ok(())
 }
 
 #[cfg(test)]

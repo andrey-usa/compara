@@ -167,7 +167,7 @@ fn export(dir: &ExportDir, joined: &Joined, opt: &Options, compared: &[String]) 
 /// no refusal: for a 100,000-row file against 10,000, 90,000 removed rows of
 /// 20 cells, and under a heap limit the copy was where the export aborted
 /// ("memory allocation of 480 bytes failed", every run from 154 to 218 MB).
-fn write_rows<'a, R: Copy>(
+pub(crate) fn write_rows<'a, R: Copy>(
     dir: &ExportDir,
     name: &str,
     header: &[String],

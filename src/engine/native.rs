@@ -14,7 +14,7 @@ use crate::error::{Error, Result};
 use crate::options::Options;
 use crate::phases::Phases;
 use crate::rowstore::{RowStore, join};
-use crate::sections::assemble;
+use crate::sections::{ExportDir, sections};
 
 pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResult> {
     let a_header = read_header(a_path, opt)?;
@@ -24,12 +24,12 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
 
     // The two files share nothing until the join, so with a second thread to
     // spare they are read at once.
-    let read_b = || read_store(b_path, &b_header, &resolved.compared, opt);
+    let read_b = || read_store(b_path, &b_header, &resolved.compared, opt, STORE_B);
     let (a, b) = if opt.thread_budget() > 1 {
         std::thread::scope(|scope| {
             // Refused a thread, B is read here, after A.
             let b = crate::parallel::spawn(scope, &read_b);
-            let a = read_store(a_path, &a_header, &resolved.compared, opt);
+            let a = read_store(a_path, &a_header, &resolved.compared, opt, STORE_A);
             let b = b
                 .join()
                 .unwrap_or_else(|_| Err(Error::new("reading the B file panicked")));
@@ -37,7 +37,7 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
         })
     } else {
         (
-            read_store(a_path, &a_header, &resolved.compared, opt),
+            read_store(a_path, &a_header, &resolved.compared, opt, STORE_A),
             read_b(),
         )
     };
@@ -48,11 +48,19 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
     let dup_b = b.duplicate_section()?;
     let joined = join(&a, &b, opt)?;
     phases.mark("join");
+    if opt.export_dir.is_some() {
+        joined.export(&ExportDir::of(opt)?, opt, &resolved.compared)?;
+    }
     let meta = resolved.meta(&opt.key, a_header.len(), b_header.len());
-    let out = assemble(meta, joined, dup_a, dup_b, opt, &resolved.compared);
+    let joined = joined.into_joined(opt)?;
+    let out = sections(meta, joined, dup_a, dup_b, opt, &resolved.compared);
     phases.mark("assemble");
-    out
+    Ok(out)
 }
+
+/// What each side's store names when it has no room to grow.
+const STORE_A: [&str; 2] = ["the A file's rows", "the A file's key index"];
+const STORE_B: [&str; 2] = ["the B file's rows", "the B file's key index"];
 
 /// A row the `csv` crate could not read, said for what it is. This engine
 /// and `sortmerge` hold cells as text and read UTF-8 only; `turbo` compares
@@ -153,6 +161,7 @@ fn read_store(
     header: &[String],
     compared: &[String],
     opt: &Options,
+    what: [&'static str; 2],
 ) -> Result<RowStore> {
     let key_size = opt.key.len();
     let mut index: Vec<Option<usize>> = Vec::with_capacity(key_size + compared.len());
@@ -160,7 +169,7 @@ fn read_store(
         index.push(header.iter().position(|c| c == name));
     }
 
-    let mut store = RowStore::new(opt, compared);
+    let mut store = RowStore::new(opt, compared, what);
     let mut rdr = reader(path, opt)?;
     let size = crate::source::input_metadata(path)
         .map(|m| m.len())
