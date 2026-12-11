@@ -85,6 +85,23 @@ All notable changes to this project are documented here. The format follows
   a distinct key, are now sorted in place, in the same order. The `native`
   engine's report and export sorts, and `turbo`'s order of the exported
   changed rows, take no unchecked scratch either; the order is unchanged.
+- `--engine native` aborted (exit 134) at every heap limit (`ulimit -d`, or
+  a container's) below the one it answered at: none of its allocations had
+  a refusal, and its join copied every added, removed and changed row, a
+  string a cell, before the report kept its first 50,000. It now joins on
+  row numbers, grows its stores through checks and turns only the rows the
+  report shows into values, so a run that does not fit is refused (exit 2,
+  naming what needed the room) and a run needs less: 100,000 rows against
+  10,000 answer from about 116 MB, where every run up to 176 MB aborted,
+  and the 200,000-row pair from about 150 MB, where it aborted up to 660
+  MB. The answers and the export files are unchanged; the engine runs
+  about 7% fewer instructions.
+- A CSV whose lines end in a carriage return alone was read whole to sniff
+  its delimiter, by `native` and by `sortmerge`, the engines `auto` hands
+  such a file to: under a heap limit the run aborted (exit 134, "memory
+  allocation of 16777216 bytes failed", a 50,000-row pair at nearly every
+  limit from 4 to 64 MB). The delimiter is sniffed from the header line
+  alone.
 - serde 1.0.230: 1.0.229, which the lockfile had, was yanked upstream.
 
 ## [0.9.1] - 2026-12-03
