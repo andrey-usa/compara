@@ -5,6 +5,6 @@
 # own, as CONTRIBUTING.md describes. The oldest supported Rust is
 # rust-version in Cargo.toml, checked by ci's msrv job.
 [toolchain]
-channel = "1.100.0"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
 profile = "minimal"
