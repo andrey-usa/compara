@@ -25,7 +25,7 @@
 
 use std::cmp::Ordering;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 
@@ -222,9 +222,7 @@ fn reader(path: &Path, opt: &Options) -> Result<csv::Reader<File>> {
         None => {
             // As bytes: a header that is not UTF-8 is for the reader below
             // to refuse by name, not for this line to fail on.
-            let mut line = Vec::new();
-            BufReader::new(&mut file)
-                .read_until(b'\n', &mut line)
+            let line = crate::engine::native::header_line(&mut file)
                 .map_err(|e| Error::new(format!("cannot read {}: {e}", path.display())))?;
             file.seek(SeekFrom::Start(0))?;
             crate::columns::detect_delimiter(&String::from_utf8_lossy(&line))

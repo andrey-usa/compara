@@ -80,9 +80,7 @@ fn reader(path: &Path, opt: &Options) -> Result<csv::Reader<File>> {
         None => {
             // As bytes: a header that is not UTF-8 is for the reader below
             // to refuse by name, not for this line to fail on.
-            let mut line = Vec::new();
-            BufReader::new(&mut file)
-                .read_until(b'\n', &mut line)
+            let line = header_line(&mut file)
                 .map_err(|e| Error::new(format!("cannot read {}: {e}", path.display())))?;
             file.seek(SeekFrom::Start(0))?;
             detect_delimiter(&String::from_utf8_lossy(&line))
@@ -96,6 +94,34 @@ fn reader(path: &Path, opt: &Options) -> Result<csv::Reader<File>> {
         // values, which is a difference to report, not a file to refuse.
         .flexible(true)
         .from_reader(file))
+}
+
+/// The most of a header line the delimiter is sniffed from.
+const HEADER_SNIFF: usize = 64 * 1024;
+
+/// The file's first line, up to either line ending and at most
+/// [`HEADER_SNIFF`] bytes. Read to a `\n` alone, a file whose lines end in a
+/// carriage return was held whole, every time a reader was opened on it: the
+/// read that aborted (exit 134, "memory allocation of 8388608 bytes failed")
+/// for a 50,000-row pair under any heap limit below its size, in `native` and
+/// in `sortmerge`, `auto`'s two engines for such a file. Both sniff with this.
+pub(crate) fn header_line(file: &mut File) -> std::io::Result<Vec<u8>> {
+    let mut r = BufReader::new(file);
+    let mut line = Vec::new();
+    while line.len() < HEADER_SNIFF {
+        let buf = r.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        let take = buf.len().min(HEADER_SNIFF - line.len());
+        if let Some(end) = buf[..take].iter().position(|&c| c == b'\n' || c == b'\r') {
+            line.extend_from_slice(&buf[..end]);
+            break;
+        }
+        line.extend_from_slice(&buf[..take]);
+        r.consume(take);
+    }
+    Ok(line)
 }
 
 fn read_header(path: &Path, opt: &Options) -> Result<Vec<String>> {
