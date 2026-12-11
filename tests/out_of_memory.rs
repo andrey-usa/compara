@@ -1634,3 +1634,96 @@ fn export_band(dir: &Path, a: &Path, b: &Path, export: &Path, out_flag: &str, ca
     // A scan that never reached the export tests nothing.
     assert!(exported > 0, "no run got as far as the export files");
 }
+
+/// `--engine native` refuses, or answers, at every heap limit below the one
+/// it needs, where it aborted at all of them. No allocation of the engine's
+/// was checked: its stores grew as they read, and its join copied every
+/// added, removed and changed row, a `String` a cell, before the report was
+/// cut to its cap. For 100,000 rows against 10,000, every run from 8 to 176
+/// MB ended on signal 6 (`memory allocation of 3 bytes failed`, the removed
+/// rows' copies). The export files are written from the stores.
+#[test]
+fn the_native_engine_refuses_at_the_heap_limit_rather_than_abort() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-native-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    for rows in ["100k", "10k"] {
+        let made = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+            .args(["--rows", rows, "--out-dir"])
+            .arg(&dir)
+            .output()
+            .expect("gen-data");
+        assert!(made.status.success(), "{made:?}");
+    }
+    let (a, b) = (dir.join("100k_a.csv"), dir.join("10k_b.csv"));
+    let export = dir.join("x");
+    let out_flag = format!(
+        "--engine native --threads 4 -o {} --export-dir {}",
+        dir.join("r.html").display(),
+        export.display()
+    );
+    export_band(&dir, &a, &b, &export, &out_flag, &[24, 64, 104, 176]);
+}
+
+/// A pair whose lines end in a carriage return alone, which `turbo` declines,
+/// is refused or compared by `auto` under a heap limit, where it aborted at
+/// every limit up to the file's size. The delimiter was sniffed from the
+/// header read to a `\n`, which such a file does not have: the whole file
+/// was read into memory, by `native` below the sortmerge floor (10 MB) and by
+/// `sortmerge` above it ("memory allocation of 16777216 bytes failed").
+#[test]
+fn a_pair_whose_lines_end_in_a_carriage_return_refuses_at_the_heap_limit_rather_than_abort() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-cr-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let made = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+        .args(["--rows", "50k", "--out-dir"])
+        .arg(&dir)
+        .output()
+        .expect("gen-data");
+    assert!(made.status.success(), "{made:?}");
+    let mut files = Vec::new();
+    for side in ["a", "b"] {
+        let text = fs::read(dir.join(format!("50k_{side}.csv"))).expect("read");
+        let cr: Vec<u8> = text
+            .into_iter()
+            .map(|c| if c == b'\n' { b'\r' } else { c })
+            .collect();
+        let path = dir.join(format!("cr_{side}.csv"));
+        fs::write(&path, cr).expect("write");
+        files.push(path);
+    }
+    let report = dir.join("r.html");
+    let mut failed = Vec::new();
+    let mut by_native = 0;
+    for cap_mb in [4, 6, 8, 12, 16, 24] {
+        let run = run_script(
+            cap_mb * 1024,
+            &files[0],
+            &files[1],
+            &format!("--threads 4 -o {}", report.display()),
+        );
+        by_native += usize::from(run.stderr.contains("with the native engine"));
+        match run.code {
+            Some(0 | 1) => {}
+            Some(2) if run.stderr.contains("out of memory") && run.stderr.contains("needs") => {}
+            _ => failed.push(format!(
+                "{cap_mb} MB: exit {:?}{}: {}",
+                run.code,
+                if run.hung { " (hung)" } else { "" },
+                run.stderr
+                    .lines()
+                    .find(|l| !l.starts_with("note"))
+                    .unwrap_or("")
+            )),
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} runs neither answered nor refused:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+    // Below the floor `auto` hands such a pair to `native`: a scan that never
+    // got there tests half of what it is for.
+    assert!(by_native > 0, "no run was handed to the native engine");
+}
