@@ -69,6 +69,22 @@ All notable changes to this project are documented here. The format follows
   16 threads, about 6.3 MB). That list, the threads', and the lists the
   chunks are then gathered into are now sized before the sweep starts, and
   refused (exit 2) if they do not fit.
+- With `--export-dir` under a heap limit (`ulimit -d`, or a container's),
+  the run could abort (exit 134) where it should have answered or refused:
+  `pqdiff` grew each lane's block of encoded rows with no refusal ("memory
+  allocation of 4194304 bytes failed", 100,000 rows removed from 200,000,
+  182-208 MB), and the export files of the CSV engines were written from a
+  copy of every added, removed and changed cell (90,000 rows removed from
+  100,000: every run from 154 to 218 MB). A block's room is now asked for
+  with a refusal (exit 2), and the files are written from the rows the join
+  holds, without the copy: the CSV runs in that band now answer.
+- With a report (`-o`) under a heap limit, `turbo` could abort (exit 134,
+  "memory allocation of 480000 bytes failed") sorting the report's rows:
+  the stable sort's scratch, whose room was checked first and then freed for
+  the sort, was not always there when the sort asked for it. The rows, each
+  a distinct key, are now sorted in place, in the same order. The `native`
+  engine's report and export sorts, and `turbo`'s order of the exported
+  changed rows, take no unchecked scratch either; the order is unchanged.
 - serde 1.0.230: 1.0.229, which the lockfile had, was yanked upstream.
 
 ## [0.9.1] - 2026-12-03
