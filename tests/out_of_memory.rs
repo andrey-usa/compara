@@ -1789,3 +1789,74 @@ fn a_partitioned_part_whose_lines_end_in_a_carriage_return_is_not_read_whole() {
     );
     assert!(answered > 0, "no run answered");
 }
+
+/// A table partitioned by directory whose part ends its lines in a line feed
+/// but holds one line longer than the heap allows is compared or refused,
+/// where it aborted. Its rows joined into one line of 9 MB with no ending,
+/// it aborted at every limit from 4 to 36 MB on the buffer `read_until`
+/// doubled past the limit, and with the part's own column replaced by the
+/// path's, at every limit to 64 MB, on the copy of the record as well. Every
+/// line and every copy of one grows through a check.
+#[test]
+fn a_partitioned_part_whose_one_line_passes_the_heap_is_refused_not_aborted() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-lf-line-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let made = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+        .args(["--rows", "50k", "--out-dir"])
+        .arg(&dir)
+        .output()
+        .expect("gen-data");
+    assert!(made.status.success(), "{made:?}");
+    let report = dir.join("r.html");
+    let mut failed = Vec::new();
+    // The partition column the part lacks, appended to each row, and one it
+    // has (`region`), replaced in each row.
+    for (table, partition) in [("appended", "date=2026-10-01"), ("replaced", "region=EU")] {
+        let mut sides = Vec::new();
+        for side in ["a", "b"] {
+            let text = fs::read(dir.join(format!("50k_{side}.csv"))).expect("read");
+            let header = text.iter().position(|&c| c == b'\n').expect("header") + 1;
+            let mut one = text[..header].to_vec();
+            one.extend(
+                text[header..]
+                    .strip_suffix(b"\n")
+                    .unwrap_or(&text[header..])
+                    .iter()
+                    .map(|&c| if c == b'\n' { b',' } else { c }),
+            );
+            let part = dir.join(format!("{table}-{side}/{partition}"));
+            fs::create_dir_all(&part).expect("part dir");
+            fs::write(part.join("x.csv"), one).expect("write");
+            sides.push(dir.join(format!("{table}-{side}")));
+        }
+        for cap_mb in [4, 8, 16, 24, 32] {
+            let run = run_script(
+                cap_mb * 1024,
+                &sides[0],
+                &sides[1],
+                &format!("--threads 4 -o {}", report.display()),
+            );
+            match run.code {
+                Some(0 | 1) => {}
+                Some(2) if run.stderr.contains("out of memory") && run.stderr.contains("needs") => {
+                }
+                _ => failed.push(format!(
+                    "{table}, {cap_mb} MB: exit {:?}{}: {}",
+                    run.code,
+                    if run.hung { " (hung)" } else { "" },
+                    run.stderr
+                        .lines()
+                        .find(|l| !l.starts_with("note"))
+                        .unwrap_or("")
+                )),
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} runs neither answered nor refused:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}

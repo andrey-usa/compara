@@ -2198,6 +2198,27 @@ mod tests {
     }
 
     #[test]
+    fn a_checked_lossy_copy_is_the_standard_one() {
+        let mut rng = Rng(0x10551);
+        for case in 0..300 {
+            let len = (rng.next() % 80) as usize;
+            let bytes: Vec<u8> = (0..len)
+                .map(|_| match rng.next() % 6 {
+                    0 => 0x80 + (rng.next() % 0x40) as u8,
+                    1 => 0xC0 + (rng.next() % 0x40) as u8,
+                    _ => b'a' + (rng.next() % 26) as u8,
+                })
+                .collect();
+            let got = lossy(&bytes, "a header").expect("room");
+            assert_eq!(got, String::from_utf8_lossy(&bytes), "case {case}");
+        }
+        assert!(matches!(
+            lossy("é,b".as_bytes(), "a header"),
+            Ok(std::borrow::Cow::Borrowed(_))
+        ));
+    }
+
+    #[test]
     fn a_csv_record_has_its_partition_field_replaced() {
         let mut out = Vec::new();
         let values = ["2026".to_string(), "a,b".to_string()];
