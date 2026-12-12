@@ -126,9 +126,11 @@ All notable changes to this project are documented here. The format follows
   the heap allows aborted the run under a heap limit (exit 134): a part
   whose rows were one 9 MB line, at every limit from 4 to 36 MB, and to 64
   MB with the part's own partition column replaced, whose record was copied
-  again. Each line, the copy of a record and the header's fields grow
-  through a check, and a line too long for the heap is refused (exit 2),
-  naming the part. Such a part is also copied with fewer instructions: its
+  again. Each line, the copy of a record, the header's fields and the
+  buffers a part is read and copied through grow through a check (the
+  buffers' megabyte aborted the run when the other side's line had taken
+  the heap), and a line too long for the heap is refused (exit 2), naming
+  the part. Such a part is also copied with fewer instructions: its
   line endings are found 32 bytes at a time. The bytes written are
   unchanged.
 - `native` keeps a row's number in 32 bits, and past 4,294,967,294 rows in

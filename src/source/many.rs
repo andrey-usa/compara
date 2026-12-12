@@ -872,6 +872,123 @@ fn read_line(
     Ok(line.len() - start)
 }
 
+/// A reader through a buffer taken with a check, where a `BufReader`'s
+/// allocation has no failure path but the abort.
+struct Buffered<R> {
+    inner: R,
+    buf: Box<[u8]>,
+    at: usize,
+    end: usize,
+}
+
+impl<R: Read> Buffered<R> {
+    fn new(inner: R, size: usize, what: &str) -> Result<Self> {
+        let mut buf = crate::alloc::sized(size, what)?;
+        buf.resize(size, 0u8);
+        Ok(Buffered {
+            inner,
+            buf: buf.into_boxed_slice(),
+            at: 0,
+            end: 0,
+        })
+    }
+}
+
+impl<R: Read> Read for Buffered<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.at == self.end && out.len() >= self.buf.len() {
+            return self.inner.read(out);
+        }
+        let have = std::io::BufRead::fill_buf(self)?;
+        let n = have.len().min(out.len());
+        out[..n].copy_from_slice(&have[..n]);
+        std::io::BufRead::consume(self, n);
+        Ok(n)
+    }
+}
+
+impl<R: Read> std::io::BufRead for Buffered<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.at >= self.end {
+            self.end = self.inner.read(&mut self.buf)?;
+            self.at = 0;
+        }
+        Ok(&self.buf[self.at..self.end])
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.at = (self.at + n).min(self.end);
+    }
+}
+
+/// A writer through a buffer taken with a check, as [`Buffered`]'s is. The
+/// buffer is a slice filled up to `len`: as a `Vec`, which checks its room
+/// again on every write, a part whose column is replaced, written a field at
+/// a time, took 3% more instructions to copy than through a `BufWriter`.
+struct Flushed<W: Write> {
+    inner: W,
+    buf: Box<[u8]>,
+    len: usize,
+}
+
+impl<W: Write> Flushed<W> {
+    fn new(inner: W, size: usize, what: &str) -> Result<Self> {
+        let mut buf = crate::alloc::sized(size, what)?;
+        buf.resize(size, 0u8);
+        Ok(Flushed {
+            inner,
+            buf: buf.into_boxed_slice(),
+            len: 0,
+        })
+    }
+
+    /// The buffer written out, kept for what follows.
+    fn drain(&mut self) -> std::io::Result<()> {
+        self.inner.write_all(&self.buf[..self.len])?;
+        self.len = 0;
+        Ok(())
+    }
+
+    /// [`Write::write_all`] for what does not fit: the buffer is written
+    /// out first, and what is as large as the buffer goes straight through.
+    #[cold]
+    #[inline(never)]
+    fn write_all_past(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.drain()?;
+        if data.len() >= self.buf.len() {
+            return self.inner.write_all(data);
+        }
+        self.buf[..data.len()].copy_from_slice(data);
+        self.len = data.len();
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for Flushed<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.write_all(data)?;
+        Ok(data.len())
+    }
+
+    /// What fits is copied, as `BufWriter`'s does; what does not, by
+    /// [`Flushed::write_all_past`].
+    #[inline]
+    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        let end = self.len + data.len();
+        if end > self.buf.len() {
+            return self.write_all_past(data);
+        }
+        self.buf[self.len..end].copy_from_slice(data);
+        self.len = end;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.drain()?;
+        self.inner.flush()
+    }
+}
+
 /// Whether `bytes` hold an odd number of quotes: a field opened and not yet
 /// closed.
 fn quote_open(bytes: &[u8]) -> bool {
@@ -1034,9 +1151,19 @@ impl Combined {
         values: &[String],
     ) -> Result<u64> {
         let cannot = |e: std::io::Error| Error::new(format!("cannot read {name}: {e}"));
-        let mut input = std::io::BufReader::with_capacity(1 << 20, input);
-        let mut w =
-            std::io::BufWriter::with_capacity(1 << 20, crate::memory::WriteBehind::at(out, base));
+        // The buffers are taken with a check too: the other side's part is
+        // copied on a thread of its own, and when its line took the heap, a
+        // `BufReader`'s or `BufWriter`'s megabyte here aborted the run.
+        let mut input = Buffered::new(
+            input,
+            1 << 20,
+            &format!("the buffer {name} is read through"),
+        )?;
+        let mut w = Flushed::new(
+            crate::memory::WriteBehind::at(out, base),
+            1 << 20,
+            &format!("the buffer {name} is copied through"),
+        )?;
         let mut line = Vec::with_capacity(4096);
         let mut written = 0u64;
         let mut first = true;
@@ -2118,7 +2245,7 @@ mod tests {
             for cr in [false, true] {
                 let want = reference(&text, cr);
                 for capacity in 1..=9 {
-                    let mut input = std::io::BufReader::with_capacity(capacity, &text[..]);
+                    let mut input = Buffered::new(&text[..], capacity, "a buffer").unwrap();
                     let mut got = Vec::new();
                     loop {
                         let mut line = Vec::new();
@@ -2195,6 +2322,30 @@ mod tests {
         // A pretty-printed row cut short, told by its first line.
         let (_, open) = closes("{\n  \"a\": [\n    1,\n");
         assert_eq!(open, Some((1, "{".to_string())));
+    }
+
+    #[test]
+    fn what_is_written_through_a_checked_buffer_comes_out_whole_and_in_order() {
+        let mut rng = Rng(0xf105);
+        for case in 0..200 {
+            let capacity = 1 + (rng.next() % 12) as usize;
+            let mut w = Flushed::new(Vec::new(), capacity, "a buffer").unwrap();
+            let mut want = Vec::new();
+            for _ in 0..(rng.next() % 20) {
+                let piece: Vec<u8> = (0..rng.next() % 30).map(|_| rng.next() as u8).collect();
+                w.write_all(&piece).unwrap();
+                want.extend_from_slice(&piece);
+            }
+            w.flush().unwrap();
+            assert_eq!(w.inner, want, "case {case}, capacity {capacity}");
+            // Read back through a checked buffer, by `read` and by lines.
+            let mut back = Vec::new();
+            Buffered::new(&want[..], capacity, "a buffer")
+                .unwrap()
+                .read_to_end(&mut back)
+                .unwrap();
+            assert_eq!(back, want, "case {case}, capacity {capacity}");
+        }
     }
 
     #[test]
