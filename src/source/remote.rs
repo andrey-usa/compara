@@ -3518,16 +3518,30 @@ mod tests {
         // A port nothing listens on, and nothing can until this test is done:
         // bound and never listened on, it refuses every connection and stays
         // this socket's. One given up would be free for the next server any
-        // other test starts, which would answer in its place.
-        let held = tokio::net::TcpSocket::new_v4().unwrap();
-        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let port = held.local_addr().unwrap().port();
-        let taken = std::net::TcpListener::bind(("127.0.0.1", port)).map(|_| ());
-        assert_eq!(
-            taken.map_err(|e| e.kind()),
-            Err(std::io::ErrorKind::AddrInUse),
-            "no other server can take the port"
-        );
+        // other test starts, which would answer in its place. macOS drops a
+        // connection to a socket that is bound and not listening, so the
+        // client times out instead of being refused: there the port is one
+        // just given up, as before, and the rare race stays.
+        let held = (!cfg!(target_os = "macos")).then(|| {
+            let held = tokio::net::TcpSocket::new_v4().unwrap();
+            held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            held
+        });
+        let port = match &held {
+            Some(held) => held.local_addr().unwrap().port(),
+            None => std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|l| l.local_addr())
+                .map(|a| a.port())
+                .unwrap(),
+        };
+        if held.is_some() {
+            let taken = std::net::TcpListener::bind(("127.0.0.1", port)).map(|_| ());
+            assert_eq!(
+                taken.map_err(|e| e.kind()),
+                Err(std::io::ErrorKind::AddrInUse),
+                "no other server can take the port"
+            );
+        }
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let e = runtime("test")
             .unwrap()
