@@ -82,13 +82,12 @@ All notable changes to this project are documented here. The format follows
   refused (exit 2) if they do not fit.
 - With `--export-dir` under a heap limit (`ulimit -d`, or a container's),
   the run could abort (exit 134) where it should have answered or refused:
-  `pqdiff` grew each lane's block of encoded rows with no refusal ("memory
-  allocation of 4194304 bytes failed", 100,000 rows removed from 200,000,
-  182-208 MB), and the export files of the CSV engines were written from a
-  copy of every added, removed and changed cell (90,000 rows removed from
-  100,000: every run from 154 to 218 MB). A block's room is now asked for
-  with a refusal (exit 2), and the files are written from the rows the join
-  holds, without the copy: the CSV runs in that band now answer.
+  `pqdiff` grew each lane's block of encoded rows with no refusal, and the
+  export files of the CSV engines were written from a copy of every added,
+  removed and changed cell. A block's room is now asked for with a refusal
+  (exit 2), and the files are written from the rows the join holds, without
+  the copy, so CSV runs in the band of limits where that copy aborted them
+  now answer.
 - With a report (`-o`) under a heap limit, `turbo` could abort (exit 134,
   "memory allocation of 480000 bytes failed") sorting the report's rows:
   the stable sort's scratch, whose room was checked first and then freed for
@@ -102,11 +101,9 @@ All notable changes to this project are documented here. The format follows
   string a cell, before the report kept its first 50,000. It now joins on
   row numbers, grows its stores through checks and turns only the rows the
   report shows into values, so a run that does not fit is refused (exit 2,
-  naming what needed the room) and a run needs less: 100,000 rows against
-  10,000 answer from about 116 MB, where every run up to 176 MB aborted,
-  and the 200,000-row pair from about 150 MB, where it aborted up to 660
-  MB. The answers and the export files are unchanged; the engine runs
-  about 7% fewer instructions.
+  naming what needed the room) and a run needs less: pairs that aborted at
+  every limit below the one they answered at now answer under limits well
+  below it. The answers and the export files are unchanged.
 - A CSV whose lines end in a carriage return alone was read whole to sniff
   its delimiter, by `native` and by `sortmerge`, the engines `auto` hands
   such a file to: under a heap limit the run aborted (exit 134, "memory
