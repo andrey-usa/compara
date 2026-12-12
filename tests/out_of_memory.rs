@@ -1727,3 +1727,65 @@ fn a_pair_whose_lines_end_in_a_carriage_return_refuses_at_the_heap_limit_rather_
     // got there tests half of what it is for.
     assert!(by_native > 0, "no run was handed to the native engine");
 }
+
+/// A table partitioned by directory whose part ends its lines in a carriage
+/// return alone is compared or refused under a heap limit, where it aborted
+/// at every limit from 4 to 64 MB for a part of 9 MB: the part was read to
+/// a line feed it does not have, so whole, into a buffer that doubled past
+/// the limit ("memory allocation of 16777216 bytes failed"). It is read a
+/// line at a time, either line ending, into a buffer grown through a check.
+#[test]
+fn a_partitioned_part_whose_lines_end_in_a_carriage_return_is_not_read_whole() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-cr-part-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let made = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+        .args(["--rows", "50k", "--out-dir"])
+        .arg(&dir)
+        .output()
+        .expect("gen-data");
+    assert!(made.status.success(), "{made:?}");
+    let mut sides = Vec::new();
+    for side in ["a", "b"] {
+        let text = fs::read(dir.join(format!("50k_{side}.csv"))).expect("read");
+        let cr: Vec<u8> = text
+            .into_iter()
+            .map(|c| if c == b'\n' { b'\r' } else { c })
+            .collect();
+        let part = dir.join(format!("{side}/date=2026-10-01"));
+        fs::create_dir_all(&part).expect("part dir");
+        fs::write(part.join("x.csv"), cr).expect("write");
+        sides.push(dir.join(side));
+    }
+    let report = dir.join("r.html");
+    let mut failed = Vec::new();
+    let mut answered = 0;
+    for cap_mb in [4, 8, 16, 24, 40, 64] {
+        let run = run_script(
+            cap_mb * 1024,
+            &sides[0],
+            &sides[1],
+            &format!("--threads 4 -o {}", report.display()),
+        );
+        match run.code {
+            Some(0 | 1) => answered += 1,
+            Some(2) if run.stderr.contains("out of memory") && run.stderr.contains("needs") => {}
+            _ => failed.push(format!(
+                "{cap_mb} MB: exit {:?}{}: {}",
+                run.code,
+                if run.hung { " (hung)" } else { "" },
+                run.stderr
+                    .lines()
+                    .find(|l| !l.starts_with("note"))
+                    .unwrap_or("")
+            )),
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} runs neither answered nor refused:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+    assert!(answered > 0, "no run answered");
+}

@@ -527,6 +527,132 @@ fn partition_directories_are_columns() {
     }
 }
 
+/// Two parts alike to the byte whose lines end in a carriage return alone
+/// are both read, as their copies with line feeds are. No header was found
+/// in such a part, so the whole first part was taken for its header, the
+/// second matched it, and was blanked out as a repeated header: the side
+/// was its first part alone, 3,001 rows for 6,002 and 1 duplicated key for
+/// 3,000, and the run said nothing (exit 0).
+#[test]
+fn two_parts_alike_whose_lines_end_in_a_carriage_return_are_both_read() {
+    let d = scratch("cr-twins");
+    let gen_dir = d.0.join("gen");
+    generate(&gen_dir, "p", "3k", "1", &[]);
+    let lf = std::fs::read(gen_dir.join("p_a.csv")).unwrap();
+    let cr: Vec<u8> = lf
+        .iter()
+        .map(|&c| if c == b'\n' { b'\r' } else { c })
+        .collect();
+    for (ending, text) in [("lf", &lf), ("cr", &cr)] {
+        let dir = d.0.join(format!("twins-{ending}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for part in ["part-0.csv", "part-1.csv"] {
+            std::fs::write(dir.join(part), text).unwrap();
+        }
+    }
+    let one = gen_dir.join("p_a.csv").to_string_lossy().into_owned();
+    let path = |s: &str| d.0.join(s).to_string_lossy().into_owned();
+    let want = compare(&path("twins-lf"), &one, &KEY);
+    assert_eq!(want.0, 0, "{}", want.1);
+    let rows = |summary: &str| -> u64 {
+        let v: serde_json::Value = serde_json::from_str(summary).unwrap();
+        v["counts"]["a_rows"].as_u64().unwrap()
+    };
+    let lines = lf.iter().filter(|&&c| c == b'\n').count() as u64 - 1;
+    assert_eq!(rows(&want.2), 2 * lines, "{}", want.2);
+    let got = compare(&path("twins-cr"), &one, &KEY);
+    assert_eq!(rows(&got.2), 2 * lines, "{}", got.1);
+    assert_eq!((got.0, &got.2), (want.0, &want.2), "{}", got.1);
+}
+
+/// Parts whose lines end in a carriage return alone, the classic Mac line
+/// ending, answer as their copies with line feeds do: a glob of them, and a
+/// table partitioned by directory, whose partition value every row gets. A
+/// quoted cell may hold a carriage return of its own. Such a part's header
+/// was not found, so a second part was refused for a header unlike the
+/// first; a partitioned part was read as one line, its partition value
+/// after its last row only. A side whose parts end their lines unalike is
+/// refused, naming both.
+#[test]
+fn parts_whose_lines_end_in_a_carriage_return_answer_as_line_feeds_do() {
+    let d = scratch("cr");
+    let gen_dir = d.0.join("gen");
+    for (p, rows, seed) in [("p", "5k", "1"), ("q", "3k", "2")] {
+        generate(&gen_dir, p, rows, seed, &[]);
+    }
+    let cr = |text: &[u8]| -> Vec<u8> {
+        text.iter()
+            .map(|&c| if c == b'\n' { b'\r' } else { c })
+            .collect()
+    };
+    for side in ["a", "b"] {
+        for (date, p) in [("2026-10-01", "p"), ("2026-10-02", "q")] {
+            let lf = std::fs::read(gen_dir.join(format!("{p}_{side}.csv"))).unwrap();
+            for (ending, text) in [("lf", lf.clone()), ("cr", cr(&lf))] {
+                for dir in [
+                    d.0.join(format!("glob-{ending}-{side}")),
+                    d.0.join(format!("part-{ending}-{side}/date={date}")),
+                ] {
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join(format!("{p}.csv")), &text).unwrap();
+                }
+            }
+        }
+    }
+    let path = |s: &str| d.0.join(s).to_string_lossy().into_owned();
+    let by_date = ["-k", "date,account_id,txn_id", "-i", "updated_at"];
+    for (layout, key) in [("glob", &KEY[..]), ("part", &by_date[..])] {
+        let want = compare(
+            &path(&format!("{layout}-lf-a")),
+            &path(&format!("{layout}-lf-b")),
+            key,
+        );
+        assert_eq!(want.0, 1, "{layout}: {}", want.1);
+        let got = compare(
+            &path(&format!("{layout}-cr-a")),
+            &path(&format!("{layout}-cr-b")),
+            key,
+        );
+        assert_eq!((got.0, &got.2), (want.0, &want.2), "{layout}: {}", got.1);
+    }
+
+    // A quoted cell holding a carriage return, against the same rows with
+    // line feeds and one more.
+    for (side, text) in [
+        ("a", "id,v\r1,\"x\ry\"\r2,b\r"),
+        ("b", "id,v\n1,\"x\ry\"\n2,b\n3,c\n"),
+    ] {
+        let dir = d.0.join(format!("quoted-{side}/date=2026-10-01"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("x.csv"), text).unwrap();
+    }
+    let got = compare(&path("quoted-a"), &path("quoted-b"), &["-k", "date,id"]);
+    assert_eq!(got.0, 1, "{}", got.1);
+    for count in [
+        "\"a_rows\":2",
+        "\"added\":1",
+        "\"changed\":0",
+        "\"removed\":0",
+    ] {
+        assert!(got.2.contains(count), "{count}: {}", got.2);
+    }
+
+    // One part of line feeds, one of carriage returns.
+    let mixed = d.0.join("mixed");
+    std::fs::create_dir_all(&mixed).unwrap();
+    std::fs::copy(d.0.join("glob-lf-a/p.csv"), mixed.join("p.csv")).unwrap();
+    std::fs::copy(d.0.join("glob-cr-a/q.csv"), mixed.join("q.csv")).unwrap();
+    let got = compare(&path("mixed"), &path("glob-lf-b"), &KEY);
+    assert_eq!(got.0, 2, "{}", got.1);
+    assert!(
+        got.1
+            .contains("q.csv ends its lines with a carriage return alone but")
+            && got.1.contains("p.csv with a line feed"),
+        "{}",
+        got.1
+    );
+}
+
 /// `--exit-zero`: differences are reported and the process still succeeds,
 /// for a scheduled job; an error is still an error.
 #[test]

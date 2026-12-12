@@ -110,6 +110,17 @@ All notable changes to this project are documented here. The format follows
   allocation of 16777216 bytes failed", a 50,000-row pair at nearly every
   limit from 4 to 64 MB). The delimiter is sniffed from the header line
   alone.
+- A directory or glob of CSV parts whose lines end in a carriage return
+  alone had no header found in its parts: a second part was refused for a
+  header unlike the first's, or, alike to the byte, blanked out as a
+  repeated header, so the side was its first part alone and the run said
+  nothing (two such parts of 20,002 rows each counted 20,002 rows, exit 0).
+  A table partitioned by directory read such a part as one line, held
+  whole: its partition value went after its last row only, and under a heap
+  limit the run aborted (exit 134; a 9 MB part at every limit from 4 to 64
+  MB). Such a part's header ends at either line ending, a partitioned part
+  is read a line at a time, and a side whose parts end their lines unalike
+  is refused (exit 2), naming both.
 - serde 1.0.230: 1.0.229, which the lockfile had, was yanked upstream.
 
 ## [0.9.1] - 2026-12-03

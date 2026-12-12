@@ -763,18 +763,107 @@ pub(crate) fn compression(head: &[u8]) -> Option<&'static str> {
 }
 
 /// The length of the first record of `text`, its line ending included,
-/// minding quotes: a quoted header field may hold a newline. `None` when no
-/// newline ends it within `text`.
+/// minding quotes: a quoted header field may hold a newline. A carriage
+/// return outside quotes ends it too, with the line feed that follows it if
+/// one does, as the `csv` crate's readers end a row: a part whose lines end
+/// in a carriage return alone had no header found, so its first 16 MB were
+/// taken for one, and a second such part was refused for a header unlike
+/// the first, or, alike to the byte, blanked out whole. `None` when no line
+/// ending ends it within `text`; a carriage return that is the last byte
+/// of `text` is not taken for one, since a line feed may follow it.
 fn first_record(text: &[u8]) -> Option<usize> {
     let mut quoted = false;
     for (i, &b) in text.iter().enumerate() {
         match b {
             b'"' => quoted = !quoted,
             b'\n' if !quoted => return Some(i + 1),
+            b'\r' if !quoted && i + 1 < text.len() => {
+                return Some(i + 1 + usize::from(text[i + 1] == b'\n'));
+            }
             _ => {}
         }
     }
     None
+}
+
+/// Where the first line ending in `bytes` is: the first line feed, or with
+/// `cr` the first line feed or carriage return. A block of 32 bytes at a
+/// time is tested whole, which the compiler does with vector compares, and
+/// only the block that holds one is searched byte by byte.
+fn line_end(bytes: &[u8], cr: bool) -> Option<usize> {
+    const BLOCK: usize = 32;
+    let stop = |b: u8| b == b'\n' || (cr && b == b'\r');
+    let mut from = 0;
+    for block in bytes.as_chunks::<BLOCK>().0 {
+        let any = block.iter().fold(0u8, |any, &b| {
+            any | u8::from(b == b'\n') | (u8::from(cr) & u8::from(b == b'\r'))
+        });
+        if any != 0 {
+            break;
+        }
+        from += BLOCK;
+    }
+    bytes[from..]
+        .iter()
+        .position(|&b| stop(b))
+        .map(|at| from + at)
+}
+
+/// Appends one line of `input` to `line`, its ending included; the bytes
+/// read, 0 at the end. A line ends at a line feed, or with `cr` at a
+/// carriage return as well, and a carriage return followed by a line feed
+/// ends it with both. `line` grows through a check, so a line the heap has
+/// no room for is refused, naming `what`, where `read_until` aborts.
+fn read_line(
+    input: &mut impl std::io::BufRead,
+    line: &mut Vec<u8>,
+    cr: bool,
+    what: &str,
+    cannot: impl Fn(std::io::Error) -> Error,
+) -> Result<usize> {
+    let start = line.len();
+    let mut ended = false;
+    while !ended {
+        let buf = match input.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(cannot(e)),
+        };
+        if buf.is_empty() {
+            break;
+        }
+        let take = match line_end(buf, cr) {
+            Some(at) => {
+                ended = true;
+                at + 1
+            }
+            None => buf.len(),
+        };
+        crate::alloc::room(line, take, what)?;
+        line.extend_from_slice(&buf[..take]);
+        input.consume(take);
+    }
+    if ended && line.ends_with(b"\r") {
+        // The line feed that may follow, in the next block read.
+        let next = loop {
+            match input.fill_buf() {
+                Ok(buf) => break buf.first().copied(),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(cannot(e)),
+            }
+        };
+        if next == Some(b'\n') {
+            crate::alloc::push(line, b'\n', what)?;
+            input.consume(1);
+        }
+    }
+    Ok(line.len() - start)
+}
+
+/// Whether `bytes` hold an odd number of quotes: a field opened and not yet
+/// closed.
+fn quote_open(bytes: &[u8]) -> bool {
+    bytes.iter().filter(|&&b| b == b'"').count() % 2 == 1
 }
 
 /// A header as compared between parts: no byte-order mark, no line ending.
@@ -803,6 +892,9 @@ pub(crate) struct Combined {
     pub(crate) parts: usize,
     /// The table's partition columns, from its paths.
     partitions: Vec<String>,
+    /// Whether the text parts end their lines in a carriage return alone, as
+    /// the first one's header does.
+    cr: Option<bool>,
 }
 
 impl Combined {
@@ -821,6 +913,7 @@ impl Combined {
             starts: Vec::new(),
             parts: 0,
             partitions: Vec::new(),
+            cr: None,
         };
         Ok((combined, temp))
     }
@@ -953,14 +1046,40 @@ impl Combined {
             written += bytes.len() as u64;
             w.write_all(bytes)
         };
+        // A part whose first line ends in a carriage return alone is read by
+        // lines that end in either, as the `csv` crate's readers take it. Read
+        // to a line feed alone, such a part was one line, held whole with a
+        // copy of it and every field it seemed to have as its header, and its
+        // partition values went after its last row only. A part of line feeds
+        // is read as it was, to a line feed, byte for byte.
+        let what = format!("a line of {name}");
+        let mut cr = false;
         loop {
             line.clear();
-            if std::io::BufRead::read_until(&mut input, b'\n', &mut line).map_err(cannot)? == 0 {
+            let read = if first {
+                // A carriage return inside a quoted name does not end the
+                // header; a line feed does, as it did.
+                let mut read = read_line(&mut input, &mut line, true, &what, cannot)?;
+                while line.ends_with(b"\r") && quote_open(&line) {
+                    match read_line(&mut input, &mut line, true, &what, cannot)? {
+                        0 => break,
+                        more => read += more,
+                    }
+                }
+                cr = line.ends_with(b"\r");
+                read
+            } else if cr {
+                read_line(&mut input, &mut line, true, &what, cannot)?
+            } else {
+                std::io::BufRead::read_until(&mut input, b'\n', &mut line).map_err(cannot)?
+            };
+            if read == 0 {
                 break;
             }
             let body_end = line.len()
                 - usize::from(line.ends_with(b"\n"))
-                - usize::from(line.ends_with(b"\r\n"));
+                - usize::from(line.ends_with(b"\r\n"))
+                - usize::from(cr && line.ends_with(b"\r"));
             let (body, ending) = line.split_at(body_end);
             let ending: &[u8] = if ending.is_empty() { b"\n" } else { ending };
             if first {
@@ -1154,6 +1273,32 @@ impl Combined {
                 }
                 let header_len = header_len.unwrap_or(head.len().min(len as usize));
                 let header = &head[..header_len];
+                // The engine that ends a row at a line feed alone, `turbo`,
+                // declines a file whose first line ends in a carriage return
+                // alone, by that line: a part of such lines after a first of
+                // line feeds would be read as one row.
+                let cr = header.ends_with(b"\r");
+                match self.cr {
+                    None => self.cr = Some(cr),
+                    Some(first) if first != cr => {
+                        let ends = |cr: bool| {
+                            if cr {
+                                "a carriage return alone"
+                            } else {
+                                "a line feed"
+                            }
+                        };
+                        return Err(Error::new(format!(
+                            "{name} ends its lines with {} but {} with {}; the parts of one side \
+                             are read as one table and must end their lines alike: give the \
+                             parts line feeds (tr '\\r' '\\n' < part > copy)",
+                            ends(cr),
+                            self.first,
+                            ends(first)
+                        )));
+                    }
+                    _ => {}
+                }
                 match &self.header {
                     None => self.header = Some(bare_header(header).to_vec()),
                     Some(first) => {
@@ -1868,6 +2013,76 @@ mod tests {
         assert_eq!(first_record(b"\"a\nx\",b\r\n1,2"), Some(9));
         assert_eq!(first_record(b"a,b"), None);
         assert_eq!(bare_header(b"\xEF\xBB\xBFa,b\r\n"), b"a,b");
+        // A carriage return alone ends it, outside quotes, unless it is the
+        // last byte there is, where a line feed may follow.
+        assert_eq!(first_record(b"a,b\r1,2\r"), Some(4));
+        assert_eq!(first_record(b"\"a\rx\",b\r1,2"), Some(8));
+        assert_eq!(first_record(b"a,b\r"), None);
+        assert_eq!(bare_header(b"a,b\r"), b"a,b");
+    }
+
+    /// Lines read through buffers of every small size, so an ending falls
+    /// across a block's edge and a carriage return is the last byte of one,
+    /// are the lines a byte-at-a-time split of the same text gives, with
+    /// either ending and with a line feed alone.
+    #[test]
+    fn lines_read_by_blocks_are_the_lines_split_a_byte_at_a_time() {
+        fn reference(text: &[u8], cr: bool) -> Vec<Vec<u8>> {
+            let (mut lines, mut line) = (Vec::new(), Vec::new());
+            let mut i = 0;
+            while i < text.len() {
+                line.push(text[i]);
+                if text[i] == b'\n' || (cr && text[i] == b'\r') {
+                    if text[i] == b'\r' && text.get(i + 1) == Some(&b'\n') {
+                        line.push(b'\n');
+                        i += 1;
+                    }
+                    lines.push(std::mem::take(&mut line));
+                }
+                i += 1;
+            }
+            if !line.is_empty() {
+                lines.push(line);
+            }
+            lines
+        }
+        let mut rng = Rng(0x5eed);
+        let cannot = |e: std::io::Error| Error::new(e.to_string());
+        for case in 0..400 {
+            let len = (rng.next() % 300) as usize;
+            let text: Vec<u8> = (0..len)
+                .map(|_| match rng.next() % 8 {
+                    0 => b'\n',
+                    1 | 2 => b'\r',
+                    _ => b'a' + (rng.next() % 26) as u8,
+                })
+                .collect();
+            // Runs past a block of 32 with no ending at all, too.
+            let text = if case % 5 == 0 {
+                [&text[..], &[b'x'; 70][..], &text[..]].concat()
+            } else {
+                text
+            };
+            for cr in [false, true] {
+                let want = reference(&text, cr);
+                for capacity in 1..=9 {
+                    let mut input = std::io::BufReader::with_capacity(capacity, &text[..]);
+                    let mut got = Vec::new();
+                    loop {
+                        let mut line = Vec::new();
+                        let n = read_line(&mut input, &mut line, cr, "a line", cannot).unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        assert_eq!(n, line.len());
+                        got.push(line);
+                    }
+                    assert_eq!(got, want, "case {case}, cr {cr}, capacity {capacity}");
+                    let at = text.iter().position(|&b| b == b'\n' || (cr && b == b'\r'));
+                    assert_eq!(line_end(&text, cr), at, "case {case}, cr {cr}");
+                }
+            }
+        }
     }
 
     /// The line a row the text ends inside opened on, and its text.
