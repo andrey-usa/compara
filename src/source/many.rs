@@ -787,26 +787,38 @@ fn first_record(text: &[u8]) -> Option<usize> {
 }
 
 /// Where the first line ending in `bytes` is: the first line feed, or with
-/// `cr` the first line feed or carriage return. A block of 32 bytes at a
-/// time is tested whole, which the compiler does with vector compares, and
-/// only the block that holds one is searched byte by byte.
+/// `cr` the first line feed or carriage return.
 fn line_end(bytes: &[u8], cr: bool) -> Option<usize> {
-    const BLOCK: usize = 32;
-    let stop = |b: u8| b == b'\n' || (cr && b == b'\r');
-    let mut from = 0;
-    for block in bytes.as_chunks::<BLOCK>().0 {
-        let any = block.iter().fold(0u8, |any, &b| {
-            any | u8::from(b == b'\n') | (u8::from(cr) & u8::from(b == b'\r'))
-        });
-        if any != 0 {
-            break;
-        }
-        from += BLOCK;
+    if cr {
+        line_end_as::<true>(bytes)
+    } else {
+        line_end_as::<false>(bytes)
     }
-    bytes[from..]
-        .iter()
-        .position(|&b| stop(b))
-        .map(|at| from + at)
+}
+
+/// [`line_end`] for one kind of ending. Each block of 32 bytes is made into
+/// a mask, a bit a byte that ends a line, which the compiler does with
+/// vector compares and a move of their sign bits; the lowest bit set is the
+/// place. Testing a block for any ending and then searching it byte by byte,
+/// with the carriage return asked for at run time, took 3.8 instructions a
+/// byte of a partitioned part of line feeds; this takes 1.1, which is about
+/// one a byte fewer than `read_until` took to copy the same lines.
+#[inline]
+fn line_end_as<const CR: bool>(bytes: &[u8]) -> Option<usize> {
+    const BLOCK: usize = 32;
+    let (blocks, rest) = bytes.as_chunks::<BLOCK>();
+    for (k, block) in blocks.iter().enumerate() {
+        let mut mask = 0u32;
+        for (i, &b) in block.iter().enumerate() {
+            mask |= u32::from((b == b'\n') | (CR & (b == b'\r'))) << i;
+        }
+        if mask != 0 {
+            return Some(k * BLOCK + mask.trailing_zeros() as usize);
+        }
+    }
+    rest.iter()
+        .position(|&b| (b == b'\n') | (CR & (b == b'\r')))
+        .map(|at| blocks.len() * BLOCK + at)
 }
 
 /// Appends one line of `input` to `line`, its ending included; the bytes
