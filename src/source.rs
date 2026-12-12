@@ -1806,11 +1806,34 @@ mod tests {
             assert_eq!(std::fs::read(s.path()).unwrap(), text);
             assert_eq!(s.steps().len(), 1, "{:?}", s.steps());
             let expanded = s.path().to_path_buf();
+            let made = file_id(&expanded);
+            assert!(made.is_some());
             drop(s);
-            assert!(!expanded.exists(), "the expanded copy goes with the source");
+            // An in-memory copy is named `/proc/self/fd/<n>`, and the number
+            // is free once the copy goes: the next file any thread opens takes
+            // it, as these do, so the name may be another file's by now. The
+            // copy is known by the file it was, not by its name.
+            let _after: Vec<File> = (0..8).map(|_| File::open(p).unwrap()).collect();
+            assert_ne!(
+                file_id(&expanded),
+                made,
+                "the expanded copy goes with the source"
+            );
             assert!(p.exists(), "the caller's file stays");
             std::fs::remove_file(p).unwrap();
         }
+    }
+
+    /// The file at `path` as the system knows it, while it is there.
+    #[cfg(unix)]
+    fn file_id(path: &Path) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+
+    #[cfg(not(unix))]
+    fn file_id(path: &Path) -> Option<()> {
+        path.exists().then_some(())
     }
 
     #[test]
