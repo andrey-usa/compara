@@ -426,40 +426,6 @@ pub fn stable_order<T>(
     Ok(order)
 }
 
-/// `rows.sort_by(cmp)`, the same order, with a checked list of indices (four
-/// bytes a row) in place of the stable sort's unchecked copy of the rows.
-pub fn sort_stable<T>(
-    rows: &mut [T],
-    what: &str,
-    cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
-) -> Result<()> {
-    let mut order = stable_order(rows, what, cmp)?;
-    in_order(&mut order, |i, j| rows.swap(i, j));
-    Ok(())
-}
-
-/// Puts rows in `order` (row `i` becomes the one at `order[i]`) by swaps,
-/// following each cycle of the permutation once, so nothing is copied out:
-/// `swap(i, j)` swaps rows `i` and `j` of every list kept in step. `order` is
-/// spent marking what is in place.
-pub fn in_order(order: &mut [u32], mut swap: impl FnMut(usize, usize)) {
-    const PLACED: u32 = u32::MAX;
-    for start in 0..order.len() {
-        let mut at = start;
-        // Row `at` wants the one at `order[at]`; swapping it in leaves the
-        // row `start` began with at `from`, which is where the cycle goes on.
-        while order[at] != PLACED {
-            let from = order[at] as usize;
-            order[at] = PLACED;
-            if from == start {
-                break;
-            }
-            swap(at, from);
-            at = from;
-        }
-    }
-}
-
 /// [`grow`] as a method, for the sites that read better that way.
 pub trait TryGrow {
     /// Room for `extra` more entries, or a refusal naming `what`.
@@ -657,11 +623,11 @@ mod tests {
         );
     }
 
-    /// The orders without the stable sort's scratch are the stable sort's:
+    /// The order without the stable sort's scratch is the stable sort's:
     /// rows with many ties (every key repeats eight to sixty times), already
     /// in order, in reverse, and of every length up to past a small sort's.
     #[test]
-    fn the_orders_without_scratch_are_the_stable_sorts() {
+    fn the_order_without_scratch_is_the_stable_sort_s() {
         let mut seed = 7u64;
         let mut next = || {
             seed = seed
@@ -685,18 +651,6 @@ mod tests {
             let order = stable_order(&rows, "rows", cmp).unwrap();
             let by_order: Vec<_> = order.iter().map(|&i| rows[i as usize]).collect();
             assert_eq!(by_order, want, "{} rows", rows.len());
-            let mut got = rows.clone();
-            sort_stable(&mut got, "rows", cmp).unwrap();
-            assert_eq!(got, want, "{} rows", rows.len());
-            // Two lists kept in step by one order.
-            let mut order = stable_order(&rows, "rows", cmp).unwrap();
-            let (mut keys, mut places): (Vec<u32>, Vec<u32>) = rows.iter().copied().unzip();
-            in_order(&mut order, |i, j| {
-                keys.swap(i, j);
-                places.swap(i, j);
-            });
-            let stepped: Vec<_> = keys.into_iter().zip(places).collect();
-            assert_eq!(stepped, want, "{} rows", rows.len());
         }
     }
 }
