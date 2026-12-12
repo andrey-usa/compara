@@ -30,6 +30,17 @@ All notable changes to this project are documented here. The format follows
   (`ulimit -d`, or a container's) is written under lower limits than
   before. The report's bytes are unchanged.
 
+- Under a heap limit (`ulimit -d`, or the one compara sets inside a container
+  with a memory limit) every thread shared one malloc arena, so with several
+  threads every allocation queued on its lock, even in a run far from its
+  limit. A comparison now estimates its peak heap before its first thread,
+  from its inputs (a text file's rows and columns from its first block, a
+  Parquet file's from its footer) and the report and export it writes, and
+  gives each thread its own arena when the limit is at least twice that;
+  below that, and for standard input, URLs, directories and compressed
+  files, it keeps one, as before, so no run that answered is refused.
+  `COMPARA_PHASES` prints the choice and `compara env` the rule.
+
 ### Fixed
 
 - A glob over a directory tree (`compare 'g/*/*.csv' ...`) was refused
