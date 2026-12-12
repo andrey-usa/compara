@@ -3119,6 +3119,49 @@ pub fn is_parquet(path: &std::path::Path) -> bool {
     }
 }
 
+/// What a Parquet file's footer says of the heap a comparison of it takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Figures {
+    pub rows: u64,
+    pub columns: u64,
+    /// What [`read_column`] holds for every column together ([`Meta::held`]).
+    pub held: u64,
+}
+
+/// The [`Figures`] of the Parquet file at `path`, from its footer alone: the
+/// file's last bytes, read rather than mapped. `None` for a file this reader
+/// would refuse, or whose footer is past [`FIGURES_FOOTER_MAX`].
+pub fn figures(path: &std::path::Path) -> Option<Figures> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let size = f.metadata().ok()?.len();
+    let mut tail = [0u8; 8];
+    f.seek(SeekFrom::Start(size.checked_sub(8)?)).ok()?;
+    f.read_exact(&mut tail).ok()?;
+    if &tail[4..] != b"PAR1" {
+        return None;
+    }
+    let len = u64::from(u32::from_le_bytes(tail[..4].try_into().ok()?));
+    if len > FIGURES_FOOTER_MAX || len + 12 > size {
+        return None;
+    }
+    let mut whole = vec![0u8; len as usize + 12];
+    whole[..4].copy_from_slice(b"PAR1");
+    f.seek(SeekFrom::Start(size - 8 - len)).ok()?;
+    f.read_exact(&mut whole[4..]).ok()?;
+    let fm = read_file_meta(&whole, &path.to_string_lossy()).ok()?;
+    let meta = read_meta(&fm);
+    Some(Figures {
+        rows: fm.rows.max(0) as u64,
+        columns: meta.names.len() as u64,
+        held: meta.held.iter().fold(0u64, |a, &h| a.saturating_add(h)),
+    })
+}
+
+/// The longest footer [`figures`] reads: an estimate is not worth more heap
+/// than this before the comparison starts.
+pub const FIGURES_FOOTER_MAX: u64 = 16 << 20;
+
 #[cfg(test)]
 mod tests {
     use super::*;

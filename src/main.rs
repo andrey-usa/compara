@@ -185,8 +185,12 @@ fn main() -> ExitCode {
     compara::alloc::hold_reserve();
     // Inside a container, out of memory is a refusal, not an OOM kill.
     compara::memory::contain();
-    compara::memory::one_heap_under_limit();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // A comparison sets its arenas itself, from its inputs, before its first
+    // thread (`cmd_compare`).
+    if args.first().map(String::as_str) != Some("compare") {
+        compara::memory::one_heap_under_limit();
+    }
     let status = run(&args);
     report_peak_rss();
     ExitCode::from(status)
@@ -546,6 +550,21 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
     }
     check_outputs(&args, [("A", a_spec), ("B", b_spec)])?;
 
+    // Before the first thread: glibc fixes its arenas when one first needs
+    // one. The report's gzip lanes are the machine's whatever `--threads` says.
+    let threads = opt
+        .thread_budget()
+        .max(std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get));
+    let outputs = compara::memory::Outputs {
+        report_rows: opt.row_lists.then_some(opt.max_rows as u64),
+        export: opt.export_dir.is_some(),
+    };
+    let need = compara::memory::estimated_need([a_spec, b_spec], threads, outputs);
+    let arenas = compara::memory::arenas_for(need);
+    if std::env::var_os("COMPARA_PHASES").is_some() {
+        eprintln!("{}", arenas.describe());
+    }
+
     // Both sides are fetched at once: a download is network-bound, and the
     // two do not share anything until the engine runs.
     let want = Want::for_options(&opt);
@@ -828,6 +847,18 @@ fn print_env() {
             mb(c)
         ),
         None => println!("heap limit: none set"),
+    }
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    match compara::memory::heap_limit() {
+        None => println!("malloc arenas: one a thread (no heap limit)"),
+        Some(limit) => println!(
+            "malloc arenas: one a thread for a comparison whose estimated need is at most 1/{} \
+             of the heap limit, else one shared by every thread (standard input, URLs, \
+             directories and compressed files: one); at {threads} threads with a report, up \
+             to {} rows of 20-column CSV in all",
+            compara::memory::ROOM_FOR_ARENAS,
+            comma(compara::memory::most_rows_for_arenas(limit, threads) as i64),
+        ),
     }
     if let Ok(v) = std::env::var("COMPARA_MEMORY") {
         println!("COMPARA_MEMORY: {v}");

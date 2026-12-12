@@ -430,6 +430,362 @@ pub fn one_heap_under_limit() {
     }
 }
 
+/// How [`arenas_for`] set the C library's arenas for this run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arenas {
+    /// No heap limit: the C library's own choice, an arena for each thread
+    /// that allocates.
+    Unlimited,
+    /// A heap limit at least [`ROOM_FOR_ARENAS`] times the run's estimated
+    /// need: an arena for each thread, as without a limit.
+    PerThread { limit: u64, need: u64 },
+    /// One arena shared by every thread ([`one_heap_under_limit`]): under a heap
+    /// limit the run may come near, or whose distance from the run's need is
+    /// not known (the reason).
+    One {
+        limit: u64,
+        need: std::result::Result<u64, &'static str>,
+    },
+}
+
+impl Arenas {
+    /// One line saying which was chosen and why, for `COMPARA_PHASES`.
+    pub fn describe(&self) -> String {
+        let mb = |b: u64| (b + (1 << 20) - 1) >> 20;
+        match *self {
+            Arenas::Unlimited => "malloc arenas: one a thread (no heap limit)".to_string(),
+            Arenas::PerThread { limit, need } => format!(
+                "malloc arenas: one a thread (heap limit {} MB, at least {ROOM_FOR_ARENAS}x the \
+                 {} MB this run is estimated to need)",
+                limit >> 20,
+                mb(need)
+            ),
+            Arenas::One {
+                limit,
+                need: Ok(need),
+            } => format!(
+                "malloc arenas: one shared by every thread (heap limit {} MB, under \
+                 {ROOM_FOR_ARENAS}x the {} MB this run is estimated to need)",
+                limit >> 20,
+                mb(need)
+            ),
+            Arenas::One {
+                limit,
+                need: Err(why),
+            } => format!(
+                "malloc arenas: one shared by every thread (heap limit {} MB; no estimate: {why})",
+                limit >> 20
+            ),
+        }
+    }
+}
+
+/// How many times a run's estimated need ([`estimated_need`]) its heap limit
+/// must be for its threads to get an arena each.
+///
+/// One arena serialises every allocation on its lock: at 16 threads on 4
+/// cores, a run whose limit it never came near took 1.6 to 1.7 times the wall
+/// time it took without a limit (2x at the default threads on a CSV pair),
+/// all of it waits for that lock. An arena each removes the cost but needs
+/// more room: the lowest limit at which a run still answered rose from 36-48
+/// to 50 MB (the 200,000-row CSV pair, 16 threads, a report) and from 152 to
+/// 180 MB (a 200,000- against a 100,000-row Parquet pair). Twice an estimate
+/// that is itself above every peak measured keeps every run that answers with
+/// one arena on one arena.
+pub const ROOM_FOR_ARENAS: u64 = 2;
+
+/// Which arenas a run under `limit` gets, given its estimated `need` (or why
+/// there is none).
+pub fn arenas(limit: Option<u64>, need: std::result::Result<u64, &'static str>) -> Arenas {
+    let Some(limit) = limit else {
+        return Arenas::Unlimited;
+    };
+    let room = need.ok().and_then(|n| n.checked_mul(ROOM_FOR_ARENAS));
+    match need {
+        Ok(n) if room.is_some_and(|room| limit >= room) => Arenas::PerThread { limit, need: n },
+        need => Arenas::One { limit, need },
+    }
+}
+
+/// What [`arenas_for`] chose.
+static ARENAS: std::sync::OnceLock<Arenas> = std::sync::OnceLock::new();
+
+/// Sets the C library's arenas for a run estimated to need `need`
+/// ([`estimated_need`]): an arena for each thread under a heap limit at least
+/// [`ROOM_FOR_ARENAS`] times the need, one shared by every thread under any other
+/// ([`one_heap_under_limit`]).
+///
+/// glibc fixes how many arenas there may be when a thread first needs one, for
+/// the life of the process, so this is called before any thread is started;
+/// called with another already running, it keeps one arena, as a limit always
+/// did. Returns what it chose, which [`arenas_chosen`] also gives.
+pub fn arenas_for(need: std::result::Result<u64, &'static str>) -> Arenas {
+    let need = match threads_running() {
+        Some(1) => need,
+        Some(_) => Err("other threads were already running"),
+        None => Err("the threads running could not be counted"),
+    };
+    let chosen = arenas(heap_limit(), need);
+    if matches!(chosen, Arenas::One { .. }) {
+        one_heap_under_limit();
+    }
+    let _ = ARENAS.set(chosen);
+    chosen
+}
+
+/// What [`arenas_for`] chose, if it was called.
+pub fn arenas_chosen() -> Option<Arenas> {
+    ARENAS.get().copied()
+}
+
+/// How many threads this process has.
+fn threads_running() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let tasks = std::fs::read_dir("/proc/self/task").ok()?;
+        Some(tasks.filter(|t| t.is_ok()).count())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Elsewhere there is no glibc to set, and nothing to count.
+        Some(1)
+    }
+}
+
+/// What an input is, as far as its need goes, from its first bytes and, for
+/// Parquet, its footer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Input {
+    /// CSV, TSV, newline-delimited JSON, mapped where they are: their rows as
+    /// the first [`SAMPLE`] bytes' lines predict them, and the columns of
+    /// their first line.
+    Text { rows: u64, columns: u64 },
+    /// Parquet, decoded into the heap: its rows and columns, from its footer.
+    Parquet { rows: u64, columns: u64 },
+}
+
+impl Input {
+    fn rows(self) -> u64 {
+        match self {
+            Input::Text { rows, .. } | Input::Parquet { rows, .. } => rows,
+        }
+    }
+
+    fn columns(self) -> u64 {
+        match self {
+            Input::Text { columns, .. } | Input::Parquet { columns, .. } => columns,
+        }
+    }
+}
+
+/// What a comparison writes, as far as its need goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outputs {
+    /// With a report (`-o`): the rows it embeds per section (`--max-rows`).
+    pub report_rows: Option<u64>,
+    /// With an export (`--export-dir`).
+    pub export: bool,
+}
+
+/// How much of a text input [`input`] reads to predict its rows and columns.
+pub const SAMPLE: usize = 64 << 10;
+
+/// The need constants: the most each measure was seen to take, half as much
+/// again (`need = FIXED + THREAD x threads + per side, ROW x rows (+ CELL x
+/// cells for Parquet) + REPORT_CELL x shown cells + EXPORT_CELL x cells`).
+///
+/// Fitted as the least envelope of the peak `VmData` of runs with no limit
+/// (an arena per thread), each pair at 1, 4, 16 and 64 threads with no
+/// output, a report, an export and both: gen-data's CSV, newline-delimited
+/// JSON and Parquet (plain and zstd) at 100, 50,000, 200,000 and 1M rows a
+/// side; a 3-column pair of 24-byte rows at 200,000 and 1M rows as CSV and
+/// Parquet (plain and zstd); and 200,000-row pairs with half of B's rows
+/// gone, every row changed, and no key in common. Memory goes with rows and
+/// cells, not bytes: the same rows as newline-delimited JSON take what they
+/// take as CSV at 2.4 times the bytes; a narrow zstd Parquet file took 41
+/// bytes of heap a byte of file; and an export of a pair with no key in
+/// common took 13 times its bytes.
+pub mod need {
+    /// Whatever the inputs: the program's own data and reserves.
+    pub const FIXED: u64 = 8 << 20;
+    /// Each thread the run may start: its stack as the runtime maps it (an
+    /// engine's thread takes less under a heap limit) and its arena's heap.
+    /// Measured 2.65 MB.
+    pub const THREAD: u64 = 4 << 20;
+    /// Each row of a text input: its entries in the index. Measured 34.7 B.
+    pub const TEXT_ROW: u64 = 52;
+    /// Each row of a Parquet input: its key, its hash and its place.
+    /// Measured 41.1 B.
+    pub const PARQUET_ROW: u64 = 62;
+    /// Each cell of a Parquet input: its decoded value or handle. Measured
+    /// 19.0 B.
+    pub const PARQUET_CELL: u64 = 29;
+    /// Each cell a report may show, text: its `String`, its diff and its
+    /// place in the payload. Measured 69.9 B.
+    pub const TEXT_REPORT_CELL: u64 = 105;
+    /// The same, Parquet. Measured 40.9 B.
+    pub const PARQUET_REPORT_CELL: u64 = 62;
+    /// Each cell of a text input, with an export: every row may be one it
+    /// writes. Measured 124.3 B.
+    pub const TEXT_EXPORT_CELL: u64 = 187;
+    /// The same, Parquet. Measured 30.0 B.
+    pub const PARQUET_EXPORT_CELL: u64 = 45;
+    /// The rows a report may show, in [`super::Outputs::report_rows`]: each
+    /// section's (changed rows show both sides, added and removed rows one).
+    pub const REPORT_SECTIONS: u64 = 4;
+}
+
+/// A conservative estimate of the heap a comparison of `inputs` on `threads`
+/// threads writing `outputs` needs, from what is known before either input is
+/// opened ([`input`]). `Err` says why there is none: an input read from
+/// standard input, a URL, a directory or glob, or a compressed file, whose
+/// size says nothing of what it expands to.
+pub fn estimated_need(
+    inputs: [&str; 2],
+    threads: usize,
+    outputs: Outputs,
+) -> std::result::Result<u64, &'static str> {
+    Ok(need_of(
+        [input(inputs[0])?, input(inputs[1])?],
+        threads,
+        outputs,
+    ))
+}
+
+/// [`estimated_need`] of two inputs already looked at.
+pub fn need_of(inputs: [Input; 2], threads: usize, outputs: Outputs) -> u64 {
+    use need::*;
+    let parquet = inputs.iter().any(|i| matches!(i, Input::Parquet { .. }));
+    let text = inputs.iter().any(|i| matches!(i, Input::Text { .. }));
+    let rows = inputs[0].rows().saturating_add(inputs[1].rows());
+    let columns = inputs[0].columns().max(inputs[1].columns());
+    let mut total = FIXED.saturating_add(THREAD.saturating_mul(threads as u64));
+    for side in inputs {
+        total = total.saturating_add(match side {
+            Input::Text { rows, .. } => TEXT_ROW.saturating_mul(rows),
+            Input::Parquet { rows, columns } => PARQUET_ROW
+                .saturating_mul(rows)
+                .saturating_add(PARQUET_CELL.saturating_mul(rows.saturating_mul(columns))),
+        });
+    }
+    // A pair of one of each pays the dearer of the two.
+    let dearer = |t: u64, p: u64| (if text { t } else { 0 }).max(if parquet { p } else { 0 });
+    if let Some(per_section) = outputs.report_rows {
+        let shown = rows.min(per_section.saturating_mul(REPORT_SECTIONS));
+        let per_cell = dearer(TEXT_REPORT_CELL, PARQUET_REPORT_CELL);
+        total = total.saturating_add(per_cell.saturating_mul(shown.saturating_mul(columns)));
+    }
+    if outputs.export {
+        let per_cell = dearer(TEXT_EXPORT_CELL, PARQUET_EXPORT_CELL);
+        total = total.saturating_add(per_cell.saturating_mul(rows.saturating_mul(columns)));
+    }
+    total
+}
+
+/// The most rows of a 20-column text pair, both sides together, that a run
+/// on `threads` threads writing a default report may compare under `limit`
+/// and still get an arena a thread ([`arenas`]); for `compara env`.
+pub fn most_rows_for_arenas(limit: u64, threads: usize) -> u64 {
+    let room = limit / ROOM_FOR_ARENAS;
+    let need = |rows: u64| {
+        let side = Input::Text {
+            rows: rows / 2,
+            columns: 20,
+        };
+        let outputs = Outputs {
+            report_rows: Some(50_000),
+            export: false,
+        };
+        need_of([side, side], threads, outputs)
+    };
+    let (mut lo, mut hi) = (0u64, 1u64 << 40);
+    if need(0) > room {
+        return 0;
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if need(mid) <= room {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+/// What [`estimated_need`] knows of the input `spec`, if it is a local file
+/// read where it is, neither compressed nor a Parquet file this reader
+/// refuses.
+pub fn input(spec: &str) -> std::result::Result<Input, &'static str> {
+    use std::io::Read;
+    if spec == "-" {
+        return Err("an input is standard input");
+    }
+    if crate::source::is_remote(spec) {
+        return Err("an input is a URL");
+    }
+    let meta = std::fs::metadata(spec).map_err(|_| "an input is not a file")?;
+    if !meta.is_file() {
+        return Err("an input is a directory, a glob or not a file");
+    }
+    let file = std::fs::File::open(spec).map_err(|_| "an input cannot be read")?;
+    let mut head = Vec::with_capacity(SAMPLE);
+    file.take(SAMPLE as u64)
+        .read_to_end(&mut head)
+        .map_err(|_| "an input cannot be read")?;
+    let compressed: [&[u8]; 5] = [
+        &[0x1f, 0x8b],
+        &[0x28, 0xb5, 0x2f, 0xfd],
+        b"BZh",
+        &[0xfd, b'7', b'z', b'X', b'Z', 0],
+        b"PK\x03\x04",
+    ];
+    if compressed.iter().any(|magic| head.starts_with(magic)) {
+        return Err("an input is compressed");
+    }
+    if head.starts_with(b"PAR1") {
+        let f = crate::parquet::figures(std::path::Path::new(spec))
+            .ok_or("a Parquet input's footer was not read")?;
+        return Ok(Input::Parquet {
+            rows: f.rows,
+            columns: f.columns,
+        });
+    }
+    Ok(Input::Text {
+        rows: text_rows(meta.len(), &head),
+        columns: text_columns(&head),
+    })
+}
+
+/// The columns of a text input that begins with `head`, from its first line:
+/// a newline-delimited JSON object's keys (`":`), else one more than the
+/// commonest of the delimiters sniffed for. Either may count a quoted one too
+/// many, which only raises the estimate.
+fn text_columns(head: &[u8]) -> u64 {
+    let line = head.split(|&b| b == b'\n').next().unwrap_or_default();
+    let count = |pat: &[u8]| line.windows(pat.len()).filter(|w| *w == pat).count() as u64;
+    if line.trim_ascii_start().starts_with(b"{") {
+        return count(b"\":").max(1);
+    }
+    [b",", b"\t", b";", b"|"]
+        .iter()
+        .map(|d| count(*d))
+        .max()
+        .unwrap_or(0)
+        + 1
+}
+
+/// The rows of a text input of `bytes` bytes that begins with `head`: its
+/// lines, counted when `head` is all of it, else predicted from the lines
+/// `head` holds.
+fn text_rows(bytes: u64, head: &[u8]) -> u64 {
+    let lines = head.iter().filter(|&&b| b == b'\n').count() as u64 + 1;
+    if head.len() as u64 >= bytes || head.is_empty() {
+        return lines;
+    }
+    bytes.saturating_mul(lines).div_ceil(head.len() as u64)
+}
+
 /// Hands memory the allocator holds but nothing uses back to the system, after
 /// an engine that ran out of it: the next engine starts from what it needs,
 /// not from what the last one left in the allocator's free lists.
@@ -759,6 +1115,171 @@ mod tests {
         let m = probe().expect("no memory reading on this platform");
         assert!(m.limit > 0 && m.available > 0);
         assert!(m.available <= m.limit);
+    }
+
+    /// Threads get an arena each from a limit of twice the need up, and not a
+    /// byte below it; without a limit they always do, and without a need
+    /// never under one.
+    #[test]
+    fn arenas_take_the_line() {
+        let need = 300 << 20;
+        assert_eq!(
+            arenas(Some(2 * need), Ok(need)),
+            Arenas::PerThread {
+                limit: 2 * need,
+                need
+            }
+        );
+        assert_eq!(
+            arenas(Some(2 * need - 1), Ok(need)),
+            Arenas::One {
+                limit: 2 * need - 1,
+                need: Ok(need)
+            }
+        );
+        assert_eq!(arenas(None, Ok(need)), Arenas::Unlimited);
+        assert_eq!(arenas(None, Err("why")), Arenas::Unlimited);
+        assert_eq!(
+            arenas(Some(u64::MAX), Err("why")),
+            Arenas::One {
+                limit: u64::MAX,
+                need: Err("why")
+            }
+        );
+        // A need whose double overflows is past any limit.
+        assert!(matches!(
+            arenas(Some(u64::MAX), Ok(u64::MAX / 2 + 1)),
+            Arenas::One { .. }
+        ));
+        assert!(
+            arenas(Some(1 << 30), Ok(need))
+                .describe()
+                .contains("one a thread")
+        );
+        assert!(
+            arenas(Some(1 << 29), Ok(need))
+                .describe()
+                .contains("every thread")
+        );
+    }
+
+    /// The estimate is at least half as much again as every peak measured for
+    /// the constants (`VmData`, no limit, an arena a thread; 4 cores, so
+    /// fewer threads count as 4): the dearest of each kind and output.
+    #[test]
+    fn the_estimate_covers_what_was_measured() {
+        const MB: u64 = 1 << 20;
+        let text = |rows, columns| Input::Text { rows, columns };
+        let report = Some(50_000);
+        let o = |report_rows, export| Outputs {
+            report_rows,
+            export,
+        };
+        let (none, rep) = (o(None, false), o(report, false));
+        let (exp, both) = (o(None, true), o(report, true));
+        // (what, Parquet, thousands of rows in A and B, columns, threads, outputs, peak in MB);
+        // "dis": no key in common, "nar": 3 columns of 24-byte rows.
+        let measured = [
+            ("csv 200k", false, 200, 200, 20, 16, rep, 78.1),
+            ("csv 200k", false, 200, 200, 20, 4, rep, 50.4),
+            ("csv dis", false, 200, 200, 20, 16, rep, 312.4),
+            ("csv dis", false, 200, 200, 20, 4, exp, 969.9),
+            ("csv 1M", false, 1000, 1000, 20, 64, both, 227.2),
+            ("csv 1M", false, 1000, 1000, 20, 64, none, 173.0),
+            ("csv nar 1M", false, 1000, 1000, 3, 16, rep, 110.8),
+            ("pqrm", true, 200, 100, 20, 16, rep, 196.9),
+            ("pqrm zstd", true, 200, 100, 20, 16, exp, 309.2),
+            ("pq zstd dis", true, 200, 200, 20, 16, rep, 358.6),
+            ("pq 1M", true, 1000, 1000, 20, 64, exp, 1215.3),
+            ("pq zstd 1M", true, 1000, 1000, 20, 64, none, 657.1),
+            ("pq zstd nar 1M", true, 1000, 1000, 3, 64, both, 296.3),
+        ];
+        for (what, parquet, a, b, columns, threads, outputs, peak) in measured {
+            let side = |thousands: u64| match parquet {
+                true => Input::Parquet {
+                    rows: thousands * 1000,
+                    columns,
+                },
+                false => Input::Text {
+                    rows: thousands * 1000,
+                    columns,
+                },
+            };
+            let need = need_of([side(a), side(b)], threads, outputs);
+            let peak = (peak * MB as f64) as u64;
+            assert!(
+                need >= peak / 2 * 3,
+                "{what}: estimate {} MB under 1.5x the {} MB measured",
+                need / MB,
+                peak / MB
+            );
+        }
+        // Each output and each thread adds to it.
+        let pair = [text(200_000, 20), text(200_000, 20)];
+        let bare = need_of(pair, 4, none);
+        assert!(need_of(pair, 4, rep) > bare);
+        assert!(need_of(pair, 4, exp) > bare);
+        assert_eq!(need_of(pair, 5, none), bare + need::THREAD);
+        // The report shows at most so many rows, so past them it stops growing.
+        let big = [text(10_000_000, 20), text(10_000_000, 20)];
+        let bigger = [text(10_000_001, 20), text(10_000_000, 20)];
+        let more = need_of(bigger, 4, rep) - need_of(big, 4, rep);
+        assert_eq!(more, need::TEXT_ROW);
+    }
+
+    #[test]
+    fn a_text_input_s_rows_and_columns_come_from_its_first_bytes() {
+        // All of it: its lines.
+        assert_eq!(text_rows(12, b"a,b\n1,2\n3,4\n"), 4);
+        // A sample: its lines, scaled to the file.
+        let head = b"a,b\n".repeat(16 << 10);
+        assert_eq!(text_rows(1 << 20, &head[..SAMPLE]), (1 << 18) + 16);
+        assert_eq!(text_columns(b"account_id,txn_id,v\nA,1,2\n"), 3);
+        assert_eq!(text_columns(b"a\tb\tc\td\n"), 4);
+        assert_eq!(text_columns(b"only\n"), 1);
+        assert_eq!(
+            text_columns(b"{\"account_id\":\"A\",\"txn_id\":\"T\",\"v\":1}\n{\"x\":2}\n"),
+            3
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_local_uncompressed_file_is_estimated() {
+        let dir = std::env::temp_dir().join(format!("compara-need-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv = dir.join("a.csv");
+        std::fs::write(&csv, b"account_id,txn_id,v\nA,1,2\nB,2,3\n").unwrap();
+        let gz = dir.join("a.csv.gz");
+        std::fs::write(&gz, [0x1f, 0x8b, 8, 0, 0, 0, 0, 0]).unwrap();
+        let spec = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        assert_eq!(
+            input(&spec(&csv)),
+            Ok(Input::Text {
+                rows: 4,
+                columns: 3
+            })
+        );
+        let parquet = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/snappy.parquet");
+        assert_eq!(
+            input(parquet),
+            Ok(Input::Parquet {
+                rows: 201,
+                columns: 20
+            })
+        );
+        assert_eq!(input(&spec(&gz)), Err("an input is compressed"));
+        assert!(input(&spec(&dir)).is_err());
+        assert!(input(&spec(&dir.join("*.csv"))).is_err());
+        assert!(input("-").is_err());
+        assert!(input("s3://bucket/a.csv").is_err());
+        let outputs = Outputs {
+            report_rows: None,
+            export: false,
+        };
+        assert!(estimated_need([&spec(&csv), "-"], 1, outputs).is_err());
+        assert!(estimated_need([&spec(&csv), &spec(&csv)], 1, outputs).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64", not(miri)))]
