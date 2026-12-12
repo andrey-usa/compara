@@ -1787,6 +1787,23 @@ mod tests {
 
     #[test]
     fn gzip_and_zstd_inputs_read_as_their_contents() {
+        // Into memory where there are in-memory files, and onto disk as where
+        // there are none or past the memory free: each way on this thread
+        // alone, so no other test sees the switch.
+        #[cfg(unix)]
+        let ways = [false, true];
+        #[cfg(not(unix))]
+        let ways = [true];
+        for on_disk in ways {
+            #[cfg(unix)]
+            ON_DISK.set(on_disk);
+            expands_and_goes(on_disk);
+        }
+        #[cfg(unix)]
+        ON_DISK.set(false);
+    }
+
+    fn expands_and_goes(on_disk: bool) {
         let text = b"id,v\n1,a\n2,b\n".repeat(1000);
         let dir = std::env::temp_dir();
         let gz = dir.join(format!("compara-test-{}-a.csv.gz", std::process::id()));
@@ -1803,6 +1820,12 @@ mod tests {
         for p in [&gz, &zs] {
             let s = Source::open(p.to_str().unwrap(), &Want::all()).unwrap();
             assert_ne!(s.path(), p.as_path());
+            if on_disk {
+                assert!(s.path().starts_with(&dir), "{:?}", s.path());
+            } else {
+                #[cfg(target_os = "linux")]
+                assert!(s.path().starts_with("/proc/self/fd"), "{:?}", s.path());
+            }
             assert_eq!(std::fs::read(s.path()).unwrap(), text);
             assert_eq!(s.steps().len(), 1, "{:?}", s.steps());
             let expanded = s.path().to_path_buf();
@@ -1819,6 +1842,9 @@ mod tests {
                 made,
                 "the expanded copy goes with the source"
             );
+            if on_disk {
+                assert!(!expanded.exists(), "and its name with it");
+            }
             assert!(p.exists(), "the caller's file stays");
             std::fs::remove_file(p).unwrap();
         }

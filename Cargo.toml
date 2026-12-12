@@ -63,9 +63,10 @@ base64 = "0.23.1"
 # Cloud inputs (feature `cloud`): object storage and HTTP, read in parallel
 # ranges. object_store is the Apache Arrow project's client, the one DataFusion,
 # Polars and delta-rs read the clouds through; tokio is its runtime, driven
-# from a blocking call here and nowhere else.
+# from a blocking call here and nowhere else. `net` is built for reqwest's
+# connector either way; a test holds a port with it.
 object_store = { version = "0.14.2", default-features = false, features = ["aws", "gcp", "azure", "http"], optional = true }
-tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread"], optional = true }
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net"], optional = true }
 futures = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
 bytes = { version = "1.12.1", optional = true }
 url = { version = "2.5.8", optional = true }

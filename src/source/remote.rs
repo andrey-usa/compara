@@ -3515,16 +3515,25 @@ mod tests {
     /// refusal from this system, through every layer of the client.
     #[test]
     fn a_refused_connection_is_told_by_its_kind_in_any_language() {
-        // A port nothing listens on: one just given up.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .map(|a| a.port())
-            .unwrap();
+        // A port nothing listens on, and nothing can until this test is done:
+        // bound and never listened on, it refuses every connection and stays
+        // this socket's. One given up would be free for the next server any
+        // other test starts, which would answer in its place.
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let taken = std::net::TcpListener::bind(("127.0.0.1", port)).map(|_| ());
+        assert_eq!(
+            taken.map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::AddrInUse),
+            "no other server can take the port"
+        );
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let e = runtime("test")
             .unwrap()
             .block_on(client.get(format!("http://127.0.0.1:{port}/")).send())
             .unwrap_err();
+        drop(held);
         assert!(
             caused_by(&e, std::io::ErrorKind::ConnectionRefused),
             "{e:?}"
