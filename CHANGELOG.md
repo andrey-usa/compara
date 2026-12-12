@@ -121,6 +121,10 @@ All notable changes to this project are documented here. The format follows
   MB). Such a part's header ends at either line ending, a partitioned part
   is read a line at a time, and a side whose parts end their lines unalike
   is refused (exit 2), naming both.
+- `native` keeps a row's number in 32 bits, and past 4,294,967,294 rows in
+  a file a run would have answered wrong. It refuses the next row (exit 2,
+  "too many rows for the 32-bit key index", naming the file), as `turbo`
+  does.
 - serde 1.0.230: 1.0.229, which the lockfile had, was yanked upstream.
 
 ## [0.9.1] - 2026-12-03

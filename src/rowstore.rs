@@ -547,6 +547,13 @@ impl KeyIndex {
     }
 }
 
+/// The most rows a store reads, duplicates included. A row's number is
+/// kept in 32 bits -- in the key index as the row plus one, which keeps 0 for
+/// an empty slot, in the join's lists and in the duplicate list -- and so is
+/// each key's count, so past this a run would answer wrong rather than fail.
+/// The bound is `turbo`'s for its own index, refused with its words.
+const MOST_ROWS: i64 = u32::MAX as i64 - 1;
+
 /// Rows shaped as key columns followed by compared columns.
 pub struct RowStore {
     key: Vec<String>,
@@ -600,6 +607,12 @@ impl RowStore {
         cells: impl IntoIterator<Item = Option<&'a str>>,
         opt: &Options,
     ) -> Result<()> {
+        if self.total >= MOST_ROWS {
+            return Err(Error::new(format!(
+                "too many rows for the 32-bit key index: {} pass {MOST_ROWS}",
+                self.what[0]
+            )));
+        }
         self.total += 1;
         self.rows
             .push_normalised_checked(cells, opt, self.what[0])?;
@@ -1142,6 +1155,36 @@ mod tests {
                 assert_eq!(kept.row_raw(row), fresh.row_raw(row), "mask {mask:b}");
             }
         }
+    }
+
+    /// A store takes rows up to the most a 32-bit row number holds with the
+    /// key index's +1, and refuses the next, as `turbo` does, rather than
+    /// wrap a row number and answer wrong. Four billion rows are not read
+    /// here: the count is set at the bound.
+    #[test]
+    fn a_store_refuses_the_row_past_the_32_bit_key_index() {
+        let opt = Options {
+            key: vec!["k".to_string()],
+            ..Options::default()
+        };
+        let mut store = RowStore::new(&opt, &["v".to_string()], ["the A file's rows", "index"]);
+        store.add([Some("1"), Some("x")], &opt).unwrap();
+        store.total = MOST_ROWS - 1;
+        store.add([Some("2"), Some("y")], &opt).unwrap();
+        assert_eq!(store.rows(), i64::from(u32::MAX) - 1);
+        let e = store.add([Some("3"), Some("z")], &opt).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "too many rows for the 32-bit key index: the A file's rows pass 4294967294"
+        );
+        // Refused before anything was taken: the store is as it was.
+        assert_eq!((store.rows(), store.unique_keys()), (MOST_ROWS, 2));
+        // The largest row number the bound allows still fits the index's slot.
+        let last = (MOST_ROWS - 1) as usize;
+        assert_eq!(
+            KeyIndex::slot(0, last) & 0xFFFF_FFFF,
+            u64::from(u32::MAX) - 1
+        );
     }
 
     /// Room that cannot be had is `false`, and the store is as it was.
