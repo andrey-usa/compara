@@ -1038,6 +1038,8 @@ impl Combined {
         // CSV with a column to replace: the record read so far, which a
         // quoted field can carry across lines.
         let mut record: Vec<u8> = Vec::new();
+        // A record's fields, where each starts and ends.
+        let mut spans: Vec<(usize, usize)> = Vec::new();
         let mut rows = JsonRows::default();
         let mut closes: Vec<(usize, bool)> = Vec::new();
         // What a JSON row gets before its closing brace.
@@ -1051,8 +1053,12 @@ impl Combined {
         // to a line feed alone, such a part was one line, held whole with a
         // copy of it and every field it seemed to have as its header, and its
         // partition values went after its last row only. A part of line feeds
-        // is read as it was, to a line feed, byte for byte.
+        // is read to a line feed, byte for byte. Every line, of either kind,
+        // and every copy made of one grows through a check: `read_until`
+        // grew its buffer unchecked, so one line longer than the heap allows,
+        // such as a part with no line ending at all, aborted the process.
         let what = format!("a line of {name}");
+        let fields = format!("the fields of a line of {name}");
         let mut cr = false;
         loop {
             line.clear();
@@ -1068,10 +1074,8 @@ impl Combined {
                 }
                 cr = line.ends_with(b"\r");
                 read
-            } else if cr {
-                read_line(&mut input, &mut line, true, &what, cannot)?
             } else {
-                std::io::BufRead::read_until(&mut input, b'\n', &mut line).map_err(cannot)?
+                read_line(&mut input, &mut line, cr, &what, cannot)?
             };
             if read == 0 {
                 break;
@@ -1084,15 +1088,19 @@ impl Combined {
             let ending: &[u8] = if ending.is_empty() { b"\n" } else { ending };
             if first {
                 first = false;
-                let text = String::from_utf8_lossy(body);
+                let text = lossy(body, &what)?;
                 let trimmed = text.trim_start_matches('\u{feff}').trim_start();
                 json = trimmed.starts_with('{');
                 if !json {
                     delimiter = crate::columns::detect_delimiter(&text);
-                    let header: Vec<&str> = field_spans(text.as_bytes(), delimiter)
-                        .into_iter()
-                        .map(|(from, to)| text[from..to].trim().trim_matches('"'))
-                        .collect();
+                    let fields = format!("the fields of the header of {name}");
+                    field_spans(text.as_bytes(), delimiter, &mut spans, &fields)?;
+                    let mut header: Vec<&str> = crate::alloc::sized(spans.len(), &fields)?;
+                    header.extend(
+                        spans
+                            .iter()
+                            .map(|&(from, to)| text[from..to].trim().trim_matches('"')),
+                    );
                     for (i, column) in self.partitions.iter().enumerate() {
                         match header.iter().position(|c| c == column) {
                             Some(at) => replace.push((at, i)),
@@ -1113,7 +1121,7 @@ impl Combined {
                 // before that brace the members the row is given.
                 closes.clear();
                 let mut from = 0;
-                rows.walk(body, &mut closes);
+                rows.walk(body, &mut closes, &what)?;
                 for &(at, filled) in &closes {
                     put(&mut w, &body[from..at]).map_err(cannot)?;
                     if !members.is_empty() {
@@ -1136,15 +1144,19 @@ impl Combined {
                 put(&mut w, body).map_err(cannot)?;
             } else if quoted {
                 // The record goes on past this line.
+                crate::alloc::room(&mut record, body.len() + ending.len(), &what)?;
                 record.extend_from_slice(body);
                 record.extend_from_slice(ending);
                 continue;
             } else {
+                crate::alloc::room(&mut record, body.len(), &what)?;
                 record.extend_from_slice(body);
                 if row_ends {
+                    field_spans(&record, delimiter, &mut spans, &fields)?;
                     put_replaced(
                         &mut |b| put(&mut w, b),
                         &record,
+                        &spans,
                         delimiter,
                         &replace,
                         values,
@@ -1430,19 +1442,44 @@ fn json_members(names: &[String], values: &[String]) -> Vec<u8> {
 
 /// Where each field of a CSV record starts and ends, its quotes kept: a
 /// delimiter inside quotes is text.
-fn field_spans(record: &[u8], delimiter: u8) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
+fn field_spans(
+    record: &[u8],
+    delimiter: u8,
+    spans: &mut Vec<(usize, usize)>,
+    what: &str,
+) -> Result<()> {
+    spans.clear();
     let (mut from, mut quoted) = (0, false);
     for (at, &b) in record.iter().enumerate() {
         if b == b'"' {
             quoted = !quoted;
         } else if b == delimiter && !quoted {
-            spans.push((from, at));
+            crate::alloc::push(spans, (from, at), what)?;
             from = at + 1;
         }
     }
-    spans.push((from, record.len()));
-    spans
+    crate::alloc::push(spans, (from, record.len()), what)
+}
+
+/// `String::from_utf8_lossy` whose copy, made when `bytes` are not UTF-8,
+/// grows through a check, naming `what`.
+fn lossy<'a>(bytes: &'a [u8], what: &str) -> Result<std::borrow::Cow<'a, str>> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Ok(std::borrow::Cow::Borrowed(text));
+    }
+    let mut text = Vec::new();
+    for chunk in bytes.utf8_chunks() {
+        let valid = chunk.valid().as_bytes();
+        crate::alloc::room(&mut text, valid.len() + 3, what)?;
+        text.extend_from_slice(valid);
+        if !chunk.invalid().is_empty() {
+            text.extend_from_slice("\u{FFFD}".as_bytes());
+        }
+    }
+    // Valid pieces and replacement characters only.
+    Ok(std::borrow::Cow::Owned(
+        String::from_utf8(text).unwrap_or_default(),
+    ))
 }
 
 /// A CSV record with the fields `replace` places, `(column, partition)`,
@@ -1451,11 +1488,11 @@ fn field_spans(record: &[u8], delimiter: u8) -> Vec<(usize, usize)> {
 fn put_replaced(
     put: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
     record: &[u8],
+    spans: &[(usize, usize)],
     delimiter: u8,
     replace: &[(usize, usize)],
     values: &[String],
 ) -> std::io::Result<()> {
-    let spans = field_spans(record, delimiter);
     let width = replace
         .iter()
         .map(|&(at, _)| at + 1)
@@ -1540,11 +1577,13 @@ const STRUCTURE: [bool; 256] = {
 impl JsonRows {
     /// Walks one line, noting where each row closes and whether it had a
     /// member: the offset of its closing brace.
-    fn walk(&mut self, line: &[u8], closes: &mut Vec<(usize, bool)>) {
+    /// The list grows through a check, naming `what`: a line can hold a
+    /// great many rows.
+    fn walk(&mut self, line: &[u8], closes: &mut Vec<(usize, bool)>, what: &str) -> Result<()> {
         self.escape = false;
         self.line += 1;
         if !self.string && self.settled(line, closes) {
-            return;
+            return Ok(());
         }
         let mut at = 0;
         while at < line.len() {
@@ -1556,7 +1595,7 @@ impl JsonRows {
                 }
                 let stop = match line[at..].iter().position(|&b| b == b'"' || b == b'\\') {
                     Some(k) => at + k,
-                    None => return,
+                    None => return Ok(()),
                 };
                 let b = line[stop];
                 at = stop + 1;
@@ -1578,7 +1617,7 @@ impl JsonRows {
             if !STRUCTURE[line[at] as usize] {
                 match line[at..].iter().position(|&b| STRUCTURE[b as usize]) {
                     Some(k) => at += k,
-                    None => return,
+                    None => return Ok(()),
                 }
                 continue;
             }
@@ -1608,7 +1647,7 @@ impl JsonRows {
                     0 => {}
                     1 => {
                         self.depth = 0;
-                        closes.push((at, self.filled));
+                        crate::alloc::push(closes, (at, self.filled), what)?;
                     }
                     _ => self.depth -= 1,
                 },
@@ -1616,6 +1655,7 @@ impl JsonRows {
             }
             at += 1;
         }
+        Ok(())
     }
 
     /// The row the part ended inside, if it did: the line it opened on and
@@ -2095,7 +2135,7 @@ mod tests {
         let mut out = Vec::new();
         for (n, line) in text.split('\n').enumerate() {
             let mut at = Vec::new();
-            rows.walk(line.as_bytes(), &mut at);
+            rows.walk(line.as_bytes(), &mut at, "a line").expect("room");
             out.extend(at.into_iter().map(|(i, filled)| (n, i, filled)));
         }
         (out, rows.unclosed())
@@ -2154,8 +2194,14 @@ mod tests {
             Ok(())
         };
         // `d` is the second field; a quoted field holds the delimiter.
-        put_replaced(&mut put, b"1,own,\"x,y\"", b',', &[(1, 0)], &values).expect("written");
-        put_replaced(&mut put, b"|2", b',', &[(1, 0), (3, 1)], &values).expect("written");
+        let mut spans = Vec::new();
+        for (record, replace) in [
+            (b"1,own,\"x,y\"".as_slice(), [(1, 0)].as_slice()),
+            (b"|2", &[(1, 0), (3, 1)]),
+        ] {
+            field_spans(record, b',', &mut spans, "a record").expect("room");
+            put_replaced(&mut put, record, &spans, b',', replace, &values).expect("written");
+        }
         assert_eq!(out, b"1,2026,\"x,y\"|2,2026,,\"a,b\"");
     }
 }
