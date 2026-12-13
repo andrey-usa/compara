@@ -638,13 +638,13 @@ fn threads_running() -> Option<usize> {
     }
 }
 
-/// What an input is, as far as its need goes, from its first bytes and, for
-/// Parquet, its footer.
+/// What an input is, as far as its need goes, from its first and last bytes
+/// and, for Parquet, its footer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Input {
     /// CSV, TSV, newline-delimited JSON, mapped where they are: their rows as
-    /// the first [`SAMPLE`] bytes' lines predict them, and the columns of
-    /// their first line.
+    /// the lines of their first and last [`SAMPLE`] bytes predict them, and
+    /// the columns of their first line.
     Text { rows: u64, columns: u64 },
     /// Parquet, decoded into the heap: its rows and columns, from its footer.
     Parquet { rows: u64, columns: u64 },
@@ -673,7 +673,8 @@ pub struct Outputs {
     pub export: bool,
 }
 
-/// How much of a text input [`input`] reads to predict its rows and columns.
+/// How much of a text input [`input`] reads at its start, and again at its
+/// end, to predict its rows and columns.
 pub const SAMPLE: usize = 64 << 10;
 
 /// The need constants: the most each measure was seen to take, half as much
@@ -837,10 +838,27 @@ pub fn input(spec: &str) -> std::result::Result<Input, &'static str> {
             columns: f.columns,
         });
     }
+    let tail = file_tail(spec, meta.len()).map_err(|_| "an input cannot be read")?;
     Ok(Input::Text {
-        rows: text_rows(meta.len(), &head),
+        rows: text_rows(meta.len(), &head, &tail),
         columns: text_columns(&head),
     })
+}
+
+/// The last [`SAMPLE`] bytes of the file `spec` of `bytes` bytes, past the
+/// first [`SAMPLE`] that [`input`] has read: all the rest of a file of up to
+/// twice that, and none of one no longer than a sample.
+fn file_tail(spec: &str, bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let from = bytes.saturating_sub(SAMPLE as u64).max(SAMPLE as u64);
+    if from >= bytes {
+        return Ok(Vec::new());
+    }
+    let mut file = std::fs::File::open(spec)?;
+    file.seek(SeekFrom::Start(from))?;
+    let mut tail = Vec::with_capacity((bytes - from) as usize);
+    file.take(bytes - from).read_to_end(&mut tail)?;
+    Ok(tail)
 }
 
 /// The columns of a text input that begins with `head`, from its first line:
@@ -861,15 +879,26 @@ fn text_columns(head: &[u8]) -> u64 {
         + 1
 }
 
-/// The rows of a text input of `bytes` bytes that begins with `head`: its
-/// lines, counted when `head` is all of it, else predicted from the lines
-/// `head` holds.
-fn text_rows(bytes: u64, head: &[u8]) -> u64 {
-    let lines = head.iter().filter(|&&b| b == b'\n').count() as u64 + 1;
-    if head.len() as u64 >= bytes || head.is_empty() {
-        return lines;
+/// The rows of a text input of `bytes` bytes that begins with `head` and
+/// ends with `tail` ([`file_tail`]): its lines, counted when the two are all
+/// of it, else the more of the two predictions from the lines each holds.
+///
+/// A prediction from the head alone was low by as much as the head's lines
+/// were longer than the rest's: a header, a few wide rows or a long first
+/// record ahead of narrow ones. The tail adds one read of the same size and
+/// takes in what the head misses, short of a file whose head and tail both
+/// hold longer lines than its middle.
+fn text_rows(bytes: u64, head: &[u8], tail: &[u8]) -> u64 {
+    let newlines = |s: &[u8]| s.iter().filter(|&&b| b == b'\n').count() as u64;
+    if (head.len() + tail.len()) as u64 >= bytes || head.is_empty() {
+        return newlines(head) + newlines(tail) + 1;
     }
-    bytes.saturating_mul(lines).div_ceil(head.len() as u64)
+    let predicted = |s: &[u8]| {
+        bytes
+            .saturating_mul(newlines(s) + 1)
+            .div_ceil(s.len().max(1) as u64)
+    };
+    predicted(head).max(if tail.is_empty() { 0 } else { predicted(tail) })
 }
 
 /// Hands memory the allocator holds but nothing uses back to the system, after
@@ -1316,10 +1345,15 @@ mod tests {
     #[test]
     fn a_text_input_s_rows_and_columns_come_from_its_first_bytes() {
         // All of it: its lines.
-        assert_eq!(text_rows(12, b"a,b\n1,2\n3,4\n"), 4);
+        assert_eq!(text_rows(12, b"a,b\n1,2\n3,4\n", b""), 4);
+        assert_eq!(text_rows(12, b"a,b\n1,2", b"\n3,4\n"), 4);
         // A sample: its lines, scaled to the file.
         let head = b"a,b\n".repeat(16 << 10);
-        assert_eq!(text_rows(1 << 20, &head[..SAMPLE]), (1 << 18) + 16);
+        assert_eq!(text_rows(1 << 20, &head[..SAMPLE], b""), (1 << 18) + 16);
+        assert_eq!(
+            text_rows(1 << 20, &head[..SAMPLE], &head[..SAMPLE]),
+            (1 << 18) + 16
+        );
         assert_eq!(text_columns(b"account_id,txn_id,v\nA,1,2\n"), 3);
         assert_eq!(text_columns(b"a\tb\tc\td\n"), 4);
         assert_eq!(text_columns(b"only\n"), 1);
@@ -1327,6 +1361,49 @@ mod tests {
             text_columns(b"{\"account_id\":\"A\",\"txn_id\":\"T\",\"v\":1}\n{\"x\":2}\n"),
             3
         );
+    }
+
+    /// A file whose first sample holds a few long lines and whose rest is
+    /// short ones: the head alone predicts under a fiftieth of its rows, the
+    /// tail about all of them.
+    #[test]
+    fn a_text_input_s_rows_are_predicted_from_its_end_too() {
+        let dir = std::env::temp_dir().join(format!("compara-tail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("skewed.csv");
+        let mut text = b"id,note\n".to_vec();
+        let wide = vec![b'x'; 4000];
+        let mut rows = 0u64;
+        while text.len() < SAMPLE {
+            text.extend_from_slice(format!("{rows},").as_bytes());
+            text.extend_from_slice(&wide);
+            text.push(b'\n');
+            rows += 1;
+        }
+        while text.len() < 4 << 20 {
+            text.extend_from_slice(format!("{rows},short note\n").as_bytes());
+            rows += 1;
+        }
+        std::fs::write(&path, &text).unwrap();
+        let spec = path.to_string_lossy().into_owned();
+        let Ok(Input::Text {
+            rows: predicted,
+            columns,
+        }) = input(&spec)
+        else {
+            panic!("no estimate for {spec}");
+        };
+        assert_eq!(columns, 2);
+        // Within a tenth of the rows there are (the tail's numbers are
+        // longer than the middle's).
+        assert!(
+            predicted.abs_diff(rows) < rows / 10,
+            "{predicted} of {rows}"
+        );
+        // From the head alone, short by more than the room an estimate has.
+        let head_only = text_rows(text.len() as u64, &text[..SAMPLE], b"");
+        assert!(head_only * 50 < rows, "{head_only} of {rows}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
