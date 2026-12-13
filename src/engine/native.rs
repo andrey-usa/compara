@@ -22,14 +22,27 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
     let resolved = resolve(&a_header, &b_header, opt)?;
     let mut phases = Phases::new("");
 
+    // Each store's copy of the compared names is made here, before either
+    // file is read: a header's worth of names is a storm of small
+    // allocations, and made on one thread while the other's reader grew a
+    // record into room promised to it, it took that room, and the reader
+    // aborted (100,000 columns at a 32 MB limit, about 1 run in 10 under
+    // load).
+    let a_names = crate::alloc::names(&resolved.compared)?;
+    let b_names = crate::parallel::Once::new(crate::alloc::names(&resolved.compared)?);
     // The two files share nothing until the join, so with a second thread to
     // spare they are read at once.
-    let read_b = || read_store(b_path, &b_header, &resolved.compared, opt, STORE_B);
+    let read_b = || {
+        let names = b_names
+            .take()
+            .ok_or_else(|| Error::new("the B file was read twice"))?;
+        read_store(b_path, &b_header, &resolved.compared, names, opt, STORE_B)
+    };
     let (a, b) = if opt.thread_budget() > 1 {
         std::thread::scope(|scope| {
             // Refused a thread, B is read here, after A.
             let b = crate::parallel::spawn(scope, &read_b);
-            let a = read_store(a_path, &a_header, &resolved.compared, opt, STORE_A);
+            let a = read_store(a_path, &a_header, &resolved.compared, a_names, opt, STORE_A);
             let b = b
                 .join()
                 .unwrap_or_else(|_| Err(Error::new("reading the B file panicked")));
@@ -37,7 +50,7 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
         })
     } else {
         (
-            read_store(a_path, &a_header, &resolved.compared, opt, STORE_A),
+            read_store(a_path, &a_header, &resolved.compared, a_names, opt, STORE_A),
             read_b(),
         )
     };
@@ -589,12 +602,13 @@ fn read_store(
     path: &Path,
     header: &[String],
     compared: &[String],
+    names: Vec<String>,
     opt: &Options,
     what: [&'static str; 2],
 ) -> Result<RowStore> {
     let index = crate::columns::places(header, opt.key.iter().chain(compared))?;
 
-    let mut store = RowStore::new(opt, compared, what)?;
+    let mut store = RowStore::new(opt, names, what)?;
     let mut rdr = reader(path, opt)?;
     let size = crate::source::input_metadata(path)
         .map(|m| m.len())

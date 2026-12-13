@@ -629,13 +629,16 @@ impl RowStore {
     /// that does not fit is refused naming `what`: its rows (`what[0]`), or
     /// its key index (`what[1]`). The compared columns' names are copied with
     /// a check too: a header's field can be megabytes long.
-    pub fn new(opt: &Options, compared: &[String], what: [&'static str; 2]) -> Result<Self> {
+    ///
+    /// `compared` is the store's own copy of the compared names, made by the
+    /// caller ([`crate::alloc::names`]) before the files are read.
+    pub fn new(opt: &Options, compared: Vec<String>, what: [&'static str; 2]) -> Result<Self> {
         Ok(RowStore {
             key: opt.key.clone(),
-            compared: crate::alloc::names(compared)?,
             key_size: opt.key.len(),
             max_rows: opt.max_rows,
             rows: Packed::new(opt.key.len() + compared.len()),
+            compared,
             counts: Vec::new(),
             index: KeyIndex::default(),
             total: 0,
@@ -1215,8 +1218,8 @@ mod tests {
             key: vec!["k".to_string()],
             ..Options::default()
         };
-        let mut store =
-            RowStore::new(&opt, &["v".to_string()], ["the A file's rows", "index"]).expect("store");
+        let mut store = RowStore::new(&opt, vec!["v".to_string()], ["the A file's rows", "index"])
+            .expect("store");
         store.add([Some("1"), Some("x")], &opt).unwrap();
         store.total = MOST_ROWS - 1;
         store.add([Some("2"), Some("y")], &opt).unwrap();
