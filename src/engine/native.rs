@@ -106,9 +106,10 @@ pub(crate) fn read_error(path: &Path, e: csv::Error, engine: &str) -> Error {
 /// grow either buffer, so the check is made here, as the bytes are handed to
 /// it: nothing a record holds can outgrow what has been read of it.
 ///
-/// Records up to [`Capped::FLOOR`] are not looked at, nor is anything without
-/// a heap limit, so the cost on the usual path is a subtraction and a compare
-/// a block read, and a store a record ([`read_record`]). Past the floor the
+/// Records up to [`Capped::FLOOR`] are not looked at (the header up to
+/// [`Capped::HEADER_FLOOR`]), nor is anything without a heap limit, so the
+/// cost on the usual path is a subtraction and a compare a block read, and a
+/// store a record ([`read_record`]). Past the floor the
 /// record is scanned as the reader will parse it ([`Scan`]), from its start,
 /// which is read again for the purpose. At the byte that would make the
 /// reader double a buffer, the room for the doubled buffer is promised
@@ -144,8 +145,10 @@ pub(crate) struct Capped<R> {
     /// Where the record being read starts ([`read_record`] sets it).
     start: u64,
     /// The record length past which blocks are checked; `u64::MAX` without a
-    /// heap limit.
+    /// heap limit. The header's, until a record after it is read; then
+    /// `then`.
     floor: u64,
+    then: u64,
     scan: Scan,
     /// How far `scan` has read, and the start of the record it started at:
     /// it follows the reader only while each block is scanned, and is
@@ -166,6 +169,19 @@ impl<R: Read + Seek> Capped<R> {
     /// A record this long is read without a look.
     const FLOOR: u64 = 64 * 1024;
 
+    /// The header is looked at from here: each of its bytes can end a field,
+    /// a word in the reader's other buffer, so under [`Capped::FLOOR`] that
+    /// buffer can grow to 512 KB unchecked, past what the reserve covers
+    /// ([`crate::alloc::reserve_covers`]); 4 KB doubles it to 64 KB at
+    /// most. A header of short names, 20,000 columns under `sortmerge` at a
+    /// 12 MB limit, both sides reading theirs at once, grew it to 128 KB
+    /// within its first 64 KB and aborted ("memory allocation of 131072
+    /// bytes failed"). The records after it are read into the buffers the
+    /// header grew, so only one wider than the header grows them again; the
+    /// header is read once, so looking at it costs nothing, where looking at
+    /// every record past 4 KB slowed a file of 14 KB rows by a quarter.
+    const HEADER_FLOOR: u64 = 4 * 1024;
+
     /// What one buffer the reader grows may take beyond its size: glibc
     /// rounds a block it maps up to a page (64 KB on some arm64 kernels) and
     /// grows its heap 128 KB past what is asked (`M_TOP_PAD`), and a few
@@ -174,20 +190,24 @@ impl<R: Read + Seek> Capped<R> {
     const SLACK: u64 = 256 * 1024;
 
     pub(crate) fn new(inner: R, delimiter: u8) -> Self {
-        let floor = if crate::memory::heap_limit().is_some() {
-            Self::FLOOR
+        if crate::memory::heap_limit().is_some() {
+            Self::with_floors(inner, delimiter, Self::HEADER_FLOOR, Self::FLOOR)
         } else {
-            u64::MAX
-        };
-        Self::with_floor(inner, delimiter, floor)
+            Self::with_floor(inner, delimiter, u64::MAX)
+        }
     }
 
     fn with_floor(inner: R, delimiter: u8, floor: u64) -> Self {
+        Self::with_floors(inner, delimiter, floor, floor)
+    }
+
+    fn with_floors(inner: R, delimiter: u8, header: u64, then: u64) -> Self {
         Capped {
             inner,
             given: 0,
             start: 0,
-            floor,
+            floor: header,
+            then,
             scan: Scan::new(delimiter),
             scanned: u64::MAX,
             scan_start: 0,
@@ -212,6 +232,9 @@ impl<R: Read + Seek> Capped<R> {
             .is_some_and(|&(_, at)| at != 0 || self.start != 0)
         {
             self.held = None;
+        }
+        if self.start != 0 {
+            self.floor = self.then;
         }
         let len = self.given - self.start;
         if len <= self.floor {
@@ -862,5 +885,41 @@ mod tests {
         assert_eq!(headers(&mut rdr).expect("header").len(), 2);
         assert!(rdr.get_ref().held.is_none(), "room held past the header");
         assert_eq!(last_header(&rdr.get_ref().asked), 2 * grown);
+    }
+
+    /// A header of short names is looked at from the header's floor: 9,000
+    /// of them, 52 KB, grow its field ends to 128 KB, past what the reserve
+    /// covers. A record after it, read into the buffers the header grew, is
+    /// looked at only from the rest's.
+    #[test]
+    fn a_wide_header_is_looked_at_before_the_records_floor() {
+        let names: Vec<String> = (0..9_000).map(|i| format!("c{i}")).collect();
+        let mut input = names.join(",").into_bytes();
+        input.push(b'\n');
+        for _ in 0..3 {
+            input.extend(std::iter::repeat_n(b"1,", 8_999).flatten());
+            input.extend_from_slice(b"1\n");
+        }
+        let floors = (4 << 10, 64 << 10);
+        let mut rdr = csv::ReaderBuilder::new().from_reader(Capped::with_floors(
+            Cursor::new(input),
+            b',',
+            floors.0,
+            floors.1,
+        ));
+        let mut record = csv::StringRecord::new();
+        let mut rows = 0;
+        while read_record(&mut rdr, &mut record).expect("read") {
+            rows += 1;
+        }
+        assert_eq!(rows, 3);
+        let asked = &rdr.get_ref().asked;
+        assert!(
+            asked.iter().all(|&(at, _)| at == 0),
+            "a record was asked for"
+        );
+        let room = asked.iter().map(|&(_, need)| need).sum::<u64>();
+        assert!(room > 0, "the header was not looked at");
+        assert_eq!(rdr.get_ref().floor, floors.1);
     }
 }
