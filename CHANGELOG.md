@@ -183,6 +183,20 @@ All notable changes to this project are documented here. The format follows
   a file a run would have answered wrong. It refuses the next row (exit 2,
   "too many rows for the 32-bit key index", naming the file), as `turbo`
   does.
+- An error in a JSON file, or in a directory of JSON parts, whose lines end
+  in a carriage return alone named the wrong line: such a part was counted
+  as one line, so a bad row on its third line was said to be on its first.
+  Lines are now counted as the parts end them, a carriage return alone
+  ending one in a file whose first line ends that way.
+- A part of a directory or glob whose header passes its first 64 KB had it
+  looked for in a window as long as the part (up to 16 MB, for a header of
+  120 KB), copied twice more, and a Parquet part's footer was copied whole
+  three times, each with no failure path: under a heap limit (`ulimit -d`,
+  or a container's) the run aborted (exit 134) before comparing, at 4-16 MB
+  for such a header and 4-24 MB for a footer of 12 MB. The window now grows
+  from 64 KB as it is read, a later part's header is blanked where it was
+  read, and the copies are refused (exit 2, "out of memory: the header of
+  ... needs ...") when the heap has no room for them.
 - serde 1.0.230: 1.0.229, which the lockfile had, was yanked upstream.
 
 ## [0.9.1] - 2026-12-03
