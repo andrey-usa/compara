@@ -171,6 +171,27 @@ fn fits(stack: u64) -> Option<bool> {
 /// of 18 MB.
 const STACK_SHARE: u64 = 3;
 
+/// Whether this run's heap limit is far from what it needs: at least
+/// [`crate::memory::ROOM_FOR_ARENAS`] times its estimate, the line from
+/// which its threads also get an arena each
+/// ([`crate::memory::Arenas::PerThread`]). Its threads then start as they do
+/// without a limit, with no look at the room and no wait for their set-up:
+/// that gate is for a run that may come near its limit, where a thread start
+/// would take the last of it, and it cost a run far from its limit a tenth of
+/// its wall time (newline-delimited JSON, 200,000 rows a side, at four threads
+/// on four cores, under limits of 1 GB and 12.8 GB, 2.3 and 29 times its
+/// estimate: 1.09 to 1.11 times the time without a limit through the gate,
+/// 0.98 to 1.02 past it). An engine's thread keeps its smaller stack
+/// ([`ENGINE_STACK`]), so the run still maps no more than it did. Anywhere
+/// else -- no estimate, the limit under the line, a command that makes none
+/// -- every start goes through the gate, as before.
+fn far_from_limit() -> bool {
+    matches!(
+        crate::memory::arenas_chosen(),
+        Some(crate::memory::Arenas::PerThread { .. })
+    )
+}
+
 /// Threads started under a heap limit whose stacks the C library cannot hand
 /// to the next thread yet: those at work, and those finished but not joined,
 /// whose stacks are kept for the join. [`STACK_SHARE`] bounds how many.
@@ -537,6 +558,9 @@ where
     if crate::memory::heap_limit().is_none() {
         return Builder::new().spawn_scoped(scope, f).map(bare);
     }
+    if far_from_limit() {
+        return builder(work).spawn_scoped(scope, f).map(bare);
+    }
     let stack = stack_size(work);
     let _one = one_start();
     let mut starting = Starting::begin();
@@ -581,7 +605,7 @@ where
     T: Send + 'static,
 {
     let named = Builder::new().name(name.into());
-    if crate::memory::heap_limit().is_none() {
+    if crate::memory::heap_limit().is_none() || far_from_limit() {
         return named.spawn(f);
     }
     let stack = stack_size(Work::Input);

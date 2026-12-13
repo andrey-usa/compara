@@ -9,6 +9,10 @@
 //! `arenas_for` keeps one arena when another thread is already running, so a
 //! run that reports an arena a thread made its choice on one thread.
 //!
+//! From the same line, its threads start as without a limit: the look at the
+//! room a thread start makes near a limit ([`compara::parallel`]) is for a
+//! run that may come near it.
+//!
 //! Linux with glibc only: elsewhere there are no arenas to choose.
 
 #![cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -97,6 +101,10 @@ fn a_comparison_gets_an_arena_a_thread_from_twice_its_need_and_one_below() {
     let (code, said) = run(line.div_ceil(1024), &a_spec, &b, None);
     assert_eq!(code, 1, "{said}");
     assert!(said.contains("one a thread (heap limit"), "{said}");
+    assert!(
+        said.ends_with("; threads start as without a limit"),
+        "{said}"
+    );
 
     // A kilobyte under it: one shared by every thread, as a heap limit always gave.
     let (code, said) = run(line / 1024 - 1, &a_spec, &b, None);
@@ -106,6 +114,7 @@ fn a_comparison_gets_an_arena_a_thread_from_twice_its_need_and_one_below() {
         "{said}"
     );
     assert!(said.contains("under 2x"), "{said}");
+    assert!(!said.contains("threads start"), "{said}");
 
     // Standard input has no size to estimate from: one, however far the limit.
     let (code, said) = run(line.div_ceil(1024) * 4, "-", &b, Some(&a));

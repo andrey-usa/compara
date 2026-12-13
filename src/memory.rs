@@ -521,7 +521,9 @@ pub enum Arenas {
     /// that allocates.
     Unlimited,
     /// A heap limit at least [`ROOM_FOR_ARENAS`] times the run's estimated
-    /// need: an arena for each thread, as without a limit.
+    /// need: an arena for each thread, as without a limit, and threads
+    /// started without the look at the room a start makes near a limit
+    /// ([`crate::parallel`]).
     PerThread { limit: u64, need: u64 },
     /// One arena shared by every thread ([`one_heap_under_limit`]): under a heap
     /// limit the run may come near, or whose distance from the run's need is
@@ -540,7 +542,7 @@ impl Arenas {
             Arenas::Unlimited => "malloc arenas: one a thread (no heap limit)".to_string(),
             Arenas::PerThread { limit, need } => format!(
                 "malloc arenas: one a thread (heap limit {} MB, at least {ROOM_FOR_ARENAS}x the \
-                 {} MB this run is estimated to need)",
+                 {} MB this run is estimated to need); threads start as without a limit",
                 limit >> 20,
                 mb(need)
             ),
