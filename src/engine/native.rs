@@ -68,6 +68,10 @@ const STORE_B: [&str; 2] = ["the B file's rows", "the B file's key index"];
 /// words for it ("CSV parse error: record 0 (line 1, field: 1, byte: 0):
 /// invalid utf-8") came after a note that the counts would be right.
 pub(crate) fn read_error(path: &Path, e: csv::Error, engine: &str) -> Error {
+    let e = match Capped::refusal(e) {
+        Ok(refused) => return refused,
+        Err(e) => e,
+    };
     if !matches!(e.kind(), csv::ErrorKind::Utf8 { .. }) {
         return Error::new(format!("cannot read {}: {e}", path.display()));
     }
@@ -78,8 +82,381 @@ pub(crate) fn read_error(path: &Path, e: csv::Error, engine: &str) -> Error {
     ))
 }
 
+/// The input under a `csv` reader, which refuses a record before the reader
+/// grows its buffers for it past what the heap limit leaves.
+///
+/// The reader holds a record's cells in one buffer and their ends in another,
+/// and doubles each, unchecked, whenever it fills: a 6 MB field in a plain file
+/// aborted the process (exit 134, "memory allocation of 8388608 bytes failed")
+/// inside `read_record` at heap limits of 4-28 MB, in this engine and in
+/// `sortmerge`, where `turbo` refused it. The crate has no fallible way to
+/// grow either buffer, so the check is made here, as the bytes are handed to
+/// it: nothing a record holds can outgrow what has been read of it.
+///
+/// Records up to [`Capped::FLOOR`] are not looked at, nor is anything without
+/// a heap limit, so the cost on the usual path is a subtraction and a compare
+/// a block read, and a store a record ([`read_record`]). Past the floor the
+/// record is scanned as the reader will parse it ([`Scan`]), from its start,
+/// which is read again for the purpose. At the byte that would make the
+/// reader double a buffer, the room for the doubled buffer is promised
+/// ([`crate::memory::promise`]) and the block is cut short after that byte,
+/// so the reader grows the buffer before it asks for more; the promise is
+/// given back then, once the growth is counted in what the process uses. A
+/// promise that cannot be kept is the refusal.
+///
+/// The doubled size is promised, the most a doubling can add: `realloc`
+/// copies a buffer that lives in the heap, the old and the new held at once,
+/// and grows one in a mapping of its own in place (`mremap`), adding only the
+/// old size; which it does depends on the C library's state. Promising the
+/// old size let a 6 MB field abort under `auto`, where `turbo` had run first,
+/// at 16-28 MB; promising the new one refuses a record within a doubling of
+/// the limit that an in-place growth would have fitted: a row of two million
+/// fields under `sortmerge` at 96-128 MB, both sides growing 16 MB of field
+/// ends at once, which the run without the check answered.
+pub(crate) struct Capped<R> {
+    inner: R,
+    /// Bytes handed to the reader. It reads ahead only when what it has is
+    /// used up, so this is also where it has got to, and where `inner` is.
+    given: u64,
+    /// Where the record being read starts ([`read_record`] sets it).
+    start: u64,
+    /// The record length past which blocks are checked; `u64::MAX` without a
+    /// heap limit.
+    floor: u64,
+    scan: Scan,
+    /// How far `scan` has read, and the start of the record it started at:
+    /// it follows the reader only while each block is scanned, and is
+    /// started again from the record's start otherwise.
+    scanned: u64,
+    scan_start: u64,
+    /// The room promised for the last doubling, and the record it was for.
+    held: Option<(crate::memory::Promise, u64)>,
+}
+
+impl<R: Read + Seek> Capped<R> {
+    /// A record this long is read without a look.
+    const FLOOR: u64 = 64 * 1024;
+
+    pub(crate) fn new(inner: R, delimiter: u8) -> Self {
+        let floor = if crate::memory::heap_limit().is_some() {
+            Self::FLOOR
+        } else {
+            u64::MAX
+        };
+        Self::with_floor(inner, delimiter, floor)
+    }
+
+    fn with_floor(inner: R, delimiter: u8, floor: u64) -> Self {
+        Capped {
+            inner,
+            given: 0,
+            start: 0,
+            floor,
+            scan: Scan::new(delimiter),
+            scanned: u64::MAX,
+            scan_start: 0,
+            held: None,
+        }
+    }
+
+    /// How much of the block just read (the last `n` bytes) the reader may
+    /// have.
+    #[cold]
+    #[inline(never)]
+    fn check(&mut self, block: &[u8]) -> std::io::Result<usize> {
+        // The header is copied once read, after its last doubling; any other
+        // record's growth is done by now.
+        if self
+            .held
+            .as_ref()
+            .is_some_and(|&(_, at)| at != 0 || self.start != 0)
+        {
+            self.held = None;
+        }
+        let len = self.given - self.start;
+        if len <= self.floor {
+            return Ok(block.len());
+        }
+        let before = self.given - block.len() as u64;
+        if self.scanned != before || (self.scan.blind && self.scan_start != self.start) {
+            self.rescan(before)?;
+        }
+        let mut need = 0u64;
+        let mut at = 0;
+        let mut cut = None;
+        while let Some((taken, more)) = self.scan.until_doubling(&block[at..]) {
+            at += taken;
+            need = need.saturating_add(more);
+            // Cut the block after the byte, so the reader doubles the buffer
+            // before it reads on; where it cannot be, the rest is scanned
+            // for another doubling, and all are promised together.
+            if at < block.len() && self.inner.seek(SeekFrom::Start(before + at as u64)).is_ok() {
+                cut = Some(at);
+                break;
+            }
+        }
+        if let Some(at) = cut {
+            self.given = before + at as u64;
+        }
+        self.scanned = self.given;
+        if need > 0 {
+            // The header is the first record, and the reader keeps a copy.
+            if self.start == 0 {
+                need = need.saturating_mul(2);
+            }
+            match crate::memory::promise(need) {
+                Ok(room) => self.held = Some((room, self.start)),
+                Err(_) => {
+                    return Err(std::io::Error::other(crate::alloc::refuse(
+                        "a CSV record",
+                        usize::try_from(need).unwrap_or(usize::MAX),
+                    )));
+                }
+            }
+        }
+        Ok(cut.unwrap_or(block.len()))
+    }
+
+    /// Starts the scan again at the record's start, reading what the reader
+    /// already has of it, up to `before`, a second time; then puts `inner`
+    /// back where the reader left it. An input that cannot seek, or a
+    /// record too long to read again (it never is: a scan stops following
+    /// only at a block the record is under the floor), is scanned blind.
+    fn rescan(&mut self, before: u64) -> std::io::Result<()> {
+        self.scan_start = self.start;
+        self.scan.blind(before - self.start);
+        if before - self.start > 4 * Self::FLOOR
+            || self.inner.seek(SeekFrom::Start(self.start)).is_err()
+        {
+            return Ok(());
+        }
+        self.scan.restart();
+        let mut buf = [0u8; 8192];
+        let mut at = self.start;
+        while at < before {
+            let want = buf.len().min((before - at) as usize);
+            let n = match self.inner.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    self.inner.seek(SeekFrom::Start(self.given))?;
+                    return Err(e);
+                }
+            };
+            // What the reader already holds of the record is in what the
+            // process uses: its doublings are counted, not promised.
+            let mut done = 0;
+            while let Some((taken, _)) = self.scan.until_doubling(&buf[done..n]) {
+                done += taken;
+            }
+            at += n as u64;
+        }
+        if at < before {
+            // The file is shorter than it was.
+            self.scan.blind(before - self.start);
+        }
+        self.inner.seek(SeekFrom::Start(self.given))?;
+        Ok(())
+    }
+}
+
+/// A record's cells and field ends as the `csv` crate's parser writes them,
+/// with its defaults (quote `"`, quotes doubled inside quotes, no escape or
+/// comment character, a record ending at CR, LF or CRLF), scanned a byte at
+/// a time: only records past [`Capped::FLOOR`] are.
+struct Scan {
+    delimiter: u8,
+    /// Scanning from somewhere in a record, with no telling whether inside
+    /// quotes: every byte counts as a cell's and every delimiter as a
+    /// field's end, and the record never ends.
+    blind: bool,
+    state: Quoting,
+    /// Cell bytes and field ends written for the record being scanned.
+    cells: u64,
+    ends: u64,
+    /// The sizes, in entries, each buffer next doubles past: the reader
+    /// keeps its buffers from record to record, so these are not reset.
+    cells_full: u64,
+    ends_full: u64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Quoting {
+    /// At a field's first byte.
+    Start,
+    Unquoted,
+    Quoted,
+    /// After a quote inside quotes: the closing one, or the first of two.
+    QuoteInQuoted,
+}
+
+impl Scan {
+    /// The reader's first buffers hold four entries.
+    const FIRST: u64 = 4;
+
+    fn new(delimiter: u8) -> Self {
+        Scan {
+            delimiter,
+            blind: false,
+            state: Quoting::Start,
+            cells: 0,
+            ends: 0,
+            cells_full: Self::FIRST,
+            ends_full: Self::FIRST,
+        }
+    }
+
+    /// A record's start.
+    fn restart(&mut self) {
+        self.blind = false;
+        self.state = Quoting::Start;
+        self.cells = 0;
+        self.ends = 0;
+    }
+
+    /// Somewhere in a record, `unseen` bytes from its start, each counted as
+    /// a cell's byte and as a field's end, which is the most they can be.
+    fn blind(&mut self, unseen: u64) {
+        self.restart();
+        self.blind = true;
+        self.cells = unseen;
+        self.ends = unseen;
+    }
+
+    /// Scans `bytes` up to and including the first that makes a buffer
+    /// double: how many that is, and the doubled buffer's size in bytes.
+    /// `None` when no byte does. The sizes the buffers have before the
+    /// first look are not known, but nothing past them has been promised
+    /// either, so each count's next power of two is where a doubling is due.
+    fn until_doubling(&mut self, bytes: &[u8]) -> Option<(usize, u64)> {
+        self.cells_full = self.cells_full.max(self.cells.next_power_of_two());
+        self.ends_full = self.ends_full.max(self.ends.next_power_of_two());
+        let d = self.delimiter;
+        for (i, &c) in bytes.iter().enumerate() {
+            let (cell, end) = if self.blind {
+                (true, c == d)
+            } else {
+                self.byte(c, d)
+            };
+            let mut more = 0u64;
+            if cell {
+                self.cells += 1;
+                if self.cells > self.cells_full {
+                    self.cells_full = self.cells_full.saturating_mul(2);
+                    more = self.cells_full;
+                }
+            }
+            if end {
+                self.ends += 1;
+                if self.ends > self.ends_full {
+                    self.ends_full = self.ends_full.saturating_mul(2);
+                    more = more
+                        .saturating_add(self.ends_full.saturating_mul(size_of::<usize>() as u64));
+                }
+                if !self.blind && self.state == Quoting::Start && (c == b'\n' || c == b'\r') {
+                    self.cells = 0;
+                    self.ends = 0;
+                }
+            }
+            if more > 0 {
+                return Some((i + 1, more));
+            }
+        }
+        None
+    }
+
+    /// One byte through the parser's states: whether it is written as a
+    /// cell's byte, and whether it writes a field's end (a delimiter, or
+    /// the record's end, which leaves the state at [`Quoting::Start`]).
+    #[inline]
+    fn byte(&mut self, c: u8, d: u8) -> (bool, bool) {
+        let line_end = c == b'\n' || c == b'\r';
+        match self.state {
+            Quoting::Start | Quoting::Unquoted | Quoting::QuoteInQuoted if c == d => {
+                self.state = Quoting::Start;
+                (false, true)
+            }
+            Quoting::Start | Quoting::Unquoted | Quoting::QuoteInQuoted if line_end => {
+                // A line that ends with no field begun is no record (an
+                // empty line, or the LF of a CRLF): nothing is written.
+                let record = self.state != Quoting::Start || self.cells > 0 || self.ends > 0;
+                self.state = Quoting::Start;
+                (false, record)
+            }
+            Quoting::Start if c == b'"' => {
+                self.state = Quoting::Quoted;
+                (false, false)
+            }
+            Quoting::Quoted if c == b'"' => {
+                self.state = Quoting::QuoteInQuoted;
+                (false, false)
+            }
+            Quoting::QuoteInQuoted if c == b'"' => {
+                self.state = Quoting::Quoted;
+                (true, false)
+            }
+            Quoting::Quoted => (true, false),
+            Quoting::Start | Quoting::Unquoted | Quoting::QuoteInQuoted => {
+                self.state = Quoting::Unquoted;
+                (true, false)
+            }
+        }
+    }
+}
+
+impl Capped<File> {
+    /// Whether `e` is a refusal [`Capped::check`] made.
+    pub(crate) fn refused(e: &csv::Error) -> bool {
+        matches!(e.kind(), csv::ErrorKind::Io(io)
+            if io.get_ref().is_some_and(|inner| inner.is::<Error>()))
+    }
+
+    /// The refusal [`Capped::check`] made, if that is what stopped the
+    /// reader; the reader's own error otherwise.
+    pub(crate) fn refusal(e: csv::Error) -> std::result::Result<Error, csv::Error> {
+        if !Self::refused(&e) {
+            return Err(e);
+        }
+        match e.into_kind() {
+            csv::ErrorKind::Io(io) => {
+                match io.into_inner().map(|inner| inner.downcast::<Error>()) {
+                    Some(Ok(refused)) => Ok(*refused),
+                    _ => Ok(Error::new("cannot read a CSV record")),
+                }
+            }
+            _ => Ok(Error::new("cannot read a CSV record")),
+        }
+    }
+}
+
+impl<R: Read + Seek> Read for Capped<R> {
+    // Once a block, so a call costs nothing; inlined, it made the reader's
+    // `fill_buf`, which is called once a record, too large to inline in turn:
+    // +0.35% of the instructions of a native comparison of 200,000 rows.
+    #[inline(never)]
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.given += n as u64;
+        if self.given - self.start > self.floor || self.held.is_some() {
+            return self.check(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+/// `rdr.read_record(record)`, with the record's start told to [`Capped`].
+#[inline]
+pub(crate) fn read_record<R: Read + Seek>(
+    rdr: &mut csv::Reader<Capped<R>>,
+    record: &mut csv::StringRecord,
+) -> csv::Result<bool> {
+    let at = rdr.position().byte();
+    rdr.get_mut().start = at;
+    rdr.read_record(record)
+}
+
 /// Opens a CSV reader with the delimiter forced or sniffed from the header.
-fn reader(path: &Path, opt: &Options) -> Result<csv::Reader<File>> {
+fn reader(path: &Path, opt: &Options) -> Result<csv::Reader<Capped<File>>> {
     let mut file = crate::source::open_input(path)
         .map_err(|e| Error::new(format!("cannot read {}: {e}", path.display())))?;
 
@@ -101,7 +478,7 @@ fn reader(path: &Path, opt: &Options) -> Result<csv::Reader<File>> {
         // Ragged rows are padded rather than rejected: a short row means absent
         // values, which is a difference to report, not a file to refuse.
         .flexible(true)
-        .from_reader(file))
+        .from_reader(Capped::new(file, delimiter)))
 }
 
 /// The most of a header line the delimiter is sniffed from.
@@ -141,6 +518,7 @@ fn read_header(path: &Path, opt: &Options) -> Result<Vec<String>> {
     let mut rdr = reader(path, opt)?;
     let headers = rdr.headers().map_err(|e| match e.kind() {
         csv::ErrorKind::Utf8 { .. } => read_error(path, e, "native"),
+        _ if Capped::refused(&e) => read_error(path, e, "native"),
         _ => Error::new(format!("file has no header row: {}", path.display())),
     })?;
     if headers.is_empty() {
@@ -176,10 +554,7 @@ fn read_store(
         .unwrap_or(0);
     let mut record = csv::StringRecord::new();
     let mut read = 0usize;
-    while rdr
-        .read_record(&mut record)
-        .map_err(|e| read_error(path, e, "native"))?
-    {
+    while read_record(&mut rdr, &mut record).map_err(|e| read_error(path, e, "native"))? {
         store.add(index.iter().map(|at| at.and_then(|i| record.get(i))), opt)?;
         read += 1;
         // A sample of rows says how long one is, and so about how many the
@@ -210,9 +585,7 @@ pub fn head(path: &Path, want: usize, opt: &Options) -> Result<(Vec<String>, Vec
     let mut record = csv::StringRecord::new();
     let mut rows = Vec::new();
     while rows.len() < want
-        && rdr
-            .read_record(&mut record)
-            .map_err(|e| read_error(path, e, "native"))?
+        && read_record(&mut rdr, &mut record).map_err(|e| read_error(path, e, "native"))?
     {
         rows.push(
             (0..header.len())
@@ -226,4 +599,163 @@ pub fn head(path: &Path, want: usize, opt: &Options) -> Result<(Vec<String>, Vec
 /// The native engine is always available; it has no optional dependency.
 pub fn available() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// A tiny deterministic generator, so a failing case can be replayed.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// Text made of the bytes the parser tells apart, in runs, so that
+    /// quoted fields, doubled quotes, empty lines and CRLF all occur, and
+    /// some records run long.
+    fn text(rng: &mut Rng, len: usize) -> Vec<u8> {
+        const BYTES: &[u8] = b"ab,,\"\"\n\r;";
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let c = BYTES[rng.below(BYTES.len())];
+            let run = if rng.below(8) == 0 { rng.below(300) } else { 1 };
+            out.extend(std::iter::repeat_n(c, run));
+        }
+        out
+    }
+
+    /// What `Scan` counts for each record, against what the `csv` crate
+    /// writes for it: cell bytes and field ends.
+    #[test]
+    fn the_scan_counts_each_record_as_the_reader_writes_it() {
+        let mut rng = Rng(0x5eed_cafe);
+        for round in 0..400 {
+            let mut input = {
+                let len = 1 + rng.below(2000);
+                text(&mut rng, len)
+            };
+            input.push(b'\n');
+            let d = if round % 2 == 0 { b',' } else { b';' };
+            let mut scan = Scan::new(d);
+            let mut counted = Vec::new();
+            for &c in &input {
+                let (cell, end) = scan.byte(c, d);
+                scan.cells += u64::from(cell);
+                scan.ends += u64::from(end);
+                if end && scan.state == Quoting::Start && (c == b'\n' || c == b'\r') {
+                    counted.push((scan.cells as usize, scan.ends as usize));
+                    scan.cells = 0;
+                    scan.ends = 0;
+                }
+            }
+            // A quote left open runs to the end of the input, where the
+            // reader ends the record.
+            if scan.state != Quoting::Start || scan.cells > 0 || scan.ends > 0 {
+                counted.push((scan.cells as usize, scan.ends as usize + 1));
+            }
+            let mut rdr = csv::ReaderBuilder::new()
+                .delimiter(d)
+                .has_headers(false)
+                .flexible(true)
+                .from_reader(&input[..]);
+            let mut record = csv::ByteRecord::new();
+            let mut read = Vec::new();
+            while rdr.read_byte_record(&mut record).expect("read") {
+                read.push((record.as_slice().len(), record.len()));
+            }
+            assert_eq!(
+                counted,
+                read,
+                "round {round}: {:?}",
+                String::from_utf8_lossy(&input)
+            );
+        }
+    }
+
+    /// Records read through `Capped`, with a floor of a few bytes so that it
+    /// scans, cuts blocks short at each doubling and starts again at records'
+    /// starts throughout, are the records read without it.
+    #[test]
+    fn a_capped_input_reads_the_records_an_uncapped_one_does() {
+        let mut rng = Rng(0xf00d_1234);
+        for round in 0..200 {
+            let input = {
+                let len = 1 + rng.below(40_000);
+                text(&mut rng, len)
+            };
+            let floor = [0, 3, 17, 200, 5000][round % 5];
+            let builder = || {
+                let mut b = csv::ReaderBuilder::new();
+                b.has_headers(round % 3 == 0)
+                    .flexible(true)
+                    .buffer_capacity(1 + rng_capacity(round));
+                b
+            };
+            let mut plain = builder().from_reader(&input[..]);
+            let mut capped =
+                builder().from_reader(Capped::with_floor(Cursor::new(&input[..]), b',', floor));
+            let (mut want, mut got) = (csv::StringRecord::new(), csv::StringRecord::new());
+            loop {
+                let w = plain.read_record(&mut want);
+                let g = read_record(&mut capped, &mut got);
+                match (w, g) {
+                    (Ok(w), Ok(g)) => {
+                        assert_eq!(w, g, "round {round}");
+                        assert_eq!(want, got, "round {round}");
+                        if !w {
+                            break;
+                        }
+                    }
+                    // Both refuse a record that is not UTF-8.
+                    (Err(_), Err(_)) => break,
+                    (w, g) => panic!("round {round}: {w:?} against {g:?}"),
+                }
+            }
+        }
+    }
+
+    fn rng_capacity(round: usize) -> usize {
+        [7, 64, 1000, 8191][round % 4]
+    }
+
+    /// A record past the floor, over an input that cannot seek, is counted
+    /// blind: never below what the reader writes.
+    #[test]
+    fn a_blind_scan_counts_no_less_than_the_reader_writes() {
+        let mut rng = Rng(0xb11d);
+        for _ in 0..200 {
+            let mut input = {
+                let len = 1 + rng.below(3000);
+                text(&mut rng, len)
+            };
+            input.retain(|&c| c != b'\n' && c != b'\r');
+            input.push(b'\n');
+            let mut scan = Scan::new(b',');
+            scan.blind(0);
+            while scan.until_doubling(&input).is_some() {}
+            let mut rdr = csv::ReaderBuilder::new()
+                .has_headers(false)
+                .flexible(true)
+                .from_reader(&input[..]);
+            let mut record = csv::ByteRecord::new();
+            let mut most = (0, 0);
+            while rdr.read_byte_record(&mut record).expect("read") {
+                most.0 = most.0.max(record.as_slice().len() as u64);
+                most.1 = most.1.max(record.len() as u64);
+            }
+            assert!(scan.cells >= most.0 && scan.ends + 1 >= most.1);
+        }
+    }
 }

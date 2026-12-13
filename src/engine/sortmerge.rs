@@ -212,7 +212,7 @@ pub(crate) fn compare_after(
 // Reading
 // ---------------------------------------------------------------------------
 
-fn reader(path: &Path, opt: &Options) -> Result<csv::Reader<File>> {
+fn reader(path: &Path, opt: &Options) -> Result<csv::Reader<crate::engine::native::Capped<File>>> {
     use std::io::{Seek, SeekFrom};
 
     let mut file = crate::source::open_input(path)
@@ -232,7 +232,7 @@ fn reader(path: &Path, opt: &Options) -> Result<csv::Reader<File>> {
         .delimiter(delimiter)
         .has_headers(true)
         .flexible(true)
-        .from_reader(file))
+        .from_reader(crate::engine::native::Capped::new(file, delimiter)))
 }
 
 fn read_header(path: &Path, opt: &Options) -> Result<Vec<String>> {
@@ -244,6 +244,9 @@ fn read_header(path: &Path, opt: &Options) -> Result<Vec<String>> {
     let mut rdr = reader(path, opt)?;
     let headers = rdr.headers().map_err(|e| match e.kind() {
         csv::ErrorKind::Utf8 { .. } => crate::engine::native::read_error(path, e, "sortmerge"),
+        _ if crate::engine::native::Capped::refused(&e) => {
+            crate::engine::native::read_error(path, e, "sortmerge")
+        }
         _ => Error::new(format!("file has no header row: {}", path.display())),
     })?;
     if headers.is_empty() {
@@ -363,8 +366,7 @@ fn stream_into(
             };
             let mut rdr = reader(path, opt)?;
             let mut record = csv::StringRecord::new();
-            while rdr
-                .read_record(&mut record)
+            while crate::engine::native::read_record(&mut rdr, &mut record)
                 .map_err(|e| crate::engine::native::read_error(path, e, "sortmerge"))?
             {
                 rows += 1;
