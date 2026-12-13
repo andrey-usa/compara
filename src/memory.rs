@@ -171,9 +171,29 @@ pub fn data_in_use() -> Option<u64> {
 }
 
 /// Heap promised under [`heap_limit`] to work under way that may not have
-/// taken it yet: a ranged request's buffers grow as its answer comes in. A new
-/// thread leaves it ([`crate::parallel`]), and so does a later promise.
+/// taken it yet: a ranged request's buffers grow as its answer comes in, and
+/// a CSV record's buffers as the reader doubles them. A new thread leaves it
+/// ([`crate::parallel`]), and so do a later promise and a large checked
+/// allocation ([`beside_promises`]).
 static PROMISED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Held while a promise is weighed and counted, while one is given back, and
+/// around an allocation [`beside_promises`] makes.
+///
+/// Read without it, what is in use and what is promised can miss an
+/// allocation between them: what is in use read before another thread's
+/// promised growth lands, and what is promised after that promise is given
+/// back, counts the growth in neither, and the room a new promise sees is
+/// room that thread already has. Under it, a promise is given back only
+/// once its weighing is done, and an allocation checked against promises
+/// lands before the next promise reads what is in use.
+static PROMISING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn promising() -> std::sync::MutexGuard<'static, ()> {
+    PROMISING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// What is promised now ([`promise`]).
 pub fn promised() -> u64 {
@@ -193,6 +213,7 @@ pub struct Promise(u64);
 impl Drop for Promise {
     fn drop(&mut self) {
         if self.0 > 0 {
+            let _weighing = promising();
             PROMISED.fetch_sub(self.0, std::sync::atomic::Ordering::AcqRel);
         }
     }
@@ -209,22 +230,85 @@ pub struct Short {
 /// them under [`heap_limit`]. Without a limit, or where what is in use cannot
 /// be read, nothing is counted and the promise is kept regardless.
 pub fn promise(bytes: u64) -> std::result::Result<Promise, Short> {
-    use std::sync::atomic::Ordering::{AcqRel, Acquire};
-    let (Some(limit), Some(used)) = (heap_limit(), data_in_use()) else {
+    use std::sync::atomic::Ordering::AcqRel;
+    let Some(limit) = heap_limit() else {
         return Ok(Promise(0));
     };
-    let mut promised = PROMISED.load(Acquire);
+    let _weighing = promising();
+    let Some(used) = data_in_use() else {
+        return Ok(Promise(0));
+    };
+    let promised = promised();
+    if used.saturating_add(promised).saturating_add(bytes) > limit {
+        return Err(Short {
+            used,
+            promised,
+            limit,
+        });
+    }
+    PROMISED.fetch_add(bytes, AcqRel);
+    Ok(Promise(bytes))
+}
+
+/// The size from which a checked allocation keeps out of promised room
+/// ([`beside_promises`]). A smaller one is left to the slack a promise holds
+/// for the C library ([`crate::engine::native`]'s `SLACK`): weighing it would
+/// put a lock on every cell a report copies.
+pub const BESIDE_PROMISES_FROM: usize = 64 << 10;
+
+/// How long [`beside_promises`] waits for promised room to be given back
+/// before it says there is none. A promise lasts a block or a header's read,
+/// well under a millisecond; this is for a thread holding one that the
+/// scheduler has not run on a busy machine.
+const PROMISE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Makes `take`, an allocation of about `bytes` that can fail (a
+/// `try_reserve`), only where it fits beside what is in use and promised,
+/// and returns what it did; `false`, with nothing taken, where it does not
+/// fit once promises have been waited out for [`PROMISE_WAIT`].
+///
+/// A promise holds room for growth that cannot be checked as it happens: a
+/// CSV record's buffers, which the reader doubles without a failure path
+/// ([`crate::engine::native`]). An allocation that can fail and took that
+/// room anyway turned the reader's doubling into the abort the promise was
+/// made to prevent: under `sortmerge` the other side's batch was a few
+/// megabytes, made between the reader's promise and its growth. With
+/// nothing promised, or no heap limit, `take` runs as it is: nothing is
+/// read and nothing waits.
+pub fn beside_promises(bytes: usize, take: impl FnOnce() -> bool) -> bool {
+    if bytes < BESIDE_PROMISES_FROM {
+        return take();
+    }
+    let Some(limit) = heap_limit() else {
+        return take();
+    };
+    let since = std::time::Instant::now();
+    let mut turns = 0u32;
     loop {
-        if used.saturating_add(promised).saturating_add(bytes) > limit {
-            return Err(Short {
-                used,
-                promised,
-                limit,
+        let weighing = promising();
+        let promised = promised();
+        let fits = promised == 0
+            || data_in_use().is_none_or(|used| {
+                used.saturating_add(promised).saturating_add(bytes as u64) <= limit
             });
+        if fits {
+            return take();
         }
-        match PROMISED.compare_exchange_weak(promised, promised + bytes, AcqRel, Acquire) {
-            Ok(_) => return Ok(Promise(bytes)),
-            Err(now) => promised = now,
+        drop(weighing);
+        if since.elapsed() >= PROMISE_WAIT {
+            return false;
+        }
+        // Until a promise is given back: a few turns given up, then naps,
+        // as a thread start is waited for (`crate::parallel`).
+        while PROMISED.load(std::sync::atomic::Ordering::Acquire) >= promised
+            && since.elapsed() < PROMISE_WAIT
+        {
+            if turns < 4 {
+                turns += 1;
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
         }
     }
 }

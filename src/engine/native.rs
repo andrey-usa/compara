@@ -101,8 +101,18 @@ pub(crate) fn read_error(path: &Path, e: csv::Error, engine: &str) -> Error {
 /// reader double a buffer, the room for the doubled buffer is promised
 /// ([`crate::memory::promise`]) and the block is cut short after that byte,
 /// so the reader grows the buffer before it asks for more; the promise is
-/// given back then, once the growth is counted in what the process uses. A
-/// promise that cannot be kept is the refusal.
+/// given back once the record is read ([`read_record`]), when the growth is
+/// counted in what the process uses. A promise that cannot be kept is the
+/// refusal. Until then a checked allocation elsewhere keeps out of the room
+/// ([`crate::memory::beside_promises`]).
+///
+/// The header is promised for its copies too: read by the first
+/// `read_record`, the reader keeps it twice more, as bytes and as text, each
+/// copy as large as the buffers it fills. Promised for one copy, two
+/// `sortmerge` sides reading a 6 MB column name at once held 21 MB each
+/// against 16 MB promised, and the second copy aborted ("memory allocation
+/// of 8388608 bytes failed", an ARM runner at 96 MB; on x86 with a pause after
+/// each promise, at 84-88 MB).
 ///
 /// The doubled size is promised, the most a doubling can add: `realloc`
 /// copies a buffer that lives in the heap, the old and the new held at once,
@@ -131,11 +141,24 @@ pub(crate) struct Capped<R> {
     scan_start: u64,
     /// The room promised for the last doubling, and the record it was for.
     held: Option<(crate::memory::Promise, u64)>,
+    /// How many copies of the header the reader makes once it has read it
+    /// ([`read_record`]: two; [`headers`]: one).
+    header_copies: u64,
+    /// Each room asked for, and the record it was for.
+    #[cfg(test)]
+    asked: Vec<(u64, u64)>,
 }
 
 impl<R: Read + Seek> Capped<R> {
     /// A record this long is read without a look.
     const FLOOR: u64 = 64 * 1024;
+
+    /// What one buffer the reader grows may take beyond its size: glibc
+    /// rounds a block it maps up to a page (64 KB on some arm64 kernels) and
+    /// grows its heap 128 KB past what is asked (`M_TOP_PAD`), and a few
+    /// small allocations elsewhere, which are not weighed against promises
+    /// ([`crate::memory::BESIDE_PROMISES_FROM`]), can land in between.
+    const SLACK: u64 = 256 * 1024;
 
     pub(crate) fn new(inner: R, delimiter: u8) -> Self {
         let floor = if crate::memory::heap_limit().is_some() {
@@ -156,6 +179,9 @@ impl<R: Read + Seek> Capped<R> {
             scanned: u64::MAX,
             scan_start: 0,
             held: None,
+            header_copies: 2,
+            #[cfg(test)]
+            asked: Vec::new(),
         }
     }
 
@@ -164,8 +190,9 @@ impl<R: Read + Seek> Capped<R> {
     #[cold]
     #[inline(never)]
     fn check(&mut self, block: &[u8]) -> std::io::Result<usize> {
-        // The header is copied once read, after its last doubling; any other
-        // record's growth is done by now.
+        // A record read on its own block by block: its growth is done by
+        // now. The header's copies are made once it is read, after its last
+        // doubling.
         if self
             .held
             .as_ref()
@@ -182,11 +209,13 @@ impl<R: Read + Seek> Capped<R> {
             self.rescan(before)?;
         }
         let mut need = 0u64;
+        let mut grown = 0u64;
         let mut at = 0;
         let mut cut = None;
         while let Some((taken, more)) = self.scan.until_doubling(&block[at..]) {
             at += taken;
             need = need.saturating_add(more);
+            grown += 1;
             // Cut the block after the byte, so the reader doubles the buffer
             // before it reads on; where it cannot be, the rest is scanned
             // for another doubling, and all are promised together.
@@ -200,10 +229,14 @@ impl<R: Read + Seek> Capped<R> {
         }
         self.scanned = self.given;
         if need > 0 {
-            // The header is the first record, and the reader keeps a copy.
+            need = need.saturating_add(grown.saturating_mul(Self::SLACK));
+            // The header is the first record, and the reader copies it once
+            // read, each copy as large as the buffers it fills.
             if self.start == 0 {
-                need = need.saturating_mul(2);
+                need = need.saturating_mul(1 + self.header_copies);
             }
+            #[cfg(test)]
+            self.asked.push((self.start, need));
             match crate::memory::promise(need) {
                 Ok(room) => self.held = Some((room, self.start)),
                 Err(_) => {
@@ -444,7 +477,12 @@ impl<R: Read + Seek> Read for Capped<R> {
         Ok(n)
     }
 }
-/// `rdr.read_record(record)`, with the record's start told to [`Capped`].
+/// `rdr.read_record(record)`, with the record's start told to [`Capped`],
+/// and the room it promised given back once the record is read: its buffers
+/// have grown by then, and the header's copies are made.
+///
+/// The first call reads the header too, which the reader copies twice: as
+/// bytes, and as text. Read on its own ([`headers`]) it is copied once.
 #[inline]
 pub(crate) fn read_record<R: Read + Seek>(
     rdr: &mut csv::Reader<Capped<R>>,
@@ -452,7 +490,20 @@ pub(crate) fn read_record<R: Read + Seek>(
 ) -> csv::Result<bool> {
     let at = rdr.position().byte();
     rdr.get_mut().start = at;
-    rdr.read_record(record)
+    let read = rdr.read_record(record);
+    rdr.get_mut().held = None;
+    read
+}
+
+/// `rdr.headers()`, read before any record: the reader copies the header
+/// once, as text, and the room promised for it is given back once it has.
+pub(crate) fn headers<R: Read + Seek>(
+    rdr: &mut csv::Reader<Capped<R>>,
+) -> csv::Result<&csv::StringRecord> {
+    rdr.get_mut().header_copies = 1;
+    rdr.headers()?;
+    rdr.get_mut().held = None;
+    rdr.headers()
 }
 
 /// Opens a CSV reader with the delimiter forced or sniffed from the header.
@@ -516,7 +567,7 @@ fn read_header(path: &Path, opt: &Options) -> Result<Vec<String>> {
         .map_err(|e| Error::new(format!("cannot read {}: {e}", path.display())))?;
     crate::engine::turbo::refuse_non_text(&head, path)?;
     let mut rdr = reader(path, opt)?;
-    let headers = rdr.headers().map_err(|e| match e.kind() {
+    let headers = headers(&mut rdr).map_err(|e| match e.kind() {
         csv::ErrorKind::Utf8 { .. } => read_error(path, e, "native"),
         _ if Capped::refused(&e) => read_error(path, e, "native"),
         _ => Error::new(format!("file has no header row: {}", path.display())),
@@ -757,5 +808,49 @@ mod tests {
             }
             assert!(scan.cells >= most.0 && scan.ends + 1 >= most.1);
         }
+    }
+
+    /// The header is asked room for the copies the reader makes of it once it
+    /// is read: two when the first `read_record` reads it (as bytes and as
+    /// text: csv 1.4's `Reader::read_byte_record` and `set_headers_impl`), one
+    /// when [`headers`] does. A 300 KB name's last doubling grows the cell
+    /// buffer to 512 KB, and the room for it and its copies is asked at once;
+    /// it is given back once the record is read.
+    #[test]
+    fn the_header_is_asked_room_for_the_reader_s_copies() {
+        let mut input = b"id,".to_vec();
+        input.extend(std::iter::repeat_n(b'n', 300_000));
+        input.extend_from_slice(b"\n1,a\n2,b\n");
+        let open = || {
+            csv::ReaderBuilder::new().from_reader(Capped::with_floor(
+                Cursor::new(input.clone()),
+                b',',
+                1024,
+            ))
+        };
+        let last_header = |asked: &[(u64, u64)]| {
+            asked
+                .iter()
+                .rev()
+                .find(|&&(at, _)| at == 0)
+                .map(|&(_, need)| need)
+                .expect("room asked for the header")
+        };
+        let grown = (512 << 10) + Capped::<Cursor<Vec<u8>>>::SLACK;
+
+        let mut rdr = open();
+        let mut record = csv::StringRecord::new();
+        let mut rows = 0;
+        while read_record(&mut rdr, &mut record).expect("read") {
+            assert!(rdr.get_ref().held.is_none(), "room held past its record");
+            rows += 1;
+        }
+        assert_eq!(rows, 2);
+        assert_eq!(last_header(&rdr.get_ref().asked), 3 * grown);
+
+        let mut rdr = open();
+        assert_eq!(headers(&mut rdr).expect("header").len(), 2);
+        assert!(rdr.get_ref().held.is_none(), "room held past the header");
+        assert_eq!(last_header(&rdr.get_ref().asked), 2 * grown);
     }
 }

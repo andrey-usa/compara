@@ -13,6 +13,7 @@ use std::ops::Range;
 use crate::columns::differs_text;
 use crate::contract::{Cell, CellDiff, ColumnStat, Counts, Section, Val};
 use crate::error::{Error, Result};
+use crate::memory::beside_promises;
 use crate::options::Options;
 use crate::sections::{ExportDir, export_headers, write_rows};
 
@@ -36,6 +37,25 @@ pub struct Packed {
 }
 
 const ABSENT: u32 = 1 << 31;
+
+/// Bytes of `n` entries of `T`.
+fn bytes_of<T>(n: usize) -> usize {
+    n.saturating_mul(size_of::<T>())
+}
+
+/// The capacity a vector of `len` entries in `cap` takes on to hold `extra`
+/// more, as `try_reserve` grows it: double, or what is asked if more.
+fn amortised(len: usize, cap: usize, extra: usize) -> usize {
+    len.saturating_add(extra).max(cap.saturating_mul(2))
+}
+
+/// `v.try_reserve(extra)`, amortised, beside promised room.
+#[cold]
+#[inline(never)]
+fn grow<T>(v: &mut Vec<T>, extra: usize) -> bool {
+    let to = bytes_of::<T>(amortised(v.len(), v.capacity(), extra));
+    beside_promises(to, || v.try_reserve(extra).is_ok())
+}
 
 impl Packed {
     pub fn new(width: usize) -> Self {
@@ -62,9 +82,25 @@ impl Packed {
     /// fallback.
     pub fn reserve(&mut self, rows: usize, bytes: usize) {
         let more = rows.saturating_sub(self.len());
-        let _ = self.text.try_reserve(more.saturating_mul(bytes));
-        let _ = self.ends.try_reserve(more.saturating_mul(self.width));
-        let _ = self.starts.try_reserve(more);
+        let text = more.saturating_mul(bytes);
+        let ends = more.saturating_mul(self.width);
+        if self.text.capacity() - self.text.len() < text {
+            beside_promises(self.text.len().saturating_add(text), || {
+                self.text.try_reserve(text).is_ok()
+            });
+        }
+        if self.ends.capacity() - self.ends.len() < ends {
+            beside_promises(
+                bytes_of::<u32>(self.ends.len().saturating_add(ends)),
+                || self.ends.try_reserve(ends).is_ok(),
+            );
+        }
+        if self.starts.capacity() - self.starts.len() < more {
+            beside_promises(
+                bytes_of::<usize>(self.starts.len().saturating_add(more)),
+                || self.starts.try_reserve(more).is_ok(),
+            );
+        }
     }
 
     /// Room for `bytes` of text, so a store filled to a byte budget never
@@ -76,7 +112,13 @@ impl Packed {
     /// row-indexed buffers grow with the rows, and their copies are small
     /// beside the text.
     pub fn reserve_text(&mut self, bytes: usize) {
-        let _ = self.text.try_reserve(bytes.saturating_sub(self.text.len()));
+        let more = bytes.saturating_sub(self.text.len());
+        if self.text.capacity() - self.text.len() >= more {
+            return;
+        }
+        beside_promises(self.text.len().saturating_add(more), || {
+            self.text.try_reserve(more).is_ok()
+        });
     }
 
     /// Room for one more row of up to `text` bytes, if the allocator has it:
@@ -84,10 +126,19 @@ impl Packed {
     /// so a row that fits what is already there costs three comparisons.
     #[inline]
     pub fn try_room(&mut self, text: usize) -> bool {
-        (self.text.capacity() - self.text.len() >= text || self.text.try_reserve(text).is_ok())
+        (self.text.capacity() - self.text.len() >= text || self.grow_text(text))
             && (self.ends.capacity() - self.ends.len() >= self.width
-                || self.ends.try_reserve(self.width).is_ok())
-            && (self.starts.len() < self.starts.capacity() || self.starts.try_reserve(1).is_ok())
+                || grow(&mut self.ends, self.width))
+            && (self.starts.len() < self.starts.capacity() || grow(&mut self.starts, 1))
+    }
+
+    /// The text's growth for [`Packed::try_room`]: amortised, and beside
+    /// promised room ([`crate::memory::beside_promises`]).
+    #[cold]
+    #[inline(never)]
+    fn grow_text(&mut self, text: usize) -> bool {
+        let to = amortised(self.text.len(), self.text.capacity(), text);
+        beside_promises(to, || self.text.try_reserve(text).is_ok())
     }
 
     /// The text a row holds on average, so far.
@@ -135,7 +186,7 @@ impl Packed {
             if let Some(s) = cell {
                 if CHECKED
                     && self.text.capacity() - self.text.len() < s.len()
-                    && self.text.try_reserve(s.len()).is_err()
+                    && !self.grow_text(s.len())
                 {
                     let need = self.text.len().saturating_add(s.len());
                     return Err(crate::alloc::refuse(what, need));

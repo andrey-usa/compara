@@ -242,7 +242,7 @@ fn read_header(path: &Path, opt: &Options) -> Result<Vec<String>> {
         .map_err(|e| Error::new(format!("cannot read {}: {e}", path.display())))?;
     crate::engine::turbo::refuse_non_text(&head, path)?;
     let mut rdr = reader(path, opt)?;
-    let headers = rdr.headers().map_err(|e| match e.kind() {
+    let headers = crate::engine::native::headers(&mut rdr).map_err(|e| match e.kind() {
         csv::ErrorKind::Utf8 { .. } => crate::engine::native::read_error(path, e, "sortmerge"),
         _ if crate::engine::native::Capped::refused(&e) => {
             crate::engine::native::read_error(path, e, "sortmerge")

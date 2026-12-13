@@ -288,8 +288,15 @@ pub fn filled<T: Clone>(value: T, n: usize, what: &str) -> Result<Vec<T>> {
 
 /// `vec.reserve_exact(extra)` that returns instead of aborting.
 pub fn grow<T>(v: &mut Vec<T>, extra: usize, what: &str) -> Result<()> {
-    v.try_reserve_exact(extra)
-        .map_err(|_| refuse(what, extra.saturating_mul(size_of::<T>())))
+    if v.capacity() - v.len() >= extra {
+        return Ok(());
+    }
+    let to = v.len().saturating_add(extra).saturating_mul(size_of::<T>());
+    if crate::memory::beside_promises(to, || v.try_reserve_exact(extra).is_ok()) {
+        Ok(())
+    } else {
+        Err(refuse(what, extra.saturating_mul(size_of::<T>())))
+    }
 }
 
 /// Room for `extra` more entries in a vector that grows as it goes, amortised.
@@ -303,12 +310,19 @@ pub fn room<T>(v: &mut Vec<T>, extra: usize, what: &str) -> Result<()> {
     if v.capacity() - v.len() >= extra {
         return Ok(());
     }
-    v.try_reserve(extra).map_err(|_| {
-        refuse(
+    let to = v
+        .len()
+        .saturating_add(extra)
+        .max(v.capacity().saturating_mul(2))
+        .saturating_mul(size_of::<T>());
+    if crate::memory::beside_promises(to, || v.try_reserve(extra).is_ok()) {
+        Ok(())
+    } else {
+        Err(refuse(
             what,
             v.len().saturating_add(extra).saturating_mul(size_of::<T>()),
-        )
-    })
+        ))
+    }
 }
 
 /// Room for one more entry in a vector that never holds more than `most`.
@@ -329,8 +343,12 @@ pub fn room_upto<T>(v: &mut Vec<T>, most: usize, what: &str) -> Result<()> {
         .max(16)
         .min(most)
         .max(len.saturating_add(1));
-    v.try_reserve_exact(want - len)
-        .map_err(|_| refuse(what, want.saturating_mul(size_of::<T>())))
+    let to = want.saturating_mul(size_of::<T>());
+    if crate::memory::beside_promises(to, || v.try_reserve_exact(want - len).is_ok()) {
+        Ok(())
+    } else {
+        Err(refuse(what, to))
+    }
 }
 
 /// `vec.push(value)` for a vector that never holds more than `most`, grown by
@@ -354,14 +372,18 @@ where
     K: Eq + std::hash::Hash,
     S: std::hash::BuildHasher,
 {
-    m.try_reserve(extra).map_err(|_| {
-        refuse(
-            what,
-            m.len()
-                .saturating_add(extra)
-                .saturating_mul(size_of::<(K, V)>()),
-        )
-    })
+    if m.capacity() - m.len() >= extra {
+        return Ok(());
+    }
+    let to = m
+        .len()
+        .saturating_add(extra)
+        .saturating_mul(size_of::<(K, V)>());
+    if crate::memory::beside_promises(to, || m.try_reserve(extra).is_ok()) {
+        Ok(())
+    } else {
+        Err(refuse(what, to))
+    }
 }
 
 /// `vec.push(value)` that returns instead of aborting.
