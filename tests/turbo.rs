@@ -227,6 +227,19 @@ fn a_long_row_of_short_fields_is_fine() {
     assert_eq!(r.counts.changed, 0);
 }
 
+/// A column past the 65,536th. The parser kept each column's slot in 16 bits,
+/// so slot 70,000 was stored as 4,464: the row was counted as changed, and
+/// the change put on column `c4463`, which had none.
+#[test]
+fn a_column_past_sixty_five_thousand_is_its_own() {
+    let n = 70_000;
+    let head: Vec<String> = (0..n).map(|i| format!("c{i}")).collect();
+    let blanks = ",".repeat(n - 1);
+    let a = format!("k,{}\nK1,{blanks}x\nK2,{blanks}x\n", head.join(","));
+    let b = format!("k,{}\nK1,{blanks}y\nK2,{blanks}x\n", head.join(","));
+    agrees(&a, &b, &["k"], false, false);
+}
+
 /// The same, with columns the comparison was told to skip.
 fn agrees_ignoring(a_body: &str, b_body: &str, key: &[&str], ignore: &[&str]) {
     let f = Fixture::new(a_body, b_body);

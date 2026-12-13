@@ -1857,7 +1857,7 @@ fn store_at_the_end<S: Scan>(
     data: &[u8],
     pos: usize,
     end: usize,
-    slots: &[u16],
+    slots: &[u32],
     out: &mut [Field],
 ) {
     if let Some(field) = quoted_at_the_end(scan, data, pos, end) {
@@ -2065,7 +2065,7 @@ pub(super) enum RowParser {
         last_needed: usize,
         /// Which slots each column of the file feeds. Inverted from the wanted
         /// list once, so storing a field is a lookup rather than a walk.
-        slots_for: Vec<Vec<u16>>,
+        slots_for: Vec<Vec<u32>>,
         /// The one slot each column feeds, or a sentinel. Almost every column
         /// feeds exactly one, and the hot path stores through this rather than
         /// chasing a pointer into `slots_for` and looping -- per column, per
@@ -2613,10 +2613,10 @@ impl RowParser {
         // hundred comparisons a row otherwise. A column can feed more than one
         // slot -- `--compare` may name a key column -- so each entry is a list,
         // and it is one element deep in every case but that one.
-        let mut slots_for: Vec<Vec<u16>> = vec![Vec::new(); last_needed + 1];
+        let mut slots_for: Vec<Vec<u32>> = vec![Vec::new(); last_needed + 1];
         for (slot, at) in source.iter().enumerate() {
             if let Some(column) = at {
-                slots_for[*column].push(slot as u16);
+                slots_for[*column].push(slot as u32);
             }
         }
         // The one-slot shortcut, from the same inversion. NONE is a column no
@@ -2626,7 +2626,7 @@ impl RowParser {
             .iter()
             .map(|s| match s.len() {
                 0 => NONE,
-                1 => i32::from(s[0]),
+                1 => s[0] as i32,
                 _ => MANY,
             })
             .collect();
@@ -2813,7 +2813,7 @@ impl RowParser {
         &self,
         scan: S,
         delimiter: u8,
-        slots_for: &[Vec<u16>],
+        slots_for: &[Vec<u32>],
         single: &[i32],
         last_needed: usize,
         data: &[u8],
