@@ -105,7 +105,7 @@ pub fn find(explicit: Option<&str>) -> Result<(Option<PathBuf>, HashMap<String, 
             continue;
         }
         let text = fs::read_to_string(&path)
-            .map_err(|e| Error::new(format!("cannot read {}: {e}", path.display())))?;
+            .map_err(|e| Error::from(e).context(format!("cannot read {}: ", path.display())))?;
         let profiles = parse(&text)
             .map_err(|e| Error::input(format!("cannot parse {}: {e}", path.display())))?;
         return Ok((Some(path), profiles));

@@ -504,7 +504,7 @@ fn delta_files(spec: &str, table: &Path, log: &Path, version: Option<u64>) -> Re
     let plan = super::delta::plan(&names, version, spec)?;
     let mut read = |name: &str| -> Result<Vec<u8>> {
         std::fs::read(log.join(name))
-            .map_err(|e| Error::new(format!("{spec}: cannot read the log ({name}): {e}")))
+            .map_err(|e| Error::from(e).context(format!("{spec}: cannot read the log ({name}): ")))
     };
     let files = super::delta::replay(&plan, &mut read, spec)?;
     let files: Result<Vec<(String, PathBuf)>> = files

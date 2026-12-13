@@ -473,7 +473,10 @@ fn one_start() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// What a refused thread is: a bare kind, since an error with a message
-/// would allocate, at the limit.
+/// would allocate, at the limit. Every caller does the work on its own
+/// thread instead, or goes without the read-ahead it was for, so it never
+/// reaches the user; were one to pass it on, [`crate::Error`]'s conversion
+/// would still say the limit and what to do.
 fn refused() -> std::io::Error {
     std::io::ErrorKind::OutOfMemory.into()
 }

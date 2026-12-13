@@ -212,6 +212,42 @@ pub(crate) fn refuse_saying(what: &str, bytes: usize, after: &str, or: &str) -> 
     Error::out_of_memory(message).with_hint(hint)
 }
 
+/// The refusal of a call that grew memory of its own and said only that it
+/// could not: `read_to_end`, `fs::read` and the like ask with `try_reserve`
+/// and, refused, return a bare [`std::io::ErrorKind::OutOfMemory`], which
+/// reads "out of memory" and nothing else. What it was for is `what`; the
+/// size is the call's to know and it does not say, so the limit and what to
+/// do are said instead. Written into the same buffers as [`refuse`].
+pub(crate) fn refuse_unsized(what: &str) -> Error {
+    release_reserve();
+    let Some(mut message) = message_buffer() else {
+        return Error::out_of_memory_static(
+            "out of memory, with no room left to say what for: this process is at its heap \
+             limit (a container limit or `ulimit -d`), or the machine's: raise it, or free some",
+        );
+    };
+    let _ = write!(Bounded(&mut message), "out of memory: {what}");
+    let mut hint = String::new();
+    if let Some(room) = message_buffer() {
+        hint = room;
+        let _ = match crate::memory::heap_limit() {
+            Some(h) => write!(
+                Bounded(&mut hint),
+                ", and this process may use {} (a container limit or `ulimit -d`): raise it",
+                crate::source::Human(h)
+            ),
+            None => write!(
+                Bounded(&mut hint),
+                ": the machine has no more to give; free some"
+            ),
+        };
+    }
+    Error::out_of_memory(message).with_hint(hint)
+}
+
+/// What [`refuse_unsized`] says of an input or output call's own growth.
+pub(crate) const IO_GROWTH: &str = "a read or write needs more than this process has left";
+
 /// Room for one line of a refusal: a structure's name, two sizes and what to
 /// do. A longer one is cut short rather than grown.
 const MESSAGE: usize = 192;
@@ -588,6 +624,23 @@ mod tests {
         assert_eq!(Size(1024).to_string(), "1 KB");
         assert_eq!(Size(1024 * 1024).to_string(), "1 MB");
         assert_eq!(Size(33_554_432).to_string(), "32 MB");
+    }
+
+    #[test]
+    fn an_io_call_s_bare_refusal_says_what_ran_out_and_what_to_do() {
+        // What `read_to_end` returns when its buffer cannot grow.
+        let bare = std::io::Error::from(std::io::ErrorKind::OutOfMemory);
+        assert_eq!(bare.to_string(), "out of memory");
+        let e = Error::from(bare);
+        assert!(e.is_out_of_memory(), "{e:?}");
+        assert_eq!(
+            e.to_string(),
+            "out of memory: a read or write needs more than this process has left: the machine \
+             has no more to give; free some"
+        );
+        let other = Error::from(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert!(!other.is_out_of_memory());
+        assert_eq!(other.to_string(), "entity not found");
     }
 
     #[test]

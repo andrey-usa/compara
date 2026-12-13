@@ -207,8 +207,17 @@ impl fmt::Debug for Error {
 
 impl std::error::Error for Error {}
 
+/// An I/O call's refusal of memory -- the bare kind `read_to_end` and
+/// `fs::read` return when their buffer cannot grow, or the OS's ENOMEM -- is
+/// said as the refusal it is, with the limit and what to do, and counted as
+/// one (`auto` answers a CSV pair that met it with the engine that spills).
+/// Said as it was, it read "error: the sortmerge engine failed: out of
+/// memory" and nothing more.
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
+        if e.kind() == std::io::ErrorKind::OutOfMemory {
+            return crate::alloc::refuse_unsized(crate::alloc::IO_GROWTH);
+        }
         Error::new(e.to_string())
     }
 }

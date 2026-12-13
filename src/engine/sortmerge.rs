@@ -1273,11 +1273,7 @@ fn read_row<R: BufRead>(
         scratch.resize(len, 0);
         r.read_exact(&mut scratch[..]).map_err(short)?;
     } else {
-        // A length this large is rare; do not trust it to size a buffer.
-        r.by_ref().take(len as u64).read_to_end(scratch)?;
-        if scratch.len() != len {
-            return Err(Error::new("spilled run ended mid-row".to_string()));
-        }
+        read_long_row(r, scratch, len)?;
     }
     ends.clear();
     let mut at = 0usize;
@@ -1324,6 +1320,32 @@ fn read_row<R: BufRead>(
     Ok(())
 }
 
+/// A row of `len` bytes, more than a megabyte, read into `scratch`. Too
+/// rare a length to trust with sizing a buffer, so the buffer grows with what
+/// the run holds, a step at a time, and each step is checked: grown by
+/// `read_to_end`, it was refused as a bare "out of memory", with no size, no
+/// limit and nothing to do about it (a 6 MB field under `ulimit -d` 48-56 MB,
+/// sortmerge `--threads 4`).
+#[cold]
+#[inline(never)]
+fn read_long_row<R: BufRead>(r: &mut R, scratch: &mut Vec<u8>, len: usize) -> Result<()> {
+    let mut left = len;
+    while left > 0 {
+        let step = left.min(LONG_ROW_STEP);
+        let at = scratch.len();
+        if scratch.capacity() - at < step
+            && !crate::memory::beside_promises(at + step, || scratch.try_reserve(step).is_ok())
+        {
+            return Err(no_room_for(RUN_ROW, len));
+        }
+        scratch.resize(at + step, 0);
+        r.read_exact(&mut scratch[at..])
+            .map_err(|_| Error::new("spilled run ended mid-row"))?;
+        left -= step;
+    }
+    Ok(())
+}
+
 /// Room for `len` bytes in the buffer [`read_row`] reads a row into, which
 /// grows only for a row longer than any before it, or the refusal.
 #[cold]
@@ -1335,6 +1357,10 @@ fn room_to_read(v: &mut Vec<u8>, len: usize) -> Result<()> {
 
 /// What [`read_row`] holds, in a refusal.
 const RUN_ROW: &str = "a row read back from a sorted run";
+
+/// How much more of a row longer than a megabyte [`read_row`] reads at a
+/// time: what a damaged length can make it hold before the run ends.
+const LONG_ROW_STEP: usize = 1 << 20;
 
 /// The spill record: what is written reads back, and a damaged run is an
 /// error, not a panic or a wrong row.
@@ -1416,6 +1442,27 @@ mod run_format {
         bytes[4] = 2; // first cell is one byte, second is zero bytes, one byte left over
         bytes[5] = 2;
         assert!(read_all(&bytes, 2).is_err());
+    }
+
+    #[test]
+    fn a_row_of_a_few_megabytes_reads_back_whole() {
+        // Longer than a megabyte, and not a whole number of the steps it is
+        // read in.
+        let long = "x".repeat(3 * LONG_ROW_STEP + 12_345);
+        let bytes = run(&[
+            &[Some("k1"), Some(long.as_str())],
+            &[Some("k2"), Some("short")],
+        ]);
+        let p = read_all(&bytes, 2).unwrap();
+        assert_eq!(p.len(), 2);
+        assert_eq!(p.cell(0, 0), Some("k1"));
+        assert_eq!(p.cell(0, 1), Some(long.as_str()));
+        assert_eq!(p.cell(1, 1), Some("short"));
+        // Cut inside its last step and inside an earlier one.
+        for cut in [bytes.len() - 20, 2 * LONG_ROW_STEP] {
+            let e = read_all(&bytes[..cut], 2).unwrap_err();
+            assert_eq!(e.to_string(), "spilled run ended mid-row", "cut at {cut}");
+        }
     }
 
     #[test]
