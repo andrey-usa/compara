@@ -116,6 +116,12 @@ All notable changes to this project are documented here. The format follows
   (exit 2), and the files are written from the rows the join holds, without
   the copy, so CSV runs in the band of limits where that copy aborted them
   now answer.
+- With `--export-dir` under a heap limit, `turbo` could abort (exit 134,
+  "memory allocation of 262144 bytes failed") writing the changed rows'
+  file: it gathered each block of 16,384 rows into a list of its own. The
+  list is now sized once, with a refusal, and reused for every block; the
+  runs in the band where it aborted (the 200,000-row pair, about 97-100 MB)
+  now answer. The export files are unchanged.
 - With a report (`-o`) under a heap limit, `turbo` could abort (exit 134,
   "memory allocation of 480000 bytes failed") sorting the report's rows:
   the stable sort's scratch, whose room was checked first and then freed for
