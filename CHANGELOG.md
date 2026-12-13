@@ -140,8 +140,11 @@ All notable changes to this project are documented here. The format follows
   fields to 64 MB, `auto` included when it hands such a pair on. Each
   doubling past a record of 64 KB has its room promised first, and a record
   too long for the heap is refused (exit 2, "out of memory: a CSV record
-  needs ..."). The room counted is what a copy of the buffers would take,
-  so a record within one doubling of the limit can be refused where the C
+  needs ..."). The room counted is what a copy of the buffers would take
+  (three copies for the header, which the reader copies twice once it is
+  read), and while it is promised the large checked allocations of other
+  threads (`sortmerge`'s batches among them) keep out of it. So a record
+  within one doubling of the limit can be refused where the C
   library would have grown it in place (a row of two million fields under
   `sortmerge` at 96-128 MB). Records are read as before, and no record under
   64 KB, nor any run without a heap limit, is looked at.

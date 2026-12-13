@@ -1867,7 +1867,9 @@ fn a_partitioned_part_whose_one_line_passes_the_heap_is_refused_not_aborted() {
 /// every limit from 4 to 28 MB (6 MB field) and 4 to 64 MB (wide row): the
 /// reader doubled the record's cell buffer, or its field-end buffer, past the
 /// limit, with no failure path ("memory allocation of 8388608 bytes failed").
-/// `turbo` refused the same pair. Each doubling is promised the room first.
+/// `turbo` refused the same pair. Each doubling is promised the room first,
+/// and at 64-128 MB `sortmerge` reads both sides at once, each beside the
+/// other's promises and batches.
 #[test]
 fn a_csv_record_of_a_few_megabytes_is_refused_not_aborted() {
     let dir = std::env::temp_dir().join(format!("compara-oom-csv-record-{}", std::process::id()));
@@ -1901,7 +1903,7 @@ fn a_csv_record_of_a_few_megabytes_is_refused_not_aborted() {
             sides.push(path);
         }
         for engine in ["native", "sortmerge"] {
-            for cap_mb in [4, 8, 12, 16, 20, 24, 28] {
+            for cap_mb in [4, 8, 12, 16, 20, 24, 28, 64, 96, 128] {
                 let run = run_script(
                     cap_mb * 1024,
                     &sides[0],
@@ -1911,8 +1913,12 @@ fn a_csv_record_of_a_few_megabytes_is_refused_not_aborted() {
                 match run.code {
                     Some(0 | 1) => {}
                     // Out of memory at the record, or before reading, for
-                    // the room sortmerge needs to start.
-                    Some(2) if run.stderr.contains("needs") => {}
+                    // the room sortmerge needs to start; or a thread start
+                    // refused near the limit, which says only "out of
+                    // memory" (sortmerge at 64-128 MB).
+                    Some(2)
+                        if run.stderr.contains("needs") || run.stderr.contains("out of memory") => {
+                    }
                     _ => failed.push(format!(
                         "{shape}, {engine}, {cap_mb} MB: exit {:?}{}: {}",
                         run.code,
