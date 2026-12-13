@@ -145,6 +145,15 @@ All notable changes to this project are documented here. The format follows
   library would have grown it in place (a row of two million fields under
   `sortmerge` at 96-128 MB). Records are read as before, and no record under
   64 KB, nor any run without a heap limit, is looked at.
+- A column name is a field of the header, and every engine copies the
+  names a few times (the resolved columns, the report's and the export's
+  headers) with no failure path, so under a heap limit a long name aborted
+  the run (exit 134): a 6 MB name under `turbo`, and so `auto`, at every
+  limit from 4 to 24 MB and again at 48 to 80 MB, and under `sortmerge` at
+  96 and 128 MB. Each copy is now checked, and a name too long for the heap
+  is refused (exit 2, "out of memory: a column name needs ..."; `auto` hands
+  the pair to `sortmerge` where it has room). Names are copied once per
+  header, never per row, and two copies no run read are no longer made.
 - `native` keeps a row's number in 32 bits, and past 4,294,967,294 rows in
   a file a run would have answered wrong. It refuses the next row (exit 2,
   "too many rows for the 32-bit key index", naming the file), as `turbo`
