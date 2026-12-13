@@ -578,7 +578,7 @@ fn read_header(path: &Path, opt: &Options) -> Result<Vec<String>> {
             path.display()
         )));
     }
-    Ok(headers.iter().map(str::to_string).collect())
+    crate::alloc::names(headers.iter())
 }
 
 /// How many rows are read before the rest of the file is estimated from them.
@@ -592,11 +592,7 @@ fn read_store(
     opt: &Options,
     what: [&'static str; 2],
 ) -> Result<RowStore> {
-    let key_size = opt.key.len();
-    let mut index: Vec<Option<usize>> = Vec::with_capacity(key_size + compared.len());
-    for name in opt.key.iter().chain(compared) {
-        index.push(header.iter().position(|c| c == name));
-    }
+    let index = crate::columns::places(header, opt.key.iter().chain(compared))?;
 
     let mut store = RowStore::new(opt, compared, what)?;
     let mut rdr = reader(path, opt)?;

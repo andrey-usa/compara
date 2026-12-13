@@ -66,28 +66,13 @@ pub fn export_headers(opt: &Options, compared: &[String]) -> Result<(Vec<String>
 /// columns. The names are copied with a check, as every name copy is: a
 /// header's field can be megabytes long.
 pub fn row_headers(key: &[String], compared: &[String]) -> Result<Vec<String>> {
-    let mut rows = key.to_vec();
-    crate::alloc::grow(&mut rows, compared.len(), crate::alloc::COLUMN_NAME)?;
-    for c in compared {
-        rows.push(crate::alloc::name(c)?);
-    }
-    Ok(rows)
+    crate::alloc::names_with(key, compared, &[""])
 }
 
 /// The header of a changed row in the export: the key, then each compared
 /// column's A and B side, `price (A)` and `price (B)`, copied with a check.
 pub fn changed_headers(key: &[String], compared: &[String]) -> Result<Vec<String>> {
-    let mut both = key.to_vec();
-    crate::alloc::grow(
-        &mut both,
-        compared.len().saturating_mul(2),
-        crate::alloc::COLUMN_NAME,
-    )?;
-    for c in compared {
-        both.push(crate::alloc::name_with(c, " (A)")?);
-        both.push(crate::alloc::name_with(c, " (B)")?);
-    }
-    Ok(both)
+    crate::alloc::names_with(key, compared, &[" (A)", " (B)"])
 }
 
 /// Creates the export directory if it is missing.

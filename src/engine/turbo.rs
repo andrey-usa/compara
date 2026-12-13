@@ -56,7 +56,7 @@ use text::{
 
 use crate::alloc;
 use crate::columns::{Resolved, Typed, compare_keys, differs, empty_to_null, normalise, resolve};
-use crate::contract::{Cell, CellDiff, ColumnStat, Counts, EngineResult, Section, Val};
+use crate::contract::{Cell, CellDiff, Counts, EngineResult, Section, Val};
 use crate::error::{Error, Result};
 use crate::keyhash;
 use crate::options::{Engine, Options};
@@ -1457,8 +1457,8 @@ impl RowIndex {
         idx.first_row = alloc::sized(total, "one row per distinct key")?;
         idx.occurrences = alloc::sized(total, "one count per distinct key")?;
         idx.rows = total as i64;
-        let mut probe = vec![ABSENT; side.width];
-        let mut mine = vec![ABSENT; side.width];
+        let mut probe = alloc::filled(ABSENT, side.width, ROW_SCRATCH)?;
+        let mut mine = alloc::filled(ABSENT, side.width, ROW_SCRATCH)?;
         for row in 0..total {
             if let Some(&soon) = idx.row_hash.get(row + PREFETCH_AHEAD) {
                 idx.prefetch(soon);
@@ -1609,8 +1609,11 @@ impl RowIndex {
             let (mut arrived, mut inserted, mut held_rows) = (0, 0, 0usize);
             let mut idx: Option<RowIndex> = None;
             let mut fparts = Vec::new();
-            let mut probe = vec![ABSENT; side.width];
-            let mut mine = vec![ABSENT; side.width];
+            let scratch = || alloc::filled(ABSENT, side.width, ROW_SCRATCH);
+            let (mut probe, mut mine) = match (scratch(), scratch()) {
+                (Ok(probe), Ok(mine)) => (probe, mine),
+                (Err(e), _) | (_, Err(e)) => return stopped(Err(e)),
+            };
             while inserted < parts {
                 let Ok((i, one)) = swept.recv() else {
                     // Every worker gone with chunks unswept: a worker panicked.
@@ -2059,8 +2062,8 @@ impl RowIndex {
         let region_mask = part.len() - 1;
         let full = part.len() / 10 * 9;
         let mut keys = 0usize;
-        let mut probe = vec![ABSENT; side.width];
-        let mut mine = vec![ABSENT; side.width];
+        let mut probe = alloc::filled(ABSENT, side.width, ROW_SCRATCH)?;
+        let mut mine = alloc::filled(ABSENT, side.width, ROW_SCRATCH)?;
         // Rows whose hash matched an earlier key's in full, each with that
         // key's first row, and the first rows whose key has just repeated.
         // Proving a match reads both rows' keys from the file, and a repeated
@@ -2394,11 +2397,11 @@ impl RowSink<'_> {
     }
 
     /// A worker's own join state: its part's counts and its row scratch.
-    fn worker(&self) -> (Part, RowScratch) {
+    fn worker(&self) -> Result<(Part, RowScratch)> {
         let runs_len = self.ctx.runs.as_ref().map_or(0, Runs::len);
-        let mut part = Part::blank(self.nc);
+        let mut part = Part::blank(self.nc)?;
         part.kept.on = self.keep_rows;
-        (part, RowScratch::new(self.ctx.width, runs_len))
+        Ok((part, RowScratch::new(self.ctx.width, runs_len)?))
     }
 
     /// Joins one row into the worker's own part: its index in its chunk
@@ -2763,9 +2766,9 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
         };
         // The fused join's counts live in the worker that joined them: no
         // lock, no sharing, just returned with the chunk.
-        let mut fused = sink.map(|s| s.worker());
+        let mut fused = sink.map(|s| s.worker()).transpose()?;
         let mut fields = vec![ABSENT; key_size.max(1)];
-        let mut whole_fields = vec![ABSENT; side.width];
+        let mut whole_fields = alloc::filled(ABSENT, side.width, ROW_SCRATCH)?;
         let mut pos = begin;
         // Where the next release of what this chunk has read starts, where
         // the file is released as it is read (`Slab::release_as_read`).
@@ -2884,7 +2887,7 @@ fn sweep_columnar(
             hash: alloc::sized(hi - lo, "one hash per row")?,
             check: alloc::sized(hi - lo, "one hash check per row")?,
         };
-        let mut fields = vec![ABSENT; side.width];
+        let mut fields = alloc::filled(ABSENT, side.width, ROW_SCRATCH)?;
         for row in lo..hi {
             side.fields_at(row as u64, &mut fields);
             chunk.at.push(row as u64);
@@ -3250,7 +3253,7 @@ impl Kept {
 /// holds. This is the only place a cell becomes a `String`, and it runs at most
 /// `--max-rows` times per section rather than once per row in the file.
 fn row_values(side: &Side, idx: &RowIndex, row: i32, opt: &Options) -> Result<Vec<Val>> {
-    let mut fields = vec![ABSENT; side.width];
+    let mut fields = alloc::filled(ABSENT, side.width, ROW_FIELDS)?;
     idx.fields_of(side, row, &mut fields);
     let mut out: Vec<Val> = alloc::sized(side.width, "a report row")?;
     for f in &fields {
@@ -3464,25 +3467,33 @@ struct RowScratch {
 }
 
 impl RowScratch {
-    fn new(width: usize, runs_len: usize) -> RowScratch {
-        RowScratch {
-            fa: vec![ABSENT; width],
-            fb: vec![ABSENT; width],
-            spans: vec![(0usize, 0usize); runs_len],
+    /// Two rows' fields, a column each: asked for with a check, once per
+    /// part, so a header of hundreds of thousands of columns is refused.
+    fn new(width: usize, runs_len: usize) -> Result<RowScratch> {
+        Ok(RowScratch {
+            fa: alloc::filled(ABSENT, width, ROW_SCRATCH)?,
+            fb: alloc::filled(ABSENT, width, ROW_SCRATCH)?,
+            spans: alloc::filled((0usize, 0usize), runs_len, ROW_SCRATCH)?,
             refused: 0,
             block: usize::MAX,
             matched: 0,
-        }
+        })
     }
 }
 
+/// What a refused row scratch says it was for.
+const ROW_SCRATCH: &str = "a joined row's fields";
+
+/// What a refused tally of the columns says it was for.
+const TALLIES: &str = crate::alloc::COLUMN_TALLIES;
+
 impl Part {
-    fn blank(nc: usize) -> Part {
-        Part {
+    fn blank(nc: usize) -> Result<Part> {
+        Ok(Part {
             matched: 0,
-            changed_per: vec![0; nc],
-            blanked_per: vec![0; nc],
-            filled_per: vec![0; nc],
+            changed_per: alloc::filled(0, nc, TALLIES)?,
+            blanked_per: alloc::filled(0, nc, TALLIES)?,
+            filled_per: alloc::filled(0, nc, TALLIES)?,
             changed: Vec::new(),
             removed: Vec::new(),
             changed_total: 0,
@@ -3492,7 +3503,7 @@ impl Part {
                 ..Kept::default()
             },
             refused: None,
-        }
+        })
     }
 
     /// The refusal this part met growing a pick list, if it met one.
@@ -4069,9 +4080,9 @@ fn join(
     let width = ctx.width;
     let data_len = a.slab.data().len();
 
-    let a_range = |p: usize| -> Part {
-        let mut out = Part::blank(nc);
-        let mut scratch = RowScratch::new(width, ctx.runs.as_ref().map_or(0, Runs::len));
+    let a_range = |p: usize| -> Result<Part> {
+        let mut out = Part::blank(nc)?;
+        let mut scratch = RowScratch::new(width, ctx.runs.as_ref().map_or(0, Runs::len))?;
         let lo = a_keys * p / a_ways;
         let hi = a_keys * (p + 1) / a_ways;
         let keys = &ai.first_row[lo..hi];
@@ -4096,11 +4107,11 @@ fn join(
                 &seen,
             );
         }
-        out
+        Ok(out)
     };
 
     let next = AtomicUsize::new(0);
-    let mut parts = on_threads(threads, || -> Vec<(usize, Part)> {
+    let mut parts = on_threads(threads, || -> Vec<(usize, Result<Part>)> {
         let mut mine = Vec::new();
         loop {
             let t = next.fetch_add(1, Ordering::Relaxed);
@@ -4111,7 +4122,10 @@ fn join(
         }
     });
     parts.sort_by_key(|(t, _)| *t);
-    let parts: Vec<Part> = parts.into_iter().map(|(_, part)| part).collect();
+    let parts: Vec<Part> = parts
+        .into_iter()
+        .map(|(_, part)| part)
+        .collect::<Result<_>>()?;
     join_tail(
         a, ai, b, bi, opt, compared, exporting, threads, &ctx, &seen, parts, None,
     )
@@ -4219,9 +4233,9 @@ fn join_tail(
             .map(|p| (p.removed.as_slice(), p.removed_total)),
     )?;
     let mut matched = 0i64;
-    let mut changed_per = vec![0i64; nc];
-    let mut blanked_per = vec![0i64; nc];
-    let mut filled_per = vec![0i64; nc];
+    let mut changed_per = alloc::filled(0i64, nc, TALLIES)?;
+    let mut blanked_per = alloc::filled(0i64, nc, TALLIES)?;
+    let mut filled_per = alloc::filled(0i64, nc, TALLIES)?;
     for part in &parts {
         matched += part.matched;
         for i in 0..nc {
@@ -4232,11 +4246,7 @@ fn join_tail(
     }
     drop(parts);
 
-    let columns: Vec<ColumnStat> = (0..nc)
-        .map(|i| {
-            crate::alloc::column_stat(&compared[i], changed_per[i], blanked_per[i], filled_per[i])
-        })
-        .collect::<Result<_>>()?;
+    let columns = alloc::tallies(compared, &changed_per, &blanked_per, &filled_per)?;
 
     // Only now does anything become a String, and only for the rows kept -- but
     // "only" is up to two hundred thousand rows over twenty columns, which was
@@ -4278,8 +4288,8 @@ fn join_tail(
     // twenty columns -- nearly all of them thrown away again unread.
     let changed_of = |p: &Pick| {
         let build = |kept: Option<&KeptRows>| {
-            let (sa, fa) = row_fields(a, ai, kept, true, p.row);
-            let (sb, fb) = row_fields(b, bi, kept, false, p.mate);
+            let (sa, fa) = row_fields(a, ai, kept, true, p.row)?;
+            let (sb, fb) = row_fields(b, bi, kept, false, p.mate)?;
             changed_row(sa, &fa, sb, &fb, key_size, &ctx.typed, opt)
         };
         match kept {
@@ -4464,7 +4474,7 @@ where
             };
             Ok((ar, br, shown))
         })?;
-        let mut record: Vec<&str> = Vec::with_capacity(key_size + 2 * nc);
+        let mut record: Vec<&str> = alloc::sized(key_size + 2 * nc, "an exported row")?;
         for (ar, br, _) in &rows {
             record.clear();
             for v in &ar[..key_size] {
@@ -4671,9 +4681,9 @@ fn fused_join<'x>(
     // The rows that turned out to repeat a key were joined as though first;
     // join them again and subtract. Re-marking the same seen bits changes
     // nothing: the first row with this key is still matched.
-    let mut neg = Part::blank(nc);
+    let mut neg = Part::blank(nc)?;
     {
-        let mut scratch = RowScratch::new(width, runs_len);
+        let mut scratch = RowScratch::new(width, runs_len)?;
         let data_len = a.slab.data().len();
         for (k, &row) in ai.later.iter().enumerate() {
             join_row(
@@ -4693,7 +4703,7 @@ fn fused_join<'x>(
     // `neg` is only counts: its picks are of rows numbered -1 and never read,
     // so a list of them that could not grow is no loss.
     neg.refused = None;
-    let mut totals = Part::blank(nc);
+    let mut totals = Part::blank(nc)?;
     for swept in &parts {
         totals.add(&swept.part);
     }
@@ -4725,14 +4735,18 @@ fn row_fields<'s>(
     kept: Option<&'s KeptRows>,
     is_a: bool,
     row: i32,
-) -> (&'s Slab, Vec<Field>) {
+) -> Result<(&'s Slab, Vec<Field>)> {
     if let Some(found) = kept.and_then(|k| k.fields(side, is_a, row)) {
-        return found;
+        return Ok(found);
     }
-    let mut fields = vec![ABSENT; side.width];
+    let mut fields = alloc::filled(ABSENT, side.width, ROW_FIELDS)?;
     idx.fields_of(side, row, &mut fields);
-    (&side.slab, fields)
+    Ok((&side.slab, fields))
 }
+
+/// What a refused copy of a report row's fields says it was for: a field a
+/// column, kept for a moment per row the report shows.
+const ROW_FIELDS: &str = "a report row's fields";
 
 /// Whether a cell of a matched row differs, asked of its fields as the join's
 /// loop asks it, so the report lists exactly the cells the join counted.
@@ -4860,7 +4874,7 @@ impl KeptRows {
         let slab = &slabs[part];
         let parser = side.parser()?;
         let data = slab.data();
-        let mut fields = vec![ABSENT; side.width];
+        let mut fields = alloc::filled(ABSENT, side.width, ROW_FIELDS).ok()?;
         parser.parse(data, at, data.len(), &mut fields);
         Some((slab, fields))
     }
@@ -4949,8 +4963,8 @@ fn fused_picks(
             continue;
         }
         let from = held.last().map_or(swept.rows.start, |p| p.row as usize + 1);
-        let mut part = Part::blank(ctx.nc);
-        let mut scratch = RowScratch::new(ctx.width, runs_len);
+        let mut part = Part::blank(ctx.nc)?;
+        let mut scratch = RowScratch::new(ctx.width, runs_len)?;
         for row in from..swept.rows.end {
             if out.len() >= want {
                 break;
@@ -5612,44 +5626,43 @@ impl Input {
                 // The first column of each name, found by lookup: a search of
                 // the header for every wanted column is the square of a wide
                 // table's width.
-                let mut place: HashMap<&str, usize> = HashMap::with_capacity(header.len());
-                for (at, name) in header.iter().enumerate() {
-                    place.entry(name.as_str()).or_insert(at);
-                }
-                let has = |n: &String| place.contains_key(n.as_str());
+                let place = crate::columns::places(&header, wanted.iter().copied())?;
                 let json = slab.dialect() == Dialect::Json;
                 let array = json && json_framed(slab.data());
-                let build = |names: &[&String]| -> RowParser {
+                let build = |names: &[&String]| -> Result<RowParser> {
+                    let place = &place[..names.len()];
                     if json {
-                        RowParser::json(
-                            names.iter().map(|n| has(n).then(|| (*n).clone())).collect(),
+                        Ok(RowParser::json(
+                            names
+                                .iter()
+                                .zip(place)
+                                .map(|(n, at)| at.map(|_| (*n).clone()))
+                                .collect(),
                             key_size,
                             array,
                         )
-                        .names_unique(names_unique)
+                        .names_unique(names_unique))
                     } else {
-                        RowParser::csv(
-                            delimiter,
-                            names
-                                .iter()
-                                .map(|n| place.get(n.as_str()).copied())
-                                .collect(),
-                        )
+                        let mut source = alloc::sized(names.len(), alloc::COLUMN_LOOKUP)?;
+                        source.extend_from_slice(place);
+                        RowParser::csv(delimiter, source)
                     }
                 };
-                let parser = build(wanted);
-                let keys = build(&wanted[..key_size.min(wanted.len())]);
+                let parser = build(wanted)?;
+                let keys = build(&wanted[..key_size.min(wanted.len())])?;
                 Ok(Side {
                     slab,
                     rows: Rows::Text { parser, keys, from },
                     width,
-                    typed: vec![Typed::Text; width],
+                    typed: alloc::filled(Typed::Text, width, "one type per column")?,
                 })
             }
             Input::Parquet { reader, header } => {
+                let place = crate::columns::places(&header, wanted.iter().copied())?;
                 let names: Vec<Option<&str>> = wanted
                     .iter()
-                    .map(|n| header.iter().any(|c| c == *n).then_some(n.as_str()))
+                    .zip(&place)
+                    .map(|(n, at)| at.map(|_| n.as_str()))
                     .collect();
                 let rows = reader.rows();
                 let typed = wanted.iter().map(|n| reader.typed(n)).collect();
@@ -5684,7 +5697,8 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
     let key_size = opt.key.len();
     let a_cols = a_input.header().len();
     let b_cols = b_input.header().len();
-    let wanted: Vec<&String> = opt.key.iter().chain(&resolved.compared).collect();
+    let mut wanted: Vec<&String> = alloc::sized(width, alloc::COLUMN_NAMES)?;
+    wanted.extend(opt.key.iter().chain(&resolved.compared));
 
     let past_memory = fused_active(a_input.text_bytes(), b_input.text_bytes(), opt, total);
     if past_memory || on_disk(&a_input, &b_input, opt, total) {
@@ -5919,12 +5933,12 @@ pub fn head(path: &Path, want: usize, opt: &Options) -> Result<(Vec<String>, Vec
                 )
                 .names_unique(names_unique)
             } else {
-                RowParser::csv(delimiter, (0..width).map(Some).collect())
+                RowParser::csv(delimiter, (0..width).map(Some).collect())?
             };
             let data = slab.data();
             let end = data.len();
             let mut at = from;
-            let mut fields = vec![ABSENT; width];
+            let mut fields = alloc::filled(ABSENT, width, ROW_SCRATCH)?;
             let mut out = Vec::with_capacity(want);
             while at < end && out.len() < want {
                 // A line with nothing on it is not a row, here as in a comparison.

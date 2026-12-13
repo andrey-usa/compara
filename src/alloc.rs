@@ -471,25 +471,154 @@ pub fn name(s: &str) -> Result<String> {
     string(s, COLUMN_NAME)
 }
 
-/// A column name with `suffix` after it (the export's `price (A)`), checked.
-pub fn name_with(s: &str, suffix: &str) -> Result<String> {
-    let mut v: Vec<u8> = sized(s.len().saturating_add(suffix.len()), COLUMN_NAME)?;
-    v.extend_from_slice(s.as_bytes());
-    v.extend_from_slice(suffix.as_bytes());
-    // Both halves are `&str`, so `v` is UTF-8 by construction.
-    Ok(String::from_utf8(v).unwrap_or_default())
+/// What a refused list or lookup of a header's columns says it was for: an
+/// entry per column, which a header of hundreds of thousands of columns makes
+/// megabytes (600,000 names: 14 MB of list alone, doubled to 25 MB as it
+/// grew).
+pub const COLUMN_NAMES: &str = "the list of column names";
+
+/// What a refused tally of the columns says it was for: three counts a
+/// column, in each part of a join and once in its total.
+pub const COLUMN_TALLIES: &str = "the tallies per column";
+
+/// What a refused lookup of a header's columns by name says it was for.
+pub const COLUMN_LOOKUP: &str = "a lookup of the columns by name";
+
+/// Copies of column names in a list, each checked. Called once per header
+/// and per copy, never per row, so the checks cost what the clones did.
+pub fn names<'a, S, I>(list: I) -> Result<Vec<String>>
+where
+    S: AsRef<str> + ?Sized + 'a,
+    I: IntoIterator<Item = &'a S>,
+    I::IntoIter: Clone,
+{
+    names_with(&[], list, &[""])
 }
 
-/// Copies of column names, each checked ([`name`]). Called once per header
-/// and per copy, never per row, so the checks cost what the clones did.
-pub fn names<'a>(list: impl IntoIterator<Item = &'a String>) -> Result<Vec<String>> {
+/// [`names`] after copies of `first`, with each name copied once for each of
+/// `suffixes` (the export's `price (A)` and `price (B)`).
+///
+/// The copies are weighed together against promised room, as one allocation
+/// of their sum ([`crate::memory::beside_promises`]). Each name alone is a
+/// few bytes, below what is weighed, and a header's worth of them is not:
+/// `native` copies the compared names as the other side's reader grows a
+/// record under a promise, and 100,000 names took the room promised to it
+/// ("memory allocation of 131072 bytes failed" at a 32 MB limit). The
+/// refusal is the whole copy's too: the name it stopped at is a few bytes,
+/// and "a column name needs 7 bytes" says nothing of what would be enough.
+pub fn names_with<'a, S, I>(first: &[String], list: I, suffixes: &[&str]) -> Result<Vec<String>>
+where
+    S: AsRef<str> + ?Sized + 'a,
+    I: IntoIterator<Item = &'a S>,
+    I::IntoIter: Clone,
+{
     let list = list.into_iter();
-    let mut out = Vec::new();
-    grow(&mut out, list.size_hint().0, COLUMN_NAME)?;
-    for s in list {
-        push(&mut out, name(s)?, COLUMN_NAME)?;
+    let count = first
+        .len()
+        .saturating_add(list.size_hint().0.saturating_mul(suffixes.len()));
+    // A name's block is its length rounded up, and a few words of the C
+    // library's beside it.
+    let block = |len: usize| len.next_multiple_of(16).saturating_add(16);
+    let need = first
+        .iter()
+        .fold(count.saturating_mul(size_of::<String>()), |n, s| {
+            n.saturating_add(block(s.len()))
+        });
+    let need = list.clone().fold(need, |n, s| {
+        suffixes.iter().fold(n, |n, x| {
+            n.saturating_add(block(s.as_ref().len().saturating_add(x.len())))
+        })
+    });
+    let mut out: Vec<String> = Vec::new();
+    let copy = |out: &mut Vec<String>, parts: [&str; 2]| -> bool {
+        let mut copy = String::new();
+        if copy
+            .try_reserve_exact(parts[0].len() + parts[1].len())
+            .is_err()
+            || (out.len() == out.capacity() && out.try_reserve(1).is_err())
+        {
+            return false;
+        }
+        copy.push_str(parts[0]);
+        copy.push_str(parts[1]);
+        out.push(copy);
+        true
+    };
+    let copied = crate::memory::beside_promises(need, || {
+        out.try_reserve_exact(count).is_ok()
+            && first.iter().all(|s| copy(&mut out, [s, ""]))
+            && list
+                .into_iter()
+                .all(|s| suffixes.iter().all(|x| copy(&mut out, [s.as_ref(), x])))
+    });
+    if copied {
+        return Ok(out);
+    }
+    // Given back before the refusal is written, which needs room of its own.
+    drop(out);
+    Err(refuse(COLUMN_NAMES, need))
+}
+
+/// The columns' tallies, `changed[i]`, `blanked[i]` and `filled[i]` under a
+/// copy of `compared[i]`: the names copied as [`names`] copies them, so a
+/// header's worth is weighed and refused as a whole.
+pub fn tallies(
+    compared: &[String],
+    changed: &[i64],
+    blanked: &[i64],
+    filled: &[i64],
+) -> Result<Vec<crate::contract::ColumnStat>> {
+    let names = names(compared)?;
+    let mut out = sized(names.len(), COLUMN_TALLIES)?;
+    for (i, name) in names.into_iter().enumerate() {
+        out.push(crate::contract::ColumnStat {
+            name,
+            changed: changed[i],
+            blanked: blanked[i],
+            filled: filled[i],
+        });
     }
     Ok(out)
+}
+
+/// A set of `list`, each entry asked room for with a check: a set of a
+/// header's names is a few dozen bytes a column, megabytes for a wide one.
+/// Sized once from what `list` says it holds, then grown as it is filled,
+/// amortised, so a filtered list costs no more than an exact one.
+pub fn set_of<T: Eq + std::hash::Hash>(
+    list: impl IntoIterator<Item = T>,
+    what: &str,
+) -> Result<std::collections::HashSet<T>> {
+    let list = list.into_iter();
+    let mut set = std::collections::HashSet::new();
+    set_room(&mut set, list.size_hint().0, what)?;
+    for item in list {
+        set_room(&mut set, 1, what)?;
+        set.insert(item);
+    }
+    Ok(set)
+}
+
+/// [`map_room`] for a set.
+pub fn set_room<T: Eq + std::hash::Hash, S: std::hash::BuildHasher>(
+    s: &mut std::collections::HashSet<T, S>,
+    extra: usize,
+    what: &str,
+) -> Result<()> {
+    if s.capacity() - s.len() >= extra {
+        return Ok(());
+    }
+    // A table's entries and a control byte for each, as `map_room` weighs
+    // them without the byte: near enough to keep out of promised room.
+    let to = s
+        .len()
+        .saturating_add(extra)
+        .saturating_mul(size_of::<T>() + 1);
+    if crate::memory::beside_promises(to, || s.try_reserve(extra).is_ok()) {
+        Ok(())
+    } else {
+        Err(refuse(what, to))
+    }
 }
 
 /// A column's tally under a checked copy of its name ([`name`]).
@@ -507,13 +636,15 @@ pub fn column_stat(
     })
 }
 
-/// Copies of the columns' tallies, each name checked ([`column_stat`]).
+/// Copies of the columns' tallies, the names copied as [`names`] copies
+/// them.
 pub fn column_stats(
     list: &[crate::contract::ColumnStat],
 ) -> Result<Vec<crate::contract::ColumnStat>> {
-    let mut out = sized(list.len(), COLUMN_NAME)?;
-    for c in list {
-        out.push(column_stat(&c.name, c.changed, c.blanked, c.filled)?);
+    let names = names(list.iter().map(|c| &c.name))?;
+    let mut out = sized(list.len(), COLUMN_TALLIES)?;
+    for (c, name) in list.iter().zip(names) {
+        out.push(crate::contract::ColumnStat { name, ..*c });
     }
     Ok(out)
 }

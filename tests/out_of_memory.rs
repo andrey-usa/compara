@@ -2167,3 +2167,66 @@ fn a_long_row_read_back_from_a_sorted_run_is_refused_with_its_size() {
         failed.join("\n")
     );
 }
+
+/// A CSV pair of 20,000 or 100,000 columns is compared or refused under a
+/// heap limit, by every engine. What each engine keeps a column of (the
+/// header's names, the sets and lookups that resolve them, the parser's map,
+/// a row's fields, the tallies) grew with no failure path: at 100,000
+/// columns `turbo` aborted at 4-12 MB reading the header ("memory allocation
+/// of 3145728 bytes failed"), and every engine at 16-20 MB resolving the
+/// columns, `native` and `sortmerge` copying the header, `auto` and
+/// `sortmerge` at 40-52 MB in the merge's tallies; at 20,000, `turbo` at
+/// 4 MB resolving them.
+#[test]
+fn a_header_of_a_hundred_thousand_columns_is_refused_not_aborted() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-wide-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let report = dir.join("r.html");
+    let mut failed = Vec::new();
+    for width in [20_000, 100_000] {
+        let names: Vec<String> = (0..width).map(|i| format!("c{i}")).collect();
+        let blanks = ",".repeat(width - 1);
+        let mut sides = Vec::new();
+        for (side, last) in [("a", "x"), ("b", "y")] {
+            let mut text = format!("account_id,txn_id,{}\n", names.join(","));
+            for row in 0..16 {
+                let value = if row % 3 == 0 { last } else { "x" };
+                text.push_str(&format!("{row},{row},{blanks}{value}\n"));
+            }
+            let path = dir.join(format!("w{width}_{side}.csv"));
+            fs::write(&path, text).expect("write");
+            sides.push(path);
+        }
+        for engine in ["turbo", "native", "sortmerge", "auto"] {
+            for cap_mb in [4, 8, 12, 16, 20, 28, 32, 40, 48, 52] {
+                let run = run_script(
+                    cap_mb * 1024,
+                    &sides[0],
+                    &sides[1],
+                    &format!("--engine {engine} --threads 4 -o {}", report.display()),
+                );
+                match run.code {
+                    Some(0 | 1) => {}
+                    // Out of memory, saying what needed the room.
+                    Some(2) if run.stderr.contains("needs") => {}
+                    _ => failed.push(format!(
+                        "{width}, {engine}, {cap_mb} MB: exit {:?}{}: {}",
+                        run.code,
+                        if run.hung { " (hung)" } else { "" },
+                        run.stderr
+                            .lines()
+                            .find(|l| !l.starts_with("note"))
+                            .unwrap_or("")
+                    )),
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} runs neither answered nor refused:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}

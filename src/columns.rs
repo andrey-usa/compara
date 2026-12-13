@@ -43,13 +43,16 @@ pub fn resolve(a_cols: &[String], b_cols: &[String], opt: &Options) -> Result<Re
     // Every name list is looked up in a set built once: `-c` can name every
     // column of a table of tens of thousands, and a search of the list for
     // each header column, and of the header for each name, is quadratic.
+    //
+    // Each set is asked room for with a check: a set of a header's names is a
+    // few dozen bytes a column, megabytes for a wide one.
     type Names<'a> = std::collections::HashSet<&'a str>;
-    let key_set: Names = opt.key.iter().map(String::as_str).collect();
-    let ignore_set: Names = opt.ignore.iter().map(String::as_str).collect();
-    let wanted_set: Option<Names> = opt
-        .compare
-        .as_ref()
-        .map(|w| w.iter().map(String::as_str).collect());
+    fn set(list: &[String]) -> Result<Names<'_>> {
+        crate::alloc::set_of(list.iter().map(String::as_str), LOOKUP)
+    }
+    let key_set: Names = set(&opt.key)?;
+    let ignore_set: Names = set(&opt.ignore)?;
+    let wanted_set: Option<Names> = opt.compare.as_deref().map(set).transpose()?;
     let read = |c: &String| {
         key_set.contains(c.as_str())
             || (!ignore_set.contains(c.as_str())
@@ -57,6 +60,7 @@ pub fn resolve(a_cols: &[String], b_cols: &[String], opt: &Options) -> Result<Re
     };
     for (side, cols) in [("A", a_cols), ("B", b_cols)] {
         let mut seen = std::collections::HashSet::new();
+        crate::alloc::set_room(&mut seen, cols.len(), LOOKUP)?;
         if let Some(twice) = cols
             .iter()
             .filter(|c| !c.trim().is_empty() && read(c))
@@ -90,8 +94,8 @@ pub fn resolve(a_cols: &[String], b_cols: &[String], opt: &Options) -> Result<Re
     };
     // Looked up by name, not searched for: a table of sixty thousand columns
     // searched a list of sixty thousand for each of them, at every step here.
-    let a_has: Names = a_cols.iter().map(String::as_str).collect();
-    let b_has: Names = b_cols.iter().map(String::as_str).collect();
+    let a_has: Names = set(a_cols)?;
+    let b_has: Names = set(b_cols)?;
     for (side, cols, has) in [("A", a_cols, &a_has), ("B", b_cols, &b_has)] {
         let missing: Vec<&str> = opt
             .key
@@ -175,6 +179,37 @@ pub fn resolve(a_cols: &[String], b_cols: &[String], opt: &Options) -> Result<Re
         only_in_a: crate::alloc::names(a_cols.iter().filter(|c| !b_has.contains(c.as_str())))?,
         only_in_b: crate::alloc::names(b_cols.iter().filter(|c| !a_has.contains(c.as_str())))?,
     })
+}
+
+/// What a refused set or lookup of the columns says it was for.
+const LOOKUP: &str = crate::alloc::COLUMN_LOOKUP;
+
+/// Where each of `names` is in `header`: the first column of that name, or
+/// `None` where it has none.
+///
+/// Found by a binary search of the header's columns in the order of their
+/// names, sorted once: a search of the header for each name is the square of
+/// the width (`native` took 13 s to set up a pair of 100,000 columns, and
+/// minutes for 600,000). The order is a word a column, a quarter of what a
+/// hash map of the names would hold, and both it and the answer are asked
+/// for with a check.
+pub fn places<'a>(
+    header: &[String],
+    names: impl IntoIterator<Item = &'a String>,
+) -> Result<Vec<Option<usize>>> {
+    let names = names.into_iter();
+    let mut out = Vec::new();
+    crate::alloc::grow(&mut out, names.size_hint().0, LOOKUP)?;
+    let mut order: Vec<usize> = crate::alloc::sized(header.len(), LOOKUP)?;
+    order.extend(0..header.len());
+    // Equal names stay in the header's order, so the first of them is found.
+    order.sort_unstable_by(|&x, &y| header[x].cmp(&header[y]).then(x.cmp(&y)));
+    for name in names {
+        let at = order.partition_point(|&i| header[i] < *name);
+        let found = order.get(at).copied().filter(|&i| header[i] == *name);
+        crate::alloc::push(&mut out, found, LOOKUP)?;
+    }
+    Ok(out)
 }
 
 /// For a name that was asked for and is not among `cols`: the column that is

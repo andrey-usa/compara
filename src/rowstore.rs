@@ -838,9 +838,9 @@ pub fn join<'s>(a: &'s RowStore, b: &'s RowStore, opt: &Options) -> Result<Join<
         Ok(added)
     });
 
-    let mut changed_per = vec![0i64; nc];
-    let mut blanked_per = vec![0i64; nc];
-    let mut filled_per = vec![0i64; nc];
+    let mut changed_per = crate::alloc::filled(0i64, nc, TALLIES)?;
+    let mut blanked_per = crate::alloc::filled(0i64, nc, TALLIES)?;
+    let mut filled_per = crate::alloc::filled(0i64, nc, TALLIES)?;
     let mut changed_parts = Vec::with_capacity(parts.len());
     let mut removed_parts = Vec::with_capacity(parts.len());
     let mut matched = 0i64;
@@ -862,16 +862,7 @@ pub fn join<'s>(a: &'s RowStore, b: &'s RowStore, opt: &Options) -> Result<Join<
         "the added rows",
     )?;
 
-    let columns = (0..nc)
-        .map(|i| {
-            crate::alloc::column_stat(
-                &a.compared[i],
-                changed_per[i],
-                blanked_per[i],
-                filled_per[i],
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let columns = crate::alloc::tallies(&a.compared, &changed_per, &blanked_per, &filled_per)?;
 
     // An export writes every row in key order; a report shows the first
     // `max_rows`, so only those, and one more to say the cap was reached,
@@ -1055,6 +1046,9 @@ fn concat<T>(mut parts: Vec<Vec<T>>, what: &str) -> Result<Vec<T>> {
     Ok(all)
 }
 
+/// What a refused tally of the columns says it was for.
+const TALLIES: &str = crate::alloc::COLUMN_TALLIES;
+
 /// What one range of A's rows contributes to the join.
 struct Part {
     changed_per: Vec<i64>,
@@ -1069,9 +1063,9 @@ fn join_range(a: &RowStore, b: &RowStore, opt: &Options, rows: Range<usize>) -> 
     let key_size = opt.key.len();
     let nc = a.compared.len();
     let mut out = Part {
-        changed_per: vec![0; nc],
-        blanked_per: vec![0; nc],
-        filled_per: vec![0; nc],
+        changed_per: crate::alloc::filled(0, nc, TALLIES)?,
+        blanked_per: crate::alloc::filled(0, nc, TALLIES)?,
+        filled_per: crate::alloc::filled(0, nc, TALLIES)?,
         changed: Vec::new(),
         removed: Vec::new(),
         matched: 0,

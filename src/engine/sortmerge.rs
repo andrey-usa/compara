@@ -255,7 +255,7 @@ fn read_header(path: &Path, opt: &Options) -> Result<Vec<String>> {
             path.display()
         )));
     }
-    Ok(headers.iter().map(str::to_string).collect())
+    crate::alloc::names(headers.iter())
 }
 
 /// Streams a file into the sorter, projecting and normalising a row at a time.
@@ -270,14 +270,9 @@ fn stream_into(
 ) -> Result<Runs> {
     let width = opt.key.len() + compared.len();
     let dir = Arc::new(work.make_dir(side)?);
-    let index: Vec<Option<usize>> = opt
-        .key
-        .iter()
-        .chain(compared)
-        .map(|name| header.iter().position(|c| c == name))
-        .collect();
+    let index = crate::columns::places(header, opt.key.iter().chain(compared))?;
     let key_size = opt.key.len();
-    let halves = room_halves(&index, opt.ignore_case);
+    let halves = room_halves(&index, opt.ignore_case)?;
     // A batch's text is sized once, from the file (bounded by the budget), so
     // filling it never reallocates its store as it grows: a growing `Vec`'s
     // realloc copies to a new block or extends in place with the heap layout,
@@ -459,11 +454,12 @@ fn stream_into(
 /// (`-k id,id`) is held twice, and lower case can be half as long again
 /// (U+023A is two bytes, its lower case three; see
 /// `lower_case_grows_by_half_at_most`).
-fn room_halves(index: &[Option<usize>], ignore_case: bool) -> usize {
-    let mut read: Vec<usize> = index.iter().flatten().copied().collect();
+fn room_halves(index: &[Option<usize>], ignore_case: bool) -> Result<usize> {
+    let mut read: Vec<usize> = crate::alloc::sized(index.len(), crate::alloc::COLUMN_LOOKUP)?;
+    read.extend(index.iter().flatten());
     read.sort_unstable();
     let repeats = read.chunk_by(|x, y| x == y).map(<[usize]>::len).max();
-    repeats.unwrap_or(1) * if ignore_case { 3 } else { 2 }
+    Ok(repeats.unwrap_or(1) * if ignore_case { 3 } else { 2 })
 }
 
 // ---------------------------------------------------------------------------
@@ -1499,9 +1495,10 @@ fn merge_join(
     let nc = compared.len();
     let width = key_size + nc;
 
-    let mut changed_per = vec![0i64; nc];
-    let mut blanked_per = vec![0i64; nc];
-    let mut filled_per = vec![0i64; nc];
+    let tallies = crate::alloc::COLUMN_TALLIES;
+    let mut changed_per = crate::alloc::filled(0i64, nc, tallies)?;
+    let mut blanked_per = crate::alloc::filled(0i64, nc, tallies)?;
+    let mut filled_per = crate::alloc::filled(0i64, nc, tallies)?;
 
     // The rows a report shows: only when there is a report to show them. A
     // summary was building fifty thousand of each anyway, decoded into
@@ -1583,7 +1580,8 @@ fn merge_join(
                 }
                 if !differing.is_empty() {
                     if let Some(out) = changed_out.as_mut() {
-                        let mut record: Vec<&str> = Vec::with_capacity(key_size + 2 * nc);
+                        let mut record: Vec<&str> =
+                            crate::alloc::sized(key_size + 2 * nc, "an exported row")?;
                         for i in 0..key_size {
                             record.push(ar.cell(0, i).unwrap_or(""));
                         }
@@ -1604,11 +1602,7 @@ fn merge_join(
     if let (Some(out), Some(dir)) = (changed_out.take(), &opt.export_dir) {
         finish_export(out, &std::path::Path::new(dir).join("changed.csv"))?;
     }
-    let columns: Vec<ColumnStat> = (0..nc)
-        .map(|i| {
-            crate::alloc::column_stat(&compared[i], changed_per[i], blanked_per[i], filled_per[i])
-        })
-        .collect::<Result<_>>()?;
+    let columns = crate::alloc::tallies(compared, &changed_per, &blanked_per, &filled_per)?;
 
     let counts = Counts {
         a_rows,
@@ -2420,11 +2414,11 @@ mod tests {
 
     #[test]
     fn a_row_asks_room_for_columns_read_twice_and_lower_case() {
-        assert_eq!(room_halves(&[Some(0), Some(2), None], false), 2);
-        assert_eq!(room_halves(&[Some(0), Some(2), None], true), 3);
-        assert_eq!(room_halves(&[Some(1), Some(1), Some(0)], false), 4);
-        assert_eq!(room_halves(&[Some(1), Some(1), Some(1)], true), 9);
-        assert_eq!(room_halves(&[None, None], false), 2);
+        assert_eq!(room_halves(&[Some(0), Some(2), None], false).unwrap(), 2);
+        assert_eq!(room_halves(&[Some(0), Some(2), None], true).unwrap(), 3);
+        assert_eq!(room_halves(&[Some(1), Some(1), Some(0)], false).unwrap(), 4);
+        assert_eq!(room_halves(&[Some(1), Some(1), Some(1)], true).unwrap(), 9);
+        assert_eq!(room_halves(&[None, None], false).unwrap(), 2);
     }
 
     /// What the sort did before the prefix: every comparison on the cells.

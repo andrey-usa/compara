@@ -13,10 +13,11 @@
 #[cfg(target_arch = "x86_64")]
 use super::field::Wide512;
 use super::field::{
-    ABSENT, Delims, Field, Scan, Swar, Wide, next_of1, next_of1_with, next_of2,
+    ABSENT, Delims, Field, Scan, Swar, Wide, count_byte, next_of1, next_of1_with, next_of2,
     next_of2_or_control, next_of2_with, next_of3_with, pack, skip_quoted, skip_quoted_with,
 };
 use super::slab::{Dialect, Slab, json_string, name_of, text_of};
+use crate::alloc;
 use crate::error::{Error, Result};
 use std::collections::HashMap;
 use std::path::Path;
@@ -144,6 +145,25 @@ pub(super) fn csv_header(slab: &Slab, delimiter: u8, path: &Path) -> Result<(Vec
     let end = data.len();
     refuse_non_text(&data[..end.min(1024)], path)?;
     let mut names = Vec::new();
+    // A header that does not fit is refused as a whole: the name a copy
+    // stopped at is a few bytes, and "a column name needs 7 bytes" says
+    // nothing of what would be enough. What the rest takes is estimated from
+    // the rest of the line, a column a delimiter, each name a `String` and
+    // the C library's few words beside its bytes.
+    let whole = |e: Error, read: usize, pos: usize| -> Error {
+        if !e.is_out_of_memory() {
+            return e;
+        }
+        drop(e);
+        let line_end = next_of1(data, pos, end, b'\n');
+        let columns = read + count_byte(data, pos, line_end, delimiter) + 1;
+        alloc::refuse(
+            alloc::COLUMN_NAMES,
+            columns
+                .saturating_mul(size_of::<String>() + 32)
+                .saturating_add(line_end),
+        )
+    };
     let mut pos = 0usize;
     loop {
         let (field, next, unquoted_from) = if pos < end && data[pos] == b'"' {
@@ -177,7 +197,9 @@ pub(super) fn csv_header(slab: &Slab, delimiter: u8, path: &Path) -> Result<(Vec
                  (tr '\\r' '\\n' < file > copy)",
             ));
         }
-        names.push(name_of(slab, field)?);
+        let name = name_of(slab, field).map_err(|e| whole(e, names.len(), pos))?;
+        alloc::push(&mut names, name, alloc::COLUMN_NAMES)
+            .map_err(|e| whole(e, names.len(), pos))?;
         if next >= end {
             return Ok((names, end));
         }
@@ -2117,6 +2139,9 @@ pub(super) enum RowParser {
 const NONE: i32 = -1;
 const MANY: i32 = -2;
 
+/// What a refused table of the CSV parser says it was for.
+const PARSER: &str = "the parser's map of columns";
+
 /// A word at a time rather than a byte at a time: the first and last eight
 /// bytes (four, or three single bytes, for a shorter name) and the length. A
 /// byte loop is a serial multiply per byte, twenty names a row; collisions are
@@ -2606,36 +2631,38 @@ fn past_fields<S: Scan>(
 }
 
 impl RowParser {
-    pub(super) fn csv(delimiter: u8, source: Vec<Option<usize>>) -> Self {
+    pub(super) fn csv(delimiter: u8, source: Vec<Option<usize>>) -> Result<Self> {
         let last_needed = source.iter().flatten().copied().max().unwrap_or(0);
         // Inverted once, so storing a field is a lookup rather than a walk of
         // every wanted column: twenty columns against twenty slots is four
         // hundred comparisons a row otherwise. A column can feed more than one
         // slot -- `--compare` may name a key column -- so each entry is a list,
         // and it is one element deep in every case but that one.
-        let mut slots_for: Vec<Vec<u32>> = vec![Vec::new(); last_needed + 1];
+        //
+        // Both arrays are a header's width, and so is the count of lists that
+        // hold a slot: each is asked for with a check, so that a header of
+        // hundreds of thousands of columns is refused, not aborted on.
+        let mut slots_for: Vec<Vec<u32>> = alloc::filled(Vec::new(), last_needed + 1, PARSER)?;
         for (slot, at) in source.iter().enumerate() {
             if let Some(column) = at {
-                slots_for[*column].push(slot as u32);
+                alloc::push(&mut slots_for[*column], slot as u32, PARSER)?;
             }
         }
         // The one-slot shortcut, from the same inversion. NONE is a column no
         // slot wants; MANY is `--compare` naming a key column, the only way a
         // column feeds two, and worth a branch rather than a second array.
-        let single = slots_for
-            .iter()
-            .map(|s| match s.len() {
-                0 => NONE,
-                1 => s[0] as i32,
-                _ => MANY,
-            })
-            .collect();
-        RowParser::Csv {
+        let mut single = alloc::sized(slots_for.len(), PARSER)?;
+        single.extend(slots_for.iter().map(|s| match s.len() {
+            0 => NONE,
+            1 => s[0] as i32,
+            _ => MANY,
+        }));
+        Ok(RowParser::Csv {
             delimiter,
             last_needed,
             slots_for,
             single,
-        }
+        })
     }
 
     pub(super) fn json(wanted: Vec<Option<String>>, key_size: usize, array: bool) -> Self {
@@ -5308,11 +5335,11 @@ mod tests {
         );
         let parsers = [
             (
-                RowParser::csv(b',', vec![Some(0), Some(1), Some(2), Some(3)]),
+                RowParser::csv(b',', vec![Some(0), Some(1), Some(2), Some(3)]).unwrap(),
                 csv.as_bytes(),
             ),
             (
-                RowParser::csv(b',', vec![Some(0), None, Some(2), Some(0)]),
+                RowParser::csv(b',', vec![Some(0), None, Some(2), Some(0)]).unwrap(),
                 csv.as_bytes(),
             ),
             (
@@ -5362,7 +5389,7 @@ mod tests {
     /// unreadable page begins: a register read past a row's file faults.
     #[test]
     fn runs_are_found_and_matched_alike_at_every_width() {
-        let parser = RowParser::csv(b',', vec![Some(0), Some(2), Some(4)]);
+        let parser = RowParser::csv(b',', vec![Some(0), Some(2), Some(4)]).unwrap();
         let runs = Runs::plan(&parser).expect("columns 1 and 3 are gaps");
         let fields = [
             "a",
