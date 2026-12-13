@@ -43,6 +43,8 @@ mod remote;
 #[cfg(unix)]
 mod sweep;
 
+pub(crate) use many::line_of;
+
 /// One side of a comparison, as a local file the engines can map.
 pub struct Source {
     spec: String,
@@ -227,7 +229,9 @@ fn part_start_lines(
     parts.sort_by_key(|&&(_, base)| base);
     let mut file = std::fs::File::open(path).ok()?;
     let mut starts = Vec::with_capacity(parts.len());
-    let (mut idx, mut line, mut pos) = (0, 1usize, 0u64);
+    let (mut idx, mut pos) = (0, 0u64);
+    // Counted as the reader that named the line counted it.
+    let mut lines = many::Lines::new();
     let mut buf = [0u8; 64 << 10];
     loop {
         let n = file.read(&mut buf).ok()?;
@@ -235,15 +239,17 @@ fn part_start_lines(
             break;
         }
         let end = pos + n as u64;
+        let mut from = 0;
         while idx < parts.len() && parts[idx].1 < end {
             let base = (parts[idx].1 - pos) as usize;
-            let extra = buf[..base].iter().filter(|&&b| b == b'\n').count();
-            starts.push((parts[idx].0.clone(), line + extra));
+            lines.count(&buf[from..base]);
+            from = base;
+            starts.push((parts[idx].0.clone(), 1 + lines.ended));
             idx += 1;
         }
-        line += buf[..n].iter().filter(|&&b| b == b'\n').count();
+        lines.count(&buf[from..n]);
         pos = end;
-        if line > max_line {
+        if 1 + lines.ended > max_line {
             break;
         }
     }

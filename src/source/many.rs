@@ -872,6 +872,106 @@ fn read_line(
     Ok(line.len() - start)
 }
 
+/// The lines a text ends, counted a block at a time as [`read_line`] ends
+/// them: at a line feed, and in a text whose first line ends in a carriage
+/// return alone, at a carriage return as well, with a line feed that follows
+/// it in the same ending. What a reader says is line N of a file and what
+/// maps N back to the part of a combined file it falls in both count this
+/// way; counting line feeds alone, a part whose lines end in a carriage
+/// return was one line, and its bad row was said to be on its first.
+pub(crate) struct Lines {
+    /// Whether a carriage return alone ends a line; `None` until the first
+    /// ending is seen.
+    cr: Option<bool>,
+    /// The last byte counted was a carriage return: a line feed first in the
+    /// next block belongs to its ending.
+    after_cr: bool,
+    /// The lines ended so far.
+    pub(crate) ended: usize,
+}
+
+impl Lines {
+    pub(crate) fn new() -> Lines {
+        Lines {
+            cr: None,
+            after_cr: false,
+            ended: 0,
+        }
+    }
+
+    /// Counts the endings in `bytes`, which follow those counted before.
+    pub(crate) fn count(&mut self, mut bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.after_cr {
+            // A carriage return ended the block before, and its line, counted
+            // there: a line feed here is part of its ending. When it was the
+            // first ending, what follows it says the mode.
+            self.after_cr = false;
+            let lf = bytes[0] == b'\n';
+            self.cr.get_or_insert(!lf);
+            if lf {
+                bytes = &bytes[1..];
+            }
+        }
+        while self.cr.is_none() {
+            let Some(at) = line_end(bytes, true) else {
+                return;
+            };
+            if bytes[at] == b'\n' {
+                self.cr = Some(false);
+                self.ended += 1;
+                bytes = &bytes[at + 1..];
+            } else if let Some(&next) = bytes.get(at + 1) {
+                // A carriage return and a line feed end the line at the line
+                // feed, counted with the rest in the mode they choose.
+                self.cr = Some(next != b'\n');
+                bytes = &bytes[at + 1..];
+                if next != b'\n' {
+                    self.ended += 1;
+                }
+            } else {
+                self.ended += 1;
+                self.after_cr = true;
+                return;
+            }
+        }
+        if self.cr == Some(false) {
+            self.ended += bytes.iter().filter(|&&b| b == b'\n').count();
+            return;
+        }
+        while let Some(at) = line_end(bytes, true) {
+            self.ended += 1;
+            if bytes[at] == b'\r' {
+                match bytes.get(at + 1) {
+                    Some(&b'\n') => bytes = &bytes[at + 2..],
+                    Some(_) => bytes = &bytes[at + 1..],
+                    None => {
+                        self.after_cr = true;
+                        return;
+                    }
+                }
+            } else {
+                bytes = &bytes[at + 1..];
+            }
+        }
+    }
+}
+
+/// The line (1-based) of byte `at` of `data`, a whole text, its lines
+/// counted as [`Lines`] counts them.
+pub(crate) fn line_of(data: &[u8], at: usize) -> usize {
+    let at = at.min(data.len());
+    let mut lines = Lines::new();
+    // The ending that decides the mode may lie past `at`.
+    if let Some(first) = line_end(data, true) {
+        lines.cr = Some(data[first] == b'\r' && data.get(first + 1) != Some(&b'\n'));
+    }
+    lines.count(&data[..at]);
+    1 + lines.ended
+}
+
 /// A reader through a buffer taken with a check, where a `BufReader`'s
 /// allocation has no failure path but the abort.
 struct Buffered<R> {
@@ -2260,6 +2360,62 @@ mod tests {
                     let at = text.iter().position(|&b| b == b'\n' || (cr && b == b'\r'));
                     assert_eq!(line_end(&text, cr), at, "case {case}, cr {cr}");
                 }
+            }
+        }
+    }
+
+    /// Lines counted through blocks of every small size, so an ending falls
+    /// across a block's edge and a carriage return is the last byte of one,
+    /// are the lines [`read_line`] ends, told the mode the first ending says;
+    /// and [`line_of`] gives each line's first byte its place.
+    #[test]
+    fn lines_counted_by_blocks_are_the_lines_read_line_ends() {
+        let mut rng = Rng(0x11e5);
+        let cannot = |e: std::io::Error| Error::new(e.to_string());
+        for case in 0..400 {
+            let len = (rng.next() % 300) as usize;
+            let text: Vec<u8> = (0..len)
+                .map(|_| match rng.next() % 8 {
+                    0 => b'\n',
+                    1 | 2 => b'\r',
+                    _ => b'a' + (rng.next() % 26) as u8,
+                })
+                .collect();
+            // Each start: a text of line feeds, of carriage returns alone, of
+            // both; one with no ending; a carriage return as the last byte.
+            let text = match case % 5 {
+                0 => [&b"x\r\n"[..], &text].concat(),
+                1 => [&b"x\r"[..], &text].concat(),
+                2 => [&b"x\n"[..], &text].concat(),
+                3 => [&[b'x'; 70][..], &text, &b"\r"[..]].concat(),
+                _ => text,
+            };
+            let first = text.iter().position(|&b| b == b'\n' || b == b'\r');
+            let cr = first.is_some_and(|i| text[i] == b'\r' && text.get(i + 1) != Some(&b'\n'));
+            let mut input = &text[..];
+            let mut lines = Vec::new();
+            loop {
+                let mut line = Vec::new();
+                if read_line(&mut input, &mut line, cr, "a line", cannot).unwrap() == 0 {
+                    break;
+                }
+                lines.push(line);
+            }
+            let ended = lines
+                .iter()
+                .filter(|l| l.ends_with(b"\n") || (cr && l.ends_with(b"\r")))
+                .count();
+            for size in 1..=9 {
+                let mut counted = Lines::new();
+                for block in text.chunks(size) {
+                    counted.count(block);
+                }
+                assert_eq!(counted.ended, ended, "case {case}, size {size}");
+            }
+            let mut at = 0;
+            for (n, line) in lines.iter().enumerate() {
+                assert_eq!(line_of(&text, at), n + 1, "case {case}, at {at}");
+                at += line.len();
             }
         }
     }

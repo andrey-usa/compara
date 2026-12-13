@@ -1217,7 +1217,7 @@ pub(super) struct LaterKeys {
 #[cold]
 #[inline(never)]
 fn name_not_utf8(data: &[u8], at: usize) -> Error {
-    let line = 1 + data[..at].iter().filter(|&&b| b == b'\n').count();
+    let line = crate::source::line_of(data, at);
     let close = data[at..]
         .iter()
         .position(|&b| b == b'"')
@@ -1414,7 +1414,7 @@ fn not_a_row(data: &[u8], at: usize, what: &str, framed: bool) -> Error {
 /// characters of the text from `at` to the end of that line.
 fn line_and_text(data: &[u8], at: usize) -> (usize, String) {
     let at = at.min(data.len());
-    let line = 1 + data[..at].iter().filter(|&&b| b == b'\n').count();
+    let line = crate::source::line_of(data, at);
     let shown = String::from_utf8_lossy(&data[at..data.len().min(at + 32)])
         .chars()
         .take_while(|&c| c != '\n' && c != '\r')

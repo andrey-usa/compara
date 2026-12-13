@@ -454,6 +454,51 @@ fn a_json_error_in_a_later_part_names_the_part_and_its_line() {
     assert!(got.1.contains(&line), "{}", got.1);
 }
 
+/// The same for parts whose lines end in a carriage return alone, and for
+/// such a file on its own: the line named is the one the row is on, its
+/// lines counted as their carriage returns end them. Counting line feeds
+/// alone, the bad row on the third line of the second part was said to be on
+/// its first, in a directory and in a partitioned table alike, and on the
+/// first line of the file the parts make.
+#[test]
+fn a_json_error_in_a_part_of_carriage_returns_names_its_line() {
+    let d = scratch("cr-line");
+    let rows = |from: usize, bad: bool| {
+        let mut text = String::new();
+        for id in from..from + 4 {
+            if bad && id == from + 2 {
+                text.push_str("oops\r");
+            } else {
+                text.push_str(&format!("{{\"id\":{id},\"v\":\"x\"}}\r"));
+            }
+        }
+        text
+    };
+    let one = d.0.join("one.json");
+    std::fs::write(&one, rows(0, false) + &rows(4, true)).unwrap();
+    let flat = d.0.join("flat");
+    std::fs::create_dir_all(&flat).unwrap();
+    std::fs::write(flat.join("part-0.json"), rows(0, false)).unwrap();
+    std::fs::write(flat.join("part-1.json"), rows(4, true)).unwrap();
+    let table = d.0.join("table");
+    for (n, day) in ["1", "2"].iter().enumerate() {
+        let dir = table.join(format!("day={day}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("x.json"), rows(4 * n, n == 1)).unwrap();
+    }
+    let at = |path: &Path| format!("line 3 of {} (\"oops\")", path.display());
+    for (side, line) in [
+        (&one, "line 7 (\"oops\")".to_string()),
+        (&flat, at(&flat.join("part-1.json"))),
+        (&table, at(&table.join("day=2").join("x.json"))),
+    ] {
+        let side = side.to_string_lossy().into_owned();
+        let got = compare(&side, &side, &["-k", "id"]);
+        assert_eq!(got.0, 2, "{}", got.1);
+        assert!(got.1.contains(&line), "{line}: {}", got.1);
+    }
+}
+
 /// `name=value` directories are columns: keyed on one, rows that repeat a key
 /// in different partitions are different rows, and the answer is the one a
 /// flat file holding the column gives -- for Parquet, CSV and JSON parts,
