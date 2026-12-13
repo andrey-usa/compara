@@ -45,6 +45,15 @@ All notable changes to this project are documented here. The format follows
   and inputs whose size bounds nothing, it keeps one arena and the check, as
   before, so no run that answered is refused. `COMPARA_PHASES` prints the
   choice and `compara env` the rule.
+- Inside a container, a run that far from its heap limit no longer hands
+  the files it writes (the parts of a directory or glob joined into one, an
+  expanded input written to disk) to the disk as it goes and waits for them:
+  the first bytes it writes, up to half of what the limit holds past twice
+  its estimated need, are left to the page cache, and only what comes after
+  them is written behind as before. A directory or glob of parts no longer
+  takes longer inside a container than outside it. Nearer the limit, or
+  with no estimate, every file is written behind as before.
+  `COMPARA_PHASES` prints how much is left to the page cache.
 
 ### Fixed
 
