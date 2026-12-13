@@ -133,6 +133,18 @@ All notable changes to this project are documented here. The format follows
   the part. Such a part is also copied with fewer instructions: its
   line endings are found 32 bytes at a time. The bytes written are
   unchanged.
+- `native` and `sortmerge` read a CSV record into buffers the `csv` crate
+  doubles unchecked, so under a heap limit (`ulimit -d`, or a container's)
+  one long record aborted the run (exit 134) where `turbo` refused it: a
+  6 MB field at every limit from 4 to 28 MB, and a row of two million empty
+  fields to 64 MB, `auto` included when it hands such a pair on. Each
+  doubling past a record of 64 KB has its room promised first, and a record
+  too long for the heap is refused (exit 2, "out of memory: a CSV record
+  needs ..."). The room counted is what a copy of the buffers would take,
+  so a record within one doubling of the limit can be refused where the C
+  library would have grown it in place (a row of two million fields under
+  `sortmerge` at 96-128 MB). Records are read as before, and no record under
+  64 KB, nor any run without a heap limit, is looked at.
 - `native` keeps a row's number in 32 bits, and past 4,294,967,294 rows in
   a file a run would have answered wrong. It refuses the next row (exit 2,
   "too many rows for the 32-bit key index", naming the file), as `turbo`

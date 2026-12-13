@@ -1860,3 +1860,77 @@ fn a_partitioned_part_whose_one_line_passes_the_heap_is_refused_not_aborted() {
         failed.join("\n")
     );
 }
+
+/// A plain CSV pair with one field of 6 MB, or one row of two million empty
+/// fields, is compared or refused under a heap limit by the engines that read
+/// through the `csv` crate, where it aborted inside its `read_record` at
+/// every limit from 4 to 28 MB (6 MB field) and 4 to 64 MB (wide row): the
+/// reader doubled the record's cell buffer, or its field-end buffer, past the
+/// limit, with no failure path ("memory allocation of 8388608 bytes failed").
+/// `turbo` refused the same pair. Each doubling is promised the room first.
+#[test]
+fn a_csv_record_of_a_few_megabytes_is_refused_not_aborted() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-csv-record-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let made = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+        .args(["--rows", "50k", "--out-dir"])
+        .arg(&dir)
+        .output()
+        .expect("gen-data");
+    assert!(made.status.success(), "{made:?}");
+    let report = dir.join("r.html");
+    let mut failed = Vec::new();
+    for (shape, cell) in [
+        (
+            "long",
+            [b"\"".as_slice(), &vec![b'x'; 6 << 20], b"\""].concat(),
+        ),
+        ("wide", vec![b','; 2 << 20]),
+    ] {
+        let mut sides = Vec::new();
+        for side in ["a", "b"] {
+            let text = fs::read(dir.join(format!("50k_{side}.csv"))).expect("read");
+            let mut lines: Vec<&[u8]> = text.split(|&c| c == b'\n').collect();
+            // Row 1,000's last cell is replaced.
+            let row = lines[1000];
+            let cut = row.iter().rposition(|&c| c == b',').expect("cells") + 1;
+            let long = [&row[..cut], &cell[..]].concat();
+            lines[1000] = &long;
+            let path = dir.join(format!("{shape}_{side}.csv"));
+            fs::write(&path, lines.join(&b'\n')).expect("write");
+            sides.push(path);
+        }
+        for engine in ["native", "sortmerge"] {
+            for cap_mb in [4, 8, 12, 16, 20, 24, 28] {
+                let run = run_script(
+                    cap_mb * 1024,
+                    &sides[0],
+                    &sides[1],
+                    &format!("--engine {engine} --threads 4 -o {}", report.display()),
+                );
+                match run.code {
+                    Some(0 | 1) => {}
+                    // Out of memory at the record, or before reading, for
+                    // the room sortmerge needs to start.
+                    Some(2) if run.stderr.contains("needs") => {}
+                    _ => failed.push(format!(
+                        "{shape}, {engine}, {cap_mb} MB: exit {:?}{}: {}",
+                        run.code,
+                        if run.hung { " (hung)" } else { "" },
+                        run.stderr
+                            .lines()
+                            .find(|l| !l.starts_with("note"))
+                            .unwrap_or("")
+                    )),
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} runs neither answered nor refused:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
