@@ -35,12 +35,23 @@ impl Drop for Scratch {
     }
 }
 
-/// The pid of a process that has ended and been waited for.
+/// The pid of a run that has ended, as the sweep sees it: one no process has,
+/// and none can be given while the test runs. A real process's pid, once it
+/// has been waited for, is free for the next process anyone starts, which
+/// the sweep would take for a live run's. No system hands out one this high:
+/// Linux stops at 2^22, macOS and the BSDs below 100000.
 fn dead_pid() -> u32 {
-    let mut child = Command::new("true").spawn().unwrap();
-    let pid = child.id();
-    child.wait().unwrap();
+    let pid = i32::MAX as u32;
+    assert!(!alive(pid), "pid {pid} is a live process's");
     pid
+}
+
+/// Whether a process has `pid` here, as the sweep asks.
+fn alive(pid: u32) -> bool {
+    // SAFETY: signal 0 is not sent; kill only checks that the process exists.
+    // `pid` is positive, so it names one process, not a group.
+    let r = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 /// A spill directory as a run of `pid` leaves it when killed mid-sort, with
@@ -492,5 +503,8 @@ fn a_killed_run_s_spooled_input_is_locked_while_it_lives_and_removed_after() {
     // The minute the sweep waits, already past.
     backdate(&file, OLD);
     from_stdin(&scratch);
-    assert!(!file.exists(), "{} is left", file.display());
+    // Its pid is free now, and a process that took it before the sweep
+    // looked reads as the run still going: then the file stays, as the sweep
+    // promises for a pid handed on, until that process ends too.
+    assert!(!file.exists() || alive(pid), "{} is left", file.display());
 }
