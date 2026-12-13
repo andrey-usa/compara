@@ -563,6 +563,9 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
     let arenas = compara::memory::arenas_for(need);
     if std::env::var_os("COMPARA_PHASES").is_some() {
         eprintln!("{}", arenas.describe());
+        if let Some(line) = compara::memory::describe_write_behind() {
+            eprintln!("{line}");
+        }
     }
 
     // Both sides are fetched at once: a download is network-bound, and the
@@ -861,6 +864,14 @@ fn print_env() {
             compara::memory::MOST_PARTS,
             comma(compara::memory::most_rows_for_arenas(limit, threads) as i64),
         ),
+    }
+    if compara::memory::contained().is_some() {
+        println!(
+            "write-behind: files written are handed to the disk as they go, but for a \
+             comparison given an arena a thread, whose first bytes written, up to half of the \
+             heap limit past {}x its estimated need, are left to the page cache",
+            compara::memory::ROOM_FOR_ARENAS,
+        );
     }
     if let Ok(v) = std::env::var("COMPARA_MEMORY") {
         println!("COMPARA_MEMORY: {v}");

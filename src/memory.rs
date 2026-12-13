@@ -460,13 +460,87 @@ mod rlimit {
 /// stretch just written and waits for the one before, which keeps two
 /// stretches in flight however fast the writer is. Elsewhere it does nothing
 /// and the page cache does what it always does.
+///
+/// Far from the limit the waits cost time and the bound buys nothing, so the
+/// first [`dirty_room`] bytes a run writes are left to the page cache and
+/// only what comes after them is handed over as above.
 pub fn write_behind(file: &std::fs::File, from: u64, len: u64, wait_for: Option<(u64, u64)>) {
-    if contained().is_none() || len == 0 {
+    if contained().is_none() || len == 0 || left_dirty(&LEFT_DIRTY, len, dirty_room()) {
         return;
     }
     flush::start(file, from, len);
     if let Some((at, n)) = wait_for {
         flush::wait(file, at, n);
+    }
+}
+
+/// What [`write_behind`] has left to the page cache in this run, in bytes.
+/// It only grows: what was left may still be dirty, and the kernel writes it
+/// back on its own clock, not this process's.
+static LEFT_DIRTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many bytes of the files a run writes [`write_behind`] leaves to the
+/// page cache rather than handing to the disk as they are written: half of
+/// what the heap limit holds past [`ROOM_FOR_ARENAS`] times the run's
+/// estimated need, where the run is that far from its limit
+/// ([`Arenas::PerThread`]), and none anywhere else -- near the limit, with no
+/// estimate, or before [`arenas_for`] chose.
+///
+/// The estimate is above every peak measured, and the heap could pass twice
+/// it by the other half of that room with every byte left still dirty and
+/// stay under the limit, itself a sixteenth under the container's
+/// ([`contain`]). Past the room, what is written is handed over as before,
+/// so the dirty pages are bounded by the room and what was in flight before.
+/// Inside a 13.4 GB container a glob of four CSV parts took 1.31 times its
+/// wall time for the waits, ten times the context switches with the same
+/// CPU, to keep 72 MB of parts from being dirty beside a heap estimated at
+/// 445 MB. Starting the writes without waiting for them cost as much.
+pub fn dirty_room() -> u64 {
+    dirty_room_for(arenas_chosen())
+}
+
+/// One line saying what [`write_behind`] does in this run, for
+/// `COMPARA_PHASES`; `None` outside a container, where it does nothing.
+pub fn describe_write_behind() -> Option<String> {
+    contained()?;
+    Some(match dirty_room() {
+        0 => "write-behind: files written are handed to the disk as they go (in a container, \
+              near its heap limit or with no estimate)"
+            .to_string(),
+        room => format!(
+            "write-behind: the first {} MB written are left to the page cache, the rest handed \
+             to the disk as it goes (half of the heap limit past {ROOM_FOR_ARENAS}x the \
+             estimated need)",
+            room >> 20
+        ),
+    })
+}
+
+/// [`dirty_room`] for a run whose arenas are `arenas`.
+pub fn dirty_room_for(arenas: Option<Arenas>) -> u64 {
+    match arenas {
+        Some(Arenas::PerThread { limit, need }) => {
+            limit.saturating_sub(need.saturating_mul(ROOM_FOR_ARENAS)) / 2
+        }
+        _ => 0,
+    }
+}
+
+/// Counts `len` more bytes in `left` and says yes where that keeps it within
+/// `room`; leaves it as it was and says no where it would not.
+fn left_dirty(left: &std::sync::atomic::AtomicU64, len: u64, room: u64) -> bool {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    // A loop rather than `fetch_update`, which is deprecated in the pinned
+    // compiler while its replacement is newer than the oldest supported one.
+    let mut was = left.load(Acquire);
+    loop {
+        let Some(now) = was.checked_add(len).filter(|&now| now <= room) else {
+            return false;
+        };
+        match left.compare_exchange_weak(was, now, AcqRel, Acquire) {
+            Ok(_) => return true,
+            Err(actual) => was = actual,
+        }
     }
 }
 
@@ -1521,6 +1595,74 @@ mod tests {
         let m = probe().expect("no memory reading on this platform");
         assert!(m.limit > 0 && m.available > 0);
         assert!(m.available <= m.limit);
+    }
+
+    /// Write-behind leaves files to the page cache only past the arenas line,
+    /// and then half of what the limit holds past it: nothing at the line or
+    /// under it, with no estimate, without a limit or before arenas were chosen.
+    #[test]
+    fn write_behind_leaves_half_the_room_past_the_arenas_line() {
+        let need = 300 << 20;
+        let at = |limit| dirty_room_for(Some(arenas(Some(limit), Ok(need))));
+        assert_eq!(at(2 * need), 0);
+        assert_eq!(at(2 * need - 1), 0);
+        assert_eq!(at(2 * need + 2), 1);
+        assert_eq!(at(12 << 30), ((12 << 30) - 2 * need) / 2);
+        assert_eq!(dirty_room_for(Some(arenas(Some(12 << 30), Err("why")))), 0);
+        assert_eq!(dirty_room_for(Some(Arenas::Unlimited)), 0);
+        assert_eq!(dirty_room_for(None), 0);
+        // A need whose double overflows leaves no room.
+        let huge = Arenas::PerThread {
+            limit: u64::MAX,
+            need: u64::MAX / 2 + 1,
+        };
+        assert_eq!(dirty_room_for(Some(huge)), 0);
+    }
+
+    /// What is left dirty is counted until the room is spent; a write that
+    /// would pass it is handed over whole and counts nothing, and so is every
+    /// write when there is no room.
+    #[test]
+    fn what_is_left_dirty_stays_within_the_room() {
+        use std::sync::atomic::{AtomicU64, Ordering::Acquire};
+        let left = AtomicU64::new(0);
+        assert!(left_dirty(&left, 40, 100));
+        assert!(left_dirty(&left, 60, 100));
+        assert_eq!(left.load(Acquire), 100);
+        assert!(!left_dirty(&left, 1, 100));
+        assert_eq!(left.load(Acquire), 100);
+        let left = AtomicU64::new(0);
+        assert!(!left_dirty(&left, 101, 100));
+        assert!(left_dirty(&left, 100, 100));
+        let left = AtomicU64::new(0);
+        assert!(!left_dirty(&left, 1, 0));
+        assert_eq!(left.load(Acquire), 0);
+        let left = AtomicU64::new(u64::MAX);
+        assert!(!left_dirty(&left, 1, u64::MAX));
+    }
+
+    /// Writers on several threads at once (both sides' parts are joined at
+    /// once) fill the room exactly: no write is counted twice, and none is
+    /// refused, or lost to a race with another, while there is room for it.
+    #[test]
+    fn what_is_left_dirty_is_counted_once_across_threads() {
+        use std::sync::atomic::{AtomicU64, Ordering::Acquire};
+        let left = AtomicU64::new(0);
+        let room = 400_000;
+        let start = std::sync::Barrier::new(8);
+        let taken: u64 = std::thread::scope(|s| {
+            let writers: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        (0..50_000).filter(|_| left_dirty(&left, 1, room)).count() as u64
+                    })
+                })
+                .collect();
+            writers.into_iter().map(|w| w.join().unwrap()).sum()
+        });
+        assert_eq!(taken, room);
+        assert_eq!(left.load(Acquire), room);
     }
 
     /// Threads get an arena each from a limit of twice the need up, and not a
