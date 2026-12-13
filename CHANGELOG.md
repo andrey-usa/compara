@@ -57,6 +57,20 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `turbo` put a change in a column past the 65,536th of a CSV file on the
+  wrong column: a change in column 70,000 was reported on column 4,463. The
+  counts of changed rows were right; the column tallies and the report's
+  cells were not.
+- A CSV header of tens of thousands of columns or more could abort every
+  engine under a heap limit (`ulimit -d`, or a container's): exit 134,
+  "memory allocation of 3145728 bytes failed" for 100,000 columns at 4 MB,
+  and at limits up to 64 MB for 600,000. Every list, lookup and tally kept
+  per column is allocated with a check now, and such a pair is refused (exit
+  2), naming what did not fit and its size, where the run answered before
+  it still answers. `native` and `sortmerge` also find a wide pair's
+  columns through one sorted order of the header, where they searched the
+  header once for each column, in time that grew with the square of its
+  width.
 - A glob over a directory tree (`compare 'g/*/*.csv' ...`) was refused
   (exit 2) when symlinks led more than 16 ways into a directory the pattern
   could never match. The walk now enters only directories a prefix of the
