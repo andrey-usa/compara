@@ -1919,47 +1919,6 @@ pub(super) fn text_of(slab: &Slab, f: Field) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// [`text_of`] for a header's column name, checked: a name is a field of the
-/// header and can be megabytes long, and its copy is taken as the heap limit
-/// allows, or refused. Once per name, not per row.
-pub(super) fn name_of(slab: &Slab, f: Field) -> crate::Result<String> {
-    let mode = slab.mode(f);
-    if mode == Mode::Raw {
-        let raw = slab.raw(f);
-        return match std::str::from_utf8(raw) {
-            Ok(s) => crate::alloc::name(s),
-            Err(_) => lossy_checked(raw),
-        };
-    }
-    let mut bytes: Vec<u8> = crate::alloc::sized(f_len_hint(f), crate::alloc::COLUMN_NAME)?;
-    bytes.extend(slab.logical(f));
-    if mode == Mode::Nested {
-        return Ok(as_written(bytes));
-    }
-    match String::from_utf8(bytes) {
-        Ok(s) => Ok(s),
-        Err(e) => lossy_checked(e.as_bytes()),
-    }
-}
-
-/// `String::from_utf8_lossy(bytes).into_owned()` into checked room: one
-/// replacement character for each run of bytes that is not UTF-8, as it.
-fn lossy_checked(bytes: &[u8]) -> crate::Result<String> {
-    let mut out: Vec<u8> = crate::alloc::sized(bytes.len(), crate::alloc::COLUMN_NAME)?;
-    for chunk in bytes.utf8_chunks() {
-        let valid = chunk.valid().as_bytes();
-        crate::alloc::room(&mut out, valid.len(), crate::alloc::COLUMN_NAME)?;
-        out.extend_from_slice(valid);
-        if !chunk.invalid().is_empty() {
-            const MARK: &str = "\u{FFFD}";
-            crate::alloc::room(&mut out, MARK.len(), crate::alloc::COLUMN_NAME)?;
-            out.extend_from_slice(MARK.as_bytes());
-        }
-    }
-    // Valid runs and replacement characters only.
-    Ok(String::from_utf8(out).unwrap_or_default())
-}
-
 /// A cell's value as text, read by [`shown`], as the normalising paths
 /// compare and hash it; the fast path never builds a string for a cell at
 /// all. What the report shows is [`display_text`] ([`text_of_checked`]).
@@ -2133,33 +2092,6 @@ mod tests {
         let slab = Slab::owned(text.to_vec(), Dialect::Json);
         let f = pack(6, (text.len() - 8) as u64, true);
         assert_eq!(text_of(&slab, f), r#"{"a": 1}"#);
-    }
-
-    #[test]
-    fn a_name_read_with_a_check_is_the_name_text_of_reads() {
-        // Plain, not UTF-8 (a replacement character a run), and quoted with a
-        // doubled quote, with and without such bytes.
-        for (text, escaped) in [
-            (b"price".as_slice(), false),
-            (b"caf\xe9 \xff\xfe x\xc3", false),
-            (b"a\"\"b", true),
-            (b"a\"\"\xffb", true),
-        ] {
-            let slab = Slab::owned(text.to_vec(), Dialect::Csv);
-            let f = pack(0, text.len() as u64, escaped);
-            assert_eq!(
-                name_of(&slab, f).expect("room"),
-                text_of(&slab, f),
-                "{text:?}"
-            );
-        }
-        // A JSON key with an escape, and a nested value.
-        let text = br#"{"s":"caf\u00e9 \"q\""}"#;
-        let slab = Slab::owned(text.to_vec(), Dialect::Json);
-        let f = pack(6, (text.len() - 8) as u64, true);
-        assert_eq!(name_of(&slab, f).expect("room"), "caf\u{e9} \"q\"");
-        let (slab, f) = member("{\"k\":[1, \"caf\\u00e9\"]}");
-        assert_eq!(name_of(&slab, f).expect("room"), text_of(&slab, f));
     }
 
     #[test]

@@ -36,7 +36,7 @@ use crate::options::Options;
 use crate::phases::Phases;
 use crate::report::{Checked, PackedRow, PayloadHead, ReportSections, Rows};
 use crate::rowstore::{Joined, Packed};
-use crate::sections::{ExportDir, assemble, changed_headers, finish_export, row_headers};
+use crate::sections::{ExportDir, assemble, export_headers, finish_export};
 use crate::source::WorkDir;
 
 /// How much memory a batch may occupy before it is spilled: its packed text,
@@ -173,21 +173,21 @@ pub(crate) fn compare_after(
     // cells are decoded only for an engine that has to hand them on.
     let packed = want_packed && opt.row_lists && opt.export_dir.is_none();
     let (joined, packed) = if packed {
-        let packed = merged.into_packed(&opt.key, &resolved.compared)?;
+        let packed = merged.into_packed(&opt.key, &resolved.compared);
         (None, Some(packed))
     } else {
         (Some(merged.joined()?), None)
     };
     phases.mark("merge join");
 
-    let meta = resolved.meta(&opt.key, a_header.len(), b_header.len())?;
+    let meta = resolved.meta(&opt.key, a_header.len(), b_header.len());
     let (dup_a, dup_b) = (dup_a.section()?, dup_b.section()?);
     let out = match joined {
         Some(joined) => assemble(meta, joined, dup_a, dup_b, opt, &resolved.compared)?,
         None => {
             let packed = packed.expect("a packed join");
             let counts = packed.counts;
-            let columns = crate::alloc::column_stats(&packed.columns)?;
+            let columns = packed.columns.clone();
             // The rows travel packed: the report is built from them. The
             // sections here stay empty, so no cell is decoded for a report
             // that never reads them; `--json` reads the counts alone.
@@ -1474,7 +1474,7 @@ fn merge_join(
     // file, so each changed row goes straight to it and is dropped.
     let mut changed_out = match (&opt.export_dir, exporting) {
         (Some(_), true) => {
-            let both = changed_headers(&opt.key, compared)?;
+            let (_, both) = export_headers(opt, compared);
             Some(ExportDir::of(opt)?.file("changed.csv", &both)?)
         }
         _ => None,
@@ -1558,10 +1558,13 @@ fn merge_join(
         finish_export(out, &std::path::Path::new(dir).join("changed.csv"))?;
     }
     let columns: Vec<ColumnStat> = (0..nc)
-        .map(|i| {
-            crate::alloc::column_stat(&compared[i], changed_per[i], blanked_per[i], filled_per[i])
+        .map(|i| ColumnStat {
+            name: compared[i].clone(),
+            changed: changed_per[i],
+            blanked: blanked_per[i],
+            filled: filled_per[i],
         })
-        .collect::<Result<_>>()?;
+        .collect();
 
     let counts = Counts {
         a_rows,
@@ -1634,11 +1637,7 @@ impl Merged {
     /// The same join, its rows still packed: the report is built straight from
     /// them, so no `Vec<Vec<Cell>>` is ever held beside the merge's buffers.
     /// Each list's packed rows go as the report writes that list.
-    ///
-    /// The headers' names are copied with a check: a header's field can be
-    /// megabytes long, and these copies come after the merge, beside the
-    /// rows it kept (a 6 MB name aborted here at 96 and 128 MB).
-    fn into_packed(self, key: &[String], compared: &[String]) -> Result<PackedReport> {
+    fn into_packed(self, key: &[String], compared: &[String]) -> PackedReport {
         let Merged {
             counts,
             columns,
@@ -1647,16 +1646,21 @@ impl Merged {
             removed,
             exporting: _,
         } = self;
-        let rows = row_headers(key, compared)?;
-        let both = changed_headers(key, compared)?;
-        Ok(PackedReport {
+        let mut rows = key.to_vec();
+        rows.extend(compared.iter().cloned());
+        let mut both = key.to_vec();
+        for c in compared {
+            both.push(format!("{c} (A)"));
+            both.push(format!("{c} (B)"));
+        }
+        PackedReport {
             counts,
             columns,
             changed: PackedList::new(changed, key.to_vec()),
-            added: PackedList::new(added, crate::alloc::names(&rows)?),
+            added: PackedList::new(added, rows.clone()),
             removed: PackedList::new(removed, rows),
             both,
-        })
+        }
     }
 }
 

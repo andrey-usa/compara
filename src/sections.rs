@@ -24,7 +24,7 @@ pub fn assemble(
     if opt.export_dir.is_some() {
         export(&ExportDir::of(opt)?, &joined, opt, compared)?;
     }
-    sections(meta, joined, dup_a, dup_b, opt, compared)
+    Ok(sections(meta, joined, dup_a, dup_b, opt, compared))
 }
 
 /// The capped report sections alone, for an engine that writes its export
@@ -36,58 +36,33 @@ pub fn sections(
     dup_b: Section,
     opt: &Options,
     compared: &[String],
-) -> Result<EngineResult> {
-    let cols = row_headers(&opt.key, compared)?;
-    Ok(EngineResult {
+) -> EngineResult {
+    let (cols, _) = export_headers(opt, compared);
+    EngineResult {
         meta,
         counts: joined.counts,
         columns: joined.columns,
         changed: Section::capped(opt.key.clone(), joined.changed, opt.max_rows),
-        added: Section::capped(crate::alloc::names(&cols)?, joined.added, opt.max_rows),
+        added: Section::capped(cols.clone(), joined.added, opt.max_rows),
         removed: Section::capped(cols, joined.removed, opt.max_rows),
         dup_a,
         dup_b,
         packed: None,
-    })
+    }
 }
 
 /// The columns of the export files: an added or removed row is the key and
-/// the compared columns ([`row_headers`]), and a changed row puts the two
-/// sides of each compared column side by side ([`changed_headers`]), which the
-/// sparse report payload cannot show.
-pub fn export_headers(opt: &Options, compared: &[String]) -> Result<(Vec<String>, Vec<String>)> {
-    Ok((
-        row_headers(&opt.key, compared)?,
-        changed_headers(&opt.key, compared)?,
-    ))
-}
-
-/// The header of an added or removed row: the key, then the compared
-/// columns. The names are copied with a check, as every name copy is: a
-/// header's field can be megabytes long.
-pub fn row_headers(key: &[String], compared: &[String]) -> Result<Vec<String>> {
-    let mut rows = key.to_vec();
-    crate::alloc::grow(&mut rows, compared.len(), crate::alloc::COLUMN_NAME)?;
+/// the compared columns, and a changed row puts the two sides of each compared
+/// column side by side, which the sparse report payload cannot show.
+pub fn export_headers(opt: &Options, compared: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut rows = opt.key.clone();
+    rows.extend_from_slice(compared);
+    let mut both = opt.key.clone();
     for c in compared {
-        rows.push(crate::alloc::name(c)?);
+        both.push(format!("{c} (A)"));
+        both.push(format!("{c} (B)"));
     }
-    Ok(rows)
-}
-
-/// The header of a changed row in the export: the key, then each compared
-/// column's A and B side, `price (A)` and `price (B)`, copied with a check.
-pub fn changed_headers(key: &[String], compared: &[String]) -> Result<Vec<String>> {
-    let mut both = key.to_vec();
-    crate::alloc::grow(
-        &mut both,
-        compared.len().saturating_mul(2),
-        crate::alloc::COLUMN_NAME,
-    )?;
-    for c in compared {
-        both.push(crate::alloc::name_with(c, " (A)")?);
-        both.push(crate::alloc::name_with(c, " (B)")?);
-    }
-    Ok(both)
+    (rows, both)
 }
 
 /// Creates the export directory if it is missing.
@@ -157,7 +132,7 @@ pub fn finish_export(w: csv::Writer<Output>, path: &Path) -> Result<()> {
 }
 
 fn export(dir: &ExportDir, joined: &Joined, opt: &Options, compared: &[String]) -> Result<()> {
-    let (cols, both) = export_headers(opt, compared)?;
+    let (cols, both) = export_headers(opt, compared);
     write_rows(dir, "added.csv", &cols, joined.added.iter(), |row, i| {
         row.get(i).and_then(Cell::value)
     })?;

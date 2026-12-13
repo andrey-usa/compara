@@ -16,7 +16,7 @@ use super::field::{
     ABSENT, Delims, Field, Scan, Swar, Wide, next_of1, next_of1_with, next_of2,
     next_of2_or_control, next_of2_with, next_of3_with, pack, skip_quoted, skip_quoted_with,
 };
-use super::slab::{Dialect, Slab, json_string, name_of, text_of};
+use super::slab::{Dialect, Slab, json_string, text_of};
 use crate::error::{Error, Result};
 use std::collections::HashMap;
 use std::path::Path;
@@ -177,7 +177,7 @@ pub(super) fn csv_header(slab: &Slab, delimiter: u8, path: &Path) -> Result<(Vec
                  (tr '\\r' '\\n' < file > copy)",
             ));
         }
-        names.push(name_of(slab, field)?);
+        names.push(text_of(slab, field));
         if next >= end {
             return Ok((names, end));
         }
@@ -253,7 +253,7 @@ pub(super) fn json_header(slab: &Slab, path: &Path) -> Result<Vec<String>> {
         // A name repeated in the object is one column (its last value wins),
         // not two.
         if !matches!(data[pos], b',' | b'}') {
-            let name = name_of(slab, pack(from as u64, (close - 1 - from) as u64, escaped))?;
+            let name = text_of(slab, pack(from as u64, (close - 1 - from) as u64, escaped));
             if !names.contains(&name) {
                 names.push(name);
             }

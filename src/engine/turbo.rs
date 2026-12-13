@@ -63,7 +63,7 @@ use crate::options::{Engine, Options};
 use crate::parallel;
 use crate::phases::Phases;
 use crate::rowstore::Joined;
-use crate::sections::{ExportDir, assemble, changed_headers, finish_export};
+use crate::sections::{ExportDir, assemble, export_headers, finish_export};
 
 /// Below this there is nothing to divide: finding the chunk boundaries would
 /// cost more than the parsing it splits.
@@ -4233,10 +4233,13 @@ fn join_tail(
     drop(parts);
 
     let columns: Vec<ColumnStat> = (0..nc)
-        .map(|i| {
-            crate::alloc::column_stat(&compared[i], changed_per[i], blanked_per[i], filled_per[i])
+        .map(|i| ColumnStat {
+            name: compared[i].clone(),
+            changed: changed_per[i],
+            blanked: blanked_per[i],
+            filled: filled_per[i],
         })
-        .collect::<Result<_>>()?;
+        .collect();
 
     // Only now does anything become a String, and only for the rows kept -- but
     // "only" is up to two hundred thousand rows over twenty columns, which was
@@ -4396,7 +4399,7 @@ where
     FC: Fn(&Pick) -> Result<(Vec<Val>, Vec<CellDiff>)> + Sync,
 {
     let dir = ExportDir::of(opt)?;
-    let both = changed_headers(&opt.key, sides.compared)?;
+    let (_, both) = export_headers(opt, sides.compared);
     let mut out = dir.file("changed.csv", &both)?;
     let (key_size, nc) = (ctx.key_size, ctx.nc);
 
@@ -5205,7 +5208,7 @@ fn compare_fused(
     // sections, so both arrays go before the report is assembled.
     drop(std::mem::take(&mut fused.ai.occurrences));
     drop(std::mem::take(&mut bi.occurrences));
-    let meta = resolved.meta(&opt.key, a_cols, b_cols)?;
+    let meta = resolved.meta(&opt.key, a_cols, b_cols);
     let out = assemble(meta, joined, dup_a, dup_b, opt, &resolved.compared);
     phases.mark("assemble");
     out
@@ -5791,7 +5794,7 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
     )?;
 
     phases.mark("join");
-    let meta = resolved.meta(&opt.key, a_cols, b_cols)?;
+    let meta = resolved.meta(&opt.key, a_cols, b_cols);
     let out = assemble(meta, joined, dup_a, dup_b, opt, &resolved.compared);
     phases.mark("assemble");
     out
