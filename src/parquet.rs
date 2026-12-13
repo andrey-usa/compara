@@ -702,15 +702,20 @@ fn merge(
     let Some(&(_, first)) = parts.first() else {
         return fail("no parquet files to read", "");
     };
-    let with_magic = |meta: &[u8]| {
-        let mut whole = Vec::with_capacity(meta.len() + 12);
+    // A copy as large as the footer, taken with a check: a part whose footer
+    // says 24 MB aborted the process here under heap limits of 28-48 MB.
+    let with_magic = |meta: &[u8], name: &str| -> Result<Vec<u8>> {
+        let mut whole = alloc::sized(
+            meta.len().saturating_add(12),
+            &format!("the parquet footer of {name}"),
+        )?;
         whole.extend_from_slice(b"PAR1");
         whole.extend_from_slice(meta);
         whole.extend_from_slice(&(meta.len() as u32).to_le_bytes());
         whole.extend_from_slice(b"PAR1");
-        whole
+        Ok(whole)
     };
-    let schema0 = part_schema(&read_file_meta(&with_magic(first), names[0])?);
+    let schema0 = part_schema(&read_file_meta(&with_magic(first, names[0])?, names[0])?);
     // The partition columns the files do not have themselves, and those they
     // do, by their column's place.
     let extra: Vec<usize> = partitions.map_or(Vec::new(), |p| {
@@ -734,7 +739,7 @@ fn merge(
     for (p, &(base, meta)) in parts.iter().enumerate() {
         let name = names[p];
         if p > 0 {
-            let schema = part_schema(&read_file_meta(&with_magic(meta), name)?);
+            let schema = part_schema(&read_file_meta(&with_magic(meta, name)?, name)?);
             if schema != schema0 {
                 return Err(schema_difference(&schema0, &schema, names[0], name));
             }
@@ -3145,7 +3150,14 @@ pub fn figures(path: &std::path::Path) -> Option<Figures> {
     if len > FIGURES_FOOTER_MAX || len + 12 > size {
         return None;
     }
-    let mut whole = vec![0u8; len as usize + 12];
+    // Taken with a check, and without one an estimate goes without: a
+    // footer that said 12 MB aborted the process here, under heap limits of
+    // 4-12 MB, before anything was compared. A plain `try_reserve`, since a
+    // refusal through [`alloc`] gives up the room kept for saying what ran
+    // out, and nothing is refused here.
+    let mut whole = Vec::new();
+    whole.try_reserve_exact(len as usize + 12).ok()?;
+    whole.resize(len as usize + 12, 0u8);
     whole[..4].copy_from_slice(b"PAR1");
     f.seek(SeekFrom::Start(size - 8 - len)).ok()?;
     f.read_exact(&mut whole[4..]).ok()?;

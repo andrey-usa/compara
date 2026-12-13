@@ -1102,6 +1102,10 @@ fn bare_header(h: &[u8]) -> &[u8] {
     h.strip_suffix(b"\r").unwrap_or(h)
 }
 
+/// The most of a text part read to find its header: a part with no line
+/// ending in its first 16 MB has the window taken for its header.
+const HEADER_WINDOW: u64 = 16 << 20;
+
 /// The one file the parts become, written in part order.
 pub(crate) struct Combined {
     pub(crate) path: PathBuf,
@@ -1446,7 +1450,8 @@ impl Combined {
             return Ok(());
         }
         self.starts.push((name.to_string(), base));
-        let mut head = vec![0u8; len.min(64 << 10) as usize];
+        let what = format!("the header of {name}");
+        let mut head = crate::alloc::filled(0u8, len.min(64 << 10) as usize, &what)?;
         read_at(&self.file, &mut head, base)?;
         if let Some(c) = compression(&head) {
             return Err(Error::new(format!(
@@ -1503,7 +1508,11 @@ impl Combined {
                         "{name}: the parquet footer is longer than the file"
                     )));
                 }
-                let mut meta = vec![0u8; meta_len as usize];
+                let mut meta = crate::alloc::filled(
+                    0u8,
+                    meta_len as usize,
+                    &format!("the parquet footer of {name}"),
+                )?;
                 read_at(&self.file, &mut meta, base + len - 8 - meta_len)?;
                 self.footers
                     .push((base, meta, name.to_string(), values.to_vec()));
@@ -1515,12 +1524,19 @@ impl Combined {
             Kind::Json => {}
             Kind::Text => {
                 let mut header_len = first_record(&head);
-                if header_len.is_none() && (head.len() as u64) < len {
-                    // A header longer than the first 64 KB: read on for it.
-                    let mut more = vec![0u8; len.min(16 << 20) as usize];
-                    read_at(&self.file, &mut more, base)?;
-                    header_len = first_record(&more);
-                    head = more;
+                // A header longer than the first 64 KB: read on for it, the
+                // window doubled at a time up to 16 MB and grown with a
+                // check. Read whole at once, a header of 120 KB took a 16 MB
+                // window, and under a heap limit of 4-16 MB that allocation
+                // aborted the process before any engine started.
+                let most = len.min(HEADER_WINDOW) as usize;
+                while header_len.is_none() && head.len() < most {
+                    let have = head.len();
+                    let to = have.saturating_mul(2).min(most);
+                    crate::alloc::grow(&mut head, to - have, &what)?;
+                    head.resize(to, 0);
+                    read_at(&self.file, &mut head[have..], base + have as u64)?;
+                    header_len = first_record(&head);
                 }
                 let header_len = header_len.unwrap_or(head.len().min(len as usize));
                 let header = &head[..header_len];
@@ -1551,11 +1567,19 @@ impl Combined {
                     _ => {}
                 }
                 match &self.header {
-                    None => self.header = Some(bare_header(header).to_vec()),
+                    None => {
+                        let bare = bare_header(header);
+                        let mut copy = crate::alloc::sized(bare.len(), &what)?;
+                        copy.extend_from_slice(bare);
+                        self.header = Some(copy);
+                    }
                     Some(first) => {
                         if bare_header(header) != first.as_slice() {
+                            // 200 characters are at most 800 bytes: the rest
+                            // of a header of megabytes is neither copied nor
+                            // counted for a message that shows none of it.
                             let show = |h: &[u8]| {
-                                let s = String::from_utf8_lossy(h);
+                                let s = String::from_utf8_lossy(&h[..h.len().min(801)]);
                                 if s.chars().count() > 200 {
                                     format!("{}...", s.chars().take(200).collect::<String>())
                                 } else {
@@ -1570,7 +1594,11 @@ impl Combined {
                                 show(first)
                             )));
                         }
-                        write_at(&self.file, &vec![b'\n'; header_len], base)?;
+                        // Blanked where it was read: a copy of newlines as
+                        // long as the header was another allocation of up to
+                        // 16 MB, made unchecked.
+                        head[..header_len].fill(b'\n');
+                        write_at(&self.file, &head[..header_len], base)?;
                     }
                 }
             }

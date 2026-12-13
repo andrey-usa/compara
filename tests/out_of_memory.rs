@@ -1861,6 +1861,86 @@ fn a_partitioned_part_whose_one_line_passes_the_heap_is_refused_not_aborted() {
     );
 }
 
+/// A part of a directory whose header passes its first 64 KB, or whose
+/// Parquet footer says 12 MB, is compared or refused under a heap limit.
+/// The header was looked for in a window as long as the part, up to 16 MB,
+/// taken in one unchecked allocation (a 120 KB header took 16 MB), then
+/// copied and blanked through two more; the footer was copied whole twice,
+/// for the estimate and for the part. Each aborted the process before an
+/// engine started: "memory allocation of 4702113 bytes failed" at 4 MB, and
+/// of 12582924 bytes at every limit from 4 to 24 MB.
+#[test]
+fn a_part_s_long_header_or_footer_is_refused_not_aborted() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-part-head-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let made = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+        .args(["--rows", "50k", "--out-dir"])
+        .arg(&dir)
+        .output()
+        .expect("gen-data");
+    assert!(made.status.success(), "{made:?}");
+    // The last column named with 100 KB, past the first 64 KB of a part.
+    let name = vec![b'n'; 100 << 10];
+    let renamed = |text: &[u8]| {
+        let end = text.iter().position(|&c| c == b'\n').expect("header");
+        let cut = text[..end].iter().rposition(|&c| c == b',').expect("names") + 1;
+        [&text[..cut], &name[..], &text[end..]].concat()
+    };
+    let a = renamed(&fs::read(dir.join("50k_a.csv")).expect("read"));
+    let header = a.iter().position(|&c| c == b'\n').expect("header") + 1;
+    let half = header + (a.len() - header) / 2;
+    let half = half + a[half..].iter().position(|&c| c == b'\n').expect("row") + 1;
+    let parts = dir.join("parts");
+    fs::create_dir_all(&parts).expect("parts dir");
+    fs::write(parts.join("p0.csv"), &a[..half]).expect("write");
+    fs::write(parts.join("p1.csv"), [&a[..header], &a[half..]].concat()).expect("write");
+    let b = dir.join("b.csv");
+    fs::write(&b, renamed(&fs::read(dir.join("50k_b.csv")).expect("read"))).expect("write");
+    // As Parquet starts and ends, with a footer length of 12 MB.
+    let footer = dir.join("footer");
+    fs::create_dir_all(&footer).expect("footer dir");
+    let meta = 12usize << 20;
+    let mut part = b"PAR1".to_vec();
+    part.resize(4 + meta, 0);
+    part.extend_from_slice(&(meta as u32).to_le_bytes());
+    part.extend_from_slice(b"PAR1");
+    fs::write(footer.join("p0.parquet"), part).expect("write");
+    let report = dir.join("r.html");
+    let mut failed = Vec::new();
+    for (shape, side) in [("header", &parts), ("footer", &footer)] {
+        for cap_mb in [4, 8, 16, 24] {
+            let run = run_script(
+                cap_mb * 1024,
+                side,
+                &b,
+                &format!("--threads 4 -o {}", report.display()),
+            );
+            match run.code {
+                Some(0 | 1) => {}
+                // Out of memory, saying for what; or, given room for its
+                // footer, a part that is no Parquet file.
+                Some(2) if run.stderr.contains("needs") || run.stderr.contains("parquet") => {}
+                _ => failed.push(format!(
+                    "{shape}, {cap_mb} MB: exit {:?}{}: {}",
+                    run.code,
+                    if run.hung { " (hung)" } else { "" },
+                    run.stderr
+                        .lines()
+                        .find(|l| !l.starts_with("note"))
+                        .unwrap_or("")
+                )),
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} runs neither answered nor refused:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
 /// A plain CSV pair with one field of 6 MB, or one row of two million empty
 /// fields, is compared or refused under a heap limit by the engines that read
 /// through the `csv` crate, where it aborted inside its `read_record` at
