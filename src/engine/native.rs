@@ -51,9 +51,9 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
     if opt.export_dir.is_some() {
         joined.export(&ExportDir::of(opt)?, opt, &resolved.compared)?;
     }
-    let meta = resolved.meta(&opt.key, a_header.len(), b_header.len());
+    let meta = resolved.meta(&opt.key, a_header.len(), b_header.len())?;
     let joined = joined.into_joined(opt)?;
-    let out = sections(meta, joined, dup_a, dup_b, opt, &resolved.compared);
+    let out = sections(meta, joined, dup_a, dup_b, opt, &resolved.compared)?;
     phases.mark("assemble");
     Ok(out)
 }
@@ -598,7 +598,7 @@ fn read_store(
         index.push(header.iter().position(|c| c == name));
     }
 
-    let mut store = RowStore::new(opt, compared, what);
+    let mut store = RowStore::new(opt, compared, what)?;
     let mut rdr = reader(path, opt)?;
     let size = crate::source::input_metadata(path)
         .map(|m| m.len())

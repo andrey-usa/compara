@@ -22,10 +22,16 @@
 //! So the allocations that scale with the input — one entry per row, per
 //! distinct key, per uncompressed byte — go through the helpers here, which
 //! return [`Error`] at the allocation that would have crossed the line. A
-//! bounded allocation (a per-thread block, a header, a column name) does not
+//! bounded allocation (a per-thread block, a header's list of names) does not
 //! need them: routing it through here would only add noise. It can still be
 //! the one that meets the ceiling, when another thread's checked allocation
 //! got there first; the reserve below is for that.
+//!
+//! A column name is not bounded that way: it is a field of the header, as
+//! long as the longest record the readers take, and the engines copy each
+//! name several times (the resolved columns, the report's and the export's
+//! headers). A 6 MB name aborted every engine at limits up to 128 MB until
+//! those copies went through [`names`] and [`name`].
 //!
 //! The `what` label is not decoration. A refusal that names the structure is
 //! the answer to *how much would be enough*, which is the question anyone
@@ -418,6 +424,62 @@ pub fn string(s: &str, what: &str) -> Result<String> {
     v.extend_from_slice(s.as_bytes());
     // `v` was filled from a `&str`, so it is UTF-8 by construction.
     Ok(String::from_utf8(v).unwrap_or_default())
+}
+
+/// What a refused copy of a column name says it was for.
+pub const COLUMN_NAME: &str = "a column name";
+
+/// A copy of one column name, checked: [`string`] with the label every name
+/// copy refuses with.
+pub fn name(s: &str) -> Result<String> {
+    string(s, COLUMN_NAME)
+}
+
+/// A column name with `suffix` after it (the export's `price (A)`), checked.
+pub fn name_with(s: &str, suffix: &str) -> Result<String> {
+    let mut v: Vec<u8> = sized(s.len().saturating_add(suffix.len()), COLUMN_NAME)?;
+    v.extend_from_slice(s.as_bytes());
+    v.extend_from_slice(suffix.as_bytes());
+    // Both halves are `&str`, so `v` is UTF-8 by construction.
+    Ok(String::from_utf8(v).unwrap_or_default())
+}
+
+/// Copies of column names, each checked ([`name`]). Called once per header
+/// and per copy, never per row, so the checks cost what the clones did.
+pub fn names<'a>(list: impl IntoIterator<Item = &'a String>) -> Result<Vec<String>> {
+    let list = list.into_iter();
+    let mut out = Vec::new();
+    grow(&mut out, list.size_hint().0, COLUMN_NAME)?;
+    for s in list {
+        push(&mut out, name(s)?, COLUMN_NAME)?;
+    }
+    Ok(out)
+}
+
+/// A column's tally under a checked copy of its name ([`name`]).
+pub fn column_stat(
+    name: &str,
+    changed: i64,
+    blanked: i64,
+    filled: i64,
+) -> Result<crate::contract::ColumnStat> {
+    Ok(crate::contract::ColumnStat {
+        name: self::name(name)?,
+        changed,
+        blanked,
+        filled,
+    })
+}
+
+/// Copies of the columns' tallies, each name checked ([`column_stat`]).
+pub fn column_stats(
+    list: &[crate::contract::ColumnStat],
+) -> Result<Vec<crate::contract::ColumnStat>> {
+    let mut out = sized(list.len(), COLUMN_NAME)?;
+    for c in list {
+        out.push(column_stat(&c.name, c.changed, c.blanked, c.filled)?);
+    }
+    Ok(out)
 }
 
 /// [`string`] for a value that may be absent.
