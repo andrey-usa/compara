@@ -1598,6 +1598,60 @@ fn the_export_of_a_csv_pair_is_written_at_the_heap_limit_rather_than_abort() {
     export_band(&dir, &a, &b, &export, &out_flag, &[160, 184, 208]);
 }
 
+/// The changed rows' export file is written at the heap limit, not aborted.
+/// `turbo` decodes the changed rows a block at a time, and collected each
+/// block's picks into a list of its own: 256 KB, past what the room held back
+/// for small allocations covers. At 64 threads, on the 200,000-row pair, that
+/// list ("memory allocation of 262144 bytes failed") ended on signal 6 in
+/// about a quarter of the runs from 97.3 to 99.7 MB. They answer now: from
+/// `turbo`'s export, or where `turbo` refuses, from `sortmerge`'s.
+#[test]
+fn the_changed_rows_export_is_written_at_the_heap_limit_rather_than_abort() {
+    let dir =
+        std::env::temp_dir().join(format!("compara-oom-changed-export-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let made = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+        .args(["--rows", "200k", "--out-dir"])
+        .arg(&dir)
+        .output()
+        .expect("gen-data");
+    assert!(made.status.success(), "{made:?}");
+    let (a, b) = (dir.join("200k_a.csv"), dir.join("200k_b.csv"));
+    let export = dir.join("x");
+    let out_flag = format!(
+        "--threads 64 -o {} --export-dir {}",
+        dir.join("r.html").display(),
+        export.display()
+    );
+
+    let mut failed = Vec::new();
+    let mut exported = 0;
+    // The band where the hunt saw it abort, 21 points.
+    for cap_kb in (97_280..=99_840).step_by(128) {
+        let _ = fs::remove_dir_all(&export);
+        let run = run_script(cap_kb, &a, &b, &out_flag);
+        match run.code {
+            Some(0 | 1) => exported += usize::from(export.join("changed.csv").is_file()),
+            Some(2) if run.stderr.contains("out of memory") && run.stderr.contains("needs") => {}
+            _ => failed.push(format!(
+                "{cap_kb} KB: exit {:?}{}: {}",
+                run.code,
+                if run.hung { " (hung)" } else { "" },
+                run.stderr.lines().next().unwrap_or("")
+            )),
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} runs neither answered nor refused:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+    // A scan that never wrote the changed rows tests nothing.
+    assert!(exported > 0, "no run wrote the changed rows");
+}
+
 /// Runs `a` against `b` with `out_flag` at each of `caps_mb`: every run must
 /// answer, or refuse naming what needed the room, and at least one must get
 /// as far as the export (written, or refused for it). Removes `dir`.

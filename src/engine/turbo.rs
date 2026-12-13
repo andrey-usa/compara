@@ -4458,13 +4458,21 @@ where
 
     let report_rows = opt.max_rows.saturating_add(1);
     let mut cells: Vec<Vec<Cell>> = alloc::sized(report_rows.min(picks.len()), "the changed rows")?;
+    // A block's picks, sized once and reused. A block of them is 256 KB, past
+    // what the reserve covers: collected afresh for each block, the list
+    // aborted the export of the 200,000-row pair under a heap limit
+    // ("memory allocation of 262144 bytes failed").
+    let mut items: Vec<(usize, Pick)> =
+        alloc::sized(EXPORT_BLOCK.min(picks.len()), "a block of changed rows")?;
     let mut at = 0usize;
     for block in order.chunks(EXPORT_BLOCK) {
-        let items: Vec<(usize, Pick)> = block
-            .iter()
-            .enumerate()
-            .map(|(i, &p)| (at + i, picks[p as usize]))
-            .collect();
+        items.clear();
+        items.extend(
+            block
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| (at + i, picks[p as usize])),
+        );
         let rows = map_rows(&items, threads, "a changed row", |&(pos, p)| {
             let (ar, br) = ((sides.a_row)(p.row)?, (sides.b_row)(p.mate)?);
             let shown = if pos < report_rows {
