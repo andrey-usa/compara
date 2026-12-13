@@ -18,16 +18,17 @@ pub struct Resolved {
 }
 
 impl Resolved {
-    /// Turns the resolution into the contract's [`EngineMeta`].
-    pub fn meta(&self, key: &[String], a_cols: usize, b_cols: usize) -> EngineMeta {
-        EngineMeta {
+    /// Turns the resolution into the contract's [`EngineMeta`]. The names are
+    /// copied with a check: a header's field can be megabytes long.
+    pub fn meta(&self, key: &[String], a_cols: usize, b_cols: usize) -> Result<EngineMeta> {
+        Ok(EngineMeta {
             key: key.to_vec(),
-            compared: self.compared.clone(),
-            only_in_a: self.only_in_a.clone(),
-            only_in_b: self.only_in_b.clone(),
+            compared: crate::alloc::names(&self.compared)?,
+            only_in_a: crate::alloc::names(&self.only_in_a)?,
+            only_in_b: crate::alloc::names(&self.only_in_b)?,
             a_cols,
             b_cols,
-        }
+        })
     }
 }
 
@@ -139,14 +140,13 @@ pub fn resolve(a_cols: &[String], b_cols: &[String], opt: &Options) -> Result<Re
         )));
     }
 
-    let common: Vec<String> = a_cols
-        .iter()
-        .filter(|c| b_has.contains(c.as_str()))
-        .cloned()
-        .collect();
+    // Each name below is copied with a check, and once where it can be moved:
+    // a header's field can be megabytes long, and a copy of it is no smaller.
+    let common: Vec<String> =
+        crate::alloc::names(a_cols.iter().filter(|c| b_has.contains(c.as_str())))?;
 
     let requested: Vec<String> = match &opt.compare {
-        None => common.clone(),
+        None => common,
         Some(wanted) => {
             let bad: Vec<&str> = wanted
                 .iter()
@@ -161,7 +161,7 @@ pub fn resolve(a_cols: &[String], b_cols: &[String], opt: &Options) -> Result<Re
                     near(&bad, &common)
                 )));
             }
-            wanted.clone()
+            crate::alloc::names(wanted)?
         }
     };
 
@@ -172,16 +172,8 @@ pub fn resolve(a_cols: &[String], b_cols: &[String], opt: &Options) -> Result<Re
 
     Ok(Resolved {
         compared,
-        only_in_a: a_cols
-            .iter()
-            .filter(|c| !b_has.contains(c.as_str()))
-            .cloned()
-            .collect(),
-        only_in_b: b_cols
-            .iter()
-            .filter(|c| !a_has.contains(c.as_str()))
-            .cloned()
-            .collect(),
+        only_in_a: crate::alloc::names(a_cols.iter().filter(|c| !b_has.contains(c.as_str())))?,
+        only_in_b: crate::alloc::names(b_cols.iter().filter(|c| !a_has.contains(c.as_str())))?,
     })
 }
 

@@ -576,11 +576,12 @@ pub struct RowStore {
 impl RowStore {
     /// An empty store. Every structure in it grows through a check, so a file
     /// that does not fit is refused naming `what`: its rows (`what[0]`), or
-    /// its key index (`what[1]`).
-    pub fn new(opt: &Options, compared: &[String], what: [&'static str; 2]) -> Self {
-        RowStore {
+    /// its key index (`what[1]`). The compared columns' names are copied with
+    /// a check too: a header's field can be megabytes long.
+    pub fn new(opt: &Options, compared: &[String], what: [&'static str; 2]) -> Result<Self> {
+        Ok(RowStore {
             key: opt.key.clone(),
-            compared: compared.to_vec(),
+            compared: crate::alloc::names(compared)?,
             key_size: opt.key.len(),
             max_rows: opt.max_rows,
             rows: Packed::new(opt.key.len() + compared.len()),
@@ -588,7 +589,7 @@ impl RowStore {
             index: KeyIndex::default(),
             total: 0,
             what,
-        }
+        })
     }
 
     /// Makes room for about `rows` rows, which a caller that can estimate them
@@ -811,13 +812,15 @@ pub fn join<'s>(a: &'s RowStore, b: &'s RowStore, opt: &Options) -> Result<Join<
     )?;
 
     let columns = (0..nc)
-        .map(|i| ColumnStat {
-            name: a.compared[i].clone(),
-            changed: changed_per[i],
-            blanked: blanked_per[i],
-            filled: filled_per[i],
+        .map(|i| {
+            crate::alloc::column_stat(
+                &a.compared[i],
+                changed_per[i],
+                blanked_per[i],
+                filled_per[i],
+            )
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
 
     // An export writes every row in key order; a report shows the first
     // `max_rows`, so only those, and one more to say the cap was reached,
@@ -871,7 +874,7 @@ pub fn join<'s>(a: &'s RowStore, b: &'s RowStore, opt: &Options) -> Result<Join<
 impl Join<'_> {
     /// Writes the uncapped export files, a row at a time from the stores.
     pub fn export(&self, dir: &ExportDir, opt: &Options, compared: &[String]) -> Result<()> {
-        let (cols, both) = export_headers(opt, compared);
+        let (cols, both) = export_headers(opt, compared)?;
         let (a, b) = (&self.a.rows, &self.b.rows);
         write_rows(
             dir,
@@ -1167,7 +1170,8 @@ mod tests {
             key: vec!["k".to_string()],
             ..Options::default()
         };
-        let mut store = RowStore::new(&opt, &["v".to_string()], ["the A file's rows", "index"]);
+        let mut store =
+            RowStore::new(&opt, &["v".to_string()], ["the A file's rows", "index"]).expect("store");
         store.add([Some("1"), Some("x")], &opt).unwrap();
         store.total = MOST_ROWS - 1;
         store.add([Some("2"), Some("y")], &opt).unwrap();

@@ -2230,13 +2230,8 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
     let columns: Vec<ColumnStat> = compared
         .iter()
         .zip(&cols)
-        .map(|(name, c)| ColumnStat {
-            name: name.clone(),
-            changed: c.changed,
-            blanked: c.blanked,
-            filled: c.filled,
-        })
-        .collect();
+        .map(|(name, c)| alloc::column_stat(name, c.changed, c.blanked, c.filled))
+        .collect::<Result<_>>()?;
 
     // --- which pairs changed ---------------------------------------------
     let mut any = alloc::filled(0u64, words, "one bit per pair")?;
@@ -2341,7 +2336,7 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
         }
 
         let dir = ExportDir::of(opt)?;
-        let (plain, both) = export_headers(opt, compared);
+        let (plain, both) = export_headers(opt, compared)?;
         let added_cols: Vec<&Cells> = cols.iter().map(|c| &c.export_added).collect();
         added_list.write(&dir, "added.csv", &plain, &added_cols, threads)?;
         let removed_cols: Vec<&Cells> = cols.iter().map(|c| &c.export_removed).collect();
@@ -2521,15 +2516,8 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
         changed_written: false,
     };
     phases.mark("assemble");
-    let meta = resolved.meta(&opt.key, a_meta.names.len(), b_meta.names.len());
-    Ok(sections(
-        meta,
-        joined,
-        dup_a,
-        dup_b,
-        opt,
-        &resolved.compared,
-    ))
+    let meta = resolved.meta(&opt.key, a_meta.names.len(), b_meta.names.len())?;
+    sections(meta, joined, dup_a, dup_b, opt, &resolved.compared)
 }
 
 #[cfg(test)]
