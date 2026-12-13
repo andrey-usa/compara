@@ -171,6 +171,14 @@ All notable changes to this project are documented here. The format follows
   is refused (exit 2, "out of memory: a column name needs ..."; `auto` hands
   the pair to `sortmerge` where it has room). Names are copied once per
   header, never per row, and two copies no run read are no longer made.
+- `sortmerge` refused a row of a few megabytes, read back from a sorted run
+  under a heap limit, with "error: the sortmerge engine failed: out of
+  memory" and nothing else (a 6 MB field at 48 to 60 MB, every run). It now
+  says what ran out, its size and the limit ("out of memory: a row read back
+  from a sorted run needs 6 MB, and this process may use 48.0 MB ...: raise
+  it"), and reads such a row a megabyte at a time, each step checked. Any
+  other read or write refused memory by the system says the limit and what
+  to do, too, and `auto` counts it as a refusal.
 - `native` keeps a row's number in 32 bits, and past 4,294,967,294 rows in
   a file a run would have answered wrong. It refuses the next row (exit 2,
   "too many rows for the 32-bit key index", naming the file), as `turbo`

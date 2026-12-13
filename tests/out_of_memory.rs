@@ -1913,12 +1913,9 @@ fn a_csv_record_of_a_few_megabytes_is_refused_not_aborted() {
                 match run.code {
                     Some(0 | 1) => {}
                     // Out of memory at the record, or before reading, for
-                    // the room sortmerge needs to start; or a thread start
-                    // refused near the limit, which says only "out of
-                    // memory" (sortmerge at 64-128 MB).
-                    Some(2)
-                        if run.stderr.contains("needs") || run.stderr.contains("out of memory") => {
-                    }
+                    // the room sortmerge needs to start: each says what
+                    // needed the room.
+                    Some(2) if run.stderr.contains("needs") => {}
                     _ => failed.push(format!(
                         "{shape}, {engine}, {cap_mb} MB: exit {:?}{}: {}",
                         run.code,
@@ -1992,12 +1989,9 @@ fn a_column_name_of_a_few_megabytes_is_refused_not_aborted() {
                 match run.code {
                     Some(0 | 1) => {}
                     // Out of memory at a name, a record or the report, or
-                    // before reading, for the room sortmerge needs to start;
-                    // or a thread start refused near the limit, which says
-                    // only "out of memory" (sortmerge at 96-128 MB, rarely).
-                    Some(2)
-                        if run.stderr.contains("needs") || run.stderr.contains("out of memory") => {
-                    }
+                    // before reading, for the room sortmerge needs to start:
+                    // each says what needed the room.
+                    Some(2) if run.stderr.contains("needs") => {}
                     _ => failed.push(format!(
                         "{shape}, {engine}, {cap_mb} MB: exit {:?}{}: {}",
                         run.code,
@@ -2015,6 +2009,80 @@ fn a_column_name_of_a_few_megabytes_is_refused_not_aborted() {
     assert!(
         failed.is_empty(),
         "{} runs neither answered nor refused:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
+/// A CSV pair with one field of 6 MB, compared by `sortmerge` near its heap
+/// limit, is refused with what ran out, its size and the limit. The long row
+/// is spilled with the rest and read back from its sorted run, and that read
+/// grew its buffer through `read_to_end`, whose refusal is a bare
+/// `io::ErrorKind::OutOfMemory`: "error: the sortmerge engine failed: out of
+/// memory", with no size, no limit and nothing to do about it, at 48 to 60
+/// MB in every run, and at 112 MB now and then with a 6 MB column name too.
+#[test]
+fn a_long_row_read_back_from_a_sorted_run_is_refused_with_its_size() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-run-row-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let made = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+        .args(["--rows", "50k", "--out-dir"])
+        .arg(&dir)
+        .output()
+        .expect("gen-data");
+    assert!(made.status.success(), "{made:?}");
+    let report = dir.join("r.html");
+    let name = vec![b'n'; 6 << 20];
+    let field = [b"\"".as_slice(), &vec![b'x'; 6 << 20], b"\""].concat();
+    let mut failed = Vec::new();
+    for (shape, caps_mb) in [
+        ("long", &[44, 48, 52, 56, 60][..]),
+        ("both", &[104, 112, 120][..]),
+    ] {
+        let mut sides = Vec::new();
+        for side in ["a", "b"] {
+            let text = fs::read(dir.join(format!("50k_{side}.csv"))).expect("read");
+            let mut lines: Vec<&[u8]> = text.split(|&c| c == b'\n').collect();
+            // Row 1,000's last cell is replaced, and for `both`, the
+            // header's last name too.
+            let cut = |row: &[u8]| row.iter().rposition(|&c| c == b',').expect("cells") + 1;
+            let header = [&lines[0][..cut(lines[0])], &name[..]].concat();
+            if shape == "both" {
+                lines[0] = &header;
+            }
+            let long = [&lines[1000][..cut(lines[1000])], &field[..]].concat();
+            lines[1000] = &long;
+            let path = dir.join(format!("{shape}_{side}.csv"));
+            fs::write(&path, lines.join(&b'\n')).expect("write");
+            sides.push(path);
+        }
+        for &cap_mb in caps_mb {
+            let run = run_script(
+                cap_mb * 1024,
+                &sides[0],
+                &sides[1],
+                &format!("--engine sortmerge --threads 4 -o {}", report.display()),
+            );
+            let said = run
+                .stderr
+                .lines()
+                .find(|l| !l.starts_with("note"))
+                .unwrap_or("");
+            match run.code {
+                Some(0 | 1) => {}
+                Some(2) if said.contains(" needs ") && said.contains("this process may use") => {}
+                _ => failed.push(format!(
+                    "{shape}, {cap_mb} MB: exit {:?}{}: {said}",
+                    run.code,
+                    if run.hung { " (hung)" } else { "" },
+                )),
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} runs neither answered nor said what ran out and the limit:\n{}",
         failed.len(),
         failed.join("\n")
     );
