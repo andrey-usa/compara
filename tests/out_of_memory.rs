@@ -1940,3 +1940,82 @@ fn a_csv_record_of_a_few_megabytes_is_refused_not_aborted() {
         failed.join("\n")
     );
 }
+
+/// A CSV pair whose header holds a column name of 6 MB, alone or beside a
+/// field of 6 MB, is compared or refused under a heap limit. Each engine
+/// copies the names several times (the resolved columns, the report's and the
+/// export's headers), and those copies had no failure path: `turbo`, and so
+/// `auto`, aborted at every limit from 4 to 24 MB and again at 48 to 80 MB,
+/// in its header read, the column resolution and the report's sections, and
+/// `sortmerge` at 96 and 128 MB as it packed the report's headers ("memory
+/// allocation of 6291456 bytes failed"). Every such copy is checked now.
+#[test]
+fn a_column_name_of_a_few_megabytes_is_refused_not_aborted() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-long-name-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let made = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+        .args(["--rows", "50k", "--out-dir"])
+        .arg(&dir)
+        .output()
+        .expect("gen-data");
+    assert!(made.status.success(), "{made:?}");
+    let report = dir.join("r.html");
+    let name = vec![b'n'; 6 << 20];
+    let field = [b"\"".as_slice(), &vec![b'x'; 6 << 20], b"\""].concat();
+    let mut failed = Vec::new();
+    for shape in ["name", "both"] {
+        let mut sides = Vec::new();
+        for side in ["a", "b"] {
+            let text = fs::read(dir.join(format!("50k_{side}.csv"))).expect("read");
+            let mut lines: Vec<&[u8]> = text.split(|&c| c == b'\n').collect();
+            // The header's last name is replaced, and for `both`, row 1,000's
+            // last cell too.
+            let cut = |row: &[u8]| row.iter().rposition(|&c| c == b',').expect("cells") + 1;
+            let header = [&lines[0][..cut(lines[0])], &name[..]].concat();
+            lines[0] = &header;
+            let long = [&lines[1000][..cut(lines[1000])], &field[..]].concat();
+            if shape == "both" {
+                lines[1000] = &long;
+            }
+            let path = dir.join(format!("{shape}_{side}.csv"));
+            fs::write(&path, lines.join(&b'\n')).expect("write");
+            sides.push(path);
+        }
+        for engine in ["turbo", "sortmerge", "auto"] {
+            for cap_mb in [4, 12, 20, 24, 48, 64, 96, 128] {
+                let run = run_script(
+                    cap_mb * 1024,
+                    &sides[0],
+                    &sides[1],
+                    &format!("--engine {engine} --threads 4 -o {}", report.display()),
+                );
+                match run.code {
+                    Some(0 | 1) => {}
+                    // Out of memory at a name, a record or the report, or
+                    // before reading, for the room sortmerge needs to start;
+                    // or a thread start refused near the limit, which says
+                    // only "out of memory" (sortmerge at 96-128 MB, rarely).
+                    Some(2)
+                        if run.stderr.contains("needs") || run.stderr.contains("out of memory") => {
+                    }
+                    _ => failed.push(format!(
+                        "{shape}, {engine}, {cap_mb} MB: exit {:?}{}: {}",
+                        run.code,
+                        if run.hung { " (hung)" } else { "" },
+                        run.stderr
+                            .lines()
+                            .find(|l| !l.starts_with("note"))
+                            .unwrap_or("")
+                    )),
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} runs neither answered nor refused:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
