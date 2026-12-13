@@ -34,12 +34,17 @@ All notable changes to this project are documented here. The format follows
   with a memory limit) every thread shared one malloc arena, so with several
   threads every allocation queued on its lock, even in a run far from its
   limit. A comparison now estimates its peak heap before its first thread,
-  from its inputs (a text file's rows and columns from its first block, a
-  Parquet file's from its footer) and the report and export it writes, and
-  gives each thread its own arena when the limit is at least twice that;
-  below that, and for standard input, URLs, directories and compressed
-  files, it keeps one, as before, so no run that answered is refused.
-  `COMPARA_PHASES` prints the choice and `compara env` the rule.
+  from its inputs (a text file's rows from its first and last blocks and its
+  columns from its first line, a Parquet file's from its footer, a directory
+  or glob of up to 128 parts from its parts, a zstd file from the sizes its
+  frames hold, a single gzip or zstd input from the most it may expand to)
+  and the report and export it writes, and gives each thread its own arena
+  when the limit is at least twice that. Such a run also starts its threads
+  as it does without a limit, without the check against the limit each
+  thread start makes near it. Below that line, and for standard input, URLs
+  and inputs whose size bounds nothing, it keeps one arena and the check, as
+  before, so no run that answered is refused. `COMPARA_PHASES` prints the
+  choice and `compara env` the rule.
 
 ### Fixed
 
