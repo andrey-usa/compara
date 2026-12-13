@@ -854,9 +854,11 @@ fn print_env() {
         Some(limit) => println!(
             "malloc arenas: one a thread for a comparison whose estimated need is at most 1/{} \
              of the heap limit, else one shared by every thread (standard input, URLs, \
-             directories and compressed files: one); at {threads} threads with a report, up \
+             directories of more than {} parts, and compressed files whose size does not \
+             bound what they expand to: one); at {threads} threads with a report, up \
              to {} rows of 20-column CSV in all",
             compara::memory::ROOM_FOR_ARENAS,
+            compara::memory::MOST_PARTS,
             comma(compara::memory::most_rows_for_arenas(limit, threads) as i64),
         ),
     }

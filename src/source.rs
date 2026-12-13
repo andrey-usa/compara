@@ -158,6 +158,33 @@ pub fn is_remote(spec: &str) -> bool {
         )
 }
 
+/// The files a local directory, glob or Delta table names, as [`Source::open`]
+/// reads them, and how many partition columns their paths add; `None` for a
+/// spec that is none of these. For [`crate::memory::estimated_need`].
+pub fn local_parts(spec: &str) -> Result<Option<(Vec<PathBuf>, usize)>> {
+    let Some((files, _)) = many::local_files(spec)? else {
+        return Ok(None);
+    };
+    let relative: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
+    let partitions = many::table_partitions(&relative).map_or(0, |(names, _)| names.len());
+    Ok(Some((files.into_iter().map(|f| f.1).collect(), partitions)))
+}
+
+/// The compression the first bytes of a file say it has, if any: "gzip",
+/// "zstd", or a format that is not read here.
+pub fn compression(head: &[u8]) -> Option<&'static str> {
+    many::compression(head)
+}
+
+/// The most a single gzip or zstd input of `stored` bytes expands to and
+/// still is read: past [`EXPANSION_FLOOR`] of output, more than
+/// [`max_expansion`] times what has been read is refused. `None` when that is
+/// switched off (`COMPARA_MAX_EXPANSION=0`).
+pub fn expansion_bound(stored: u64) -> Option<u64> {
+    let ratio = max_expansion();
+    (ratio > 0).then(|| EXPANSION_FLOOR.max(stored.saturating_mul(ratio + 1)))
+}
+
 /// Whether the local input `spec` (a path, a directory or a glob) is, or would
 /// read, `file`: the files a run must not write over.
 pub fn reads_file(spec: &str, file: &Path) -> bool {

@@ -724,19 +724,21 @@ pub mod need {
 
 /// A conservative estimate of the heap a comparison of `inputs` on `threads`
 /// threads writing `outputs` needs, from what is known before either input is
-/// opened ([`input`]). `Err` says why there is none: an input read from
-/// standard input, a URL, a directory or glob, or a compressed file, whose
-/// size says nothing of what it expands to.
+/// opened ([`input`]), and the heap its decoders hold. `Err` says why there
+/// is none: an input read from standard input or a URL, a compressed file
+/// whose expansion nothing bounds, or a directory or glob of too many parts
+/// or of such a file.
 pub fn estimated_need(
     inputs: [&str; 2],
     threads: usize,
     outputs: Outputs,
 ) -> std::result::Result<u64, &'static str> {
-    Ok(need_of(
-        [input(inputs[0])?, input(inputs[1])?],
-        threads,
-        outputs,
-    ))
+    let ((a, held_a), (b, held_b)) = (sized(inputs[0])?, sized(inputs[1])?);
+    // The two sides are opened at once, each decompressed by a decoder of
+    // its own.
+    Ok(need_of([a, b], threads, outputs)
+        .saturating_add(held_a)
+        .saturating_add(held_b))
 }
 
 /// [`estimated_need`] of two inputs already looked at.
@@ -800,61 +802,350 @@ pub fn most_rows_for_arenas(limit: u64, threads: usize) -> u64 {
     lo
 }
 
-/// What [`estimated_need`] knows of the input `spec`, if it is a local file
-/// read where it is, neither compressed nor a Parquet file this reader
-/// refuses.
+/// What [`estimated_need`] knows of the input `spec`: a local file read where
+/// it is, a gzip or zstd file whose expanded size is bounded before it is
+/// read ([`compressed`]), or a directory, glob or Delta table of at most
+/// [`MOST_PARTS`] such files, their rows summed.
 pub fn input(spec: &str) -> std::result::Result<Input, &'static str> {
-    use std::io::Read;
+    sized(spec).map(|(input, _)| input)
+}
+
+/// [`input`], and the room its decompression takes: the heap its decoders
+/// hold, what the largest zstd window it needs takes ([`ZSTD_DECODER`]), and
+/// inside a container the in-memory file a single compressed input expands
+/// into, which [`hold`] takes off the heap limit.
+fn sized(spec: &str) -> std::result::Result<(Input, u64), &'static str> {
     if spec == "-" {
         return Err("an input is standard input");
     }
     if crate::source::is_remote(spec) {
         return Err("an input is a URL");
     }
-    let meta = std::fs::metadata(spec).map_err(|_| "an input is not a file")?;
-    if !meta.is_file() {
-        return Err("an input is a directory, a glob or not a file");
+    match std::fs::metadata(spec) {
+        Ok(meta) if meta.is_file() => file_input(std::path::Path::new(spec), meta.len(), true),
+        Ok(meta) if !meta.is_dir() => Err("an input is not a file"),
+        _ => parts(spec),
     }
-    let file = std::fs::File::open(spec).map_err(|_| "an input cannot be read")?;
+}
+
+/// The most parts of a directory, glob or Delta table [`input`] looks at,
+/// each read for [`SAMPLE`] bytes at either end, or for its footer: past
+/// them a run keeps one arena rather than read more before it starts.
+pub const MOST_PARTS: usize = 128;
+
+/// [`sized`] of a directory, glob or Delta table: its parts as the comparison
+/// will list them, their rows summed and the most columns of any, with the
+/// partition columns their paths add.
+fn parts(spec: &str) -> std::result::Result<(Input, u64), &'static str> {
+    let (files, partitions) = crate::source::local_parts(spec)
+        .map_err(|_| "a directory or glob could not be listed")?
+        .ok_or("an input is not a file")?;
+    if files.len() > MOST_PARTS {
+        return Err("a directory or glob has more than 128 parts");
+    }
+    let mut sum: Option<(Input, u64)> = None;
+    for path in files {
+        let bytes = std::fs::metadata(&path)
+            .map_err(|_| "an input cannot be read")?
+            .len();
+        // A part is decompressed with no limit on how far it expands.
+        let (part, decoder) = file_input(&path, bytes, false)?;
+        sum = Some(match (sum, part) {
+            (None, part) => (part, decoder),
+            (
+                Some((Input::Text { rows, columns }, held)),
+                Input::Text {
+                    rows: r,
+                    columns: c,
+                },
+            ) => (
+                Input::Text {
+                    rows: rows.saturating_add(r),
+                    columns: columns.max(c),
+                },
+                held.max(decoder),
+            ),
+            (
+                Some((Input::Parquet { rows, columns }, held)),
+                Input::Parquet {
+                    rows: r,
+                    columns: c,
+                },
+            ) => (
+                Input::Parquet {
+                    rows: rows.saturating_add(r),
+                    columns: columns.max(c),
+                },
+                held.max(decoder),
+            ),
+            _ => return Err("a directory or glob holds text and Parquet parts"),
+        });
+    }
+    let (input, held) = sum.ok_or("a directory or glob has no parts")?;
+    let partitions = partitions as u64;
+    Ok((
+        match input {
+            Input::Text { rows, columns } => Input::Text {
+                rows,
+                columns: columns.saturating_add(partitions),
+            },
+            Input::Parquet { rows, columns } => Input::Parquet {
+                rows,
+                columns: columns.saturating_add(partitions),
+            },
+        },
+        held,
+    ))
+}
+
+/// [`sized`] of one local file of `bytes` bytes. `capped`: whether reading
+/// it refuses an expansion past [`crate::source::expansion_bound`], as a
+/// single compressed input does and a part does not.
+fn file_input(
+    path: &std::path::Path,
+    bytes: u64,
+    capped: bool,
+) -> std::result::Result<(Input, u64), &'static str> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|_| "an input cannot be read")?;
     let mut head = Vec::with_capacity(SAMPLE);
     file.take(SAMPLE as u64)
         .read_to_end(&mut head)
         .map_err(|_| "an input cannot be read")?;
-    let compressed: [&[u8]; 5] = [
-        &[0x1f, 0x8b],
-        &[0x28, 0xb5, 0x2f, 0xfd],
-        b"BZh",
-        &[0xfd, b'7', b'z', b'X', b'Z', 0],
-        b"PK\x03\x04",
-    ];
-    if compressed.iter().any(|magic| head.starts_with(magic)) {
-        return Err("an input is compressed");
+    match crate::source::compression(&head) {
+        Some(kind @ ("gzip" | "zstd")) => return compressed(path, bytes, kind, capped),
+        Some(_) => return Err("an input is compressed in a format not read"),
+        None => {}
     }
     if head.starts_with(b"PAR1") {
-        let f = crate::parquet::figures(std::path::Path::new(spec))
-            .ok_or("a Parquet input's footer was not read")?;
-        return Ok(Input::Parquet {
-            rows: f.rows,
-            columns: f.columns,
-        });
+        let f = crate::parquet::figures(path).ok_or("a Parquet input's footer was not read")?;
+        return Ok((
+            Input::Parquet {
+                rows: f.rows,
+                columns: f.columns,
+            },
+            0,
+        ));
     }
-    let tail = file_tail(spec, meta.len()).map_err(|_| "an input cannot be read")?;
-    Ok(Input::Text {
-        rows: text_rows(meta.len(), &head, &tail),
-        columns: text_columns(&head),
-    })
+    let tail = file_tail(path, bytes).map_err(|_| "an input cannot be read")?;
+    Ok((
+        Input::Text {
+            rows: text_rows(bytes, &head, &tail),
+            columns: text_columns(&head),
+        },
+        0,
+    ))
 }
 
-/// The last [`SAMPLE`] bytes of the file `spec` of `bytes` bytes, past the
+/// The heap a zstd decoder holds besides its window: its context and a
+/// block's buffers, 128 KB each.
+const ZSTD_DECODER: u64 = 1 << 20;
+
+/// The largest window the zstd decoder takes when a frame does not say: the
+/// library's default limit, past which it refuses the frame.
+const ZSTD_WINDOW_MOST: u64 = 1 << 27;
+
+/// [`file_input`] of a gzip or zstd file of `bytes` bytes, where what it
+/// expands to is bounded before it is read:
+///
+/// - zstd: the sum of its frames' content sizes, which a frame's header
+///   holds when the compressor knew it ([`zstd_frames`]);
+/// - otherwise, with `capped`, the most a single compressed input may expand
+///   to before it is refused ([`crate::source::expansion_bound`]).
+///
+/// gzip's own size field is not a bound: it holds the last member's size
+/// alone, modulo 4 GB, so a file of several members, or of 4 GB or more,
+/// expands past it. The rows are predicted from the first [`SAMPLE`] bytes
+/// it expands to, decompressed here; its last bytes cannot be had without
+/// decompressing all of it.
+fn compressed(
+    path: &std::path::Path,
+    bytes: u64,
+    kind: &str,
+    capped: bool,
+) -> std::result::Result<(Input, u64), &'static str> {
+    use std::io::Read;
+    let frames = if kind == "zstd" {
+        zstd_frames(path, bytes)
+    } else {
+        None
+    };
+    let expanded = match frames {
+        Some(f) if f.content.is_some() => f.content,
+        _ if capped => crate::source::expansion_bound(bytes),
+        _ => None,
+    }
+    .ok_or(if kind == "zstd" {
+        "a zstd input's frames do not say what it expands to"
+    } else {
+        "a gzip input does not say what it expands to"
+    })?;
+    let decoder = if kind == "zstd" {
+        frames
+            .map_or(ZSTD_WINDOW_MOST, |f| f.window.min(ZSTD_WINDOW_MOST))
+            .saturating_add(ZSTD_DECODER)
+    } else {
+        0
+    };
+    let file = std::fs::File::open(path).map_err(|_| "an input cannot be read")?;
+    let reader: Box<dyn Read> = if kind == "gzip" {
+        Box::new(flate2::read::MultiGzDecoder::new(std::io::BufReader::new(
+            file,
+        )))
+    } else {
+        Box::new(
+            zstd::stream::read::Decoder::new(file)
+                .map_err(|_| "a compressed input does not decompress")?,
+        )
+    };
+    let mut head = Vec::with_capacity(SAMPLE);
+    reader
+        .take(SAMPLE as u64)
+        .read_to_end(&mut head)
+        .map_err(|_| "a compressed input does not decompress")?;
+    if head.starts_with(b"PAR1") || crate::source::compression(&head).is_some() {
+        return Err("a compressed input holds Parquet or another compressed file");
+    }
+    // All of it in the sample: its size is known.
+    let expanded = if head.len() < SAMPLE {
+        head.len() as u64
+    } else {
+        expanded.max(head.len() as u64)
+    };
+    // A single input expands into an in-memory file while it fits the
+    // budget, and inside a container that file is taken off the heap limit
+    // the choice is made under (`crate::source`); a part goes to a file on
+    // disk.
+    let in_memory = if capped && contained().is_some() {
+        expanded.min(in_memory_budget())
+    } else {
+        0
+    };
+    Ok((
+        Input::Text {
+            rows: text_rows(expanded, &head, b""),
+            columns: text_columns(&head),
+        },
+        decoder.saturating_add(in_memory),
+    ))
+}
+
+/// What a zstd file's frame headers say: what its frames expand to, if each
+/// says, and the largest window one asks of the decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ZstdFrames {
+    content: Option<u64>,
+    window: u64,
+}
+
+/// The most blocks [`zstd_frames`] steps over to find the frames' ends: a
+/// block is at most 128 KB, so this walks a file of a few gigabytes, three
+/// bytes read a block.
+const MOST_ZSTD_BLOCKS: u32 = 1 << 15;
+
+/// [`ZstdFrames`] of the zstd file `path` of `bytes` bytes, from its frames'
+/// headers, stepping over each frame's blocks by their headers to the next
+/// frame (skippable frames are stepped over whole); `None` where a header is
+/// not a zstd frame's or the walk would pass [`MOST_ZSTD_BLOCKS`].
+fn zstd_frames(path: &std::path::Path, bytes: u64) -> Option<ZstdFrames> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut read = |at: u64, buf: &mut [u8]| -> Option<()> {
+        file.seek(SeekFrom::Start(at)).ok()?;
+        file.read_exact(buf).ok()
+    };
+    let (mut at, mut blocks) = (0u64, 0u32);
+    let mut frames = ZstdFrames {
+        content: Some(0),
+        window: 0,
+    };
+    while at < bytes {
+        let mut word = [0u8; 4];
+        read(at, &mut word)?;
+        let magic = u32::from_le_bytes(word);
+        if magic & 0xffff_fff0 == 0x184d_2a50 {
+            read(at + 4, &mut word)?;
+            at = at.checked_add(8 + u64::from(u32::from_le_bytes(word)))?;
+            continue;
+        }
+        if magic != 0xfd2f_b528 {
+            return None;
+        }
+        // Frame header descriptor, window descriptor, dictionary id, content size.
+        let mut h = [0u8; 14];
+        let n = (bytes - at - 4).min(14) as usize;
+        read(at + 4, &mut h[..n])?;
+        let fhd = *h.first()?;
+        if fhd & 0x08 != 0 {
+            return None;
+        }
+        let single = fhd & 0x20 != 0;
+        let dictionary = [0usize, 1, 2, 4][usize::from(fhd & 3)];
+        let size_bytes = match fhd >> 6 {
+            0 => usize::from(single),
+            1 => 2,
+            2 => 4,
+            _ => 8,
+        };
+        let at_size = 1 + usize::from(!single) + dictionary;
+        if at_size + size_bytes > n {
+            return None;
+        }
+        let size = (size_bytes > 0).then(|| {
+            let v = h[at_size..at_size + size_bytes]
+                .iter()
+                .rev()
+                .fold(0u64, |v, &b| v << 8 | u64::from(b));
+            if size_bytes == 2 { v + 256 } else { v }
+        });
+        let window = if single {
+            size?
+        } else {
+            let wd = h[1];
+            let base = 1u64 << (10 + u32::from(wd >> 3));
+            base + base / 8 * u64::from(wd & 7)
+        };
+        frames.window = frames.window.max(window);
+        frames.content = match (frames.content, size) {
+            (Some(c), Some(s)) => c.checked_add(s),
+            _ => None,
+        };
+        at += 4 + (at_size + size_bytes) as u64;
+        loop {
+            blocks += 1;
+            if blocks > MOST_ZSTD_BLOCKS {
+                return None;
+            }
+            let mut bh = [0u8; 3];
+            read(at, &mut bh)?;
+            let v = u32::from(bh[0]) | u32::from(bh[1]) << 8 | u32::from(bh[2]) << 16;
+            let stored = match (v >> 1) & 3 {
+                0 | 2 => u64::from(v >> 3),
+                1 => 1,
+                _ => return None,
+            };
+            at = at.checked_add(3 + stored)?;
+            if v & 1 != 0 {
+                break;
+            }
+        }
+        if fhd & 0x04 != 0 {
+            at += 4;
+        }
+    }
+    (at == bytes).then_some(frames)
+}
+
+/// The last [`SAMPLE`] bytes of the file `path` of `bytes` bytes, past the
 /// first [`SAMPLE`] that [`input`] has read: all the rest of a file of up to
 /// twice that, and none of one no longer than a sample.
-fn file_tail(spec: &str, bytes: u64) -> std::io::Result<Vec<u8>> {
+fn file_tail(path: &std::path::Path, bytes: u64) -> std::io::Result<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     let from = bytes.saturating_sub(SAMPLE as u64).max(SAMPLE as u64);
     if from >= bytes {
         return Ok(Vec::new());
     }
-    let mut file = std::fs::File::open(spec)?;
+    let mut file = std::fs::File::open(path)?;
     file.seek(SeekFrom::Start(from))?;
     let mut tail = Vec::with_capacity((bytes - from) as usize);
     file.take(bytes - from).read_to_end(&mut tail)?;
@@ -1408,21 +1699,21 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn only_a_local_uncompressed_file_is_estimated() {
+    fn a_local_file_directory_or_glob_is_estimated_and_nothing_else() {
         let dir = std::env::temp_dir().join(format!("compara-need-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let csv = dir.join("a.csv");
         std::fs::write(&csv, b"account_id,txn_id,v\nA,1,2\nB,2,3\n").unwrap();
-        let gz = dir.join("a.csv.gz");
-        std::fs::write(&gz, [0x1f, 0x8b, 8, 0, 0, 0, 0, 0]).unwrap();
+        let bad_gz = dir.join("bad.gz");
+        std::fs::write(&bad_gz, [0x1f, 0x8b, 8, 0, 0, 0, 0, 0]).unwrap();
+        let bz2 = dir.join("a.bz2");
+        std::fs::write(&bz2, b"BZh91AY&SY").unwrap();
         let spec = |p: &std::path::Path| p.to_string_lossy().into_owned();
-        assert_eq!(
-            input(&spec(&csv)),
-            Ok(Input::Text {
-                rows: 4,
-                columns: 3
-            })
-        );
+        let three = Input::Text {
+            rows: 4,
+            columns: 3,
+        };
+        assert_eq!(input(&spec(&csv)), Ok(three));
         let parquet = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/snappy.parquet");
         assert_eq!(
             input(parquet),
@@ -1431,9 +1722,17 @@ mod tests {
                 columns: 20
             })
         );
-        assert_eq!(input(&spec(&gz)), Err("an input is compressed"));
+        assert_eq!(
+            input(&spec(&bad_gz)),
+            Err("a compressed input does not decompress")
+        );
+        assert_eq!(
+            input(&spec(&bz2)),
+            Err("an input is compressed in a format not read")
+        );
+        // A glob of one part is that part; the directory holds the broken ones.
+        assert_eq!(input(&spec(&dir.join("*.csv"))), Ok(three));
         assert!(input(&spec(&dir)).is_err());
-        assert!(input(&spec(&dir.join("*.csv"))).is_err());
         assert!(input("-").is_err());
         assert!(input("s3://bucket/a.csv").is_err());
         let outputs = Outputs {
@@ -1442,6 +1741,169 @@ mod tests {
         };
         assert!(estimated_need([&spec(&csv), "-"], 1, outputs).is_err());
         assert!(estimated_need([&spec(&csv), &spec(&csv)], 1, outputs).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A directory or glob is the sum of its parts, as the comparison lists
+    /// them, with the columns a Hive path adds; one of text and Parquet parts,
+    /// or of more than [`MOST_PARTS`], has no estimate.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_s_rows_are_its_parts_rows() {
+        let dir = std::env::temp_dir().join(format!("compara-parts-{}", std::process::id()));
+        let (plain, hive, mixed, many) = (
+            dir.join("plain"),
+            dir.join("hive"),
+            dir.join("mixed"),
+            dir.join("many"),
+        );
+        for d in [
+            &plain,
+            &mixed,
+            &many,
+            &hive.join("day=1"),
+            &hive.join("day=2"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let part = |rows: usize| {
+            let mut t = b"account_id,txn_id,v\n".to_vec();
+            for i in 0..rows {
+                t.extend_from_slice(format!("A{i},T{i},{i}\n").as_bytes());
+            }
+            t
+        };
+        std::fs::write(plain.join("1.csv"), part(10)).unwrap();
+        std::fs::write(plain.join("2.csv"), part(20)).unwrap();
+        std::fs::write(hive.join("day=1/p.csv"), part(5)).unwrap();
+        std::fs::write(hive.join("day=2/p.csv"), part(6)).unwrap();
+        std::fs::write(mixed.join("1.csv"), part(3)).unwrap();
+        let parquet = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/snappy.parquet");
+        std::fs::copy(parquet, mixed.join("2.parquet")).unwrap();
+        for i in 0..=MOST_PARTS {
+            std::fs::write(many.join(format!("{i:04}.csv")), part(1)).unwrap();
+        }
+        let spec = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        // Each part's lines, its header and the empty end counted, as for a file.
+        assert_eq!(
+            input(&spec(&plain)),
+            Ok(Input::Text {
+                rows: 12 + 22,
+                columns: 3
+            })
+        );
+        assert_eq!(
+            input(&spec(&plain.join("2*"))),
+            Ok(Input::Text {
+                rows: 22,
+                columns: 3
+            })
+        );
+        assert_eq!(
+            input(&spec(&hive)),
+            Ok(Input::Text {
+                rows: 7 + 8,
+                columns: 4
+            })
+        );
+        assert_eq!(
+            input(&spec(&mixed)),
+            Err("a directory or glob holds text and Parquet parts")
+        );
+        assert_eq!(
+            input(&spec(&many)),
+            Err("a directory or glob has more than 128 parts")
+        );
+        assert_eq!(MOST_PARTS, 128, "the refusal above names it");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A zstd file whose frames say what they expand to is estimated from
+    /// that, frame by frame, skippable frames stepped over; one that does not
+    /// say, and every gzip file, from the most a single compressed input may
+    /// expand to, and as a part, where nothing bounds it, not at all.
+    #[cfg(unix)]
+    #[test]
+    fn a_compressed_input_is_estimated_only_where_its_expansion_is_bounded() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("compara-zst-{}", std::process::id()));
+        let parts = dir.join("parts");
+        std::fs::create_dir_all(&parts).unwrap();
+        let mut text = b"account_id,txn_id,v\n".to_vec();
+        for i in 0..20_000 {
+            text.extend_from_slice(format!("A{i:06},T{i:06},{i:06}\n").as_bytes());
+        }
+        let lines = text.iter().filter(|&&b| b == b'\n').count() as u64;
+        let spec = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let write = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            spec(&p)
+        };
+        // One frame with its size, as `zstd file` writes it.
+        let one = zstd::bulk::compress(&text, 3).unwrap();
+        let one_spec = write("one.csv.zst", &one);
+        let rows = |s: &str| match input(s) {
+            Ok(Input::Text { rows, columns: 3 }) => rows,
+            other => panic!("{s}: {other:?}"),
+        };
+        let exact = rows(&one_spec);
+        assert!(exact.abs_diff(lines) <= lines / 20, "{exact} of {lines}");
+        // Two such frames, a skippable frame between them: the two sizes.
+        let mut two = one.clone();
+        two.extend_from_slice(&[0x50, 0x2a, 0x4d, 0x18, 3, 0, 0, 0, 9, 9, 9]);
+        two.extend_from_slice(&one);
+        assert_eq!(
+            zstd_frames(
+                std::path::Path::new(&write("two.csv.zst", &two)),
+                two.len() as u64
+            )
+            .map(|f| f.content),
+            Some(Some(2 * text.len() as u64))
+        );
+        // A frame cut short is not stepped over.
+        let cut = write("cut.csv.zst", &one[..one.len() - 1]);
+        assert_eq!(
+            zstd_frames(std::path::Path::new(&cut), one.len() as u64 - 1),
+            None
+        );
+        // A stream with no size: the most it may expand to.
+        let streamed = zstd::stream::encode_all(&text[..], 3).unwrap();
+        let streamed_spec = write("streamed.csv.zst", &streamed);
+        let frames = zstd_frames(std::path::Path::new(&streamed_spec), streamed.len() as u64);
+        assert_eq!(frames.map(|f| f.content), Some(None));
+        let bound = crate::source::expansion_bound(streamed.len() as u64).unwrap();
+        assert!(rows(&streamed_spec) >= bound / text.len() as u64 * lines);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&text).unwrap();
+        let gz = gz.finish().unwrap();
+        let gz_spec = write("a.csv.gz", &gz);
+        assert!(rows(&gz_spec) >= bound / text.len() as u64 * lines);
+        // A file that expands to less than a sample: its lines.
+        let small = write("small.csv.gz", &{
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            e.write_all(b"account_id,txn_id,v\nA,1,2\n").unwrap();
+            e.finish().unwrap()
+        });
+        assert_eq!(rows(&small), 3);
+        // As parts, only the sized frame is estimated.
+        std::fs::write(parts.join("1.csv.zst"), &one).unwrap();
+        assert_eq!(rows(&spec(&parts)), exact);
+        std::fs::write(parts.join("2.csv.gz"), &gz).unwrap();
+        assert_eq!(
+            input(&spec(&parts)),
+            Err("a gzip input does not say what it expands to")
+        );
+        // The decoder's window counts toward the need.
+        let outputs = Outputs {
+            report_rows: None,
+            export: false,
+        };
+        let csv = write("a.csv", &text);
+        assert!(
+            estimated_need([&one_spec, &one_spec], 1, outputs).unwrap()
+                > estimated_need([&csv, &csv], 1, outputs).unwrap() + 2 * ZSTD_DECODER
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
