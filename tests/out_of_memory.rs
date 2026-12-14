@@ -1463,7 +1463,10 @@ fn the_report_of_a_parquet_pair_refuses_at_the_heap_limit_rather_than_abort() {
 
     let mut failed = Vec::new();
     let mut report_refused = 0;
-    for cap_mb in (80..=152).step_by(8) {
+    // The rows are held packed since, and the report is made below 80 MB,
+    // where this scan used to start: it starts lower, where the lists and
+    // the payload are refused.
+    for cap_mb in (40..=112).step_by(8) {
         let run = run_script(cap_mb * 1024, &a, &b, &out_flag);
         match run.code {
             Some(0 | 1) => {}

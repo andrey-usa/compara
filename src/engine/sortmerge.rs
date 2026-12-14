@@ -2015,22 +2015,46 @@ impl Capped {
     /// A row given as its values, held whatever the cap and not counted: an
     /// added or removed row's every cell, or a changed row's key.
     pub(crate) fn hold_values(&mut self, cells: &[Val]) -> Result<()> {
-        let text = cells.iter().flatten().map(String::len).sum::<usize>();
+        self.hold_cells(cells.iter().map(Option::as_deref))
+    }
+
+    /// [`Capped::hold_values`] for a row given as its cells' text, read
+    /// twice: once for the room, once to copy.
+    pub(crate) fn hold_cells<'a>(
+        &mut self,
+        cells: impl Iterator<Item = Option<&'a str>> + Clone,
+    ) -> Result<()> {
+        let text = cells.clone().flatten().map(str::len).sum::<usize>();
         if !self.rows.try_room(text) {
-            return Err(self.refusal(self.rows.bytes() + text + cells.len() * 4 + 8));
+            let ends = self.rows.width() * 4;
+            return Err(self.refusal(self.rows.bytes() + text + ends + 8));
         }
         // The room for the whole row is had: this push does not grow.
-        self.rows.push(cells.iter().map(Option::as_deref))
+        self.rows.push(cells)
     }
 
     /// A changed row given as its key's values and its differing cells,
     /// held whatever the cap and not counted.
     pub(crate) fn hold_changed_values(&mut self, key: &[Val], cells: &[CellDiff]) -> Result<()> {
-        self.hold_values(key)?;
-        for d in cells {
-            let column = u32::try_from(d.column)
+        let diffs = cells
+            .iter()
+            .map(|d| (d.column, d.a.as_deref(), d.b.as_deref()));
+        self.hold_changed_cells(key.iter().map(Option::as_deref), diffs)
+    }
+
+    /// [`Capped::hold_changed_values`] for a row given as its key's text
+    /// and, for each differing cell, its compared column (counted from the
+    /// first after the key) and its two sides' text.
+    pub(crate) fn hold_changed_cells<'a>(
+        &mut self,
+        key: impl Iterator<Item = Option<&'a str>> + Clone,
+        diffs: impl Iterator<Item = (usize, Option<&'a str>, Option<&'a str>)>,
+    ) -> Result<()> {
+        self.hold_cells(key)?;
+        for (column, x, y) in diffs {
+            let column = u32::try_from(column)
                 .map_err(|_| Error::new("a report's row has more than 4 billion columns"))?;
-            self.hold_diff(column, d.a.as_deref(), d.b.as_deref())?;
+            self.hold_diff(column, x, y)?;
         }
         self.end_diffs()
     }
@@ -2055,6 +2079,22 @@ impl Capped {
         room_for_one(&mut self.diff_ends).map_err(|bytes| self.refusal(bytes))?;
         self.diff_ends.push(end);
         Ok(())
+    }
+
+    /// Room for `rows` more rows of `text` bytes in all, as far as the
+    /// allocator will: a list whose rows are known before they are held is
+    /// sized once rather than doubled into. Holding a row still checks.
+    pub(crate) fn reserve(&mut self, rows: usize, text: usize) {
+        self.rows.reserve(self.rows.len() + rows, 0);
+        self.rows.reserve_text(self.rows.bytes_text() + text);
+    }
+
+    /// [`Capped::reserve`] for a changed list's differing cells: room for
+    /// `cells` more, of `text` bytes in all, both sides.
+    pub(crate) fn reserve_diffs(&mut self, cells: usize, text: usize) {
+        self.diffs.reserve(self.diffs.len() + cells, 0);
+        self.diffs.reserve_text(self.diffs.bytes_text() + text);
+        let _ = self.columns.try_reserve_exact(cells);
     }
 
     /// How many rows the list had in all, for a list whose rows were held

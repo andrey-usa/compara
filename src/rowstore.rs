@@ -147,6 +147,11 @@ impl Packed {
         self.text.len() / self.len().max(1)
     }
 
+    /// The bytes of text held.
+    pub fn bytes_text(&self) -> usize {
+        self.text.len()
+    }
+
     /// The bytes held, for a caller that keeps to a budget.
     pub fn bytes(&self) -> usize {
         self.text.len() + self.ends.len() * 4 + self.starts.len() * 8

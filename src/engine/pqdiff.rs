@@ -43,7 +43,8 @@ use memmap2::Mmap;
 use super::turbo::parquet::{ValueKind, value_kinds};
 use crate::alloc;
 use crate::columns::{compare_keys, resolve};
-use crate::contract::{Cell, CellDiff, ColumnStat, Counts, EngineResult, Section, Val};
+use crate::contract::{Cell, ColumnStat, Counts, EngineResult, Section, Val};
+use crate::engine::sortmerge::{ADDED, Capped as ReportList, PackedReport, REMOVED};
 use crate::error::{Error, Result};
 use crate::keyhash::{self, tail_word};
 use crate::memory;
@@ -52,8 +53,7 @@ use crate::parallel;
 use crate::parquet;
 use crate::phases::Phases;
 use crate::report::Checked;
-use crate::rowstore::Joined;
-use crate::sections::{ExportDir, export_headers, sections};
+use crate::sections::{ExportDir, export_headers, packed_result};
 
 /// True when both paths are Parquet, so the caller knows to come here.
 pub fn is_parquet(path: &Path) -> bool {
@@ -997,27 +997,38 @@ struct Cells {
     /// the same empty field as `""` and differs from it only in key order,
     /// where an absent value sorts last.
     ends: Vec<u64>,
+    /// What a refusal to grow them names.
+    what: &'static str,
 }
 
 const ABSENT_CELL: u64 = 1 << 63;
 const EXPORTED: &str = "the exported cells of one column";
 
 impl Cells {
-    fn with_room(n: usize) -> Result<Self> {
+    fn with_room(n: usize, what: &'static str) -> Result<Self> {
         Ok(Cells {
             text: Vec::new(),
-            ends: alloc::sized(n, EXPORTED)?,
+            ends: alloc::sized(n, what)?,
+            what,
         })
     }
 
     fn push(&mut self, c: Look<'_>, opt: &Options) -> Result<()> {
-        let present = render(c, opt, &mut self.text)?;
+        let present = render(c, opt, &mut self.text, self.what)?;
         let end = self.text.len() as u64;
         alloc::push(
             &mut self.ends,
             if present { end } else { end | ABSENT_CELL },
-            EXPORTED,
+            self.what,
         )
+    }
+
+    /// Cell `i` as text, `None` where it is absent.
+    fn text(&self, i: usize) -> Option<&str> {
+        // [`render`] writes UTF-8 only: a word's digits, or a value's text
+        // with what is not UTF-8 replaced.
+        self.get(i)
+            .map(|b| std::str::from_utf8(b).expect("a cell's text is UTF-8"))
     }
 
     fn get(&self, i: usize) -> Option<&[u8]> {
@@ -1049,8 +1060,9 @@ impl Cells {
     /// The same cells, cell `order[i]` as cell `i`.
     fn permuted(&self, order: &[u32]) -> Result<Cells> {
         let mut out = Cells {
-            text: alloc::sized(self.text.len(), EXPORTED)?,
-            ends: alloc::sized(order.len(), EXPORTED)?,
+            text: alloc::sized(self.text.len(), self.what)?,
+            ends: alloc::sized(order.len(), self.what)?,
+            what: self.what,
         };
         for &at in order {
             let at = at as usize;
@@ -1072,7 +1084,7 @@ type Sides = (Cells, Cells);
 
 /// Appends a cell as the text its [`value_of`] reads as, without the string,
 /// and says whether it is present.
-fn render(c: Look<'_>, opt: &Options, out: &mut Vec<u8>) -> Result<bool> {
+fn render(c: Look<'_>, opt: &Options, out: &mut Vec<u8>, what: &str) -> Result<bool> {
     if c.null || c.bytes.is_empty() {
         return Ok(false);
     }
@@ -1080,20 +1092,20 @@ fn render(c: Look<'_>, opt: &Options, out: &mut Vec<u8>) -> Result<bool> {
         let Some(v) = value_of(c, opt) else {
             return Ok(false);
         };
-        alloc::room(out, v.len(), EXPORTED)?;
+        alloc::room(out, v.len(), what)?;
         out.extend_from_slice(v.as_bytes());
         return Ok(true);
     }
     match c.kind {
         Some(kind) => {
             // Every word writes out in fewer than forty-eight bytes.
-            alloc::room(out, 48, EXPORTED)?;
+            alloc::room(out, 48, what)?;
             kind.write(u64::from_le_bytes(c.bytes.try_into().unwrap()), out);
         }
         // As `text_of` reads it: the bytes, unless they are not UTF-8.
         None => {
             let text = String::from_utf8_lossy(c.bytes);
-            alloc::room(out, text.len(), EXPORTED)?;
+            alloc::room(out, text.len(), what)?;
             out.extend_from_slice(text.as_bytes());
         }
     }
@@ -1105,12 +1117,36 @@ fn cells_at(
     col: &Col<'_>,
     rows: impl ExactSizeIterator<Item = usize>,
     opt: &Options,
+    what: &'static str,
 ) -> Result<Cells> {
-    let mut cells = Cells::with_room(rows.len())?;
+    let mut cells = Cells::with_room(rows.len(), what)?;
     for r in rows {
         cells.push(col.at(r), opt)?;
     }
     Ok(cells)
+}
+
+/// The order of `n` rows by their keys, `keys` a column each: as
+/// [`compare_keys`] orders them, an absent cell after every value, the row's
+/// place breaking ties.
+fn key_order(keys: &[Cells], n: usize, what: &str) -> Result<Vec<u32>> {
+    let mut order: Vec<u32> = alloc::sized(n, what)?;
+    order.extend(0..n as u32);
+    order.sort_unstable_by(|&i, &j| {
+        for k in keys {
+            match (k.get(i as usize), k.get(j as usize)) {
+                (None, None) => continue,
+                (None, Some(_)) => return Ordering::Greater,
+                (Some(_), None) => return Ordering::Less,
+                (Some(x), Some(y)) => match x.cmp(y) {
+                    Ordering::Equal => continue,
+                    other => return other,
+                },
+            }
+        }
+        i.cmp(&j)
+    });
+    Ok(order)
 }
 
 /// The rows one export file lists, in key order.
@@ -1144,7 +1180,12 @@ impl Listed {
     ) -> Result<Self> {
         let mut keys = Vec::with_capacity(key_side.col.len());
         for col in &key_side.col {
-            keys.push(cells_at(col, found.iter().map(|&id| row_of(id)), opt)?);
+            keys.push(cells_at(
+                col,
+                found.iter().map(|&id| row_of(id)),
+                opt,
+                EXPORTED,
+            )?);
         }
         let mut order: Vec<u32> = alloc::sized(found.len(), "the export's row order")?;
         order.extend(0..found.len() as u32);
@@ -1181,7 +1222,7 @@ impl Listed {
         row_of: impl Fn(usize) -> usize,
         opt: &Options,
     ) -> Result<Cells> {
-        cells_at(col, self.found.iter().map(|&id| row_of(id)), opt)?.permuted(&self.order)
+        cells_at(col, self.found.iter().map(|&id| row_of(id)), opt, EXPORTED)?.permuted(&self.order)
     }
 
     /// Writes the file: each row's key, then `cols` in turn.
@@ -1277,13 +1318,18 @@ struct ColOut {
     filled: i64,
     /// One bit per matched pair.
     bits: Vec<u64>,
-    /// The first cap+1 pairs where this column differs, with their two values.
-    /// Every pair that reaches the report is among these -- a row only reaches
-    /// the report by being one of the first cap+1 *changed* pairs, and the
-    /// pairs where this column differs are a subset of those, in the same order.
-    held: Vec<(usize, Val, Val)>,
-    added_vals: Vec<Val>,
-    removed_vals: Vec<Val>,
+    /// The first cap+1 pairs where this column differs, and their two values
+    /// packed, A's in `held_a` and B's in `held_b`. Every pair that reaches
+    /// the report is among these -- a row only reaches the report by being
+    /// one of the first cap+1 *changed* pairs, and the pairs where this
+    /// column differs are a subset of those, in the same order.
+    held: Vec<usize>,
+    held_a: Cells,
+    held_b: Cells,
+    /// This column's cell of each added and removed row the report shows,
+    /// packed: the text of them all and an end each.
+    added_vals: Cells,
+    removed_vals: Cells,
     /// With `--export-dir`, every added and removed row's cell, in the order
     /// the files list them.
     export_added: Cells,
@@ -1393,7 +1439,12 @@ fn map(path: &Path) -> Result<Mmap> {
     unsafe { Mmap::map(&file) }.map_err(|e| Error::new(format!("cannot map {path:?}: {e}")))
 }
 
-pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResult> {
+pub fn compare(
+    a_path: &Path,
+    b_path: &Path,
+    opt: &Options,
+    want_packed: bool,
+) -> Result<EngineResult> {
     let mut phases = Phases::new("");
     let a_map = map(a_path)?;
     let b_map = map(b_path)?;
@@ -2126,11 +2177,10 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
 
             // The report's first `cap + 1` changed cells, sized once: up to
             // fifty thousand of them, a few megabytes a column.
-            alloc::grow(
-                &mut out.held,
-                hits.len().min(cap.saturating_add(1)),
-                "the changed cells the report shows",
-            )?;
+            let most = hits.len().min(cap.saturating_add(1));
+            alloc::grow(&mut out.held, most, "the changed cells the report shows")?;
+            out.held_a = Cells::with_room(most, CHANGED_CELL)?;
+            out.held_b = Cells::with_room(most, CHANGED_CELL)?;
             for p in hits {
                 let x = a_col.at(pa[p] as usize);
                 let y = b_col.at(pb[p] as usize);
@@ -2143,26 +2193,19 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
                 }
                 out.bits[p >> 6] |= 1u64 << (p & 63);
                 if out.held.len() <= cap {
-                    let xv = value_checked(x, opt, CHANGED_CELL)?;
-                    let yv = value_checked(y, opt, CHANGED_CELL)?;
-                    out.held.push((p, xv, yv));
+                    out.held_a.push(x, opt)?;
+                    out.held_b.push(y, opt)?;
+                    out.held.push(p);
                 }
             }
 
             // The rows that reach the report as added or removed need every
             // column's value, and this is the only time this column is in
             // memory.
-            out.added_vals = alloc::sized(added_held.len(), "the added rows the report shows")?;
-            for &r in added_held {
-                out.added_vals
-                    .push(value_checked(b_col.at(r as usize), opt, REPORT_CELL)?);
-            }
-            out.removed_vals =
-                alloc::sized(removed_held.len(), "the removed rows the report shows")?;
-            for &r in removed_held {
-                out.removed_vals
-                    .push(value_checked(a_col.at(r as usize), opt, REPORT_CELL)?);
-            }
+            let added_rows = added_held.iter().map(|&r| r as usize);
+            out.added_vals = cells_at(&b_col, added_rows, opt, REPORT_CELL)?;
+            let removed_rows = removed_held.iter().map(|&r| r as usize);
+            out.removed_vals = cells_at(&a_col, removed_rows, opt, REPORT_CELL)?;
             if let Some((added_list, removed_list)) = &export_lists {
                 out.export_added = added_list.cells(&b_col, |r| r, opt)?;
                 out.export_removed = removed_list.cells(&a_col, |r| r, opt)?;
@@ -2277,8 +2320,8 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
                         return Err(Error::new("a stashed column went missing"));
                     };
                     drop(guard);
-                    let mut a = Cells::with_room(changed_list.found.len())?;
-                    let mut b = Cells::with_room(changed_list.found.len())?;
+                    let mut a = Cells::with_room(changed_list.found.len(), EXPORTED)?;
+                    let mut b = Cells::with_room(changed_list.found.len(), EXPORTED)?;
                     for &p in &changed_list.found {
                         a.push(a_col.at(pa[p] as usize), opt)?;
                         b.push(b_col.at(pb[p] as usize), opt)?;
@@ -2373,79 +2416,112 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
     // already final -- `changed_total` is the population count of the mismatch
     // mask, not the length of anything kept -- so this only drops what a report
     // would have shown.
+    //
+    // The lists are held packed, as sortmerge holds its own: a row's cells
+    // are copied into one buffer of text, not made a heap string each. Each
+    // list's key order is found from its keys first and its rows are held
+    // in that order, so the list is made once, sized from the cells it is
+    // made of, and never copied to sort it.
     let keep: &[usize] = if opt.row_lists { &keep } else { &[] };
-    let mut rows: Vec<(Vec<Val>, Vec<CellDiff>)> =
-        alloc::sized(keep.len(), "the changed rows the report shows")?;
-    for &p in keep {
-        rows.push((key_values(&a_keys, pair_a[p], 0)?, Vec::new()));
-    }
-    for (c, out) in cols.iter_mut().enumerate() {
-        for (p, x, y) in std::mem::take(&mut out.held) {
-            if let Ok(i) = keep.binary_search(&p) {
-                let diff = CellDiff {
-                    column: c,
-                    a: x,
-                    b: y,
-                };
-                alloc::push(&mut rows[i].1, diff, "a changed row's cells")?;
+    // The keys of the rows at `rows` of one side, a column each.
+    let keys_of = |s: &KeySide<'_>, rows: &mut dyn ExactSizeIterator<Item = usize>| {
+        let rows: Vec<usize> = {
+            let mut all = alloc::sized(rows.len(), REPORT_KEY)?;
+            all.extend(rows);
+            all
+        };
+        s.col[..key_size]
+            .iter()
+            .map(|col| cells_at(col, rows.iter().copied(), opt, REPORT_KEY))
+            .collect::<Result<Vec<Cells>>>()
+    };
+    let text_of = |cells: &mut dyn Iterator<Item = &Cells>| cells.map(|c| c.text.len()).sum();
+    let mut changed = ReportList::changed(cap, key_size);
+    {
+        let keys = keys_of(&a_keys, &mut keep.iter().map(|&p| pair_a[p] as usize))?;
+        changed.reserve(keep.len(), text_of(&mut keys.iter()));
+        // Each row's differing cells, found in pair order: each column's
+        // held pairs are in that order too, and every changed pair the report
+        // shows where the column differs is among them, so a cursor a column
+        // finds them all in one pass. A cell is its column and its place in
+        // that column's held pairs.
+        const DIFFS: &str = "the changed cells the report shows";
+        let mut at = alloc::filled(0usize, cols.len(), DIFFS)?;
+        let mut cells: Vec<(u32, u32)> = Vec::new();
+        let mut ends: Vec<usize> = alloc::sized(keep.len() + 1, DIFFS)?;
+        ends.push(0);
+        let mut text = 0;
+        for &p in keep {
+            for (c, out) in cols.iter().enumerate() {
+                let j = &mut at[c];
+                while *j < out.held.len() && out.held[*j] < p {
+                    *j += 1;
+                }
+                if *j < out.held.len() && out.held[*j] == p {
+                    alloc::push(&mut cells, (c as u32, *j as u32), DIFFS)?;
+                    let len = |side: &Cells| side.get(*j).map_or(0, <[u8]>::len);
+                    text += len(&out.held_a) + len(&out.held_b);
+                }
             }
+            ends.push(cells.len());
+        }
+        changed.reserve_diffs(cells.len(), text);
+        for i in key_order(&keys, keep.len(), "the changed rows the report shows")? {
+            let i = i as usize;
+            let diffs = cells[ends[i]..ends[i + 1]].iter().map(|&(c, j)| {
+                let (out, j) = (&cols[c as usize], j as usize);
+                (c as usize, out.held_a.text(j), out.held_b.text(j))
+            });
+            changed.hold_changed_cells(keys.iter().map(|k| k.text(i)), diffs)?;
         }
     }
-    let order = alloc::stable_order(&rows, "the changed rows the report shows", |x, y| {
-        compare_keys(&x.0, &y.0, key_size)
-    })?;
-    // Not truncated here: `Section::capped` takes the cap and reads the one
-    // extra row as the signal that there were more.
-    let mut changed_rows: Vec<Vec<Cell>> =
-        alloc::sized(rows.len(), "the changed rows the report shows")?;
-    for i in order {
-        let (key, diffs) = std::mem::take(&mut rows[i as usize]);
-        let mut row = to_cells(key, 1)?;
-        row.push(Cell::Diffs(diffs));
-        changed_rows.push(row);
+    changed.set_total(changed_total);
+    for out in &mut cols {
+        out.held = Vec::new();
+        out.held_a = Cells::default();
+        out.held_b = Cells::default();
     }
 
-    // Each column's value of a kept row is read once, so it is moved out of
-    // the column rather than copied.
-    let mut full_row = |s: &KeySide<'_>, row: i32, at: usize, from_b: bool| -> Result<Vec<Val>> {
-        let mut out = key_values(s, row, nc)?;
-        for c in cols.iter_mut() {
-            let vals = if from_b {
-                &mut c.added_vals
-            } else {
-                &mut c.removed_vals
-            };
-            out.push(std::mem::take(&mut vals[at]));
-        }
-        Ok(out)
-    };
     const NONE: &[i32] = &[];
     let (keep_added, keep_removed) = if opt.row_lists {
         (added.held.as_slice(), removed.held.as_slice())
     } else {
         (NONE, NONE)
     };
-    let mut added_rows: Vec<Vec<Val>> =
-        alloc::sized(keep_added.len(), "the added rows the report shows")?;
-    for (i, &r) in keep_added.iter().enumerate() {
-        added_rows.push(full_row(&b_keys, r, i, true)?);
-    }
-    let mut removed_rows: Vec<Vec<Val>> =
-        alloc::sized(keep_removed.len(), "the removed rows the report shows")?;
-    for (i, &r) in keep_removed.iter().enumerate() {
-        removed_rows.push(full_row(&a_keys, r, i, false)?);
-    }
-    // Sorted by key as they are made cells, each row moved, not copied.
-    let all_cells = |mut rows: Vec<Vec<Val>>, what: &str| -> Result<Vec<Vec<Cell>>> {
-        let order = alloc::stable_order(&rows, what, |x, y| compare_keys(x, y, key_size))?;
-        let mut out = alloc::sized(rows.len(), what)?;
-        for i in order {
-            out.push(to_cells(std::mem::take(&mut rows[i as usize]), 0)?);
+    // An added or removed row whole: its key, then each compared column's
+    // cell, which `cols` holds for these rows in this order.
+    let mut full_rows = |s: &KeySide<'_>, held: &[i32], from_b: bool| -> Result<ReportList> {
+        let what = if from_b { ADDED } else { REMOVED };
+        let mut list = ReportList::new(cap, false, what, key_size + nc);
+        let keys = keys_of(s, &mut held.iter().map(|&r| r as usize))?;
+        fn vals(c: &ColOut, from_b: bool) -> &Cells {
+            if from_b {
+                &c.added_vals
+            } else {
+                &c.removed_vals
+            }
         }
-        Ok(out)
+        let text = text_of(&mut keys.iter()) + text_of(&mut cols.iter().map(|c| vals(c, from_b)));
+        list.reserve(held.len(), text);
+        for i in key_order(&keys, held.len(), what[0])? {
+            let i = i as usize;
+            let values = cols.iter().map(|c| vals(c, from_b).text(i));
+            list.hold_cells(keys.iter().map(|k| k.text(i)).chain(values))?;
+        }
+        for c in cols.iter_mut() {
+            if from_b {
+                c.added_vals = Cells::default();
+            } else {
+                c.removed_vals = Cells::default();
+            }
+        }
+        Ok(list)
     };
-    let added_rows = all_cells(added_rows, "the added rows the report shows")?;
-    let removed_rows = all_cells(removed_rows, "the removed rows the report shows")?;
+    let mut added_rows = full_rows(&b_keys, keep_added, true)?;
+    let mut removed_rows = full_rows(&a_keys, keep_removed, false)?;
+    added_rows.set_total(added.total);
+    removed_rows.set_total(removed.total);
+    let lists = [changed, added_rows, removed_rows];
 
     let dup_section = |s: &KeySide<'_>, ix: &Index| -> Result<Section> {
         let mut all: Vec<(Vec<Val>, i64)> = Vec::new();
@@ -2505,19 +2581,10 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
         b_dup_rows: bi.dup_rows,
     };
 
-    let joined = Joined {
-        counts,
-        columns,
-        changed: changed_rows,
-        added: added_rows,
-        removed: removed_rows,
-        changed_a: Vec::new(),
-        changed_b: Vec::new(),
-        changed_written: false,
-    };
+    let packed = PackedReport::new(counts, columns, lists, &opt.key, &resolved.compared)?;
     phases.mark("assemble");
     let meta = resolved.meta(&opt.key, a_meta.names.len(), b_meta.names.len())?;
-    sections(meta, joined, dup_a, dup_b, opt, &resolved.compared)
+    packed_result(meta, packed, dup_a, dup_b, opt, want_packed)
 }
 
 #[cfg(test)]

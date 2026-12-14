@@ -14,8 +14,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use compara::contract::CompareResult;
-use compara::engine::compare;
+use compara::engine::{compare, compare_packed};
 use compara::options::{Engine, Options};
+use compara::render;
+use compara::report::render_packed;
 
 /// A number no other fixture in this process has. The tests run as parallel
 /// threads of one process, and the clock this used to take cannot tell them
@@ -644,4 +646,48 @@ fn trim_keeps_a_value_that_trims_to_nothing() {
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The CLI writes the columnar path's report from its rows held packed, and
+/// the library builds the same lists as cells: the two must be the same
+/// report, byte for byte, below the cap, at it and past it.
+#[test]
+fn the_columnar_reports_packed_rows_are_its_cells() {
+    let tool = generator();
+    let Some(f) = Fixture::new(&tool, "1k", PLAIN) else {
+        eprintln!("skipping: could not create the fixture");
+        return;
+    };
+    let (a, b) = (f.path("a", ".parquet"), f.path("b", ".parquet"));
+    for ignored in [true, false] {
+        for max_rows in [1, 2, 7, 100_000] {
+            let mut opt = options(&["account_id", "txn_id"], |o| {
+                o.max_rows = max_rows;
+                if !ignored {
+                    o.ignore.clear();
+                }
+            });
+            opt.engine = Engine::Auto.to_string();
+            let (result, packed) = compare_packed(&a, &b, &mut opt.clone()).expect("compare");
+            assert_eq!(result.meta.engine, "parquet");
+            let packed = packed.expect("the columnar path keeps the report's rows packed");
+            let mut cells = compare(&a, &b, &mut opt).expect("compare");
+            cells.meta = result.meta.clone();
+            assert!(cells.changed.rows.len() <= max_rows);
+            for compress in [false, true] {
+                let want = render(&cells, compress).expect("render");
+                let got = render_packed(
+                    &packed.head(&result.meta),
+                    packed.sections(&result.dup_a, &result.dup_b),
+                    compress,
+                )
+                .expect("render_packed");
+                assert!(
+                    got == want,
+                    "--max-rows {max_rows}, updated_at ignored {ignored}, compress \
+                     {compress}: the packed report differs from its cells' report"
+                );
+            }
+        }
+    }
 }

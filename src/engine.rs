@@ -162,7 +162,7 @@ fn run(
         // `--engine turbo` did not help because this branch ran first. So a
         // refusal on capability grounds -- and only that, never a corrupt file
         // or a missing column -- falls through to `turbo` instead.
-        match pqdiff::compare(a, b, opt) {
+        match pqdiff::compare(a, b, opt, want_packed) {
             Ok(result) => return Ok((result, "parquet".to_string())),
             Err(e) if e.is_unsupported() => {
                 return turbo::compare(a, b, opt, want_packed)
