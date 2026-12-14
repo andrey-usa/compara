@@ -39,6 +39,16 @@ All notable changes to this project are documented here. The format follows
   report's rows for a run without a report. The columnar Parquet path
   (`auto` on two Parquet files) holds the rows and the changed cells its
   report shows packed the same way, not as a string per cell.
+- A report (`-o`) is written to its file as it is made: the payload's JSON
+  goes through gzip and base64 a block at a time, each block compressed on
+  every core while the next is written, where the whole JSON, its gzip, its
+  base64 and the page were each held at once before, and the compressing
+  waited for the whole JSON. A report with long sections takes less heap and
+  time and is written under lower heap limits. The report's bytes are unchanged, and a
+  run that is refused or cannot write the whole report part way leaves the
+  file that was at the name, as before. A report to standard output, a FIFO
+  or a device, or into a directory that takes no new file, is still made
+  whole first.
 
 - Under a heap limit (`ulimit -d`, or the one compara sets inside a container
   with a memory limit) every thread shared one malloc arena, so with several

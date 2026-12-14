@@ -213,20 +213,43 @@ pub fn probe(dest: &Path, dir_must_exist: bool) -> Result<()> {
 impl Output {
     /// Opens `dest` for writing, as described in the module comment.
     pub fn create(dest: &Path) -> Result<Output> {
+        match Output::open_for(dest, true)? {
+            Some(out) => Ok(out),
+            None => Err(Error::new(format!(
+                "cannot write {}: it takes no temporary file",
+                dest.display()
+            ))),
+        }
+    }
+
+    /// Opens `dest` for writing only where it is written beside its name and
+    /// moved onto it: `None`, with nothing opened and the file there as it
+    /// was, where it would be written in place (a FIFO, a device, a name in a
+    /// directory that takes no new file). For an output written as it is made,
+    /// which can fail part way: in place, that would leave a file part
+    /// written where the run found a whole one.
+    pub fn create_staged(dest: &Path) -> Result<Option<Output>> {
+        Output::open_for(dest, false)
+    }
+
+    fn open_for(dest: &Path, in_place: bool) -> Result<Option<Output>> {
         #[cfg(windows)]
         if names_a_device(dest) {
+            if !in_place {
+                return Ok(None);
+            }
             let file = OpenOptions::new()
                 .write(true)
                 .open(dest)
                 .map_err(|e| cannot(dest, &e))?;
-            return Ok(Output {
+            return Ok(Some(Output {
                 dest: dest.to_path_buf(),
                 temp: None,
                 checked: None,
                 file: Some(file),
                 emptied: false,
                 staged: None,
-            });
+            }));
         }
         refuse_link(dest)?;
         let mut checked = None;
@@ -238,20 +261,23 @@ impl Output {
                 )));
             }
             Ok(meta) if !meta.is_file() => {
+                if !in_place {
+                    return Ok(None);
+                }
                 let file = OpenOptions::new()
                     .write(true)
                     .open(dest)
                     .map_err(|e| cannot(dest, &e))?;
                 #[cfg(unix)]
                 is_the_checked_file(&file, &meta).map_err(|e| cannot(dest, &e))?;
-                return Ok(Output {
+                return Ok(Some(Output {
                     dest: dest.to_path_buf(),
                     temp: None,
                     checked: None,
                     file: Some(file),
                     emptied: false,
                     staged: None,
-                });
+                }));
             }
             Ok(meta) => {
                 // A rename ignores the mode of the file it replaces; writing
@@ -306,19 +332,22 @@ impl Output {
             }
             match open.open(&temp) {
                 Ok(file) => {
-                    return Ok(Output {
+                    return Ok(Some(Output {
                         dest: dest.to_path_buf(),
                         temp: Some((temp, replaced)),
                         checked,
                         file: Some(file),
                         emptied: false,
                         staged: None,
-                    });
+                    }));
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied && checked.is_some() => {
                     // A directory this user may not add to, holding a file
                     // they may write: written in place, as before.
+                    if !in_place {
+                        return Ok(None);
+                    }
                     let file = OpenOptions::new()
                         .write(true)
                         .open(dest)
@@ -328,14 +357,14 @@ impl Output {
                         is_the_checked_file(&file, meta).map_err(|e| cannot(dest, &e))?;
                     }
                     file.set_len(0).map_err(|e| cannot(dest, &e))?;
-                    return Ok(Output {
+                    return Ok(Some(Output {
                         dest: dest.to_path_buf(),
                         temp: None,
                         checked: None,
                         file: Some(file),
                         emptied: true,
                         staged: None,
-                    });
+                    }));
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     return Err(Error::new(format!(
@@ -534,6 +563,11 @@ fn copy_in_place(
         .map_err(Landed::Incomplete)
 }
 
+/// The error a write to `dest` met, as [`write`] words it.
+pub fn write_failed(dest: &Path, e: &io::Error) -> Error {
+    cannot(dest, e)
+}
+
 /// Writes `bytes` to `dest` through an [`Output`].
 pub fn write(dest: &Path, bytes: &[u8]) -> Result<()> {
     let mut out = Output::create(dest)?;
@@ -712,6 +746,38 @@ mod tests {
             write(&dest, b"new").unwrap();
             assert_eq!(fs::read(&dest).unwrap(), b"new");
             assert_eq!(left_in(&dir), ["report.html"]);
+        }
+        fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An output written as it is made is opened only beside its name: a
+    /// name written in place is left as it is, unopened (a FIFO would wait
+    /// for a reader), for the caller to write whole.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_name_written_beside_is_opened_staged() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("staged");
+        let fifo = dir.join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if made.is_ok_and(|s| s.success()) {
+            assert!(Output::create_staged(&fifo).unwrap().is_none());
+            fs::remove_file(&fifo).unwrap();
+        }
+        let dest = dir.join("report.html");
+        fs::write(&dest, b"the old report").unwrap();
+        let mut out = Output::create_staged(&dest).unwrap().expect("staged");
+        out.write_all(b"half of a").unwrap();
+        drop(out);
+        assert_eq!(fs::read(&dest).unwrap(), b"the old report");
+        assert_eq!(left_in(&dir), ["report.html"]);
+        fs::set_permissions(&dir, Permissions::from_mode(0o555)).unwrap();
+        // A user the modes do not bind (root) may add to it: nothing to show.
+        let binds = fs::write(dir.join("probe"), b"").is_err();
+        if binds {
+            assert!(Output::create_staged(&dest).unwrap().is_none());
+            assert_eq!(fs::read(&dest).unwrap(), b"the old report");
         }
         fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
         fs::remove_dir_all(dir).unwrap();

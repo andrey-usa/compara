@@ -18,7 +18,7 @@ use compara::error::{Error, Result};
 #[global_allocator]
 static ALLOCATOR: compara::hugepages::HugePages = compara::hugepages::HugePages;
 use compara::source::{Source, Want};
-use compara::{Options, parse_list, profiles, render};
+use compara::{Options, parse_list, profiles};
 
 /// The agent skill: what an agent reads to use compara (`compara skill`).
 const SKILL_MD: &str = include_str!("../skills/compara/SKILL.md");
@@ -610,15 +610,20 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
 
     let mut written: Option<(String, u64)> = None;
     if let Some(out_path) = report {
-        let html = match packed.as_ref() {
+        let compress = !args.flag("no-compress");
+        // The report written to `out` as it is made, no whole page held.
+        let write_to = |out: &mut dyn Write| match packed.as_ref() {
             Some(p) => {
                 let sections = p.sections(&result.dup_a, &result.dup_b);
                 let head = p.head(&result.meta);
-                compara::report::render_packed(&head, sections, !args.flag("no-compress"))?
+                compara::report::write_packed(&head, &sections, compress, out)
             }
-            None => render(&result, !args.flag("no-compress"))?,
+            None => compara::report::write(&result, compress, out),
         };
         if report_to_stdout {
+            // Made whole before any of it is written: standard output cannot
+            // take back half a report.
+            let html = compara::report::in_memory(write_to)?;
             let mut out = std::io::stdout().lock();
             out.write_all(html.as_bytes())
                 .and_then(|()| out.flush())
@@ -628,8 +633,8 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
             written = Some(("standard output".to_string(), html.len() as u64));
         } else {
             let dest = out_path.to_string_lossy().into_owned();
-            written = Some((dest.clone(), html.len() as u64));
-            write_output(&dest, html.as_bytes())?;
+            let bytes = write_report(&dest, write_to)?;
+            written = Some((dest, bytes));
         }
     }
     // `--json -` is the summary on standard output, for a pipe or a CI step;
@@ -796,6 +801,42 @@ fn same_file(a: &Path, b: &Path) -> bool {
             _ => false,
         }
     }
+}
+
+/// The report written to `dest` as it is made, through a file beside it that
+/// is moved onto the name once the report is whole: a refusal or a write error
+/// part way leaves whatever was at the name, never part of a report. A name
+/// that is written in place (a FIFO, a device, a directory that takes no new
+/// file) gets the report made whole first, as every output was before. Returns
+/// the report's size in bytes.
+fn write_report(
+    dest: &str,
+    write: impl FnOnce(&mut dyn Write) -> std::result::Result<u64, compara::report::WriteError>,
+) -> Result<u64> {
+    use compara::report::WriteError;
+    if compara::source::is_remote(dest) {
+        let dir = compara::source::TempDir::new("out")?;
+        let mut local = dir.dir().create("output")?;
+        let bytes = write(&mut local).map_err(|e| match e {
+            WriteError::Refused(e) => e,
+            WriteError::Write(e) => Error::from(e),
+        })?;
+        local.rewind()?;
+        compara::source::upload(local, dest)?;
+        return Ok(bytes);
+    }
+    let path = Path::new(dest);
+    let Some(mut out) = compara::output::Output::create_staged(path)? else {
+        let page = compara::report::in_memory(write)?;
+        write_output(dest, page.as_bytes())?;
+        return Ok(page.len() as u64);
+    };
+    let bytes = write(&mut out).map_err(|e| match e {
+        WriteError::Refused(e) => e,
+        WriteError::Write(e) => compara::output::write_failed(path, &e),
+    })?;
+    out.commit()?;
+    Ok(bytes)
 }
 
 /// Writes an output where it was asked for: a local path, or an object

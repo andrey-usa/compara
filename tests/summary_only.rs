@@ -253,6 +253,59 @@ fn outputs_replace_what_was_there_and_leave_nothing_beside_it() {
     assert_eq!(exported, ["added.csv", "changed.csv", "removed.csv"]);
 }
 
+/// A report that cannot be written whole leaves the file at its name as it
+/// was, and nothing beside it: the report is written as it is made, into a
+/// file beside the name that is moved onto it only once the report is whole.
+/// Here the disk takes half of it (a file size limit, its signal ignored so
+/// the write fails as a full disk's does).
+#[cfg(unix)]
+#[test]
+fn a_report_the_disk_takes_only_part_of_leaves_the_file_there_as_it_was() {
+    let fx = Fixture::new();
+    let key = ["-k", "account_id,txn_id"];
+    for plain in [false, true] {
+        let mut args = vec!["compare", "a.csv", "b.csv"];
+        args.extend(key);
+        args.extend(["-o", "r.html", "--exit-zero"]);
+        if plain {
+            args.push("--no-compress");
+        }
+        let (code, _, err) = run(&fx.0, &args);
+        assert_eq!(code, 0, "{err}");
+        let whole = fs::metadata(fx.path("r.html")).unwrap().len();
+        assert!(
+            whole > 64 << 10,
+            "a report of {whole} bytes is too small to cut"
+        );
+        for before in [Some(&b"the report before"[..]), None] {
+            match before {
+                Some(old) => fs::write(fx.path("r.html"), old).unwrap(),
+                None => fs::remove_file(fx.path("r.html")).unwrap(),
+            }
+            let script = format!(
+                "trap '' XFSZ; ulimit -f {}; exec {BIN} {}",
+                whole / 2 / 1024,
+                args.join(" ")
+            );
+            let out = Command::new("bash")
+                .current_dir(&fx.0)
+                .args(["-c", &script])
+                .output()
+                .expect("bash");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{err}");
+            assert!(err.contains("cannot write r.html"), "{err}");
+            match before {
+                Some(old) => {
+                    assert_eq!(fs::read(fx.path("r.html")).unwrap(), old, "plain {plain}");
+                    assert_eq!(files(&fx.0), ["r.html"], "plain {plain}");
+                }
+                None => assert!(files(&fx.0).is_empty(), "plain {plain}: {:?}", files(&fx.0)),
+            }
+        }
+    }
+}
+
 /// `-o -` puts the report on standard output and the counts on standard
 /// error, as `--json -` does for the summary; both at once is refused.
 #[test]

@@ -12,8 +12,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use flate2::write::GzEncoder;
 use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, RwLock};
 
 use crate::contract::{ColumnStat, CompareResult, Counts, Meta, Section};
 use crate::error::{Error, Result};
@@ -36,6 +35,9 @@ pub struct Checked<'a> {
     out: &'a mut Vec<u8>,
     what: &'static str,
     failed: Option<Error>,
+    /// Where the buffer's bytes go once it holds a batch of them, for a
+    /// payload written as it is made rather than held whole.
+    spill: Option<&'a mut (dyn Spill + 'a)>,
 }
 
 impl<'a> Checked<'a> {
@@ -44,6 +46,18 @@ impl<'a> Checked<'a> {
             out,
             what,
             failed: None,
+            spill: None,
+        }
+    }
+
+    /// A buffer that hands its bytes to `spill` a batch at a time, before
+    /// more are written: the buffer never holds much more than a batch.
+    fn spilling(out: &'a mut Vec<u8>, what: &'static str, spill: &'a mut (dyn Spill + 'a)) -> Self {
+        Checked {
+            out,
+            what,
+            failed: None,
+            spill: Some(spill),
         }
     }
 
@@ -56,17 +70,54 @@ impl<'a> Checked<'a> {
     /// most it will write: it asks once and writes straight into the buffer,
     /// not a call through this writer's check for each piece of a row.
     pub(crate) fn with_room(&mut self, bytes: usize) -> std::io::Result<&mut Vec<u8>> {
-        if let Err(e) = crate::alloc::room(self.out, bytes, self.what) {
+        if bytes > 0 {
+            self.spill_if_full()?;
+        }
+        if let Err(e) = self.room(bytes) {
             self.failed = Some(e);
             return Err(std::io::Error::other("out of memory"));
         }
         Ok(self.out)
     }
+
+    /// Room for `bytes` more. A spilling buffer grows to its batch and a
+    /// little over, exactly, not by doubling past it: the batch is spilled
+    /// before the buffer would have to hold more.
+    fn room(&mut self, bytes: usize) -> Result<()> {
+        let (len, cap) = (self.out.len(), self.out.capacity());
+        match &self.spill {
+            Some(s) if cap - len < bytes => {
+                let to = len
+                    .saturating_add(bytes)
+                    .max(cap.saturating_mul(2).min(s.batch() + SPILL_SLACK));
+                let _turn = s.turn().map(my_turn);
+                crate::alloc::grow(self.out, to - len, self.what)
+            }
+            _ => crate::alloc::room(self.out, bytes, self.what),
+        }
+    }
+
+    /// Spills a full batch, more bytes being on their way: only then is it
+    /// known that the bytes held are not the payload's last.
+    fn spill_if_full(&mut self) -> std::io::Result<()> {
+        if let Some(s) = self.spill.as_deref_mut()
+            && self.out.len() >= s.batch()
+            && let Err(e) = s.spill(self.out)
+        {
+            self.failed = Some(e);
+            return Err(std::io::Error::other("the report was not written"));
+        }
+        Ok(())
+    }
 }
 
 impl Write for Checked<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Err(e) = crate::alloc::room(self.out, buf.len(), self.what) {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.spill_if_full()?;
+        if let Err(e) = self.room(buf.len()) {
             self.failed = Some(e);
             return Err(std::io::Error::other("out of memory"));
         }
@@ -79,17 +130,36 @@ impl Write for Checked<'_> {
     }
 }
 
-/// The result as JSON, in a buffer that can refuse instead of aborting.
-fn payload_json(result: &CompareResult) -> Result<Vec<u8>> {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut writer = Checked::new(&mut buf, "the report payload");
-    let wrote = serde_json::to_writer(&mut writer, result);
-    let refused = writer.failed.take();
-    if let Some(e) = refused {
+/// Room past a spilling buffer's batch for the row that crosses it: a row
+/// asks for room for the most its JSON can be before it is written.
+const SPILL_SLACK: usize = 1 << 16;
+
+/// Takes a payload's bytes a batch at a time as they are written, so that no
+/// whole payload is held: compresses or escapes them and writes them on.
+trait Spill {
+    /// How many bytes the buffer holds before they are spilled.
+    fn batch(&self) -> usize;
+    /// Takes what `buf` holds, more bytes being on their way, and leaves in
+    /// it what has to wait for them (a part block, a part character).
+    fn spill(&mut self, buf: &mut Vec<u8>) -> Result<()>;
+    /// Takes what `buf` holds, the payload's last bytes, and ends the payload.
+    fn finish(&mut self, buf: &mut Vec<u8>) -> Result<()>;
+    /// The turn the payload's buffer grows in, where other threads allocate
+    /// beside it ([`Lanes::turn`]).
+    fn turn(&self) -> Option<&Mutex<usize>> {
+        None
+    }
+}
+
+/// The result as JSON, written through a buffer that can refuse instead of
+/// aborting.
+fn payload_json(result: &CompareResult, writer: &mut Checked<'_>) -> Result<()> {
+    let wrote = serde_json::to_writer(&mut *writer, result);
+    if let Some(e) = writer.failed.take() {
         return Err(e);
     }
     wrote?;
-    Ok(buf)
+    Ok(())
 }
 
 /// A report row that writes itself, still held packed.
@@ -137,14 +207,16 @@ pub struct PayloadHead<'a> {
 /// The sections go last so that a list still held packed is written and freed
 /// before the next is written: the payload's buffer then takes the room the
 /// decoded cells would have needed, beside it.
-fn payload_json_packed(head: &PayloadHead<'_>, sections: &ReportSections<'_>) -> Result<Vec<u8>> {
-    let mut buf: Vec<u8> = Vec::new();
+fn payload_json_packed(
+    head: &PayloadHead<'_>,
+    sections: &ReportSections<'_>,
+    writer: &mut Checked<'_>,
+) -> Result<()> {
     let mut refused: Option<Error> = None;
     {
-        let mut writer = Checked::new(&mut buf, "the report payload");
         let mut step = |f: &mut dyn FnMut(&mut Checked<'_>) -> std::io::Result<()>| {
             if refused.is_none()
-                && let Err(e) = f(&mut writer)
+                && let Err(e) = f(writer)
             {
                 refused = writer
                     .failed
@@ -176,7 +248,7 @@ fn payload_json_packed(head: &PayloadHead<'_>, sections: &ReportSections<'_>) ->
     }
     match refused {
         Some(e) => Err(e),
-        None => Ok(buf),
+        None => Ok(()),
     }
 }
 
@@ -217,9 +289,7 @@ fn write_section(out: &mut Checked<'_>, name: &str, rows: &Rows<'_>) -> std::io:
 ///
 /// Pass `compress = false` to embed plain JSON instead of the gzip payload.
 pub fn render(result: &CompareResult, compress: bool) -> Result<String> {
-    let raw = payload_json(result)?;
-    let title = escape_html(&format!("{} → {}", result.meta.a.name, result.meta.b.name));
-    render_payload(raw, &title, compress)
+    in_memory(|out| write(result, compress, out))
 }
 
 /// The report for sections some of which are still packed.
@@ -231,92 +301,952 @@ pub fn render_packed(
     sections: ReportSections<'_>,
     compress: bool,
 ) -> Result<String> {
-    let raw = payload_json_packed(head, &sections)?;
+    in_memory(|out| write_packed(head, &sections, compress, out))
+}
+
+/// What stopped a report being written to a writer: the report's own
+/// refusal (what did not fit, and its size), or the writer's error.
+#[derive(Debug)]
+pub enum WriteError {
+    /// The report did not fit, or could not be made.
+    Refused(Error),
+    /// The writer's own error.
+    Write(io::Error),
+}
+
+/// Writes [`render`]'s report to `out` as it is made: the payload goes
+/// through gzip and base64 (or the script escape) a block at a time, each
+/// block compressed on the gzip lanes while the next is written, so no whole
+/// payload, compressed payload or page is held. Returns the bytes
+/// written, which are [`render`]'s.
+///
+/// A refusal or a write error can come once some of the report is written:
+/// `out` should be a file that is put at its name only once this returns
+/// `Ok` ([`crate::output::Output`]).
+pub fn write(
+    result: &CompareResult,
+    compress: bool,
+    out: &mut dyn Write,
+) -> std::result::Result<u64, WriteError> {
+    let title = escape_html(&format!("{} → {}", result.meta.a.name, result.meta.b.name));
+    write_html(&title, compress, out, &mut |w| payload_json(result, w))
+}
+
+/// [`render_packed`]'s report, written to `out` as [`write`] writes.
+pub fn write_packed(
+    head: &PayloadHead<'_>,
+    sections: &ReportSections<'_>,
+    compress: bool,
+    out: &mut dyn Write,
+) -> std::result::Result<u64, WriteError> {
     let title = escape_html(&format!("{} → {}", head.meta.a.name, head.meta.b.name));
-    render_payload(raw, &title, compress)
+    write_html(&title, compress, out, &mut |w| {
+        payload_json_packed(head, sections, w)
+    })
 }
 
-/// The template around a finished payload.
-fn render_payload(raw: Vec<u8>, title: &str, compress: bool) -> Result<String> {
-    let (payload, mode) = if compress {
-        // Level 6, not 9: on the largest report this cap allows, level 9 buys
-        // 1.3% of file size for 121% more compression time. The size invariant
-        // this project cares about is that only differing cells are embedded,
-        // which is what keeps the payload near a megabyte at all.
-        (base64(&gzip(&raw)?)?, "gzip")
-    } else {
-        // The payload sits inside a <script> element, so a literal "</" would end
-        // it early.
-        let text =
-            std::str::from_utf8(&raw).map_err(|_| Error::new("the report payload is not UTF-8"))?;
-        (escaped_script_text(text)?, "json")
-    };
-    drop(raw);
-
-    // Each slot is looked for in the template, in the order the template has
-    // them, never in text already put in: replacing them one after another
-    // found a slot inside a file name, so `x__PAYLOAD__.csv` took the payload
-    // into the page title and left the report blank. One buffer sized up
-    // front, because the payload is the whole of the file's size and a buffer
-    // grown by doubling aborts on the growth that does not fit.
-    let slots = [
-        ("__TITLE__", title),
-        ("__MODE__", mode),
-        ("__PAYLOAD__", payload.as_str()),
-    ];
-    let need = slots.iter().fold(TEMPLATE.len(), |n, (slot, with)| {
-        n - slot.len() + with.len()
-    });
-    let mut out: Vec<u8> = crate::alloc::sized(need, "the report")?;
-    let mut rest = TEMPLATE;
-    for (slot, with) in slots {
-        let at = rest
-            .find(slot)
-            .ok_or_else(|| Error::new(format!("the report template has no {slot} slot")))?;
-        out.extend_from_slice(&rest.as_bytes()[..at]);
-        out.extend_from_slice(with.as_bytes());
-        rest = &rest[at + slot.len()..];
-    }
-    out.extend_from_slice(rest.as_bytes());
-    // `&str`s concatenated, so UTF-8 by construction.
-    String::from_utf8(out).map_err(|_| Error::new("the report is not UTF-8"))
-}
-
-/// `BASE64.encode` that refuses instead of aborting.
-fn base64(data: &[u8]) -> Result<String> {
-    let n = base64::encoded_len(data.len(), true)
-        .ok_or_else(|| Error::new("the report is too large to encode"))?;
-    let mut buf = crate::alloc::filled(0u8, n, "the report payload, base64")?;
-    let wrote = BASE64
-        .encode_slice(data, &mut buf)
-        .map_err(|e| Error::new(format!("cannot encode the report: {e}")))?;
-    buf.truncate(wrote);
-    // base64 is ASCII by construction.
-    String::from_utf8(buf).map_err(|_| Error::new("the base64 payload is not UTF-8"))
-}
-
-/// JSON made safe to sit inside a `<script>` element: every `<` written as
-/// `\u003c`, which JSON reads back as the same character. Escaping only `</`
-/// was not enough: a value holding `<!--<script>` puts the HTML parser in the
-/// script element's "double escaped" state, where the element's own `</script>`
-/// no longer ends it and the report's code is swallowed as data. In JSON a `<`
-/// can only stand inside a string, so the rewrite is always valid. Refuses
-/// rather than aborts when the copy does not fit.
-fn escaped_script_text(s: &str) -> Result<String> {
-    // Five extra bytes per `<`; one reserve for all of it rather than a
-    // doubling walk.
-    let lt = s.bytes().filter(|&b| b == b'<').count();
-    let mut out: Vec<u8> = crate::alloc::sized(s.len() + 5 * lt, "the report payload")?;
-    for part in s.as_bytes().split_inclusive(|&b| b == b'<') {
-        match part.split_last() {
-            Some((b'<', head)) => {
-                out.extend_from_slice(head);
-                out.extend_from_slice(b"\\u003c");
-            }
-            _ => out.extend_from_slice(part),
+/// The report [`write`] or [`write_packed`] writes, made whole in a string
+/// through the checked allocator: for a writer that cannot take back part of
+/// a report (standard output, a name written in place).
+pub fn in_memory(
+    write: impl FnOnce(&mut dyn Write) -> std::result::Result<u64, WriteError>,
+) -> Result<String> {
+    let mut page: Vec<u8> = Vec::new();
+    let mut out = Checked::new(&mut page, "the report");
+    match write(&mut out) {
+        Ok(_) => {}
+        Err(WriteError::Refused(e)) => return Err(e),
+        Err(WriteError::Write(e)) => {
+            return Err(out
+                .refused()
+                .unwrap_or_else(|| Error::new(format!("cannot write the report: {e}"))));
         }
     }
-    String::from_utf8(out).map_err(|_| Error::new("the report payload is not UTF-8"))
+    // `&str`s and ASCII written, and a payload checked to be UTF-8.
+    String::from_utf8(page).map_err(|_| Error::new("the report is not UTF-8"))
+}
+
+/// The template around a payload `json` writes, written to `out` as the
+/// payload is made.
+///
+/// Each slot is looked for in the template, in the order the template has
+/// them, never in text already put in: replacing them one after another found
+/// a slot inside a file name, so `x__PAYLOAD__.csv` took the payload into the
+/// page title and left the report blank.
+fn write_html(
+    title: &str,
+    compress: bool,
+    out: &mut dyn Write,
+    json: &mut dyn FnMut(&mut Checked<'_>) -> Result<()>,
+) -> std::result::Result<u64, WriteError> {
+    let mode = if compress { "gzip" } else { "json" };
+    let mut rest = TEMPLATE;
+    let mut before = [""; 3];
+    for (i, slot) in ["__TITLE__", "__MODE__", "__PAYLOAD__"]
+        .into_iter()
+        .enumerate()
+    {
+        let at = rest.find(slot).ok_or_else(|| {
+            WriteError::Refused(Error::new(format!(
+                "the report template has no {slot} slot"
+            )))
+        })?;
+        before[i] = &rest[..at];
+        rest = &rest[at + slot.len()..];
+    }
+    // Made before the writer, whose writes take their turn.
+    let lanes = if compress {
+        Some(Lanes::new(gzip_lanes()).map_err(WriteError::Refused)?)
+    } else {
+        None
+    };
+    let mut sink = Sink::new(out).map_err(WriteError::Refused)?;
+    sink.turn = lanes.as_ref().filter(|l| l.limited).map(|l| &l.turn);
+    let wrote = (|| -> Result<()> {
+        for piece in [before[0], title, before[1], mode, before[2]] {
+            sink.put(piece.as_bytes())?;
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        if let Some(lanes) = &lanes {
+            // Level 6, not 9: on the largest report this cap allows, level 9
+            // buys 1.3% of file size for 121% more compression time. The size
+            // invariant this project cares about is that only differing cells
+            // are embedded, which is what keeps the payload near a megabyte
+            // at all.
+            std::thread::scope(|scope| {
+                let mut gz = GzipStream::new(&mut sink, lanes, scope);
+                payload_through(&mut buf, &mut gz, json)
+            })?;
+        } else {
+            // The payload sits inside a <script> element, so a literal "</"
+            // would end it early.
+            let mut text = ScriptText { sink: &mut sink };
+            payload_through(&mut buf, &mut text, json)?;
+        }
+        drop(buf);
+        sink.put(rest.as_bytes())?;
+        sink.flush()
+    })();
+    match (wrote, sink.failed.take()) {
+        (Ok(()), _) => Ok(sink.written),
+        // The writer's error is the cause; what the payload's writer then
+        // said is its symptom.
+        (Err(_), Some(e)) => Err(WriteError::Write(e)),
+        (Err(e), None) => Err(WriteError::Refused(e)),
+    }
+}
+
+/// The payload `json` writes, handed to `spill` a batch at a time, the last
+/// of it at the end.
+fn payload_through(
+    buf: &mut Vec<u8>,
+    spill: &mut dyn Spill,
+    json: &mut dyn FnMut(&mut Checked<'_>) -> Result<()>,
+) -> Result<()> {
+    {
+        let mut writer = Checked::spilling(buf, "the report payload", spill);
+        json(&mut writer)?;
+    }
+    spill.finish(buf)
+}
+
+/// The report's writer, through a buffer of its own: the payload comes to
+/// it in pieces of a few bytes (base64 of a block's tail, an escape).
+struct Sink<'w> {
+    out: &'w mut dyn Write,
+    /// The turn writing to `out` takes, where `out` may allocate while the
+    /// gzip lanes do ([`Lanes::turn`]).
+    turn: Option<&'w Mutex<usize>>,
+    buf: Vec<u8>,
+    at: usize,
+    written: u64,
+    /// The writer's error, kept as the cause of the failure the report's
+    /// own writers then see.
+    failed: Option<io::Error>,
+}
+
+/// The size of the report's write buffer.
+const SINK: usize = 1 << 16;
+
+impl<'w> Sink<'w> {
+    fn new(out: &'w mut dyn Write) -> Result<Self> {
+        Ok(Sink {
+            out,
+            turn: None,
+            buf: crate::alloc::filled(0u8, SINK, "the report's write buffer")?,
+            at: 0,
+            written: 0,
+            failed: None,
+        })
+    }
+
+    fn put(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() > self.buf.len() - self.at {
+            self.drain()?;
+            if bytes.len() > self.buf.len() {
+                let wrote = {
+                    let _turn = self.turn.map(my_turn);
+                    self.out.write_all(bytes)
+                };
+                wrote.map_err(|e| self.fail(e))?;
+                self.written += bytes.len() as u64;
+                return Ok(());
+            }
+        }
+        self.buf[self.at..self.at + bytes.len()].copy_from_slice(bytes);
+        self.at += bytes.len();
+        self.written += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// At least `n` bytes of the buffer to write into, then [`Sink::wrote`].
+    fn spare(&mut self, n: usize) -> Result<&mut [u8]> {
+        if self.buf.len() - self.at < n {
+            self.drain()?;
+        }
+        Ok(&mut self.buf[self.at..])
+    }
+
+    fn wrote(&mut self, n: usize) {
+        self.at += n;
+        self.written += n as u64;
+    }
+
+    fn drain(&mut self) -> Result<()> {
+        if self.at > 0 {
+            let wrote = {
+                let _turn = self.turn.map(my_turn);
+                self.out.write_all(&self.buf[..self.at])
+            };
+            self.at = 0;
+            wrote.map_err(|e| self.fail(e))?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.drain()?;
+        let flushed = {
+            let _turn = self.turn.map(my_turn);
+            self.out.flush()
+        };
+        flushed.map_err(|e| self.fail(e))
+    }
+
+    fn fail(&mut self, e: io::Error) -> Error {
+        let said = Error::new(format!("cannot write the report: {e}"));
+        self.failed = Some(e);
+        said
+    }
+}
+
+/// The payload as JSON made safe to sit inside a `<script>` element: every
+/// `<` written as `<`, which JSON reads back as the same character.
+/// Escaping only `</` was not enough: a value holding `<!--<script>` puts the
+/// HTML parser in the script element's "double escaped" state, where the
+/// element's own `</script>` no longer ends it and the report's code is
+/// swallowed as data. In JSON a `<` can only stand inside a string, so the
+/// rewrite is always valid. The payload is checked to be UTF-8 as it goes: a
+/// character cut by a batch's end waits for the rest of it.
+struct ScriptText<'s, 'w> {
+    sink: &'s mut Sink<'w>,
+}
+
+impl ScriptText<'_, '_> {
+    /// Writes the longest whole-character part of `buf` and leaves the rest.
+    fn put(&mut self, buf: &mut Vec<u8>) -> Result<()> {
+        let whole = match std::str::from_utf8(buf) {
+            Ok(_) => buf.len(),
+            // A character cut short at the end: the rest is on its way.
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            Err(_) => return Err(Error::new("the report payload is not UTF-8")),
+        };
+        for part in buf[..whole].split_inclusive(|&b| b == b'<') {
+            match part.split_last() {
+                Some((b'<', head)) => {
+                    self.sink.put(head)?;
+                    self.sink.put(b"\\u003c")?;
+                }
+                _ => self.sink.put(part)?,
+            }
+        }
+        buf.drain(..whole);
+        Ok(())
+    }
+}
+
+impl Spill for ScriptText<'_, '_> {
+    fn batch(&self) -> usize {
+        BLOCK
+    }
+
+    fn spill(&mut self, buf: &mut Vec<u8>) -> Result<()> {
+        self.put(buf)
+    }
+
+    fn finish(&mut self, buf: &mut Vec<u8>) -> Result<()> {
+        self.put(buf)?;
+        if buf.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::new("the report payload is not UTF-8"))
+        }
+    }
+}
+
+/// Standard base64, padded, of bytes that come a piece at a time: the same
+/// text as one encode of them all. Pieces are cut at whole groups of three,
+/// the tail held for the next.
+struct Base64 {
+    held: [u8; 3],
+    n: usize,
+}
+
+impl Base64 {
+    fn put(&mut self, sink: &mut Sink<'_>, mut data: &[u8]) -> Result<()> {
+        if self.n > 0 {
+            let take = (3 - self.n).min(data.len());
+            self.held[self.n..self.n + take].copy_from_slice(&data[..take]);
+            self.n += take;
+            data = &data[take..];
+            if self.n < 3 {
+                return Ok(());
+            }
+            let held = self.held;
+            self.encode(sink, &held)?;
+            self.n = 0;
+        }
+        let whole = data.len() / 3 * 3;
+        let (body, tail) = data.split_at(whole);
+        let mut body = body;
+        while !body.is_empty() {
+            let room = sink.spare(4)?;
+            let take = (room.len() / 4 * 3).min(body.len());
+            let (now, later) = body.split_at(take);
+            let wrote = BASE64
+                .encode_slice(now, room)
+                .map_err(|e| Error::new(format!("cannot encode the report: {e}")))?;
+            sink.wrote(wrote);
+            body = later;
+        }
+        self.held[..tail.len()].copy_from_slice(tail);
+        self.n = tail.len();
+        Ok(())
+    }
+
+    fn encode(&self, sink: &mut Sink<'_>, data: &[u8]) -> Result<()> {
+        let room = sink.spare(4)?;
+        let wrote = BASE64
+            .encode_slice(data, room)
+            .map_err(|e| Error::new(format!("cannot encode the report: {e}")))?;
+        sink.wrote(wrote);
+        Ok(())
+    }
+
+    /// The last group, padded.
+    fn finish(&mut self, sink: &mut Sink<'_>) -> Result<()> {
+        if self.n > 0 {
+            let held = self.held;
+            self.encode(sink, &held[..self.n])?;
+            self.n = 0;
+        }
+        Ok(())
+    }
+}
+
+/// The gzip of a payload that comes a block at a time, base64 encoded onto
+/// the report's writer: the bytes [`gzip`] gives for the whole payload.
+///
+/// A payload of one block or less is compressed by one encoder, as [`gzip`]
+/// compresses it; it is held until it is known to be no more. A longer one is
+/// cut into [`BLOCK`]s, each deflated on its own under one header and
+/// trailer. Each block is handed to the [`Lanes`] as soon as the payload's
+/// writer has written past it, and compressed there while the writer goes on
+/// with the next: writing and compressing overlap, and the compressed blocks
+/// are written out in order as they are done.
+struct GzipStream<'s, 'w, 'p, 'e> {
+    sink: &'s mut Sink<'w>,
+    base64: Base64,
+    /// The header is written and blocks have gone to the lanes.
+    started: bool,
+    crc: Crc,
+    /// The payload's length so far, modulo 2^32 as gzip keeps it.
+    len: u32,
+    lanes: &'e Lanes,
+    scope: &'p std::thread::Scope<'p, 'e>,
+    /// The workers to start: every core ([`gzip_lanes`]).
+    want: usize,
+    workers: Vec<crate::parallel::Handle<'p, ()>>,
+}
+
+impl<'s, 'w, 'p, 'e> GzipStream<'s, 'w, 'p, 'e> {
+    fn new(
+        sink: &'s mut Sink<'w>,
+        lanes: &'e Lanes,
+        scope: &'p std::thread::Scope<'p, 'e>,
+    ) -> Self {
+        GzipStream {
+            sink,
+            base64: Base64 { held: [0; 3], n: 0 },
+            started: false,
+            crc: Crc::new(),
+            len: 0,
+            lanes,
+            scope,
+            want: gzip_lanes(),
+            workers: Vec::new(),
+        }
+    }
+
+    fn put(&mut self, bytes: &[u8]) -> Result<()> {
+        self.base64.put(self.sink, bytes)
+    }
+
+    /// The workers, started at the first block. One that cannot be started
+    /// leaves its share to those that were, or, with none, to the writer.
+    fn start(&mut self) {
+        let lanes = self.lanes;
+        if crate::alloc::grow(&mut self.workers, self.want, "the report's gzip lanes").is_err() {
+            return;
+        }
+        for _ in 0..self.want {
+            let spawned = {
+                let _turn = my_turn(&lanes.turn);
+                crate::parallel::spawn_scoped(self.scope, move || lane(lanes))
+            };
+            match spawned {
+                Ok(handle) => self.workers.push(handle),
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Hands `buf`'s first `whole` bytes to the lanes, whole blocks or, with
+    /// `last`, the payload's last bytes; leaves the rest in `buf`, which then
+    /// holds a buffer of its own. Waits, writing out the oldest blocks, while
+    /// as many blocks as the lanes may hold are in flight.
+    fn hand_over(&mut self, buf: &mut Vec<u8>, whole: usize, last: bool) -> Result<()> {
+        if !self.started {
+            self.put(&GZIP_HEADER)?;
+            self.started = true;
+            self.start();
+        }
+        let lanes = self.lanes;
+        let count = whole.div_ceil(BLOCK);
+        let units = lanes.data.len();
+        let at = loop {
+            {
+                let ring = lanes.ring();
+                // A unit longer than the lanes hold (a row of several blocks)
+                // goes alone.
+                if ring.len < units && (ring.len == 0 || ring.blocks + count <= lanes.budget) {
+                    break (ring.head + ring.len) % units;
+                }
+            }
+            self.write_oldest()?;
+        };
+        {
+            // The writer's allocations while the workers run take their turn
+            // with the workers' ([`Lanes::turn`]).
+            let _turn = my_turn(&lanes.turn);
+            {
+                let mut ring = lanes.ring();
+                let pieces = &mut ring.units[at].pieces;
+                if pieces.len() < count {
+                    crate::alloc::grow(pieces, count - pieces.len(), "the report's gzip blocks")?;
+                    pieces.resize_with(count, || None);
+                }
+            }
+            // The unit's bytes go to its place in the ring, and the payload
+            // goes on in the buffer that place held, the bytes past the unit
+            // copied there: never more than a block and a row.
+            let mut data = write_lock(&lanes.data[at]);
+            let rest = buf.len() - whole;
+            std::mem::swap(&mut *data, buf);
+            if !last && buf.capacity() < FILL {
+                let grown = crate::alloc::grow(buf, FILL, "the report payload");
+                if let Err(e) = grown {
+                    std::mem::swap(&mut *data, buf);
+                    return Err(e);
+                }
+            }
+            debug_assert!(last || rest > 0);
+            buf.extend_from_slice(&data[whole..]);
+            data.truncate(whole);
+        }
+        self.len = self.len.wrapping_add(whole as u32);
+        {
+            let mut ring = lanes.ring();
+            let unit = &mut ring.units[at];
+            unit.count = count;
+            unit.next = 0;
+            unit.done = 0;
+            unit.last = last;
+            ring.len += 1;
+            ring.blocks += count;
+        }
+        if count >= self.workers.len() {
+            lanes.work.notify_all();
+        } else {
+            for _ in 0..count {
+                lanes.work.notify_one();
+            }
+        }
+        // Blocks already compressed are written out now, their room given
+        // back.
+        while lanes.ring().oldest_done() {
+            self.write_oldest()?;
+        }
+        Ok(())
+    }
+
+    /// Writes out the oldest unit in flight once its blocks are compressed,
+    /// and gives its place back. With no worker left to compress them, the
+    /// writer compresses them itself.
+    fn write_oldest(&mut self) -> Result<()> {
+        let lanes = self.lanes;
+        let units = lanes.data.len();
+        let (at, count) = {
+            let mut ring = lanes.ring();
+            loop {
+                if let Some(e) = ring.failed.take() {
+                    ring.closing = true;
+                    return Err(e);
+                }
+                if ring.len == 0 {
+                    return Ok(());
+                }
+                let unit = &ring.units[ring.head];
+                if unit.done == unit.count {
+                    break (ring.head, unit.count);
+                }
+                if ring.stopped >= self.workers.len() {
+                    drop(ring);
+                    if !compress_one(lanes)? {
+                        return Err(Error::new("a compressed block went missing"));
+                    }
+                    ring = lanes.ring();
+                    continue;
+                }
+                ring = lanes
+                    .done
+                    .wait(ring)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        };
+        for i in 0..count {
+            let piece = lanes.ring().units[at].pieces[i].take();
+            let (block, crc) =
+                piece.ok_or_else(|| Error::new("a compressed block went missing"))?;
+            self.put(&block)?;
+            self.crc.combine(&crc);
+        }
+        {
+            let mut ring = lanes.ring();
+            ring.head = (at + 1) % units;
+            ring.len -= 1;
+            ring.blocks -= count;
+        }
+        // A buffer a long row grew is given back, not kept for the next.
+        let mut data = write_lock(&lanes.data[at]);
+        if data.capacity() > FILL {
+            *data = Vec::new();
+        } else {
+            data.clear();
+        }
+        Ok(())
+    }
+
+    /// Stops the workers and waits for them to end.
+    fn close(&mut self) {
+        self.lanes.ring().closing = true;
+        self.lanes.work.notify_all();
+        for handle in self.workers.drain(..) {
+            // A worker that panicked said so in the ring ([`Worker`]).
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for GzipStream<'_, '_, '_, '_> {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl Spill for GzipStream<'_, '_, '_, '_> {
+    fn batch(&self) -> usize {
+        BLOCK + 1
+    }
+
+    fn turn(&self) -> Option<&Mutex<usize>> {
+        self.lanes.limited.then_some(&self.lanes.turn)
+    }
+
+    fn spill(&mut self, buf: &mut Vec<u8>) -> Result<()> {
+        // Whole blocks, but never the last byte: the payload's last block is
+        // the one that ends the stream, and it is not known to be the last
+        // until the payload ends.
+        let whole = buf.len().saturating_sub(1) / BLOCK * BLOCK;
+        if whole == 0 {
+            return Ok(());
+        }
+        self.hand_over(buf, whole, false)
+    }
+
+    fn finish(&mut self, buf: &mut Vec<u8>) -> Result<()> {
+        if !self.started && buf.len() <= BLOCK {
+            // The encoder's own state is allocated infallibly by flate2, so
+            // the room for it is asked for first ([`room_for`]); what it
+            // writes goes to the report's writer, through no buffer of ours
+            // that grows.
+            if !room_for(&GZ_ENCODER_STATE) {
+                return Err(room_refused(&GZ_ENCODER_STATE, "the report's compressor"));
+            }
+            let mut to = Encoded {
+                base64: &mut self.base64,
+                sink: &mut *self.sink,
+                failed: None,
+            };
+            let wrote = {
+                let mut encoder = GzEncoder::new(&mut to, Compression::new(6));
+                encoder.write_all(buf).and_then(|()| encoder.try_finish())
+            };
+            if let Some(e) = to.failed.take() {
+                return Err(e);
+            }
+            wrote?;
+        } else {
+            // Held back a byte at least, so the last unit has a block to end
+            // the stream with.
+            debug_assert!(!buf.is_empty());
+            let n = buf.len();
+            self.hand_over(buf, n, true)?;
+            while self.lanes.ring().len > 0 {
+                self.write_oldest()?;
+            }
+            let (crc, len) = (self.crc.sum(), self.len);
+            self.put(&crc.to_le_bytes())?;
+            self.put(&len.to_le_bytes())?;
+        }
+        self.close();
+        buf.clear();
+        self.base64.finish(self.sink)
+    }
+}
+
+/// The single encoder's output, base64 encoded onto the report's writer.
+struct Encoded<'a, 's> {
+    base64: &'a mut Base64,
+    sink: &'a mut Sink<'s>,
+    failed: Option<Error>,
+}
+
+impl Write for Encoded<'_, '_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.base64.put(self.sink, buf) {
+            Ok(()) => Ok(buf.len()),
+            Err(e) => {
+                self.failed = Some(e);
+                Err(io::Error::other("the report was not written"))
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// ID1, ID2, deflate, no flags, no mtime, no extra flags, unknown OS.
+const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff];
+
+/// What a buffer the payload is written into holds before its blocks are
+/// handed over: a block, the byte held back, and the row that crosses.
+const FILL: usize = BLOCK + 1 + SPILL_SLACK;
+
+/// The lanes a streamed payload's blocks are compressed on ([`GzipStream`]).
+///
+/// A ring of units in flight, each the payload's next whole blocks in a
+/// buffer of its own: the writer hands a unit over as soon as it has written
+/// past it and goes on in another buffer, the workers take its blocks in
+/// order, and the writer writes a unit out once its blocks are compressed.
+/// As many blocks may be in flight as [`Lanes::budget`] says, so the writer
+/// never runs further ahead of the workers than that, and the workers find
+/// the next unit's blocks waiting when they end one: no lane waits at a
+/// batch's end for the slowest, and none while the next is written.
+struct Lanes {
+    /// The allocation turn. A compressor's room is asked for and then taken
+    /// ([`room_for`]), and an allocation by another thread in between could
+    /// take that room and turn the check into an abort: every allocation a
+    /// worker makes, and the writer's own while the workers run under a heap
+    /// limit, is made holding it. It holds how many workers have made a
+    /// compressor and may take a block.
+    turn: Mutex<usize>,
+    ring: Mutex<Ring>,
+    /// Workers wait here for blocks.
+    work: Condvar,
+    /// The writer waits here for a unit's blocks.
+    done: Condvar,
+    /// Each place's payload bytes, read by the workers compressing them;
+    /// written by the writer only while no block of the place is in flight.
+    data: Vec<RwLock<Vec<u8>>>,
+    /// The most blocks in flight at once.
+    budget: usize,
+    /// Under a heap limit.
+    limited: bool,
+}
+
+/// Where the units in flight stand.
+struct Ring {
+    units: Vec<Unit>,
+    /// The oldest unit in flight, and how many are.
+    head: usize,
+    len: usize,
+    /// Blocks in flight, compressed or not, until written out.
+    blocks: usize,
+    /// Workers that have ended.
+    stopped: usize,
+    /// The workers are to end.
+    closing: bool,
+    /// What stopped a block being compressed.
+    failed: Option<Error>,
+}
+
+/// One unit in flight: its blocks, how many are taken and compressed, and
+/// their output in order.
+#[derive(Default)]
+struct Unit {
+    count: usize,
+    next: usize,
+    done: usize,
+    /// The unit ends the payload: its last block ends the stream.
+    last: bool,
+    pieces: Vec<Option<(Vec<u8>, Crc)>>,
+}
+
+impl Ring {
+    /// The oldest block not yet taken: its unit's place, its index there,
+    /// and whether it ends the stream.
+    fn take(&mut self) -> Option<(usize, usize, bool)> {
+        let places = self.units.len();
+        for k in 0..self.len {
+            let at = (self.head + k) % places;
+            let unit = &mut self.units[at];
+            if unit.next < unit.count {
+                let i = unit.next;
+                unit.next += 1;
+                return Some((at, i, unit.last && i + 1 == unit.count));
+            }
+        }
+        None
+    }
+
+    fn untaken(&self) -> bool {
+        let places = self.units.len();
+        (0..self.len).any(|k| {
+            let unit = &self.units[(self.head + k) % places];
+            unit.next < unit.count
+        })
+    }
+
+    fn oldest_done(&self) -> bool {
+        self.len > 0 && {
+            let unit = &self.units[self.head];
+            unit.done == unit.count
+        }
+    }
+
+    /// A block's output, or what stopped it.
+    fn record(&mut self, at: usize, i: usize, got: Result<(Vec<u8>, Crc)>, lanes: &Lanes) {
+        match got {
+            Ok(piece) => {
+                let unit = &mut self.units[at];
+                unit.pieces[i] = Some(piece);
+                unit.done += 1;
+                if unit.done == unit.count {
+                    lanes.done.notify_all();
+                }
+            }
+            Err(e) => {
+                if self.failed.is_none() {
+                    self.failed = Some(e);
+                }
+                lanes.done.notify_all();
+                lanes.work.notify_all();
+            }
+        }
+    }
+}
+
+impl Lanes {
+    fn new(lanes: usize) -> Result<Self> {
+        let budget = lanes.saturating_mul(ROUNDS).max(1);
+        let mut data = crate::alloc::sized(budget, "the report's gzip lanes")?;
+        data.extend((0..budget).map(|_| RwLock::new(Vec::new())));
+        let mut units = crate::alloc::sized(budget, "the report's gzip lanes")?;
+        units.extend((0..budget).map(|_| Unit::default()));
+        Ok(Lanes {
+            turn: Mutex::new(0),
+            ring: Mutex::new(Ring {
+                units,
+                head: 0,
+                len: 0,
+                blocks: 0,
+                stopped: 0,
+                closing: false,
+                failed: None,
+            }),
+            work: Condvar::new(),
+            done: Condvar::new(),
+            data,
+            budget,
+            limited: crate::memory::heap_limit().is_some(),
+        })
+    }
+
+    fn ring(&self) -> MutexGuard<'_, Ring> {
+        self.ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+fn write_lock(data: &RwLock<Vec<u8>>) -> std::sync::RwLockWriteGuard<'_, Vec<u8>> {
+    data.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Blocks a lane the lanes hold at once: the workers find the next blocks
+/// waiting when they end one, and the writer runs no further ahead.
+///
+/// Two, with or without room for more. The writer hands a block over faster
+/// than a lane compresses one, so the lanes never run dry with two a lane
+/// waiting, and more only holds more: at four and at eight a lane the report's
+/// own most grew from 4.0 to 7.7 and 14.0 MB, and wall time was the same
+/// (100,000 rows against 10,000 under each engine, four cores).
+const ROUNDS: usize = 2;
+
+/// The report's gzip lanes: every core, whatever `--threads` says.
+fn gzip_lanes() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+}
+
+/// A worker's place among the lanes, given up when it ends, by a panic too.
+struct Worker<'a> {
+    lanes: &'a Lanes,
+    /// Counted in [`Lanes::turn`]: it has made a compressor.
+    counted: bool,
+}
+
+impl Drop for Worker<'_> {
+    fn drop(&mut self) {
+        if self.counted {
+            *my_turn(&self.lanes.turn) -= 1;
+        }
+        let mut ring = self.lanes.ring();
+        ring.stopped += 1;
+        if std::thread::panicking() && ring.failed.is_none() {
+            ring.failed = Some(Error::new("a gzip worker panicked"));
+        }
+        self.lanes.done.notify_all();
+    }
+}
+
+/// A gzip worker: compresses the blocks handed to the lanes, oldest first,
+/// until they are closed.
+fn lane(lanes: &Lanes) {
+    let mut me = Worker {
+        lanes,
+        counted: false,
+    };
+    loop {
+        {
+            let mut ring = lanes.ring();
+            loop {
+                if ring.closing || ring.failed.is_some() {
+                    return;
+                }
+                if ring.untaken() {
+                    break;
+                }
+                ring = lanes
+                    .work
+                    .wait(ring)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+        // A compressor for each block, made before the block is taken and
+        // given back once it is compressed: one held for a worker's whole
+        // run gave its room back only at the end, in holes between what the
+        // workers kept, where the compressed report found no room it found
+        // when each block's was given back at once.
+        let mut c = {
+            let mut live = my_turn(&lanes.turn);
+            if room_for(&COMPRESSOR_STATE) {
+                *live += usize::from(!me.counted);
+                me.counted = true;
+                Compress::new(Compression::new(6), false)
+            } else {
+                // No room for one more: a worker that has made one takes the
+                // blocks left. Only with room for none is the report refused,
+                // where making one would have aborted.
+                *live -= usize::from(me.counted);
+                me.counted = false;
+                if *live == 0 {
+                    let mut ring = lanes.ring();
+                    if ring.failed.is_none() && ring.untaken() {
+                        ring.failed =
+                            Some(room_refused(&COMPRESSOR_STATE, "the report's compressor"));
+                    }
+                }
+                return;
+            }
+        };
+        let Some((at, i, last)) = lanes.ring().take() else {
+            continue;
+        };
+        let got = compress_block(lanes, &mut c, at, i, last);
+        drop(c);
+        lanes.ring().record(at, i, got, lanes);
+    }
+}
+
+/// One block, compressed by the writer, there being no worker left to;
+/// whether there was one to take.
+fn compress_one(lanes: &Lanes) -> Result<bool> {
+    let mut c = {
+        let _turn = my_turn(&lanes.turn);
+        if !room_for(&COMPRESSOR_STATE) {
+            return Err(room_refused(&COMPRESSOR_STATE, "the report's compressor"));
+        }
+        Compress::new(Compression::new(6), false)
+    };
+    let Some((at, i, last)) = lanes.ring().take() else {
+        return Ok(false);
+    };
+    let got = compress_block(lanes, &mut c, at, i, last);
+    drop(c);
+    lanes.ring().record(at, i, got, lanes);
+    Ok(true)
+}
+
+/// Block `i` of the unit at `at`, deflated, and its CRC.
+fn compress_block(
+    lanes: &Lanes,
+    c: &mut Compress,
+    at: usize,
+    i: usize,
+    last: bool,
+) -> Result<(Vec<u8>, Crc)> {
+    let data = lanes.data[at]
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let block = &data[i * BLOCK..data.len().min((i + 1) * BLOCK)];
+    let piece = deflate(c, block, last, &lanes.turn)?;
+    Ok((piece, crc_of(block)))
 }
 
 /// Deflate blocks, a quarter of a megabyte of payload each.
@@ -329,7 +1259,8 @@ fn escaped_script_text(s: &str) -> Result<String> {
 /// 65ms of gzip where a quarter megabyte takes 45ms, for 1% more bytes.
 const BLOCK: usize = 1 << 18;
 
-/// Gzips `raw` on every core.
+/// Gzips `raw` on every core: the bytes the report's [`GzipStream`] writes
+/// for a payload, here into one buffer.
 ///
 /// This used to be described here as the one part of a run that cannot be spread
 /// across cores. It can. A gzip stream is a header, a run of deflate blocks and a
@@ -344,147 +1275,61 @@ const BLOCK: usize = 1 << 18;
 /// `DecompressionStream`, and a single deflate stream is the shape every
 /// decoder has always handled.
 ///
-/// The cost is one reset window per megabyte, which is under a tenth of a
-/// percent of the file; below one block there is nothing to split and the
+/// The cost is one reset window per quarter megabyte, which is under a tenth
+/// of a percent of the file; below one block there is nothing to split and the
 /// original single-encoder path is used unchanged.
+#[cfg(test)]
 fn gzip(raw: &[u8]) -> Result<Vec<u8>> {
-    if raw.len() <= BLOCK {
-        // The encoder's output buffer is ours, so it grows through `alloc` like
-        // everything else the port holds. What the encoder keeps for itself
-        // (its header, the compressor's state and a buffer) flate2 allocates
-        // infallibly, so the room for it is asked for first ([`room_for`]).
-        let mut out: Vec<u8> = crate::alloc::sized(raw.len() / 2 + 64, "the compressed report")?;
-        let mut refused: Option<Error> = None;
-        {
-            let writer = Checked::new(&mut out, "the compressed report");
-            if !room_for(&GZ_ENCODER_STATE) {
-                return Err(room_refused(&GZ_ENCODER_STATE, "the report's compressor"));
-            }
-            let mut encoder = GzEncoder::new(writer, Compression::new(6));
-            let wrote = encoder.write_all(raw).and_then(|()| encoder.try_finish());
-            refused = encoder.get_mut().failed.take().or(refused);
-            if refused.is_none() {
-                wrote?;
-            }
-        }
-        return match refused {
-            Some(e) => Err(e),
-            None => Ok(out),
-        };
-    }
+    gzip_in_pieces(raw, 4096)
+}
 
-    // One entry per block, asked for exactly: `collect` would grow the vector
-    // by doubling and abort on the growth that does not fit.
-    let mut blocks: Vec<&[u8]> =
-        crate::alloc::sized(raw.chunks(BLOCK).len(), "the report's gzip blocks")?;
-    for chunk in raw.chunks(BLOCK) {
-        blocks.push(chunk);
-    }
-    let last = blocks.len() - 1;
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, blocks.len());
+/// [`gzip`], the payload written `piece` bytes at a time.
+#[cfg(test)]
+fn gzip_in_pieces(raw: &[u8], piece: usize) -> Result<Vec<u8>> {
+    gzip_on(raw, piece, gzip_lanes())
+}
 
-    // Every allocation the workers make, and every thread started for them, is
-    // made holding `turn`, one at a time: a compressor's room is asked for and
-    // then taken ([`room_for`]), and another worker's allocation in between
-    // could take that room and turn the check into an abort. Compressing
-    // allocates nothing, so the blocks are still compressed at once. `turn`
-    // holds how many workers have made a compressor and may take a block.
-    let turn = Mutex::new(0usize);
-    let next = AtomicUsize::new(0);
-    let take = || -> Result<Vec<(usize, Vec<u8>, Crc)>> {
-        let mut mine = Vec::new();
-        let mut counted = false;
-        loop {
-            // A compressor for each block, made before the block is taken and
-            // given back once it is compressed: one held for a worker's whole
-            // run gave its room back only at the end, in holes between what
-            // the workers kept, where the compressed report found no room it
-            // found when each block's was given back at once.
-            let mut c = {
-                let mut live = my_turn(&turn);
-                // No compressor for a block that is not there: the last ones
-                // are seen here, before one is made, not after.
-                if next.load(Ordering::Relaxed) > last {
-                    *live -= usize::from(counted);
-                    return Ok(mine);
-                }
-                if room_for(&COMPRESSOR_STATE) {
-                    *live += usize::from(!counted);
-                    counted = true;
-                    Compress::new(Compression::new(6), false)
-                } else {
-                    // No room for one more: a worker that has made one takes
-                    // the blocks left. Only with room for none is the report
-                    // refused, where making one would have aborted.
-                    *live -= usize::from(counted);
-                    if *live > 0 || next.load(Ordering::Relaxed) > last {
-                        return Ok(mine);
+/// [`gzip_in_pieces`], on `workers` workers; with none, the writer
+/// compresses every block itself.
+#[cfg(test)]
+fn gzip_on(raw: &[u8], piece: usize, workers: usize) -> Result<Vec<u8>> {
+    let mut text: Vec<u8> = Vec::new();
+    let lanes = Lanes::new(gzip_lanes())?;
+    {
+        let mut out = Checked::new(&mut text, "the compressed report");
+        let got = {
+            let mut sink = Sink::new(&mut out)?;
+            sink.turn = lanes.limited.then_some(&lanes.turn);
+            let wrote = std::thread::scope(|scope| {
+                let mut gz = GzipStream::new(&mut sink, &lanes, scope);
+                gz.want = workers;
+                let mut buf = Vec::new();
+                // In the pieces a payload's writer writes, so the blocks are
+                // handed over where they are for a report.
+                payload_through(&mut buf, &mut gz, &mut |w| {
+                    for piece in raw.chunks(piece) {
+                        if let Err(e) = w.write_all(piece) {
+                            return Err(w.refused().unwrap_or_else(|| Error::new(e.to_string())));
+                        }
                     }
-                    return Err(room_refused(&COMPRESSOR_STATE, "the report's compressor"));
-                }
-            };
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            if i > last {
-                drop(c);
-                *my_turn(&turn) -= 1;
-                return Ok(mine);
-            }
-            let block = deflate(&mut c, blocks[i], i == last, &turn)?;
-            drop(c);
-            let crc = crc_of(blocks[i]);
-            let _turn = my_turn(&turn);
-            crate::alloc::push(&mut mine, (i, block, crc), "the report's gzip blocks")?;
+                    Ok(())
+                })
+            })
+            .and_then(|()| sink.flush());
+            wrote.map_err(|e| (e, sink.failed.take().is_some()))
+        };
+        if let Err((e, by_the_writer)) = got {
+            // The output buffer's own refusal is the cause.
+            return Err(if by_the_writer {
+                out.refused().unwrap_or(e)
+            } else {
+                e
+            });
         }
-    };
-
-    let mut pieces = std::thread::scope(|scope| -> Result<Vec<(usize, Vec<u8>, Crc)>> {
-        let mut handles = crate::alloc::sized(threads - 1, "the report's gzip blocks")?;
-        for _ in 1..threads {
-            let spawned = {
-                let _turn = my_turn(&turn);
-                crate::parallel::spawn_scoped(scope, take)
-            };
-            match spawned {
-                Ok(handle) => handles.push(handle),
-                // No room for another thread: those started do the rest.
-                Err(_) => break,
-            }
-        }
-        let mut all = take()?;
-        for handle in handles {
-            let more = handle
-                .join()
-                .map_err(|_| Error::new("a gzip worker panicked"))??;
-            let _turn = my_turn(&turn);
-            crate::alloc::room(&mut all, more.len(), "the report's gzip blocks")?;
-            all.extend(more);
-        }
-        Ok(all)
-    })?;
-    // The block index is unique, so an unstable sort gives the same order and
-    // allocates no scratch buffer (the stable sort's would abort at the limit).
-    pieces.sort_unstable_by_key(|(i, _, _)| *i);
-
-    // Sized exactly, header, blocks and trailer, so nothing below grows it.
-    // Half the payload, as this was once sized, is several times what a
-    // report's payload compresses to, and under a heap limit the room the
-    // compressors gave back is often a hole the exact size fits and that
-    // half does not.
-    let len = pieces.iter().map(|(_, data, _)| data.len()).sum::<usize>() + 18;
-    let mut out = crate::alloc::sized(len, "the compressed report")?;
-    // ID1, ID2, deflate, no flags, no mtime, no extra flags, unknown OS.
-    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff]);
-    let mut crc = Crc::new();
-    for (_, data, part) in &pieces {
-        out.extend_from_slice(data);
-        crc.combine(part);
     }
-    out.extend_from_slice(&crc.sum().to_le_bytes());
-    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-    Ok(out)
+    BASE64
+        .decode(&text)
+        .map_err(|e| Error::new(format!("the base64 does not decode: {e}")))
 }
 
 /// The gzip workers' turn to allocate ([`gzip`]).
@@ -669,6 +1514,191 @@ mod gzip_tests {
         }
     }
 
+    /// Base's gzip of a whole payload: one encoder for a block or less, else
+    /// one compressor a block.
+    fn whole(raw: &[u8]) -> Vec<u8> {
+        if raw.len() > BLOCK {
+            return one_compressor_a_block(raw);
+        }
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::new(6));
+        encoder.write_all(raw).expect("gzip");
+        encoder.finish().expect("gzip")
+    }
+
+    /// A payload written as it is made, its blocks handed to the lanes as it
+    /// goes, gzips to the bytes the whole payload does: at a block's edges
+    /// and at the edges of what the lanes hold at once, either side of them,
+    /// and in pieces that cut the blocks anywhere.
+    #[test]
+    fn a_payload_streamed_through_the_lanes_gzips_to_the_bytes_of_the_whole() {
+        let held = Lanes::new(gzip_lanes()).expect("lanes").budget * BLOCK;
+        for n in [
+            0,
+            1,
+            BLOCK - 1,
+            BLOCK,
+            BLOCK + 1,
+            2 * BLOCK + 1,
+            held - 1,
+            held,
+            held + 1,
+            held + BLOCK,
+            2 * held + 3,
+        ] {
+            let raw = payload(n);
+            for piece in [1 << 20, 4096, 977] {
+                assert!(
+                    gzip_in_pieces(&raw, piece).expect("gzip") == whole(&raw),
+                    "at {n} bytes in pieces of {piece}"
+                );
+            }
+        }
+        // A piece at a time of a byte or two, for a payload that crosses
+        // what the lanes hold: slow, so one size.
+        let raw = payload(held + BLOCK / 3);
+        assert!(gzip_in_pieces(&raw, 3).expect("gzip") == whole(&raw));
+        // A row longer than the lanes hold goes as one unit of many blocks.
+        let raw = payload(3 * held + 5);
+        assert!(gzip_in_pieces(&raw, held + BLOCK + 7).expect("gzip") == whole(&raw));
+    }
+
+    /// With one worker, or none started (no room for a thread), the blocks
+    /// are compressed all the same, the writer taking them where no worker
+    /// is left: the same bytes.
+    #[test]
+    fn with_one_worker_or_none_the_bytes_are_the_same() {
+        let held = Lanes::new(gzip_lanes()).expect("lanes").budget * BLOCK;
+        for n in [BLOCK + 1, held + BLOCK + 3] {
+            let raw = payload(n);
+            for workers in [0, 1] {
+                assert!(
+                    gzip_on(&raw, 4096, workers).expect("gzip") == whole(&raw),
+                    "at {n} bytes on {workers} workers"
+                );
+            }
+        }
+    }
+
+    /// base64 of bytes that come a piece at a time is the encoding of them
+    /// all, padding at the end only.
+    #[test]
+    fn base64_in_pieces_is_the_encoding_of_the_whole() {
+        let raw = payload(SINK * 3 + 5);
+        for pieces in [
+            [1usize, 2, 3, 4],
+            [5, 7, 11, 13],
+            [SINK - 1, 1, SINK + 1, 2],
+        ] {
+            let mut text = Vec::new();
+            {
+                let mut out = Checked::new(&mut text, "base64");
+                let mut sink = Sink::new(&mut out).expect("sink");
+                let mut b64 = Base64 { held: [0; 3], n: 0 };
+                let mut at = 0;
+                for &size in pieces.iter().cycle() {
+                    if at == raw.len() {
+                        break;
+                    }
+                    let end = (at + size).min(raw.len());
+                    b64.put(&mut sink, &raw[at..end]).expect("put");
+                    at = end;
+                }
+                b64.finish(&mut sink).expect("finish");
+                sink.flush().expect("flush");
+            }
+            assert!(text == BASE64.encode(&raw).into_bytes(), "{pieces:?}");
+        }
+    }
+
+    /// A plain payload's batches are cut anywhere, inside a character too:
+    /// the text written is the whole payload's, every `<` escaped; a payload
+    /// that is not UTF-8 is refused.
+    #[test]
+    fn a_plain_payload_in_batches_is_the_whole_escaped() {
+        let mut text = String::new();
+        while text.len() < BLOCK * 3 {
+            text.push_str("<a é 漢 🦀 b>");
+        }
+        let want = text.replace('<', "\\u003c");
+        for piece in [1, 5, 4096, 1 << 20] {
+            let mut page = Vec::new();
+            {
+                let mut out = Checked::new(&mut page, "the report");
+                let mut sink = Sink::new(&mut out).expect("sink");
+                let mut buf = Vec::new();
+                let mut script = ScriptText { sink: &mut sink };
+                payload_through(&mut buf, &mut script, &mut |w| {
+                    for part in text.as_bytes().chunks(piece) {
+                        w.write_all(part).map_err(|e| Error::new(e.to_string()))?;
+                    }
+                    Ok(())
+                })
+                .expect("written");
+                sink.flush().expect("flush");
+            }
+            assert!(page == want.as_bytes(), "in pieces of {piece}");
+        }
+        let mut page = Vec::new();
+        let mut out = Checked::new(&mut page, "the report");
+        let mut sink = Sink::new(&mut out).expect("sink");
+        let mut buf = Vec::new();
+        let mut script = ScriptText { sink: &mut sink };
+        let got = payload_through(&mut buf, &mut script, &mut |w| {
+            w.write_all(b"{\"a\":\"\xff\"}")
+                .map_err(|e| Error::new(e.to_string()))
+        });
+        assert!(got.is_err_and(|e| e.to_string().contains("not UTF-8")));
+    }
+
+    /// A writer that fails once it has taken `left` bytes.
+    struct FailsAfter {
+        left: usize,
+        took: usize,
+    }
+
+    impl Write for FailsAfter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.len() > self.left {
+                return Err(io::Error::new(io::ErrorKind::StorageFull, "disk full"));
+            }
+            self.left -= buf.len();
+            self.took += buf.len();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A writer's error part way through a report is the writer's error, not
+    /// the symptom the payload's writers then meet; and the bytes written
+    /// before it are the report's own.
+    #[test]
+    fn a_write_error_part_way_is_the_writers() {
+        let raw = payload(BLOCK * 20 + 3);
+        for compress in [true, false] {
+            for left in [0, 100, SINK + 1, 3 * SINK] {
+                let mut out = FailsAfter { left, took: 0 };
+                let got = write_html("t", compress, &mut out, &mut |w| {
+                    for part in raw.chunks(4096) {
+                        if let Err(e) = w.write_all(part) {
+                            return Err(w.refused().unwrap_or_else(|| Error::new(e.to_string())));
+                        }
+                    }
+                    Ok(())
+                });
+                match got {
+                    Err(WriteError::Write(e)) => {
+                        assert_eq!(e.kind(), io::ErrorKind::StorageFull, "{compress} {left}")
+                    }
+                    other => panic!("{compress} {left}: {other:?}"),
+                }
+                assert!(out.took <= left);
+            }
+        }
+    }
+
     /// Runs this test binary again for the test `name` alone, with `CHILD`
     /// set to `value`; the child's exit status (`None`: it hung) and stderr.
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -757,8 +1787,11 @@ mod gzip_tests {
         }
         let mut answered = Vec::new();
         let mut refused = Vec::new();
-        // From nothing to about four compressors and their blocks' output.
-        for room in (0..=2048).step_by(64) {
+        // From nothing to the blocks the lanes hold, about four compressors
+        // and their blocks' output: the payload is written into the gzip as
+        // a report's is, so its blocks in flight are taken under the limit
+        // too.
+        for room in (0..=6144).step_by(128) {
             let (status, stderr) = child(
                 "gzip_under_any_limit_answers_or_refuses_and_never_aborts",
                 &(room << 10).to_string(),
@@ -777,6 +1810,83 @@ mod gzip_tests {
         assert!(
             !answered.is_empty() && !refused.is_empty(),
             "answered at {answered:?} KB, refused at {refused:?} KB"
+        );
+    }
+
+    /// The directory a refusal test and its children share, named by the
+    /// parent's process id.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn shared_dir(parent: u32) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("compara-report-refused-{parent}"))
+    }
+
+    /// A report refused part way, at a heap limit, leaves the file at its
+    /// name as it was and nothing beside it. The report is written as it is
+    /// made, into a file beside the name ([`crate::output::Output`]), so a
+    /// refusal can come once some of it is written; the file is moved onto
+    /// the name only once the report is whole. Each limit runs in a child,
+    /// as the gzip's do; some runs must be refused after bytes were written.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_report_refused_part_way_leaves_the_file_there_as_it_was() {
+        const NAME: &str = "a_report_refused_part_way_leaves_the_file_there_as_it_was";
+        const BEFORE: &[u8] = b"the report before";
+        if let Some(room) = no_room::asked() {
+            let dir = shared_dir(std::os::unix::process::parent_id());
+            match no_room::report_with(room, &dir) {
+                Ok(()) => eprintln!("answered"),
+                Err((m, writing)) => {
+                    assert!(m.starts_with("out of memory: "), "{m}");
+                    let when = if writing { "writing" } else { "before" };
+                    eprintln!("refused {when}: {m}");
+                }
+            }
+            return;
+        }
+        let dir = shared_dir(std::process::id());
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        crate::gendata::generate_as(
+            30_000,
+            &dir.join("a.csv"),
+            &dir.join("b.csv"),
+            7,
+            crate::gendata::Format::Csv,
+            crate::gendata::Compression::None,
+        )
+        .expect("the generator");
+        let mut part_way = 0;
+        let mut answered = 0;
+        for room in (0..=12 << 10).step_by(256) {
+            std::fs::write(dir.join("r.html"), BEFORE).expect("write");
+            let (status, stderr) = child(NAME, &(room << 10).to_string());
+            assert!(
+                status.is_some_and(|s| s.success()),
+                "at {room} KB of headroom the child ended with {status:?} (None: it \
+                 hung):\n{stderr}"
+            );
+            let page = std::fs::read(dir.join("r.html")).expect("r.html");
+            if stderr.contains("answered") {
+                answered += 1;
+                assert!(page.starts_with(b"<!doctype html>"), "at {room} KB");
+            } else {
+                assert!(
+                    page == BEFORE,
+                    "at {room} KB the file was changed: {stderr}"
+                );
+                part_way += usize::from(stderr.contains("refused writing"));
+            }
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .expect("dir")
+                .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["a.csv", "b.csv", "r.html"], "at {room} KB");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(answered > 0, "no run answered");
+        assert!(
+            part_way > 0,
+            "no run was refused part way through the report"
         );
     }
 
@@ -821,6 +1931,40 @@ mod gzip_tests {
                 .expect("VmData");
             let kb: String = line.chars().filter(char::is_ascii_digit).collect();
             kb.parse::<u64>().expect("a number") * 1024
+        }
+
+        /// The report of `dir`'s pair written to its `r.html`, as `-o` writes
+        /// it, under a heap limit `room` bytes above what is in use once the
+        /// comparison is made; refused, the message and whether the report
+        /// was being written (its file opened beside the name) when it was.
+        pub fn report_with(room: u64, dir: &std::path::Path) -> Result<(), (String, bool)> {
+            let mut opt = crate::Options::with_key(["account_id", "txn_id"]);
+            let result = crate::engine::compare(&dir.join("a.csv"), &dir.join("b.csv"), &mut opt)
+                .expect("compare");
+            while crate::alloc::release_reserve() {}
+            let was = data_limit();
+            let cap = data_in_use() + room;
+            let new = RLimit {
+                cur: cap,
+                max: was.max,
+            };
+            // SAFETY: a valid rlimit whose soft limit is at most the hard one.
+            assert_eq!(unsafe { setrlimit(RLIMIT_DATA, &new) }, 0);
+            crate::memory::one_heap_under_limit();
+            let got = (|| {
+                let path = dir.join("r.html");
+                let mut out = crate::output::Output::create_staged(&path)
+                    .map_err(|e| (e.to_string(), false))?
+                    .expect("a file in a directory of the test's own is staged");
+                match super::super::write(&result, true, &mut out) {
+                    Ok(_) => out.commit().map_err(|e| (e.to_string(), true)),
+                    Err(super::super::WriteError::Refused(e)) => Err((e.to_string(), true)),
+                    Err(super::super::WriteError::Write(e)) => Err((e.to_string(), true)),
+                }
+            })();
+            // SAFETY: `was` is the rlimit getrlimit filled in above.
+            let _ = unsafe { setrlimit(RLIMIT_DATA, &was) };
+            got
         }
 
         /// The gzip of a payload over three blocks, under a heap limit

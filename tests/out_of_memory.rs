@@ -1465,8 +1465,11 @@ fn the_report_of_a_parquet_pair_refuses_at_the_heap_limit_rather_than_abort() {
     let mut report_refused = 0;
     // The rows are held packed since, and the report is made below 80 MB,
     // where this scan used to start: it starts lower, where the lists and
-    // the payload are refused.
-    for cap_mb in (40..=112).step_by(8) {
+    // the payload are refused. The payload is written as it is made since,
+    // which moved the first limit that answers down again, so the steps are
+    // finer: where a run is refused at the edge depends on how the threads
+    // interleaved.
+    for cap_mb in (32..=96).step_by(4) {
         let run = run_script(cap_mb * 1024, &a, &b, &out_flag);
         match run.code {
             Some(0 | 1) => {}
