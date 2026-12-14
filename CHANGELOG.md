@@ -74,6 +74,17 @@ All notable changes to this project are documented here. The format follows
   takes longer inside a container than outside it. Nearer the limit, or
   with no estimate, every file is written behind as before.
   `COMPARA_PHASES` prints how much is left to the page cache.
+- The estimate behind that line counts what a report takes now that it is
+  written as it is made from rows kept packed: a run with a report of two
+  200,000-row CSV files at four threads is estimated at 201 MB, where it was
+  445 MB, so it gets an arena a thread under a heap limit of 402 MB and up,
+  where it needed 889 MB. The estimate also counts the inputs' bytes (a text
+  file's size, a compressed one's expansion, what a Parquet file's pages
+  expand to), as what a report and an export hold and what Parquet decodes
+  goes with them: with rows and cells alone, rows 1 KB or 4 KB wide took up
+  to seven times the estimate, so such a run was given an arena a thread,
+  and started its threads without the check, under limits it came near.
+  `compara env` names the row size its example assumes.
 
 ### Fixed
 
