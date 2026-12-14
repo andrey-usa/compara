@@ -159,6 +159,13 @@ All notable changes to this project are documented here. The format follows
   (exit 2), and the files are written from the rows the join holds, without
   the copy, so CSV runs in the band of limits where that copy aborted them
   now answer.
+- A refusal or error on two Parquet files met after they were read --
+  comparing them, writing the export files (`--export-dir`) or making the
+  report -- was said after "reading the Parquet files:", as if the files
+  were at fault. It now names the stage it met: "comparing the Parquet
+  files:", "writing the export files:" or "making the report:"; the same
+  with `--engine turbo`, and for a Parquet file against a text one
+  ("comparing the files:"). Exit codes and answers are unchanged.
 - A gzip or zstd input under a heap limit could abort (exit 134, "memory
   allocation of 1048576 bytes failed") while it was expanded: its read
   buffer, the zstd decoder's own and the buffer it is expanded into had no
