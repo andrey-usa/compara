@@ -1293,6 +1293,13 @@ fn gzip_in_pieces(raw: &[u8], piece: usize) -> Result<Vec<u8>> {
 /// compresses every block itself.
 #[cfg(test)]
 fn gzip_on(raw: &[u8], piece: usize, workers: usize) -> Result<Vec<u8>> {
+    decode(&gzip_text_on(raw, piece, workers)?)
+}
+
+/// The base64 text a gzip of `raw` is written into, as the report's file
+/// holds it ([`gzip_on`]).
+#[cfg(test)]
+fn gzip_text_on(raw: &[u8], piece: usize, workers: usize) -> Result<Vec<u8>> {
     let mut text: Vec<u8> = Vec::new();
     let lanes = Lanes::new(gzip_lanes())?;
     {
@@ -1327,8 +1334,14 @@ fn gzip_on(raw: &[u8], piece: usize, workers: usize) -> Result<Vec<u8>> {
             });
         }
     }
+    Ok(text)
+}
+
+/// The gzip in a payload's base64 text.
+#[cfg(test)]
+fn decode(text: &[u8]) -> Result<Vec<u8>> {
     BASE64
-        .decode(&text)
+        .decode(text)
         .map_err(|e| Error::new(format!("the base64 does not decode: {e}")))
 }
 
@@ -1986,10 +1999,13 @@ mod gzip_tests {
             assert_eq!(unsafe { setrlimit(RLIMIT_DATA, &new) }, 0);
             // One arena for every thread, as the binary has under a limit.
             crate::memory::one_heap_under_limit();
-            let got = super::gzip(&raw);
+            let text = super::gzip_text_on(&raw, 4096, super::gzip_lanes());
             // SAFETY: `was` is the rlimit getrlimit filled in above.
             let _ = unsafe { setrlimit(RLIMIT_DATA, &was) };
-            got
+            // Decoded with the limit lifted: the decode is the test's own,
+            // and under the limit its one large allocation aborted where the
+            // report's own writing had answered.
+            super::decode(&text?)
         }
     }
 }
