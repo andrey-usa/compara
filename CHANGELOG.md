@@ -116,6 +116,13 @@ All notable changes to this project are documented here. The format follows
   (exit 2), and the files are written from the rows the join holds, without
   the copy, so CSV runs in the band of limits where that copy aborted them
   now answer.
+- A gzip or zstd input under a heap limit could abort (exit 134, "memory
+  allocation of 1048576 bytes failed") while it was expanded: its read
+  buffer, the zstd decoder's own and the buffer it is expanded into had no
+  refusal. They are now taken with one, and the decoders read through the
+  one buffer rather than a second of their own; the runs in the band where
+  it aborted (the 200,000-row pair, about 6.3-7.9 MB) are refused, naming
+  the buffer and the limit (exit 2). The expanded bytes are unchanged.
 - With `--export-dir` under a heap limit, `turbo` could abort (exit 134,
   "memory allocation of 262144 bytes failed") writing the changed rows'
   file: it gathered each block of 16,384 rows into a list of its own. The
