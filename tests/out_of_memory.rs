@@ -1463,26 +1463,51 @@ fn the_report_of_a_parquet_pair_refuses_at_the_heap_limit_rather_than_abort() {
 
     let mut failed = Vec::new();
     let mut report_refused = 0;
-    // The rows are held packed since, and the report is made below 80 MB,
-    // where this scan used to start: it starts lower, where the lists and
-    // the payload are refused. The payload is written as it is made since,
-    // which moved the first limit that answers down again, so the steps are
-    // finer: where a run is refused at the edge depends on how the threads
-    // interleaved.
-    for cap_mb in (32..=96).step_by(4) {
-        let run = run_script(cap_mb * 1024, &a, &b, &out_flag);
-        match run.code {
-            Some(0 | 1) => {}
-            Some(2) if run.stderr.contains("out of memory") && run.stderr.contains("needs") => {
-                report_refused += usize::from(run.stderr.contains("report"));
+    let mut lowest_answer: Option<usize> = None;
+    let scan = |caps: &mut dyn Iterator<Item = usize>,
+                failed: &mut Vec<String>,
+                report_refused: &mut usize,
+                lowest_answer: &mut Option<usize>| {
+        for cap_kb in caps {
+            let run = run_script(cap_kb, &a, &b, &out_flag);
+            match run.code {
+                Some(0 | 1) => {
+                    *lowest_answer = Some(lowest_answer.map_or(cap_kb, |low| low.min(cap_kb)));
+                }
+                Some(2) if run.stderr.contains("out of memory") && run.stderr.contains("needs") => {
+                    *report_refused += usize::from(run.stderr.contains("report"));
+                }
+                _ => failed.push(format!(
+                    "{} KB: exit {:?}{}: {}",
+                    cap_kb,
+                    run.code,
+                    if run.hung { " (hung)" } else { "" },
+                    run.stderr.trim()
+                )),
             }
-            _ => failed.push(format!(
-                "{cap_mb} MB: exit {:?}{}: {}",
-                run.code,
-                if run.hung { " (hung)" } else { "" },
-                run.stderr.trim()
-            )),
         }
+    };
+    // The rows are held packed, and the payload is written as it is made, so
+    // the report needs only a few MB more than reading the files: the band
+    // where a run is refused at the report is narrower than these steps on
+    // some machines, and where it sits depends on how the threads interleave.
+    scan(
+        &mut (32..=96).step_by(4).map(|mb| mb * 1024),
+        &mut failed,
+        &mut report_refused,
+        &mut lowest_answer,
+    );
+    // Where the steps missed it, it lies just below the lowest limit that
+    // answered: looked for there in quarter-MB steps.
+    if report_refused == 0
+        && let Some(low) = lowest_answer
+    {
+        scan(
+            &mut (low.saturating_sub(4096)..low).step_by(256),
+            &mut failed,
+            &mut report_refused,
+            &mut lowest_answer,
+        );
     }
     let _ = fs::remove_dir_all(&dir);
     assert!(
