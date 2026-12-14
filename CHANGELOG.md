@@ -97,6 +97,14 @@ All notable changes to this project are documented here. The format follows
   with one shared. `native` writes an export from the rows it holds, so an
   export no longer adds to its estimate. The other engines' estimates are
   unchanged.
+- With a report (`-o`), `native`'s estimate is the larger of what it holds
+  with the copies it makes of the rows the report shows, and the report, not
+  the rows and the report added up: it drops the rows it holds before the
+  report is made from the copies. A run with `-o` of two 200,000-row CSV
+  files at four threads is estimated at 342 MB, where it was 392 MB (it
+  took 131 MB), and gets an arena a thread from a heap limit of 684 MB,
+  where it got one from 784 MB. The other engines' estimates, and
+  `native`'s without a report, are unchanged.
 
 ### Fixed
 
