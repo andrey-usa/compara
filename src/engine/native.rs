@@ -14,9 +14,17 @@ use crate::error::{Error, Result};
 use crate::options::Options;
 use crate::phases::Phases;
 use crate::rowstore::{RowStore, join};
-use crate::sections::{ExportDir, sections};
+use crate::sections::{ExportDir, packed_result};
 
-pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResult> {
+/// Compares two CSV files. With `want_packed`, the report's rows come back
+/// still packed ([`EngineResult::packed`]), for the report to be written
+/// from; without it, as the sections' cells.
+pub fn compare(
+    a_path: &Path,
+    b_path: &Path,
+    opt: &Options,
+    want_packed: bool,
+) -> Result<EngineResult> {
     let a_header = read_header(a_path, opt)?;
     let b_header = read_header(b_path, opt)?;
     let resolved = resolve(&a_header, &b_header, opt)?;
@@ -65,8 +73,11 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
         joined.export(&ExportDir::of(opt)?, opt, &resolved.compared)?;
     }
     let meta = resolved.meta(&opt.key, a_header.len(), b_header.len())?;
-    let joined = joined.into_joined(opt)?;
-    let out = sections(meta, joined, dup_a, dup_b, opt, &resolved.compared)?;
+    let packed = joined.into_packed(opt, &resolved.compared)?;
+    // The rows the report shows are copied out: the stores go here, before
+    // the report or the cells are made from the copies.
+    drop((a, b));
+    let out = packed_result(meta, packed, dup_a, dup_b, opt, want_packed)?;
     phases.mark("assemble");
     Ok(out)
 }

@@ -51,6 +51,17 @@ impl<'a> Checked<'a> {
     pub(crate) fn refused(&mut self) -> Option<Error> {
         self.failed.take()
     }
+
+    /// The buffer, with room for `bytes` more, for a writer that knows the
+    /// most it will write: it asks once and writes straight into the buffer,
+    /// not a call through this writer's check for each piece of a row.
+    pub(crate) fn with_room(&mut self, bytes: usize) -> std::io::Result<&mut Vec<u8>> {
+        if let Err(e) = crate::alloc::room(self.out, bytes, self.what) {
+            self.failed = Some(e);
+            return Err(std::io::Error::other("out of memory"));
+        }
+        Ok(self.out)
+    }
 }
 
 impl Write for Checked<'_> {

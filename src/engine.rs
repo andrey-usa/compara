@@ -150,7 +150,7 @@ fn run(
         if requested == Engine::Turbo {
             // A damaged file is the usual reason this fails: say what was
             // being read, not that an engine broke.
-            return turbo::compare(a, b, opt)
+            return turbo::compare(a, b, opt, want_packed)
                 .map(|r| (r, Engine::Turbo.label().to_string()))
                 .map_err(|e| e.context_unless_input("reading the Parquet files: "));
         }
@@ -165,7 +165,7 @@ fn run(
         match pqdiff::compare(a, b, opt) {
             Ok(result) => return Ok((result, "parquet".to_string())),
             Err(e) if e.is_unsupported() => {
-                return turbo::compare(a, b, opt)
+                return turbo::compare(a, b, opt, want_packed)
                     .map(|r| (r, Engine::Turbo.label().to_string()))
                     .map_err(|turbo_err| {
                         // Both refusals: the first says what the fast path could
@@ -181,7 +181,7 @@ handles more of the format, could not read them either: {turbo_err}"
         }
     }
     if a_pq || b_pq {
-        return turbo::compare(a, b, opt)
+        return turbo::compare(a, b, opt, want_packed)
             .map(|r| (r, Engine::Turbo.label().to_string()))
             .map_err(|e| e.context_unless_input("reading the Parquet file: "));
     }
@@ -211,9 +211,9 @@ handles more of the format, could not read them either: {turbo_err}"
             .map_or(0, |(before, now)| now.saturating_sub(before))
     };
     let result = match engine {
-        Engine::Turbo => turbo::compare(a, b, opt),
+        Engine::Turbo => turbo::compare(a, b, opt, want_packed),
         Engine::SortMerge => sortmerge::compare(a, b, opt, want_packed),
-        Engine::Native => native::compare(a, b, opt),
+        Engine::Native => native::compare(a, b, opt, want_packed),
         Engine::Auto => unreachable!("auto is resolved before this point"),
     };
     match result {
@@ -247,7 +247,7 @@ handles more of the format, could not read them either: {turbo_err}"
             crate::alloc::hold_reserve();
             let result = match other {
                 Engine::SortMerge => sortmerge::compare_after(a, b, opt, held(), want_packed),
-                _ => native::compare(a, b, opt),
+                _ => native::compare(a, b, opt, want_packed),
             };
             result
                 .map(|r| (r, other.label().to_string()))

@@ -1688,16 +1688,7 @@ impl Merged {
             removed,
             exporting: _,
         } = self;
-        let rows = row_headers(key, compared)?;
-        let both = changed_headers(key, compared)?;
-        Ok(PackedReport {
-            counts,
-            columns,
-            changed: PackedList::new(changed, key.to_vec()),
-            added: PackedList::new(added, crate::alloc::names(&rows)?),
-            removed: PackedList::new(removed, rows),
-            both,
-        })
+        PackedReport::new(counts, columns, [changed, added, removed], key, compared)
     }
 }
 
@@ -1714,6 +1705,70 @@ pub struct PackedReport {
 }
 
 impl PackedReport {
+    /// The report of a join whose lists, changed, added and removed, are
+    /// held packed: by this engine's merge, or by `native` and `turbo` from
+    /// the rows they picked out of their stores.
+    ///
+    /// The headers' names are copied with a check: a header's field can be
+    /// megabytes long, and these copies come after the join, beside the rows
+    /// it kept (a 6 MB name aborted here at 96 and 128 MB).
+    pub(crate) fn new(
+        counts: Counts,
+        columns: Vec<ColumnStat>,
+        [changed, added, removed]: [Capped; 3],
+        key: &[String],
+        compared: &[String],
+    ) -> Result<PackedReport> {
+        let rows = row_headers(key, compared)?;
+        let both = changed_headers(key, compared)?;
+        Ok(PackedReport {
+            counts,
+            columns,
+            changed: PackedList::new(changed, crate::alloc::names(key)?),
+            added: PackedList::new(added, crate::alloc::names(&rows)?),
+            removed: PackedList::new(removed, rows),
+            both,
+        })
+    }
+
+    /// The lists as the report's cells, capped as [`Section::capped`] caps
+    /// them, for a caller that wants the cells rather than the payload (the
+    /// library's [`crate::compare`]). Each list's packed rows go as its
+    /// cells are built.
+    pub(crate) fn into_sections(self) -> Result<(Section, Section, Section)> {
+        let PackedReport {
+            changed,
+            added,
+            removed,
+            ..
+        } = self;
+        let section = |list: PackedList| -> Result<Section> {
+            let PackedList { cap, cols } = list;
+            let max = cap.cap;
+            // The cap and one more, which says it was reached: a list held
+            // for an export holds every row.
+            let rows = cap.into_first_cells(max.saturating_add(1))?;
+            Ok(Section::capped(cols, rows, max))
+        };
+        Ok((section(changed)?, section(added)?, section(removed)?))
+    }
+
+    /// Whether `other` holds the same rows in every list, as the payload
+    /// would write them: for a join checked against another (the fused
+    /// join's, when it is forced).
+    pub(crate) fn same_rows(&self, other: &PackedReport) -> Result<bool> {
+        for (x, y) in [
+            (&self.changed, &other.changed),
+            (&self.added, &other.added),
+            (&self.removed, &other.removed),
+        ] {
+            if x.len() != y.len() || x.truncated() != y.truncated() || x.json()? != y.json()? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// The report's own facts, for the payload's head.
     pub fn head<'a>(&'a self, meta: &'a crate::contract::Meta) -> PayloadHead<'a> {
         PayloadHead {
@@ -1752,6 +1807,20 @@ pub struct PackedList {
 impl PackedList {
     fn new(cap: Capped, cols: Vec<String>) -> Self {
         PackedList { cap, cols }
+    }
+}
+
+impl PackedList {
+    /// The rows the report shows, as the payload writes them.
+    fn json(&self) -> Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        let mut out = Checked::new(&mut buf, "a report's list of rows");
+        for i in 0..self.len() {
+            if let Err(e) = self.write_row(i, &mut out) {
+                return Err(out.refused().unwrap_or_else(|| Error::new(e.to_string())));
+            }
+        }
+        Ok(buf)
     }
 }
 
@@ -1829,7 +1898,7 @@ fn skip_key(
 /// "memory allocation of 1572864 bytes failed" -- the added rows' list
 /// doubling past 32,768 rows -- at `ulimit -d` 10-28 MB.
 #[derive(Debug)]
-struct Capped {
+pub(crate) struct Capped {
     /// The rows held: an added or removed row whole, a changed row's key.
     rows: Packed,
     /// A changed row's differing cells, a row each: its A side and its B side.
@@ -1849,15 +1918,15 @@ struct Capped {
 
 /// The report's row lists, in a refusal. A list held for `--export-dir`
 /// is every row, which `--max-rows` does not shorten.
-const CHANGED: [&str; 2] = [
+pub(crate) const CHANGED: [&str; 2] = [
     "the report's list of changed rows",
     "the changed rows for the export",
 ];
-const ADDED: [&str; 2] = [
+pub(crate) const ADDED: [&str; 2] = [
     "the report's list of added rows",
     "the added rows for the export",
 ];
-const REMOVED: [&str; 2] = [
+pub(crate) const REMOVED: [&str; 2] = [
     "the report's list of removed rows",
     "the removed rows for the export",
 ];
@@ -1865,7 +1934,7 @@ const FEWER_ROWS: &str = ", or a lower `--max-rows` lists fewer";
 
 impl Capped {
     /// A list of added or removed rows, `width` cells wide.
-    fn new(cap: usize, unbounded: bool, what: [&'static str; 2], width: usize) -> Self {
+    pub(crate) fn new(cap: usize, unbounded: bool, what: [&'static str; 2], width: usize) -> Self {
         Self {
             rows: Packed::new(width),
             diffs: Packed::new(2),
@@ -1880,7 +1949,7 @@ impl Capped {
     }
 
     /// A list of changed rows, whose keys are `key_size` cells.
-    fn changed(cap: usize, key_size: usize) -> Self {
+    pub(crate) fn changed(cap: usize, key_size: usize) -> Self {
         Self {
             changed: true,
             ..Self::new(cap, false, CHANGED, key_size)
@@ -1897,7 +1966,7 @@ impl Capped {
     /// An added or removed row: the first row of `row`.
     fn push_row(&mut self, row: &Packed) -> Result<()> {
         if self.count() {
-            self.keep(row)?;
+            self.keep(row, 0)?;
         }
         Ok(())
     }
@@ -1914,18 +1983,73 @@ impl Capped {
         if !self.count() {
             return Ok(());
         }
-        self.keep(a)?;
+        self.hold_changed_of(a, 0, b, 0, key_size, differing)
+    }
+
+    /// For an engine that picks the rows a list holds itself (`native`,
+    /// `turbo`): row `at` of `rows`, held whatever the cap, and not counted
+    /// ([`Capped::set_total`] says how many there were).
+    pub(crate) fn hold_row_of(&mut self, rows: &Packed, at: usize) -> Result<()> {
+        self.keep(rows, at)
+    }
+
+    /// The changed row of `a`'s row `ra` against `b`'s row `rb`, held as
+    /// [`Capped::push_changed`] holds one, whatever the cap, and not counted.
+    pub(crate) fn hold_changed_of(
+        &mut self,
+        a: &Packed,
+        ra: usize,
+        b: &Packed,
+        rb: usize,
+        key_size: usize,
+        differing: &[u32],
+    ) -> Result<()> {
+        self.keep(a, ra)?;
         for &i in differing {
             let c = key_size + i as usize;
-            let (x, y) = (a.cell(0, c), b.cell(0, c));
-            let text = x.map_or(0, str::len) + y.map_or(0, str::len);
-            if !self.diffs.try_room(text) {
-                return Err(self.refusal(self.diffs.bytes() + text + 16));
-            }
-            self.diffs.push([x, y])?;
-            room_for_one(&mut self.columns).map_err(|bytes| self.refusal(bytes))?;
-            self.columns.push(i);
+            self.hold_diff(i, a.cell(ra, c), b.cell(rb, c))?;
         }
+        self.end_diffs()
+    }
+
+    /// A row given as its values, held whatever the cap and not counted: an
+    /// added or removed row's every cell, or a changed row's key.
+    pub(crate) fn hold_values(&mut self, cells: &[Val]) -> Result<()> {
+        let text = cells.iter().flatten().map(String::len).sum::<usize>();
+        if !self.rows.try_room(text) {
+            return Err(self.refusal(self.rows.bytes() + text + cells.len() * 4 + 8));
+        }
+        // The room for the whole row is had: this push does not grow.
+        self.rows.push(cells.iter().map(Option::as_deref))
+    }
+
+    /// A changed row given as its key's values and its differing cells,
+    /// held whatever the cap and not counted.
+    pub(crate) fn hold_changed_values(&mut self, key: &[Val], cells: &[CellDiff]) -> Result<()> {
+        self.hold_values(key)?;
+        for d in cells {
+            let column = u32::try_from(d.column)
+                .map_err(|_| Error::new("a report's row has more than 4 billion columns"))?;
+            self.hold_diff(column, d.a.as_deref(), d.b.as_deref())?;
+        }
+        self.end_diffs()
+    }
+
+    /// One differing cell of the changed row being held: its compared
+    /// column and its two sides.
+    fn hold_diff(&mut self, column: u32, x: Option<&str>, y: Option<&str>) -> Result<()> {
+        let text = x.map_or(0, str::len) + y.map_or(0, str::len);
+        if !self.diffs.try_room(text) {
+            return Err(self.refusal(self.diffs.bytes() + text + 16));
+        }
+        self.diffs.push([x, y])?;
+        room_for_one(&mut self.columns).map_err(|bytes| self.refusal(bytes))?;
+        self.columns.push(column);
+        Ok(())
+    }
+
+    /// Ends the changed row being held: its differing cells end here.
+    fn end_diffs(&mut self) -> Result<()> {
         let end = u32::try_from(self.columns.len())
             .map_err(|_| Error::new("a report's list holds more than 4 billion cells"))?;
         room_for_one(&mut self.diff_ends).map_err(|bytes| self.refusal(bytes))?;
@@ -1933,13 +2057,123 @@ impl Capped {
         Ok(())
     }
 
-    /// The first `rows.width()` cells of `row`'s first row, held.
-    fn keep(&mut self, row: &Packed) -> Result<()> {
+    /// How many rows the list had in all, for a list whose rows were held
+    /// rather than pushed: the report says it was truncated by this.
+    pub(crate) fn set_total(&mut self, total: i64) {
+        self.total = total;
+    }
+
+    /// How many rows are held.
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Cell `i` of held row `r`: for an added or removed row, any of its
+    /// cells; for a changed row, its key's.
+    pub(crate) fn cell(&self, r: usize, i: usize) -> Option<&str> {
+        self.rows.cell(r, i)
+    }
+
+    /// `more`'s rows held after this list's, in their order: the lists of
+    /// parts of one list, made apart and put end to end.
+    pub(crate) fn append(&mut self, more: &Capped) -> Result<()> {
+        let width = self.rows.width();
+        for r in 0..more.rows.len() {
+            self.keep(&more.rows, r)?;
+            if self.changed {
+                for d in more.diff_range(r) {
+                    let column = more.columns[d];
+                    self.hold_diff(column, more.diffs.cell(d, 0), more.diffs.cell(d, 1))?;
+                }
+                self.end_diffs()?;
+            }
+        }
+        debug_assert_eq!(width, more.rows.width());
+        self.total += more.total;
+        Ok(())
+    }
+
+    /// The same list, its rows in the order of their keys' first `key_size`
+    /// cells ([`Packed::key_order`]), the held row's place breaking ties.
+    /// Rows already in that order are left as they are; otherwise the rows
+    /// are copied in their new order, and this list's go when it returns.
+    pub(crate) fn in_key_order(self, key_size: usize) -> Result<Capped> {
+        let n = self.rows.len();
+        let rows = &self.rows;
+        // Each row's first key cell, for the compare to decide on most of the
+        // time without finding where each cell starts and ends; without the
+        // room for them, the compare finds them every time.
+        let mut firsts: Vec<Option<&[u8]>> = Vec::new();
+        if key_size > 0 && firsts.try_reserve_exact(n).is_ok() {
+            firsts.extend((0..n).map(|r| rows.cell_bytes(r, 0)));
+        }
+        let before = |x: usize, y: usize| {
+            let first = match (firsts.get(x), firsts.get(y)) {
+                (Some(Some(p)), Some(Some(q))) => p.cmp(q),
+                (Some(None), Some(Some(_))) => Ordering::Greater,
+                (Some(Some(_)), Some(None)) => Ordering::Less,
+                _ => Ordering::Equal,
+            };
+            first.then_with(|| rows.key_order(x, rows, y, key_size).then(x.cmp(&y)))
+        };
+        if (1..n).all(|r| before(r - 1, r).is_lt()) {
+            return Ok(self);
+        }
+        let mut order: Vec<u32> = Vec::new();
+        order
+            .try_reserve_exact(n)
+            .map_err(|_| self.refusal(n.saturating_mul(size_of::<u32>())))?;
+        order.extend((0..n).map(|r| r as u32));
+        // Unstable is enough with the place as the last key: no two compare
+        // equal. It asks for no scratch copy.
+        order.sort_unstable_by(|&x, &y| before(x as usize, y as usize));
+        let mut out = Capped {
+            rows: Packed::new(self.rows.width()),
+            diffs: Packed::new(2),
+            columns: Vec::new(),
+            diff_ends: Vec::new(),
+            ..self
+        };
+        // Sized once for all of the old list's rows, as far as the allocator
+        // will: growing by doubling, the copy could ask for twice its size.
+        out.rows.reserve(n, self.rows.bytes_per_row() + 1);
+        if self.changed {
+            out.diffs
+                .reserve(self.diffs.len(), self.diffs.bytes_per_row() + 1);
+            let _ = out.columns.try_reserve_exact(self.columns.len());
+            let _ = out.diff_ends.try_reserve_exact(n);
+        }
+        for r in order {
+            let r = r as usize;
+            out.keep(&self.rows, r)?;
+            if self.changed {
+                for d in self.diff_range(r) {
+                    let column = self.columns[d];
+                    out.hold_diff(column, self.diffs.cell(d, 0), self.diffs.cell(d, 1))?;
+                }
+                out.end_diffs()?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Where held changed row `r`'s differing cells are in `diffs`.
+    fn diff_range(&self, r: usize) -> std::ops::Range<usize> {
+        let from = if r == 0 {
+            0
+        } else {
+            self.diff_ends[r - 1] as usize
+        };
+        from..self.diff_ends[r] as usize
+    }
+
+    /// The first `rows.width()` cells of row `at` of `row`, held.
+    fn keep(&mut self, row: &Packed, at: usize) -> Result<()> {
         let n = self.rows.width();
-        if self.rows.try_push_prefix_of(row, 0, n) {
+        if self.rows.try_push_prefix_of(row, at, n) {
             return Ok(());
         }
-        let (ends, text) = row.row_raw(0);
+        let (ends, text) = row.row_raw(at);
         let bytes = self.rows.bytes() + text.len() + ends.len() * 4 + 8;
         Err(self.refusal(bytes))
     }
@@ -1967,7 +2201,12 @@ impl Capped {
     /// a changed row's key and then its differing cells, both sides. The
     /// packed rows go when this returns.
     fn into_cells(self) -> Result<Vec<Vec<Cell>>> {
-        let n = self.rows.len();
+        self.into_first_cells(usize::MAX)
+    }
+
+    /// [`Capped::into_cells`] for the first `most` rows held.
+    fn into_first_cells(self, most: usize) -> Result<Vec<Vec<Cell>>> {
+        let n = self.rows.len().min(most);
         let mut held: Vec<Vec<Cell>> = Vec::new();
         held.try_reserve_exact(n)
             .map_err(|_| self.refusal(n.saturating_mul(size_of::<Vec<Cell>>())))?;
@@ -2009,46 +2248,63 @@ impl Capped {
     /// added or removed row's every cell, a changed row's key and then its
     /// differing cells with both sides. The same JSON [`Capped::into_cells`]
     /// gives, without the cells.
+    ///
+    /// The room for the row is asked for once, at the most its JSON can be
+    /// (a byte escaped is at most six), and the row written straight into
+    /// the payload's buffer: written a piece at a time through the buffer's
+    /// check, the pieces cost more than the text.
     fn write_row(&self, r: usize, out: &mut Checked<'_>) -> std::io::Result<()> {
         let width = self.rows.width();
-        out.write_all(b"[")?;
+        let diffs = if self.changed {
+            self.diff_range(r)
+        } else {
+            0..0
+        };
+        let text = self.rows.row_raw(r).1.len()
+            + diffs
+                .clone()
+                .map(|d| self.diffs.row_raw(d).1.len())
+                .sum::<usize>();
+        let most = text * 6 + width * 8 + diffs.len() * 48 + 8;
+        let buf = out.with_room(most)?;
+        let start = buf.len();
+        buf.push(b'[');
         for i in 0..width {
             if i > 0 {
-                out.write_all(b",")?;
+                buf.push(b',');
             }
-            write_json_text(self.rows.cell(r, i), out)?;
+            write_json_text(self.rows.cell(r, i), buf)?;
         }
         if self.changed {
-            let to = self.diff_ends[r] as usize;
-            let from = if r == 0 {
-                0
-            } else {
-                self.diff_ends[r - 1] as usize
-            };
-            out.write_all(b",[")?;
-            for d in from..to {
-                if d > from {
-                    out.write_all(b",")?;
+            buf.extend_from_slice(b",[");
+            for d in diffs.clone() {
+                if d > diffs.start {
+                    buf.push(b',');
                 }
-                out.write_all(b"[")?;
-                serde_json::to_writer(&mut *out, &(self.columns[d] as usize))?;
-                out.write_all(b",")?;
-                write_json_text(self.diffs.cell(d, 0), out)?;
-                out.write_all(b",")?;
-                write_json_text(self.diffs.cell(d, 1), out)?;
-                out.write_all(b"]")?;
+                buf.push(b'[');
+                serde_json::to_writer(&mut *buf, &(self.columns[d] as usize))?;
+                buf.push(b',');
+                write_json_text(self.diffs.cell(d, 0), buf)?;
+                buf.push(b',');
+                write_json_text(self.diffs.cell(d, 1), buf)?;
+                buf.push(b']');
             }
-            out.write_all(b"]")?;
+            buf.push(b']');
         }
-        out.write_all(b"]")
+        buf.push(b']');
+        debug_assert!(buf.len() - start <= most, "a row's JSON past its bound");
+        Ok(())
     }
 }
 
 /// An absent cell as `null`, a present one as the JSON string it is.
-fn write_json_text(text: Option<&str>, out: &mut Checked<'_>) -> std::io::Result<()> {
+fn write_json_text(text: Option<&str>, out: &mut Vec<u8>) -> std::io::Result<()> {
     match text {
         Some(s) => serde_json::to_writer(&mut *out, &s).map_err(std::io::Error::other),
-        None => out.write_all(b"null"),
+        None => {
+            out.extend_from_slice(b"null");
+            Ok(())
+        }
     }
 }
 
@@ -2374,6 +2630,87 @@ mod tests {
                 want_changed,
                 "tolerance {tolerance}"
             );
+        }
+    }
+
+    /// A list held from rows picked elsewhere (`native`, `turbo`): made in
+    /// parts and put end to end, then put in key order, it is the list of
+    /// cells the rows give, sorted by key as the report sorts them (absent
+    /// last), whatever order the parts came in and however they were split.
+    #[test]
+    fn held_parts_in_key_order_are_the_cells_sorted_by_key() {
+        let pool = [None, Some("a"), Some("b"), Some("é"), Some("ab")];
+        let key_size = 2;
+        let mut rows: Vec<Vec<Val>> = Vec::new();
+        for i in 0..pool.len() * pool.len() {
+            let k = [pool[i % pool.len()], pool[i / pool.len()]];
+            let row = [k[0], k[1], Some("x"), pool[(i * 3) % pool.len()]];
+            rows.push(row.iter().map(|c| c.map(str::to_string)).collect());
+        }
+        // A changed row's differing cells, one or two of them, per row.
+        let diffs = |i: usize| -> Vec<CellDiff> {
+            (0..1 + i % 2)
+                .map(|c| CellDiff {
+                    column: c,
+                    a: pool[(i + c) % pool.len()].map(str::to_string),
+                    b: pool[(i + c + 1) % pool.len()].map(str::to_string),
+                })
+                .collect()
+        };
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for split in [1, 2, 3, 7, rows.len()] {
+            for shuffle in [false, true] {
+                let mut order: Vec<usize> = (0..rows.len()).collect();
+                if shuffle {
+                    for i in (1..order.len()).rev() {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        order.swap(i, (seed % (i as u64 + 1)) as usize);
+                    }
+                }
+                let mut added = Capped::new(1000, false, ADDED, 4);
+                let mut changed = Capped::changed(1000, key_size);
+                for part in order.chunks(split) {
+                    let (mut a, mut c) = (
+                        Capped::new(1000, false, ADDED, 4),
+                        Capped::changed(1000, key_size),
+                    );
+                    for &i in part {
+                        a.hold_values(&rows[i]).unwrap();
+                        c.hold_changed_values(&rows[i][..key_size], &diffs(i))
+                            .unwrap();
+                    }
+                    added.append(&a).unwrap();
+                    changed.append(&c).unwrap();
+                }
+                let mut want = order.clone();
+                want.sort_by(|&x, &y| crate::columns::compare_keys(&rows[x], &rows[y], key_size));
+                let added = added.in_key_order(key_size).unwrap().into_cells().unwrap();
+                let changed = changed
+                    .in_key_order(key_size)
+                    .unwrap()
+                    .into_cells()
+                    .unwrap();
+                let want_added: Vec<Vec<Cell>> = want
+                    .iter()
+                    .map(|&i| rows[i].iter().cloned().map(Cell::Value).collect())
+                    .collect();
+                let want_changed: Vec<Vec<Cell>> = want
+                    .iter()
+                    .map(|&i| {
+                        let mut row: Vec<Cell> = rows[i][..key_size]
+                            .iter()
+                            .cloned()
+                            .map(Cell::Value)
+                            .collect();
+                        row.push(Cell::Diffs(diffs(i)));
+                        row
+                    })
+                    .collect();
+                assert_eq!(added, want_added, "split {split} shuffle {shuffle}");
+                assert_eq!(changed, want_changed, "split {split} shuffle {shuffle}");
+            }
         }
     }
 

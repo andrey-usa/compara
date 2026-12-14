@@ -11,7 +11,8 @@ use std::cmp::Ordering;
 use std::ops::Range;
 
 use crate::columns::differs_text;
-use crate::contract::{Cell, CellDiff, ColumnStat, Counts, Section, Val};
+use crate::contract::{Cell, ColumnStat, Counts, Section, Val};
+use crate::engine::sortmerge::{ADDED, CHANGED, Capped, PackedReport, REMOVED};
 use crate::error::{Error, Result};
 use crate::memory::beside_promises;
 use crate::options::Options;
@@ -794,7 +795,7 @@ pub struct Joined {
 /// under a heap limit that copy was where the engine aborted, and it was most
 /// of what a run held beside the stores. A row costs four or
 /// eight bytes here, in lists grown through [`crate::alloc`], and only the
-/// rows the report shows become values ([`Join::into_joined`]); the export
+/// rows the report shows are copied out, packed ([`Join::into_packed`]); the export
 /// files are written from the stores ([`Join::export`]).
 pub struct Join<'s> {
     a: &'s RowStore,
@@ -953,85 +954,65 @@ impl Join<'_> {
         )
     }
 
-    /// The report's share of the join: the rows each section shows, and one
-    /// more where there are more, as values. Each through [`crate::alloc`].
-    pub fn into_joined(self, opt: &Options) -> Result<Joined> {
+    /// The report's share of the join, still packed: the rows each section
+    /// shows, and one more where there are more, copied out of the stores as
+    /// the stores hold them, the text of a row and an end per cell. The
+    /// report is written from these, and the stores can go before it is.
+    ///
+    /// They were made values first, a `String` a cell in a `Vec` a row, the
+    /// stores still held: for a 100,000-row file against 10,000, the 50,001
+    /// removed rows of 20 cells took 44 MB that way (malloc's own overhead
+    /// on a million small blocks 18 MB more), against about 14 MB packed.
+    ///
+    /// No row is kept when the caller asked for none (`row_lists`): only a
+    /// report shows them.
+    pub fn into_packed(self, opt: &Options, compared: &[String]) -> Result<PackedReport> {
         let (a, b) = (self.a, self.b);
+        let key_size = a.key_size;
+        let cap = opt.max_rows;
         // The cap and one more, which says it was reached: the lists are in
         // order at least that far, all the way for an export.
-        let shown = |n: usize| n.min(opt.max_rows.saturating_add(1));
-        let removed = values_of(
-            &a.rows,
-            &self.removed[..shown(self.removed.len())],
-            "a removed row",
-        )?;
-        let added = values_of(
-            &b.rows,
-            &self.added[..shown(self.added.len())],
-            "an added row",
-        )?;
-        let pairs = &self.changed[..shown(self.changed.len())];
-        let mut changed: Vec<Vec<Cell>> = crate::alloc::sized(pairs.len(), "the changed rows")?;
-        for &(ra, rb) in pairs {
-            changed.push(changed_row(a, b, ra as usize, rb as usize, opt)?);
+        let shown = |n: usize| {
+            if opt.row_lists {
+                n.min(cap.saturating_add(1))
+            } else {
+                0
+            }
+        };
+        let mut removed = Capped::new(cap, false, REMOVED, a.rows.width());
+        for &r in &self.removed[..shown(self.removed.len())] {
+            removed.hold_row_of(&a.rows, r as usize)?;
         }
-        Ok(Joined {
-            counts: self.counts,
-            columns: self.columns,
-            changed,
-            added,
-            removed,
-            changed_a: Vec::new(),
-            changed_b: Vec::new(),
-            changed_written: false,
-        })
-    }
-}
-
-/// `rows`' rows `which`, each a cell per column.
-fn values_of(rows: &Packed, which: &[u32], what: &str) -> Result<Vec<Vec<Cell>>> {
-    let mut out: Vec<Vec<Cell>> = crate::alloc::sized(which.len(), what)?;
-    for &row in which {
-        let mut cells: Vec<Cell> = crate::alloc::sized(rows.width(), what)?;
-        for i in 0..rows.width() {
-            cells.push(Cell::Value(crate::alloc::val(
-                rows.cell(row as usize, i),
-                what,
-            )?));
+        removed.set_total(self.counts.removed);
+        let mut added = Capped::new(cap, false, ADDED, b.rows.width());
+        for &r in &self.added[..shown(self.added.len())] {
+            added.hold_row_of(&b.rows, r as usize)?;
         }
-        out.push(cells);
-    }
-    Ok(out)
-}
-
-/// A changed row as the report shows it: A's key, then the cells that differ.
-fn changed_row(
-    a: &RowStore,
-    b: &RowStore,
-    ra: usize,
-    rb: usize,
-    opt: &Options,
-) -> Result<Vec<Cell>> {
-    let what = "a changed row";
-    let key_size = a.key_size;
-    let mut cells: Vec<CellDiff> = Vec::new();
-    for i in 0..a.compared.len() {
-        let (x, y) = (a.rows.cell(ra, key_size + i), b.rows.cell(rb, key_size + i));
-        if x != y && differs_text(x, y, opt) {
-            let diff = CellDiff {
-                column: i,
-                a: crate::alloc::val(x, what)?,
-                b: crate::alloc::val(y, what)?,
-            };
-            crate::alloc::push(&mut cells, diff, what)?;
+        added.set_total(self.counts.added);
+        let mut changed = Capped::changed(cap, key_size);
+        // The compared columns of a changed row that differ, reused row to row.
+        let mut differing: Vec<u32> = crate::alloc::sized(a.compared.len(), CHANGED[0])?;
+        for &(ra, rb) in &self.changed[..shown(self.changed.len())] {
+            let (ra, rb) = (ra as usize, rb as usize);
+            differing.clear();
+            for i in 0..a.compared.len() {
+                let c = key_size + i;
+                let (x, y) = (a.rows.cell(ra, c), b.rows.cell(rb, c));
+                if x != y && differs_text(x, y, opt) {
+                    differing.push(i as u32);
+                }
+            }
+            changed.hold_changed_of(&a.rows, ra, &b.rows, rb, key_size, &differing)?;
         }
+        changed.set_total(self.counts.changed);
+        PackedReport::new(
+            self.counts,
+            self.columns,
+            [changed, added, removed],
+            &opt.key,
+            compared,
+        )
     }
-    let mut row: Vec<Cell> = crate::alloc::sized(key_size + 1, what)?;
-    for i in 0..key_size {
-        row.push(Cell::Value(crate::alloc::val(a.rows.cell(ra, i), what)?));
-    }
-    row.push(Cell::Diffs(cells));
-    Ok(row)
 }
 
 /// The parts' lists end to end, in part order.

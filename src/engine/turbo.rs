@@ -57,13 +57,15 @@ use text::{
 use crate::alloc;
 use crate::columns::{Resolved, Typed, compare_keys, differs, empty_to_null, normalise, resolve};
 use crate::contract::{Cell, CellDiff, Counts, EngineResult, Section, Val};
+use crate::engine::sortmerge::{ADDED, Capped as ReportList, PackedReport, REMOVED};
 use crate::error::{Error, Result};
 use crate::keyhash;
 use crate::options::{Engine, Options};
 use crate::parallel;
 use crate::phases::Phases;
-use crate::rowstore::Joined;
-use crate::sections::{ExportDir, assemble, changed_headers, finish_export};
+use crate::sections::{
+    ExportDir, changed_headers, finish_export, packed_result, row_headers, write_rows,
+};
 
 /// Below this there is nothing to divide: finding the chunk boundaries would
 /// cost more than the parsing it splits.
@@ -3309,14 +3311,6 @@ fn ways_for(keys: usize) -> usize {
     }
 }
 
-fn to_cells(values: &[Val]) -> Result<Vec<Cell>> {
-    let mut out: Vec<Cell> = alloc::sized(values.len(), "a report row's cells")?;
-    for v in values {
-        out.push(Cell::Value(alloc::val(v.as_deref(), "a report cell")?));
-    }
-    Ok(out)
-}
-
 #[allow(clippy::too_many_arguments)]
 /// Everything one row's join needs beyond the row itself and the part its
 /// counts land in. Built once per join and shared by every part; the fused join
@@ -4063,7 +4057,7 @@ fn join(
     compared: &[String],
     exporting: bool,
     threads: usize,
-) -> Result<Joined> {
+) -> Result<PackedReport> {
     let (ctx, seen) = join_setup(a, b, bi, opt, compared.len(), exporting);
     // With no rows to list, the bitmap only counts B's unmatched keys, and
     // that count is B's keys less the matched ones: a key of A matches at most
@@ -4148,7 +4142,7 @@ fn join_tail(
     seen: &[AtomicU64],
     mut parts: Vec<Part>,
     kept: Option<&KeptRows>,
-) -> Result<Joined> {
+) -> Result<PackedReport> {
     for part in &mut parts {
         part.refusal()?;
     }
@@ -4277,8 +4271,24 @@ fn join_tail(
         Some(values) => Ok(values),
         None => row_values(b, bi, row, opt),
     };
-    let mut removed_rows = map_rows(keep_removed, threads, "a removed row", |p| a_row(p.row))?;
-    let mut added_rows = map_rows(keep_added, threads, "an added row", |p| b_row(p.row))?;
+    // Each row is decoded and copied straight into its list, packed: the
+    // text of a row and an end per cell, rather than a `String` a cell in a
+    // `Vec` a row. Decoded and then made cells, as they were, the 50,001
+    // removed rows of a 100,000-row file against 10,000 took 77 MB at the
+    // join's end, and malloc's overhead on their million small blocks 36 MB
+    // more; packed, about 14 MB. The report is written from the lists.
+    let mut removed_rows = pack_rows(
+        keep_removed,
+        threads,
+        || ReportList::new(cap, exporting, REMOVED, a.width),
+        |p, list| list.hold_values(&a_row(p.row)?),
+    )?;
+    let mut added_rows = pack_rows(
+        keep_added,
+        threads,
+        || ReportList::new(cap, exporting, ADDED, b.width),
+        |p, list| list.hold_values(&b_row(p.row)?),
+    )?;
     // A changed row is shown as its key and the cells that differ, and only
     // an export wants the rest of it. So without one, a changed row decodes
     // its key and the columns whose bytes differ, and nothing else: a column
@@ -4300,27 +4310,28 @@ fn join_tail(
         }
     };
     let mut changed_rows = if exporting {
-        Vec::new()
+        ReportList::changed(cap, key_size)
     } else {
-        map_rows(keep_changed, threads, "a changed row", changed_of)?
+        pack_rows(
+            keep_changed,
+            threads,
+            || ReportList::changed(cap, key_size),
+            |p, list| {
+                let (keys, cells) = changed_of(p)?;
+                list.hold_changed_values(&keys, &cells)
+            },
+        )?
     };
     phases.mark("  row values (par)");
-    sort_rows(&mut removed_rows, |r| r, key_size);
-    sort_rows(&mut added_rows, |r| r, key_size);
-    sort_rows(&mut changed_rows, |r| &r.0, key_size);
+    removed_rows = removed_rows.in_key_order(key_size)?;
+    added_rows = added_rows.in_key_order(key_size)?;
+    changed_rows = changed_rows.in_key_order(key_size)?;
 
     phases.mark("  sorts (serial)");
-    let mut changed_cells: Vec<Vec<Cell>> = alloc::sized(changed_rows.len(), "the changed rows")?;
-    for (keys, cells) in changed_rows {
-        let mut row: Vec<Cell> = alloc::sized(key_size + 1, "a changed row's key")?;
-        row.extend(keys.into_iter().map(Cell::Value));
-        row.push(Cell::Diffs(cells));
-        changed_cells.push(row);
-    }
     // With an export the changed rows are written from here, a block at a
     // time in key order, and only the report's share of them is kept.
     if exporting {
-        changed_cells = export_changed(
+        changed_rows = export_changed(
             keep_changed,
             ExportSides {
                 a_row: &a_row,
@@ -4334,7 +4345,17 @@ fn join_tail(
             opt,
             threads,
         )?;
+        // The added and removed rows are every row, in key order: their
+        // export files are written from the lists.
+        let dir = ExportDir::of(opt)?;
+        let cols = row_headers(&opt.key, compared)?;
+        for (name, list) in [("added.csv", &added_rows), ("removed.csv", &removed_rows)] {
+            write_rows(&dir, name, &cols, 0..list.len(), |r, i| list.cell(r, i))?;
+        }
     }
+    removed_rows.set_total(removed.total);
+    added_rows.set_total(added.total);
+    changed_rows.set_total(changed.total);
 
     phases.mark("  changed cells (par)");
     let counts = Counts {
@@ -4353,20 +4374,46 @@ fn join_tail(
         b_dup_rows: bi.dup_rows,
     };
 
-    Ok(Joined {
+    PackedReport::new(
         counts,
         columns,
-        changed: changed_cells,
-        added: map_rows(&added_rows, threads, "an added row's cells", |r| {
-            to_cells(r)
-        })?,
-        removed: map_rows(&removed_rows, threads, "a removed row's cells", |r| {
-            to_cells(r)
-        })?,
-        changed_a: Vec::new(),
-        changed_b: Vec::new(),
-        changed_written: exporting,
-    })
+        [changed_rows, added_rows, removed_rows],
+        &opt.key,
+        compared,
+    )
+}
+
+/// Decodes `items`' rows into one packed list across `threads` threads, in
+/// `items`' order: each thread fills a list of its own (`new`) with a run of
+/// them (`each`), and the runs are put end to end. The lists are uneven --
+/// fifty thousand rows against ten -- so each is split, not dealt out whole.
+fn pack_rows<T, N, F>(items: &[T], threads: usize, new: N, each: F) -> Result<ReportList>
+where
+    T: Sync,
+    N: Fn() -> ReportList + Sync,
+    F: Fn(&T, &mut ReportList) -> Result<()> + Sync,
+{
+    let one = |slice: &[T]| -> Result<ReportList> {
+        let mut list = new();
+        for item in slice {
+            each(item, &mut list)?;
+        }
+        Ok(list)
+    };
+    let parts = threads.clamp(1, items.len().div_ceil(1 << 12).max(1));
+    if parts <= 1 {
+        return one(items);
+    }
+    let chunk = items.len().div_ceil(parts);
+    let slices: Vec<&[T]> = items.chunks(chunk).collect();
+    let lists = in_parallel(slices.len(), |p| one(slices[p]))?;
+    let mut lists = lists.into_iter();
+    let mut all = lists.next().unwrap_or_else(|| Ok(new()))?;
+    // The first refusal is the one reported, as `map_rows` reports it.
+    for list in lists {
+        all.append(&list?)?;
+    }
+    Ok(all)
 }
 
 /// What the changed-row export reads its rows through.
@@ -4392,14 +4439,14 @@ const EXPORT_BLOCK: usize = 1 << 14;
 /// copy of their keys (the bytes of every key in one buffer, not a `String`
 /// per cell). Then each block of the order is decoded on all threads, written,
 /// and dropped. Returns the report's share of the rows: the first `max_rows + 1`
-/// in key order, as cells, which is what the report keeps of an uncapped list.
+/// in key order, packed, which is what the report keeps of an uncapped list.
 fn export_changed<FA, FB, FC>(
     picks: &[Pick],
     sides: ExportSides<FA, FB, FC>,
     ctx: &JoinCtx,
     opt: &Options,
     threads: usize,
-) -> Result<Vec<Vec<Cell>>>
+) -> Result<ReportList>
 where
     FA: Fn(i32) -> Result<Vec<Val>> + Sync,
     FB: Fn(i32) -> Result<Vec<Val>> + Sync,
@@ -4457,7 +4504,7 @@ where
     });
 
     let report_rows = opt.max_rows.saturating_add(1);
-    let mut cells: Vec<Vec<Cell>> = alloc::sized(report_rows.min(picks.len()), "the changed rows")?;
+    let mut shown_rows = ReportList::changed(opt.max_rows, key_size);
     // A block's picks, sized once and reused. A block of them is 256 KB, past
     // what the reserve covers: collected afresh for each block, the list
     // aborted the export of the 200,000-row pair under a heap limit
@@ -4476,7 +4523,7 @@ where
         let rows = map_rows(&items, threads, "a changed row", |&(pos, p)| {
             let (ar, br) = ((sides.a_row)(p.row)?, (sides.b_row)(p.mate)?);
             let shown = if pos < report_rows {
-                Some(changed_cells_of(&ar, (sides.changed_of)(&p)?.1, ctx)?)
+                Some((sides.changed_of)(&p)?.1)
             } else {
                 None
             };
@@ -4495,29 +4542,15 @@ where
             out.write_record(&record)?;
         }
         drop(record);
-        cells.extend(rows.into_iter().filter_map(|(_, _, shown)| shown));
+        for (ar, _, shown) in &rows {
+            if let Some(cells) = shown {
+                shown_rows.hold_changed_values(&ar[..key_size], cells)?;
+            }
+        }
         at += block.len();
     }
     finish_export(out, &dir.path("changed.csv"))?;
-    Ok(cells)
-}
-
-/// A changed row as the report shows it: its key, then the cells that differ.
-///
-/// The cells are [`changed_row`]'s, decided from the fields as the join
-/// decided them, not from the strings shown: two values can show alike (a
-/// lone surrogate and its escape as text) and still differ.
-fn changed_cells_of(ar: &[Val], cells: Vec<CellDiff>, ctx: &JoinCtx) -> Result<Vec<Cell>> {
-    let key_size = ctx.key_size;
-    let mut row: Vec<Cell> = alloc::sized(key_size + 1, "a changed row's key")?;
-    for v in &ar[..key_size] {
-        row.push(Cell::Value(alloc::val(
-            v.as_deref(),
-            "a changed row's key",
-        )?));
-    }
-    row.push(Cell::Diffs(cells));
-    Ok(row)
+    Ok(shown_rows)
 }
 
 // ---------------------------------------------------------------------------
@@ -5071,6 +5104,7 @@ fn compare_fused(
     wanted: &[&String],
     total: usize,
     release: bool,
+    want_packed: bool,
 ) -> Result<EngineResult> {
     let nc = resolved.compared.len();
     let exporting = opt.export_dir.is_some();
@@ -5198,9 +5232,7 @@ fn compare_fused(
             )?;
             if joined.counts != check.counts
                 || joined.columns != check.columns
-                || joined.changed != check.changed
-                || joined.added != check.added
-                || joined.removed != check.removed
+                || !joined.same_rows(&check)?
             {
                 return Err(Error::new(
                     "COMPARA_FUSED_JOIN: the join inside the sweep disagrees with the join after it",
@@ -5228,14 +5260,9 @@ fn compare_fused(
     drop(std::mem::take(&mut fused.ai.occurrences));
     drop(std::mem::take(&mut bi.occurrences));
     let meta = resolved.meta(&opt.key, a_cols, b_cols)?;
-    let out = assemble(meta, joined, dup_a, dup_b, opt, &resolved.compared);
+    let out = packed_result(meta, joined, dup_a, dup_b, opt, want_packed);
     phases.mark("assemble");
     out
-}
-
-/// Sorts a report's rows by key: see [`sort_distinct`].
-fn sort_rows<T>(rows: &mut [T], key: impl Fn(&T) -> &[Val], key_size: usize) {
-    sort_distinct(rows, |x, y| compare_keys(key(x), key(y), key_size));
 }
 
 /// Sorts `rows`, no two of which compare equal (each is a distinct key), so
@@ -5693,7 +5720,15 @@ impl Input {
 // Entry point
 // ---------------------------------------------------------------------------
 
-pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResult> {
+/// Compares two files. With `want_packed`, the report's rows come back still
+/// packed ([`EngineResult::packed`]), for the report to be written from;
+/// without it, as the sections' cells.
+pub fn compare(
+    a_path: &Path,
+    b_path: &Path,
+    opt: &Options,
+    want_packed: bool,
+) -> Result<EngineResult> {
     let total = opt.thread_budget();
     let a_input = Input::open(a_path, opt)?;
     let b_input = Input::open(b_path, opt)?;
@@ -5733,6 +5768,7 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
             &wanted,
             total,
             past_memory,
+            want_packed,
         );
     }
 
@@ -5814,7 +5850,10 @@ pub fn compare(a_path: &Path, b_path: &Path, opt: &Options) -> Result<EngineResu
 
     phases.mark("join");
     let meta = resolved.meta(&opt.key, a_cols, b_cols)?;
-    let out = assemble(meta, joined, dup_a, dup_b, opt, &resolved.compared);
+    // The rows the report shows are copied out: the files and their indexes
+    // go here, before the report or the cells are made from the copies.
+    drop((a, ai, b, bi));
+    let out = packed_result(meta, joined, dup_a, dup_b, opt, want_packed);
     phases.mark("assemble");
     out
 }
@@ -6559,7 +6598,7 @@ mod sort_tests {
                 let mut want = rows.clone();
                 want.sort_by(|x, y| compare_keys(x, y, 1));
                 let mut got = rows.clone();
-                sort_rows(&mut got, |r| r, 1);
+                sort_distinct(&mut got, |x, y| compare_keys(x, y, 1));
                 assert_eq!(got, want, "{n} rows");
                 let mut unstable = rows;
                 unstable.sort_unstable_by(|x, y| compare_keys(x, y, 1));

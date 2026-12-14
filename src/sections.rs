@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::contract::{Cell, EngineMeta, EngineResult, Section};
+use crate::engine::sortmerge::PackedReport;
 use crate::error::{Error, Result};
 use crate::options::Options;
 use crate::output::Output;
@@ -45,6 +46,48 @@ pub fn sections(
         changed: Section::capped(opt.key.clone(), joined.changed, opt.max_rows),
         added: Section::capped(crate::alloc::names(&cols)?, joined.added, opt.max_rows),
         removed: Section::capped(cols, joined.removed, opt.max_rows),
+        dup_a,
+        dup_b,
+        packed: None,
+    })
+}
+
+/// The result of a join whose report rows are packed: the rows travel packed
+/// for the report to be written from, or are decoded into the sections'
+/// cells for a caller that reads them.
+pub fn packed_result(
+    meta: EngineMeta,
+    packed: PackedReport,
+    dup_a: Section,
+    dup_b: Section,
+    opt: &Options,
+    want_packed: bool,
+) -> Result<EngineResult> {
+    let counts = packed.counts;
+    let columns = crate::alloc::column_stats(&packed.columns)?;
+    if want_packed {
+        // The sections stay empty, so no cell is decoded for a report that
+        // never reads them; `--json` reads the counts alone.
+        return Ok(EngineResult {
+            meta,
+            counts,
+            columns,
+            changed: Section::empty(opt.key.clone()),
+            added: Section::empty(Vec::new()),
+            removed: Section::empty(Vec::new()),
+            dup_a,
+            dup_b,
+            packed: Some(packed),
+        });
+    }
+    let (changed, added, removed) = packed.into_sections()?;
+    Ok(EngineResult {
+        meta,
+        counts,
+        columns,
+        changed,
+        added,
+        removed,
         dup_a,
         dup_b,
         packed: None,

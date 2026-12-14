@@ -214,3 +214,57 @@ fn a_packed_report_is_the_report_of_its_cells() {
     assert_eq!(parsed["counts"]["changed"], 1);
     fs::remove_dir_all(dir).ok();
 }
+
+/// Every engine but the columnar one keeps a report's rows packed and writes
+/// the payload from them; the report must be the one its rows as cells give,
+/// byte for byte, past `--max-rows` too. A list holds one row past its cap,
+/// which says only that the cap was reached: `sortmerge`'s payload showed
+/// that row, one more than `--max-rows` and than the cells give.
+#[test]
+fn a_packed_report_past_the_cap_is_the_report_of_its_cells() {
+    let (_, dir) = sample();
+    let (a, b) = (dir.join("wide_a.csv"), dir.join("wide_b.csv"));
+    // Rows 1-12 against 5-16: four removed, four added, and every second
+    // matched row changed, in an order neither file sorts by.
+    let ids = |from: u32| (from..from + 12).map(|i| (i * 7) % 23 + 100);
+    let mut a_text = String::from("id,name,qty\n");
+    let mut b_text = a_text.clone();
+    for id in ids(1) {
+        a_text.push_str(&format!("{id},n{id},{id}\n"));
+    }
+    for id in ids(5) {
+        let qty = if id % 2 == 0 { id + 1 } else { id };
+        b_text.push_str(&format!("{id},n{id},{qty}\n"));
+    }
+    fs::write(&a, a_text).expect("write");
+    fs::write(&b, b_text).expect("write");
+    for engine in [Engine::SortMerge, Engine::Native, Engine::Turbo] {
+        for max_rows in [1, 2, 3, 4, 5, 100] {
+            let mut opt = Options::with_key(["id"]);
+            opt.engine = engine.label().to_string();
+            opt.max_rows = max_rows;
+            let (result, packed) = compare_packed(&a, &b, &mut opt.clone()).expect("compare");
+            let packed = packed.expect("the engine keeps the report's rows packed");
+            let mut cells = compare(&a, &b, &mut opt).expect("compare");
+            cells.meta = result.meta.clone();
+            assert!(cells.changed.rows.len() <= max_rows);
+            for compress in [false, true] {
+                let want = render(&cells, compress).expect("render");
+                let got = render_packed(
+                    &packed.head(&result.meta),
+                    packed.sections(&result.dup_a, &result.dup_b),
+                    compress,
+                )
+                .expect("render_packed");
+                assert!(
+                    got == want,
+                    "{engine:?} --max-rows {max_rows} compress {compress}: the packed report \
+                     differs from its cells' report ({} bytes vs {})",
+                    got.len(),
+                    want.len(),
+                );
+            }
+        }
+    }
+    fs::remove_dir_all(dir).ok();
+}
