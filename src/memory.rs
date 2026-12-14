@@ -763,12 +763,14 @@ pub const SAMPLE: usize = 64 << 10;
 
 /// The need constants: the most each measure was seen to take, half as much
 /// again, rounded up (`need = FIXED + THREAD x threads + per side, ROW x rows
-/// (+ CELL x cells + BYTES_16 x bytes / 16 for Parquet; + NATIVE_ROW x rows +
-/// NATIVE_BYTES_16 x bytes / 16 for text `native` holds) + REPORT_CELL x shown
+/// (+ CELL x cells + BYTES_16 x bytes / 16 for Parquet) + REPORT_CELL x shown
 /// cells + REPORT_BYTES_16 x shown bytes / 16 + EXPORT_CELL x cells +
-/// EXPORT_BYTES_16 x bytes / 16`). A `_BYTES_16` constant is a count of
-/// sixteenths of a byte, so a measure under a byte a byte is not rounded up
-/// to a whole one.
+/// EXPORT_BYTES_16 x bytes / 16`; for text `native` holds, the report's terms
+/// are replaced by the larger of them and `NATIVE_ROW x rows + NATIVE_BYTES_16
+/// x bytes / 16 + NATIVE_COPY_ROW x shown rows + NATIVE_COPY_BYTES_16 x shown
+/// bytes / 16`, and there are no export terms). A `_BYTES_16` constant is a
+/// count of sixteenths of a byte, so a measure under a byte a byte is not
+/// rounded up to a whole one.
 ///
 /// Fitted as the least envelope of the peak `VmData` of runs with no limit
 /// (an arena per thread), each pair at 1, 4, 16 and 64 threads with no
@@ -846,6 +848,17 @@ pub mod need {
     /// to these: measured, an export took it no more than the same run
     /// without one.
     pub const NATIVE_BYTES_16: u64 = 39;
+    /// Each row a report may show, with `native`: its copy, made while the
+    /// rows it is copied from are still held, so it adds to what `native`
+    /// holds, where the report's own terms do not. Fitted on `native`'s runs
+    /// with a report (the pairs above, at 1, 4, 16 and 64 threads, each twice)
+    /// over what the text and `native` terms leave, where the report's terms
+    /// alone fell short. Measured 41.8 B.
+    pub const NATIVE_COPY_ROW: u64 = 63;
+    /// Each byte of the rows a report may show, with `native`, in sixteenths:
+    /// the copies' text, in buffers grown as they fill. Measured 1.89 B (30.2
+    /// sixteenths).
+    pub const NATIVE_COPY_BYTES_16: u64 = 46;
     /// The rows a report may show, in [`super::Outputs::report_rows`]: each
     /// section's (changed rows show both sides, added and removed rows one).
     pub const REPORT_SECTIONS: u64 = 4;
@@ -889,11 +902,18 @@ pub fn need_of(inputs: [Input; 2], engine: Engine, threads: usize, outputs: Outp
     let columns = inputs[0].columns().max(inputs[1].columns());
     let bytes = inputs[0].bytes().saturating_add(inputs[1].bytes());
     let mut total = FIXED.saturating_add(THREAD.saturating_mul(threads as u64));
+    // What `native` holds of the rows, past the text terms.
+    let mut held = 0u64;
     for side in inputs {
         total = total.saturating_add(match side {
-            Input::Text { rows, bytes, .. } if holds_rows => (TEXT_ROW + NATIVE_ROW)
-                .saturating_mul(rows)
-                .saturating_add(sixteenths_of(bytes, NATIVE_BYTES_16)),
+            Input::Text { rows, bytes, .. } if holds_rows => {
+                held = held.saturating_add(
+                    NATIVE_ROW
+                        .saturating_mul(rows)
+                        .saturating_add(sixteenths_of(bytes, NATIVE_BYTES_16)),
+                );
+                TEXT_ROW.saturating_mul(rows)
+            }
             Input::Text { rows, .. } => TEXT_ROW.saturating_mul(rows),
             Input::Parquet {
                 rows,
@@ -907,6 +927,7 @@ pub fn need_of(inputs: [Input; 2], engine: Engine, threads: usize, outputs: Outp
     }
     // A pair of one of each pays the dearer of the two.
     let dearer = |t: u64, p: u64| (if text { t } else { 0 }).max(if parquet { p } else { 0 });
+    let (mut report, mut copies) = (0u64, 0u64);
     if let Some(per_section) = outputs.report_rows {
         let shown = rows.min(per_section.saturating_mul(REPORT_SECTIONS));
         // The inputs' bytes, in the share of their rows the report shows.
@@ -915,10 +936,19 @@ pub fn need_of(inputs: [Input; 2], engine: Engine, threads: usize, outputs: Outp
                 .unwrap_or(u64::MAX);
         let per_cell = dearer(TEXT_REPORT_CELL, PARQUET_REPORT_CELL);
         let per_16 = dearer(TEXT_REPORT_BYTES_16, PARQUET_REPORT_BYTES_16);
-        total = total
-            .saturating_add(per_cell.saturating_mul(shown.saturating_mul(columns)))
+        report = per_cell
+            .saturating_mul(shown.saturating_mul(columns))
             .saturating_add(sixteenths_of(shown_bytes, per_16));
+        if held > 0 {
+            copies = NATIVE_COPY_ROW
+                .saturating_mul(shown)
+                .saturating_add(sixteenths_of(shown_bytes, NATIVE_COPY_BYTES_16));
+        }
     }
+    // `native` copies the rows the report shows out of the rows it holds, and
+    // drops what it holds before the report is made from the copies: its peak
+    // is the dearer of the two times, not their sum.
+    total = total.saturating_add(held.saturating_add(copies).max(report));
     // `native` writes an export from the rows it holds.
     if outputs.export && !holds_rows {
         let per_cell = dearer(TEXT_EXPORT_CELL, PARQUET_EXPORT_CELL);
@@ -1844,6 +1874,7 @@ mod tests {
             export,
         };
         let (none, rep, exp) = (o(None, false), o(Some(50_000), false), o(None, true));
+        let both = o(Some(50_000), true);
         // (what, rows in A and B, columns, bytes of both, threads, outputs,
         // peak in MB); "+1K", "+4K": a note that much longer on every row,
         // "dis": no key in common, "keys": the key columns alone.
@@ -1865,6 +1896,29 @@ mod tests {
             ("1M", 1_000_100, 1_000_050, 20, 367_930_613, 16, none, 591.2),
             ("1M", 1_000_100, 1_000_050, 20, 367_930_613, 4, rep, 563.9),
             ("dis +1K", 50_005, 50_003, 20, 120_804_658, 1, none, 167.4),
+            // With a report, what it holds and the copies of the rows shown.
+            ("dis +4K", 20_002, 20_001, 20, 171_210_720, 16, rep, 613.1),
+            ("dis +1K", 50_005, 50_003, 20, 120_804_658, 1, both, 347.4),
+            (
+                "3 columns 1M",
+                1_000_100,
+                1_000_050,
+                3,
+                74_007_188,
+                4,
+                rep,
+                256.9,
+            ),
+            (
+                "200k all changed",
+                200_020,
+                200_010,
+                20,
+                73_585_178,
+                64,
+                rep,
+                245.8,
+            ),
             (
                 "keys 1M", 1_000_100, 1_000_050, 2, 58_004_386, 64, none, 269.6,
             ),
@@ -1939,6 +1993,59 @@ mod tests {
         assert!(
             need_of([text, text], Engine::Auto, 4, exp)
                 > need_of([text, text], Engine::Auto, 4, none)
+        );
+        // With a report, the larger of what it holds with the copies of the
+        // rows shown, and the report: it drops the one before it makes the
+        // other.
+        let rep = Outputs {
+            report_rows: Some(50_000),
+            export: false,
+        };
+        let report = need_of([text, text], Engine::Auto, 4, rep)
+            - need_of([text, text], Engine::Auto, 4, none);
+        let shown = 4 * 50_000;
+        let copies = need::NATIVE_COPY_ROW * shown
+            + sixteenths_of(shown * ENV_ROW_BYTES, need::NATIVE_COPY_BYTES_16);
+        let holds = 2 * (held - need::TEXT_ROW * 200_000);
+        assert!(holds + copies > report);
+        assert_eq!(
+            need_of([text, text], Engine::Native, 4, rep),
+            need_of([text, text], Engine::Auto, 4, none) + holds + copies
+        );
+        assert!(
+            need_of([text, text], Engine::Native, 4, rep)
+                < need_of([text, text], Engine::Native, 4, none) + report
+        );
+        // Rows of many short cells, where a report's cells cost more than the
+        // rows held and their copies: the report's terms.
+        let few = Input::Text {
+            rows: 2_000,
+            columns: 2_000,
+            bytes: 2_000 * 4_000,
+        };
+        assert_eq!(
+            need_of([few, few], Engine::Native, 4, rep),
+            need_of([few, few], Engine::Native, 4, none).max(need_of(
+                [few, few],
+                Engine::Auto,
+                4,
+                rep
+            ))
+        );
+        for pair in [
+            [text, text],
+            [parquet, parquet],
+            [text, parquet],
+            [few, few],
+        ] {
+            let auto = need_of(pair, Engine::Auto, 4, rep);
+            for engine in [Engine::Turbo, Engine::SortMerge] {
+                assert_eq!(need_of(pair, engine, 4, rep), auto);
+            }
+        }
+        assert_eq!(
+            need_of([parquet, parquet], Engine::Native, 4, rep),
+            need_of([parquet, parquet], Engine::Auto, 4, rep)
         );
     }
 
