@@ -1951,9 +1951,20 @@ mod gzip_tests {
         /// comparison is made; refused, the message and whether the report
         /// was being written (its file opened beside the name) when it was.
         pub fn report_with(room: u64, dir: &std::path::Path) -> Result<(), (String, bool)> {
+            use super::super::WriteError;
+            /// Where the report's own path stopped, kept as it came: made
+            /// into text only once the limit is lifted.
+            enum Stopped {
+                Staging(crate::Error),
+                NotStaged,
+                Writing(WriteError),
+                Committing(crate::Error),
+            }
             let mut opt = crate::Options::with_key(["account_id", "txn_id"]);
             let result = crate::engine::compare(&dir.join("a.csv"), &dir.join("b.csv"), &mut opt)
                 .expect("compare");
+            // The test's own path, made before the limit.
+            let path = dir.join("r.html");
             while crate::alloc::release_reserve() {}
             let was = data_limit();
             let cap = data_in_use() + room;
@@ -1964,20 +1975,26 @@ mod gzip_tests {
             // SAFETY: a valid rlimit whose soft limit is at most the hard one.
             assert_eq!(unsafe { setrlimit(RLIMIT_DATA, &new) }, 0);
             crate::memory::one_heap_under_limit();
+            // Only the report's own path runs under the limit.
             let got = (|| {
-                let path = dir.join("r.html");
                 let mut out = crate::output::Output::create_staged(&path)
-                    .map_err(|e| (e.to_string(), false))?
-                    .expect("a file in a directory of the test's own is staged");
-                match super::super::write(&result, true, &mut out) {
-                    Ok(_) => out.commit().map_err(|e| (e.to_string(), true)),
-                    Err(super::super::WriteError::Refused(e)) => Err((e.to_string(), true)),
-                    Err(super::super::WriteError::Write(e)) => Err((e.to_string(), true)),
-                }
+                    .map_err(Stopped::Staging)?
+                    .ok_or(Stopped::NotStaged)?;
+                super::super::write(&result, true, &mut out).map_err(Stopped::Writing)?;
+                out.commit().map_err(Stopped::Committing)
             })();
             // SAFETY: `was` is the rlimit getrlimit filled in above.
             let _ = unsafe { setrlimit(RLIMIT_DATA, &was) };
-            got
+            // The messages are copied with the limit lifted: a refusal comes
+            // with the heap at the limit, where the copy's allocation would
+            // abort the child rather than the report's own writing.
+            got.map_err(|stopped| match stopped {
+                Stopped::Staging(e) => (e.to_string(), false),
+                Stopped::NotStaged => panic!("a file in a directory of the test's own is staged"),
+                Stopped::Writing(WriteError::Refused(e)) => (e.to_string(), true),
+                Stopped::Writing(WriteError::Write(e)) => (e.to_string(), true),
+                Stopped::Committing(e) => (e.to_string(), true),
+            })
         }
 
         /// The gzip of a payload over three blocks, under a heap limit
@@ -1986,6 +2003,9 @@ mod gzip_tests {
             // Built before the limit, so the payload's own allocation is not
             // what the limit refuses.
             let raw = super::payload(super::BLOCK * 4 + 1);
+            // The lanes asked for, before the limit too: the count reads the
+            // cgroup's files, and the reading allocates.
+            let workers = super::gzip_lanes();
             // Give back any reserve, so a large allocation cannot be served
             // from it.
             while crate::alloc::release_reserve() {}
@@ -1999,7 +2019,7 @@ mod gzip_tests {
             assert_eq!(unsafe { setrlimit(RLIMIT_DATA, &new) }, 0);
             // One arena for every thread, as the binary has under a limit.
             crate::memory::one_heap_under_limit();
-            let text = super::gzip_text_on(&raw, 4096, super::gzip_lanes());
+            let text = super::gzip_text_on(&raw, 4096, workers);
             // SAFETY: `was` is the rlimit getrlimit filled in above.
             let _ = unsafe { setrlimit(RLIMIT_DATA, &was) };
             // Decoded with the limit lifted: the decode is the test's own,
