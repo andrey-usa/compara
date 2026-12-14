@@ -29,6 +29,14 @@ All notable changes to this project are documented here. The format follows
   report itself takes less heap, and a report under a heap limit
   (`ulimit -d`, or a container's) is written under lower limits than
   before. The report's bytes are unchanged.
+- With a report (`-o`), `native` and `turbo` copy the rows the report shows
+  out of the files they hold once, packed as `sortmerge` keeps them, let the
+  files go, and write the payload from the copies; they made each row a
+  string per cell first, and `turbo` copied it twice. A report whose sections
+  are long (many added or removed rows, every row changed) takes much less
+  heap, is written under lower heap limits, and takes fewer instructions to
+  write. The report's bytes are unchanged. `native` no longer builds the
+  report's rows for a run without a report.
 
 - Under a heap limit (`ulimit -d`, or the one compara sets inside a container
   with a memory limit) every thread shared one malloc arena, so with several
