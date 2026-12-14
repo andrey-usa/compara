@@ -27,7 +27,7 @@
 //! takes 150 MB/s, against 3.5 s, the decoder's own pace, into memory.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -543,11 +543,18 @@ impl Source {
             return Ok(());
         };
         let started = Instant::now();
-        let input = BufReader::with_capacity(
-            1 << 20,
+        // Every buffer here is taken with a check: both inputs are expanded at
+        // once, one on a thread of its own, and when the other took the heap
+        // a `BufReader`'s megabyte, the zstd decoder's own `BufReader` or the
+        // output buffer aborted the run where a refusal says what to raise.
+        // The decoders read through this one buffer rather than a second
+        // layer of their own.
+        let input = many::Buffered::new(
             open_input(&self.path)
                 .map_err(|e| Error::new(format!("cannot read {}: {e}", self.spec)))?,
-        );
+            1 << 20,
+            &format!("the buffer {} is read through", self.spec),
+        )?;
         let budget = crate::memory::in_memory_budget();
         #[cfg(all(test, unix))]
         let memory = (!tests::ON_DISK.get()).then(memfd::create).flatten();
@@ -563,11 +570,15 @@ impl Source {
             Error::new(format!("{} does not {kind}-decompress: {e}", self.spec))
         };
         let mut decoder: Box<dyn Read> = match kind {
-            "gzip" => Box::new(flate2::read::MultiGzDecoder::new(input)),
-            _ => Box::new(zstd::stream::read::Decoder::new(input).map_err(bad)?),
+            "gzip" => Box::new(flate2::bufread::MultiGzDecoder::new(input)),
+            _ => Box::new(zstd::stream::read::Decoder::with_buffer(input).map_err(bad)?),
         };
         let ratio = max_expansion();
-        let mut buf = vec![0u8; 1 << 20];
+        let mut buf = crate::alloc::filled(
+            0u8,
+            1 << 20,
+            &format!("the buffer {} is decompressed into", self.spec),
+        )?;
         let mut written = 0u64;
         loop {
             let k = match decoder.read(&mut buf) {
@@ -753,6 +764,18 @@ impl<R: Read> Read for Counted<R> {
         let n = self.0.read(buf)?;
         self.1.set(self.1.get() + n as u64);
         Ok(n)
+    }
+}
+
+/// Through a buffer, what the decoder has taken from it is what it has read.
+impl<R: std::io::BufRead> std::io::BufRead for Counted<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.0.fill_buf()
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.0.consume(n);
+        self.1.set(self.1.get() + n as u64);
     }
 }
 

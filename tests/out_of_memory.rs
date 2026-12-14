@@ -1652,6 +1652,69 @@ fn the_changed_rows_export_is_written_at_the_heap_limit_rather_than_abort() {
     assert!(exported > 0, "no run wrote the changed rows");
 }
 
+/// A gzip or zstd input is expanded through buffers taken with a check. Both
+/// inputs are expanded at once, B on a thread of its own, and the read buffer
+/// (1 MB), the zstd decoder's own (128 KB) and the buffer the bytes are
+/// expanded into (1 MB) had no failure path but the abort: the 200,000-row
+/// pair, either way compressed, ended on signal 6 at every heap limit from
+/// about 6.3 to 7.9 MB ("memory allocation of 1048576 bytes failed").
+#[test]
+fn a_compressed_input_is_expanded_at_the_heap_limit_rather_than_abort() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("compara-oom-compressed-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let made = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+        .args(["--rows", "200k", "--out-dir"])
+        .arg(&dir)
+        .output()
+        .expect("gen-data");
+    assert!(made.status.success(), "{made:?}");
+    for side in ["a", "b"] {
+        let text = fs::read(dir.join(format!("200k_{side}.csv"))).expect("read");
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&text).expect("gzip");
+        fs::write(
+            dir.join(format!("{side}.csv.gz")),
+            gz.finish().expect("gzip"),
+        )
+        .expect("write");
+        let zst = zstd::bulk::compress(&text, 3).expect("zstd");
+        fs::write(dir.join(format!("{side}.csv.zst")), zst).expect("write");
+    }
+    let out_flag = format!("--threads 16 -o {}", dir.join("r.html").display());
+
+    let mut failed = Vec::new();
+    let mut runs = 0;
+    for ext in ["gz", "zst"] {
+        let (a, b) = (
+            dir.join(format!("a.csv.{ext}")),
+            dir.join(format!("b.csv.{ext}")),
+        );
+        // The band where both aborted, and a step past each end.
+        for cap_kb in (6_016..=8_064).step_by(256) {
+            runs += 1;
+            let run = run_script(cap_kb, &a, &b, &out_flag);
+            match run.code {
+                Some(0 | 1) => {}
+                Some(2) if run.stderr.contains("out of memory") => {}
+                _ => failed.push(format!(
+                    "{ext} at {cap_kb} KB: exit {:?}{}: {}",
+                    run.code,
+                    if run.hung { " (hung)" } else { "" },
+                    run.stderr.lines().next().unwrap_or("")
+                )),
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} of {runs} runs neither answered nor refused:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
 /// Runs `a` against `b` with `out_flag` at each of `caps_mb`: every run must
 /// answer, or refuse naming what needed the room, and at least one must get
 /// as far as the export (written, or refused for it). Removes `dir`.

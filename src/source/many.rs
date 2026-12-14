@@ -974,7 +974,7 @@ pub(crate) fn line_of(data: &[u8], at: usize) -> usize {
 
 /// A reader through a buffer taken with a check, where a `BufReader`'s
 /// allocation has no failure path but the abort.
-struct Buffered<R> {
+pub(super) struct Buffered<R> {
     inner: R,
     buf: Box<[u8]>,
     at: usize,
@@ -982,7 +982,7 @@ struct Buffered<R> {
 }
 
 impl<R: Read> Buffered<R> {
-    fn new(inner: R, size: usize, what: &str) -> Result<Self> {
+    pub(super) fn new(inner: R, size: usize, what: &str) -> Result<Self> {
         let mut buf = crate::alloc::sized(size, what)?;
         buf.resize(size, 0u8);
         Ok(Buffered {
