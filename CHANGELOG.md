@@ -85,6 +85,18 @@ All notable changes to this project are documented here. The format follows
   to seven times the estimate, so such a run was given an arena a thread,
   and started its threads without the check, under limits it came near.
   `compara env` names the row size its example assumes.
+- That estimate counts the rows `native` holds (`--engine native`): it reads
+  both files into memory, where the other engines index files they map, and
+  took up to ten times the estimate (a pair of 4 KB rows with no output, 276
+  MB against 26 MB), so such a run was given an arena a thread, and started
+  its threads without the check, under limits it needed nearly all of. A run
+  with `-o` of two 1M-row CSV files at four threads is estimated at 1,212
+  MB, where it was 259 MB and took 564 MB: it gets an arena a thread from a
+  heap limit of 2,424 MB, where it got one from 518 MB; at 560 MB it
+  answered once in four runs with an arena a thread, and four times in four
+  with one shared. `native` writes an export from the rows it holds, so an
+  export no longer adds to its estimate. The other engines' estimates are
+  unchanged.
 
 ### Fixed
 
