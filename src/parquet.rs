@@ -3131,6 +3131,8 @@ pub struct Figures {
     pub columns: u64,
     /// What [`read_column`] holds for every column together ([`Meta::held`]).
     pub held: u64,
+    /// What every column's pages expand to together ([`Meta::expanded`]).
+    pub expanded: u64,
 }
 
 /// The [`Figures`] of the Parquet file at `path`, from its footer alone: the
@@ -3167,6 +3169,7 @@ pub fn figures(path: &std::path::Path) -> Option<Figures> {
         rows: fm.rows.max(0) as u64,
         columns: meta.names.len() as u64,
         held: meta.held.iter().fold(0u64, |a, &h| a.saturating_add(h)),
+        expanded: meta.expanded.iter().fold(0u64, |a, &e| a.saturating_add(e)),
     })
 }
 

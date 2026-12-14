@@ -717,11 +717,13 @@ fn threads_running() -> Option<usize> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Input {
     /// CSV, TSV, newline-delimited JSON, mapped where they are: their rows as
-    /// the lines of their first and last [`SAMPLE`] bytes predict them, and
-    /// the columns of their first line.
-    Text { rows: u64, columns: u64 },
-    /// Parquet, decoded into the heap: its rows and columns, from its footer.
-    Parquet { rows: u64, columns: u64 },
+    /// the lines of their first and last [`SAMPLE`] bytes predict them, the
+    /// columns of their first line, and their bytes (a compressed file's as
+    /// it expands).
+    Text { rows: u64, columns: u64, bytes: u64 },
+    /// Parquet, decoded into the heap: its rows and columns, and what its
+    /// pages expand to, from its footer.
+    Parquet { rows: u64, columns: u64, bytes: u64 },
 }
 
 impl Input {
@@ -734,6 +736,12 @@ impl Input {
     fn columns(self) -> u64 {
         match self {
             Input::Text { columns, .. } | Input::Parquet { columns, .. } => columns,
+        }
+    }
+
+    fn bytes(self) -> u64 {
+        match self {
+            Input::Text { bytes, .. } | Input::Parquet { bytes, .. } => bytes,
         }
     }
 }
@@ -752,48 +760,79 @@ pub struct Outputs {
 pub const SAMPLE: usize = 64 << 10;
 
 /// The need constants: the most each measure was seen to take, half as much
-/// again (`need = FIXED + THREAD x threads + per side, ROW x rows (+ CELL x
-/// cells for Parquet) + REPORT_CELL x shown cells + EXPORT_CELL x cells`).
+/// again, rounded up (`need = FIXED + THREAD x threads + per side, ROW x rows
+/// (+ CELL x cells + BYTES_16 x bytes / 16 for Parquet) + REPORT_CELL x shown
+/// cells + REPORT_BYTES_16 x shown bytes / 16 + EXPORT_CELL x cells +
+/// EXPORT_BYTES_16 x bytes / 16`). A `_BYTES_16` constant is a count of
+/// sixteenths of a byte, so a measure under a byte a byte is not rounded up
+/// to a whole one.
 ///
 /// Fitted as the least envelope of the peak `VmData` of runs with no limit
 /// (an arena per thread), each pair at 1, 4, 16 and 64 threads with no
 /// output, a report, an export and both: gen-data's CSV, newline-delimited
 /// JSON and Parquet (plain and zstd) at 100, 50,000, 200,000 and 1M rows a
-/// side; a 3-column pair of 24-byte rows at 200,000 and 1M rows as CSV and
-/// Parquet (plain and zstd); and 200,000-row pairs with half of B's rows
-/// gone, every row changed, and no key in common. Memory goes with rows and
-/// cells, not bytes: the same rows as newline-delimited JSON take what they
-/// take as CSV at 2.4 times the bytes; a narrow zstd Parquet file took 41
-/// bytes of heap a byte of file; and an export of a pair with no key in
-/// common took 13 times its bytes.
+/// side; 3-column pairs of 24-byte rows at 200,000 and 1M rows as CSV and
+/// Parquet (plain and gzip); 200,000-row pairs with half of B's rows gone,
+/// every row changed, and no key in common; gen-data's rows with a note 256
+/// bytes longer (200,000 and 50,000 rows), 1 KB longer (50,000) and 4 KB
+/// longer (20,000), changed and with no key in common, as CSV and Parquet;
+/// and 1M-row pairs of the key alone (two string columns as CSV and Parquet,
+/// one string and one integer column as Parquet). What a report and an
+/// export hold goes with the bytes of the rows they write, not their cells:
+/// with rows and cells alone, the 4 KB rows' Parquet export took seven times
+/// the estimate. The 4 KB rows were first held out of the fit: the fit of the
+/// rest, half as much again, covered each of their runs at 1.2 times its
+/// peak or more.
 pub mod need {
     /// Whatever the inputs: the program's own data and reserves.
     pub const FIXED: u64 = 8 << 20;
     /// Each thread the run may start: its stack as the runtime maps it (an
     /// engine's thread takes less under a heap limit) and its arena's heap.
-    /// Measured 2.65 MB.
+    /// Measured 2.64 MB.
     pub const THREAD: u64 = 4 << 20;
-    /// Each row of a text input: its entries in the index. Measured 34.7 B.
-    pub const TEXT_ROW: u64 = 52;
+    /// Each row of a text input: its entries in the index. Measured 24.7 B.
+    pub const TEXT_ROW: u64 = 38;
     /// Each row of a Parquet input: its key, its hash and its place.
-    /// Measured 41.1 B.
-    pub const PARQUET_ROW: u64 = 62;
+    /// Measured 13.9 B.
+    pub const PARQUET_ROW: u64 = 21;
     /// Each cell of a Parquet input: its decoded value or handle. Measured
-    /// 19.0 B.
-    pub const PARQUET_CELL: u64 = 29;
-    /// Each cell a report may show, text: its `String`, its diff and its
-    /// place in the payload. Measured 69.9 B.
-    pub const TEXT_REPORT_CELL: u64 = 105;
-    /// The same, Parquet. Measured 40.9 B.
-    pub const PARQUET_REPORT_CELL: u64 = 62;
+    /// 11.9 B.
+    pub const PARQUET_CELL: u64 = 18;
+    /// Each byte a Parquet input's pages expand to: the values decoded out
+    /// of them, in sixteenths. Measured 1.43 B (22.8 sixteenths).
+    pub const PARQUET_BYTES_16: u64 = 35;
+    /// Each cell a report may show, text: its place in the rows kept packed
+    /// and in the payload. Measured 1.5 B.
+    pub const TEXT_REPORT_CELL: u64 = 3;
+    /// Each byte of the rows a report may show, text (their share of the
+    /// inputs' bytes): the rows kept packed and the payload written from
+    /// them, in sixteenths. Measured 2.84 B (45.4 sixteenths).
+    pub const TEXT_REPORT_BYTES_16: u64 = 69;
+    /// The same a cell, Parquet. Measured 0 B: what its report holds went
+    /// with the bytes.
+    pub const PARQUET_REPORT_CELL: u64 = 0;
+    /// The same a byte, Parquet, in sixteenths. Measured 0.66 B (10.6
+    /// sixteenths).
+    pub const PARQUET_REPORT_BYTES_16: u64 = 16;
     /// Each cell of a text input, with an export: every row may be one it
-    /// writes. Measured 124.3 B.
-    pub const TEXT_EXPORT_CELL: u64 = 187;
-    /// The same, Parquet. Measured 30.0 B.
-    pub const PARQUET_EXPORT_CELL: u64 = 45;
+    /// writes. Measured 9.5 B.
+    pub const TEXT_EXPORT_CELL: u64 = 15;
+    /// Each byte of a text input, with an export, in sixteenths. Measured
+    /// 2.79 B (44.6 sixteenths).
+    pub const TEXT_EXPORT_BYTES_16: u64 = 67;
+    /// The same a cell, Parquet. Measured 12.4 B.
+    pub const PARQUET_EXPORT_CELL: u64 = 19;
+    /// The same a byte, Parquet, in sixteenths. Measured 1.92 B (30.7
+    /// sixteenths).
+    pub const PARQUET_EXPORT_BYTES_16: u64 = 47;
     /// The rows a report may show, in [`super::Outputs::report_rows`]: each
     /// section's (changed rows show both sides, added and removed rows one).
     pub const REPORT_SECTIONS: u64 = 4;
+}
+
+/// `sixteenths` sixteenths of `bytes` bytes, rounded down.
+fn sixteenths_of(bytes: u64, sixteenths: u64) -> u64 {
+    u64::try_from(u128::from(bytes) * u128::from(sixteenths) / 16).unwrap_or(u64::MAX)
 }
 
 /// A conservative estimate of the heap a comparison of `inputs` on `threads`
@@ -822,38 +861,60 @@ pub fn need_of(inputs: [Input; 2], threads: usize, outputs: Outputs) -> u64 {
     let text = inputs.iter().any(|i| matches!(i, Input::Text { .. }));
     let rows = inputs[0].rows().saturating_add(inputs[1].rows());
     let columns = inputs[0].columns().max(inputs[1].columns());
+    let bytes = inputs[0].bytes().saturating_add(inputs[1].bytes());
     let mut total = FIXED.saturating_add(THREAD.saturating_mul(threads as u64));
     for side in inputs {
         total = total.saturating_add(match side {
             Input::Text { rows, .. } => TEXT_ROW.saturating_mul(rows),
-            Input::Parquet { rows, columns } => PARQUET_ROW
+            Input::Parquet {
+                rows,
+                columns,
+                bytes,
+            } => PARQUET_ROW
                 .saturating_mul(rows)
-                .saturating_add(PARQUET_CELL.saturating_mul(rows.saturating_mul(columns))),
+                .saturating_add(PARQUET_CELL.saturating_mul(rows.saturating_mul(columns)))
+                .saturating_add(sixteenths_of(bytes, PARQUET_BYTES_16)),
         });
     }
     // A pair of one of each pays the dearer of the two.
     let dearer = |t: u64, p: u64| (if text { t } else { 0 }).max(if parquet { p } else { 0 });
     if let Some(per_section) = outputs.report_rows {
         let shown = rows.min(per_section.saturating_mul(REPORT_SECTIONS));
+        // The inputs' bytes, in the share of their rows the report shows.
+        let shown_bytes =
+            u64::try_from(u128::from(bytes) * u128::from(shown) / u128::from(rows.max(1)))
+                .unwrap_or(u64::MAX);
         let per_cell = dearer(TEXT_REPORT_CELL, PARQUET_REPORT_CELL);
-        total = total.saturating_add(per_cell.saturating_mul(shown.saturating_mul(columns)));
+        let per_16 = dearer(TEXT_REPORT_BYTES_16, PARQUET_REPORT_BYTES_16);
+        total = total
+            .saturating_add(per_cell.saturating_mul(shown.saturating_mul(columns)))
+            .saturating_add(sixteenths_of(shown_bytes, per_16));
     }
     if outputs.export {
         let per_cell = dearer(TEXT_EXPORT_CELL, PARQUET_EXPORT_CELL);
-        total = total.saturating_add(per_cell.saturating_mul(rows.saturating_mul(columns)));
+        let per_16 = dearer(TEXT_EXPORT_BYTES_16, PARQUET_EXPORT_BYTES_16);
+        total = total
+            .saturating_add(per_cell.saturating_mul(rows.saturating_mul(columns)))
+            .saturating_add(sixteenths_of(bytes, per_16));
     }
     total
 }
 
-/// The most rows of a 20-column text pair, both sides together, that a run
-/// on `threads` threads writing a default report may compare under `limit`
-/// and still get an arena a thread ([`arenas`]); for `compara env`.
+/// The bytes a row of the text pair [`most_rows_for_arenas`] counts takes:
+/// gen-data's 20-column CSV rows, 184 bytes on average.
+pub const ENV_ROW_BYTES: u64 = 184;
+
+/// The most rows of a 20-column text pair of [`ENV_ROW_BYTES`]-byte rows, both
+/// sides together, that a run on `threads` threads writing a default report
+/// may compare under `limit` and still get an arena a thread ([`arenas`]);
+/// for `compara env`.
 pub fn most_rows_for_arenas(limit: u64, threads: usize) -> u64 {
     let room = limit / ROOM_FOR_ARENAS;
     let need = |rows: u64| {
         let side = Input::Text {
             rows: rows / 2,
             columns: 20,
+            bytes: (rows / 2).saturating_mul(ENV_ROW_BYTES),
         };
         let outputs = Outputs {
             report_rows: Some(50_000),
@@ -927,28 +988,46 @@ fn parts(spec: &str) -> std::result::Result<(Input, u64), &'static str> {
         sum = Some(match (sum, part) {
             (None, part) => (part, decoder),
             (
-                Some((Input::Text { rows, columns }, held)),
+                Some((
+                    Input::Text {
+                        rows,
+                        columns,
+                        bytes,
+                    },
+                    held,
+                )),
                 Input::Text {
                     rows: r,
                     columns: c,
+                    bytes: b,
                 },
             ) => (
                 Input::Text {
                     rows: rows.saturating_add(r),
                     columns: columns.max(c),
+                    bytes: bytes.saturating_add(b),
                 },
                 held.max(decoder),
             ),
             (
-                Some((Input::Parquet { rows, columns }, held)),
+                Some((
+                    Input::Parquet {
+                        rows,
+                        columns,
+                        bytes,
+                    },
+                    held,
+                )),
                 Input::Parquet {
                     rows: r,
                     columns: c,
+                    bytes: b,
                 },
             ) => (
                 Input::Parquet {
                     rows: rows.saturating_add(r),
                     columns: columns.max(c),
+                    bytes: bytes.saturating_add(b),
                 },
                 held.max(decoder),
             ),
@@ -959,13 +1038,23 @@ fn parts(spec: &str) -> std::result::Result<(Input, u64), &'static str> {
     let partitions = partitions as u64;
     Ok((
         match input {
-            Input::Text { rows, columns } => Input::Text {
+            Input::Text {
+                rows,
+                columns,
+                bytes,
+            } => Input::Text {
                 rows,
                 columns: columns.saturating_add(partitions),
+                bytes,
             },
-            Input::Parquet { rows, columns } => Input::Parquet {
+            Input::Parquet {
+                rows,
+                columns,
+                bytes,
+            } => Input::Parquet {
                 rows,
                 columns: columns.saturating_add(partitions),
+                bytes,
             },
         },
         held,
@@ -997,6 +1086,7 @@ fn file_input(
             Input::Parquet {
                 rows: f.rows,
                 columns: f.columns,
+                bytes: f.expanded,
             },
             0,
         ));
@@ -1006,6 +1096,7 @@ fn file_input(
         Input::Text {
             rows: text_rows(bytes, &head, &tail),
             columns: text_columns(&head),
+            bytes,
         },
         0,
     ))
@@ -1099,6 +1190,7 @@ fn compressed(
         Input::Text {
             rows: text_rows(expanded, &head, b""),
             columns: text_columns(&head),
+            bytes: expanded,
         },
         decoder.saturating_add(in_memory),
     ))
@@ -1717,7 +1809,11 @@ mod tests {
     #[test]
     fn the_estimate_covers_what_was_measured() {
         const MB: u64 = 1 << 20;
-        let text = |rows, columns| Input::Text { rows, columns };
+        let text = |rows: u64, columns| Input::Text {
+            rows,
+            columns,
+            bytes: rows * ENV_ROW_BYTES,
+        };
         let report = Some(50_000);
         let o = |report_rows, export| Outputs {
             report_rows,
@@ -1725,35 +1821,179 @@ mod tests {
         };
         let (none, rep) = (o(None, false), o(report, false));
         let (exp, both) = (o(None, true), o(report, true));
-        // (what, Parquet, thousands of rows in A and B, columns, threads, outputs, peak in MB);
-        // "dis": no key in common, "nar": 3 columns of 24-byte rows.
+        // (what, Parquet, rows in A and B, columns, bytes of both (a Parquet
+        // file's as its pages expand), threads, outputs, peak in MB); "dis":
+        // no key in common, "+256", "+1K", "+4K": a note that much longer on
+        // every row, "keys": the key columns alone.
         let measured = [
-            ("csv 200k", false, 200, 200, 20, 16, rep, 78.1),
-            ("csv 200k", false, 200, 200, 20, 4, rep, 50.4),
-            ("csv dis", false, 200, 200, 20, 16, rep, 312.4),
-            ("csv dis", false, 200, 200, 20, 4, exp, 969.9),
-            ("csv 1M", false, 1000, 1000, 20, 64, both, 227.2),
-            ("csv 1M", false, 1000, 1000, 20, 64, none, 173.0),
-            ("csv nar 1M", false, 1000, 1000, 3, 16, rep, 110.8),
-            ("pqrm", true, 200, 100, 20, 16, rep, 196.9),
-            ("pqrm zstd", true, 200, 100, 20, 16, exp, 309.2),
-            ("pq zstd dis", true, 200, 200, 20, 16, rep, 358.6),
-            ("pq 1M", true, 1000, 1000, 20, 64, exp, 1215.3),
-            ("pq zstd 1M", true, 1000, 1000, 20, 64, none, 657.1),
-            ("pq zstd nar 1M", true, 1000, 1000, 3, 64, both, 296.3),
+            (
+                "csv 200k", false, 200_020, 200_010, 20, 73_585_579, 16, rep, 62.1,
+            ),
+            (
+                "csv dis", false, 200_020, 200_010, 20, 73_585_178, 16, exp, 313.3,
+            ),
+            (
+                "csv 1M",
+                false,
+                1_000_100,
+                1_000_050,
+                20,
+                367_930_613,
+                4,
+                none,
+                56.1,
+            ),
+            (
+                "csv keys 1M",
+                false,
+                1_000_000,
+                1_000_000,
+                2,
+                36_000_036,
+                4,
+                none,
+                56.1,
+            ),
+            (
+                "csv dis +256",
+                false,
+                200_020,
+                200_010,
+                20,
+                175_992_858,
+                16,
+                exp,
+                579.9,
+            ),
+            (
+                "csv dis +1K",
+                false,
+                50_005,
+                50_003,
+                20,
+                120_804_658,
+                4,
+                rep,
+                324.0,
+            ),
+            (
+                "csv dis +4K",
+                false,
+                20_002,
+                20_001,
+                20,
+                171_210_720,
+                16,
+                rep,
+                500.6,
+            ),
+            (
+                "csv dis +4K",
+                false,
+                20_002,
+                20_001,
+                20,
+                171_210_720,
+                16,
+                exp,
+                498.6,
+            ),
+            (
+                "pq zstd 50k",
+                true,
+                50_005,
+                50_003,
+                20,
+                11_912_396,
+                16,
+                none,
+                82.3,
+            ),
+            (
+                "pq zstd 50k",
+                true,
+                50_005,
+                50_003,
+                20,
+                11_912_396,
+                16,
+                rep,
+                89.8,
+            ),
+            (
+                "pq int key 1M",
+                true,
+                1_000_000,
+                1_000_000,
+                1,
+                16_000_736,
+                4,
+                none,
+                81.4,
+            ),
+            (
+                "pq zstd dis",
+                true,
+                200_020,
+                200_010,
+                20,
+                35_755_308,
+                16,
+                exp,
+                346.5,
+            ),
+            (
+                "pq zstd dis",
+                true,
+                200_020,
+                200_010,
+                20,
+                35_755_308,
+                16,
+                both,
+                350.9,
+            ),
+            (
+                "pq dis +4K",
+                true,
+                20_002,
+                20_001,
+                20,
+                173_611_466,
+                4,
+                rep,
+                365.9,
+            ),
+            (
+                "pq dis +4K",
+                true,
+                20_002,
+                20_001,
+                20,
+                173_611_466,
+                4,
+                exp,
+                583.4,
+            ),
         ];
-        for (what, parquet, a, b, columns, threads, outputs, peak) in measured {
-            let side = |thousands: u64| match parquet {
-                true => Input::Parquet {
-                    rows: thousands * 1000,
-                    columns,
-                },
-                false => Input::Text {
-                    rows: thousands * 1000,
-                    columns,
-                },
+        for (what, parquet, a, b, columns, bytes, threads, outputs, peak) in measured {
+            // The bytes split as the rows are.
+            let side = |rows: u64| {
+                let bytes = bytes * rows / (a + b);
+                match parquet {
+                    true => Input::Parquet {
+                        rows,
+                        columns,
+                        bytes,
+                    },
+                    false => Input::Text {
+                        rows,
+                        columns,
+                        bytes,
+                    },
+                }
             };
-            let need = need_of([side(a), side(b)], threads, outputs);
+            let need = need_of([side(a), side(b)], threads.max(4), outputs);
             let peak = (peak * MB as f64) as u64;
             assert!(
                 need >= peak / 2 * 3,
@@ -1762,6 +2002,18 @@ mod tests {
                 peak / MB
             );
         }
+        // The same cells in rows four times as wide: a report or an export
+        // of them needs more, a run with neither the same.
+        let wide = |rows: u64| Input::Text {
+            rows,
+            columns: 20,
+            bytes: rows * ENV_ROW_BYTES * 4,
+        };
+        let narrow = [text(200_000, 20), text(200_000, 20)];
+        let wider = [wide(200_000), wide(200_000)];
+        assert_eq!(need_of(wider, 4, none), need_of(narrow, 4, none));
+        assert!(need_of(wider, 4, rep) > need_of(narrow, 4, rep));
+        assert!(need_of(wider, 4, exp) > need_of(narrow, 4, exp));
         // Each output and each thread adds to it.
         let pair = [text(200_000, 20), text(200_000, 20)];
         let bare = need_of(pair, 4, none);
@@ -1822,11 +2074,13 @@ mod tests {
         let Ok(Input::Text {
             rows: predicted,
             columns,
+            bytes,
         }) = input(&spec)
         else {
             panic!("no estimate for {spec}");
         };
         assert_eq!(columns, 2);
+        assert_eq!(bytes, text.len() as u64);
         // Within a tenth of the rows there are (the tail's numbers are
         // longer than the middle's).
         assert!(
@@ -1854,6 +2108,7 @@ mod tests {
         let three = Input::Text {
             rows: 4,
             columns: 3,
+            bytes: 32,
         };
         assert_eq!(input(&spec(&csv)), Ok(three));
         let parquet = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/snappy.parquet");
@@ -1861,7 +2116,11 @@ mod tests {
             input(parquet),
             Ok(Input::Parquet {
                 rows: 201,
-                columns: 20
+                columns: 20,
+                // What its pages expand to, as its footer says.
+                bytes: crate::parquet::figures(std::path::Path::new(parquet))
+                    .unwrap()
+                    .expanded,
             })
         );
         assert_eq!(
@@ -1926,26 +2185,31 @@ mod tests {
             std::fs::write(many.join(format!("{i:04}.csv")), part(1)).unwrap();
         }
         let spec = |p: &std::path::Path| p.to_string_lossy().into_owned();
-        // Each part's lines, its header and the empty end counted, as for a file.
+        let size = |rows| part(rows).len() as u64;
+        // Each part's lines, its header and the empty end counted, as for a
+        // file, and its bytes.
         assert_eq!(
             input(&spec(&plain)),
             Ok(Input::Text {
                 rows: 12 + 22,
-                columns: 3
+                columns: 3,
+                bytes: size(10) + size(20),
             })
         );
         assert_eq!(
             input(&spec(&plain.join("2*"))),
             Ok(Input::Text {
                 rows: 22,
-                columns: 3
+                columns: 3,
+                bytes: size(20),
             })
         );
         assert_eq!(
             input(&spec(&hive)),
             Ok(Input::Text {
                 rows: 7 + 8,
-                columns: 4
+                columns: 4,
+                bytes: size(5) + size(6),
             })
         );
         assert_eq!(
@@ -1986,10 +2250,17 @@ mod tests {
         let one = zstd::bulk::compress(&text, 3).unwrap();
         let one_spec = write("one.csv.zst", &one);
         let rows = |s: &str| match input(s) {
-            Ok(Input::Text { rows, columns: 3 }) => rows,
+            Ok(Input::Text {
+                rows, columns: 3, ..
+            }) => rows,
             other => panic!("{s}: {other:?}"),
         };
         let exact = rows(&one_spec);
+        // Its bytes are what its frame says it expands to.
+        assert!(matches!(
+            input(&one_spec),
+            Ok(Input::Text { bytes, .. }) if bytes == text.len() as u64
+        ));
         assert!(exact.abs_diff(lines) <= lines / 20, "{exact} of {lines}");
         // Two such frames, a skippable frame between them: the two sizes.
         let mut two = one.clone();
