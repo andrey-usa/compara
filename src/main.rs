@@ -559,7 +559,16 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
         report_rows: opt.row_lists.then_some(opt.max_rows as u64),
         export: opt.export_dir.is_some(),
     };
-    let need = compara::memory::estimated_need([a_spec, b_spec], threads, outputs);
+    // The engine that runs, as far as it is known before either input is
+    // read: the one named, or the one `auto` resolves to in this build.
+    // `auto` hands a text pair `turbo` declines (lines that end in a carriage
+    // return alone) to `native` only under a heap limit below sortmerge's
+    // floor, which no estimate's room for arenas is under, so the estimate
+    // need not know.
+    let engine = opt
+        .engine_name()
+        .map_or(compara::Engine::Auto, compara::engine::resolve_engine);
+    let need = compara::memory::estimated_need([a_spec, b_spec], engine, threads, outputs);
     let arenas = compara::memory::arenas_for(need);
     if std::env::var_os("COMPARA_PHASES").is_some() {
         eprintln!("{}", arenas.describe());

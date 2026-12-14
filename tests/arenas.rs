@@ -93,8 +93,13 @@ fn a_comparison_gets_an_arena_a_thread_from_twice_its_need_and_one_below() {
         report_rows: None,
         export: false,
     };
-    let need = compara::memory::estimated_need([&a_spec, &b.to_string_lossy()], threads, outputs)
-        .expect("an estimate for two local CSV files");
+    let need = compara::memory::estimated_need(
+        [&a_spec, &b.to_string_lossy()],
+        compara::Engine::Auto,
+        threads,
+        outputs,
+    )
+    .expect("an estimate for two local CSV files");
     let line = need * compara::memory::ROOM_FOR_ARENAS;
 
     // At the line: an arena a thread, chosen while it was the only thread.

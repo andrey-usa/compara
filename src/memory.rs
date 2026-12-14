@@ -9,6 +9,8 @@
 //! machine it runs on, so the line is drawn from what that machine reports
 //! rather than from a constant.
 
+use crate::options::Engine;
+
 /// What [`probe`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Memory {
@@ -761,7 +763,8 @@ pub const SAMPLE: usize = 64 << 10;
 
 /// The need constants: the most each measure was seen to take, half as much
 /// again, rounded up (`need = FIXED + THREAD x threads + per side, ROW x rows
-/// (+ CELL x cells + BYTES_16 x bytes / 16 for Parquet) + REPORT_CELL x shown
+/// (+ CELL x cells + BYTES_16 x bytes / 16 for Parquet; + NATIVE_ROW x rows +
+/// NATIVE_BYTES_16 x bytes / 16 for text `native` holds) + REPORT_CELL x shown
 /// cells + REPORT_BYTES_16 x shown bytes / 16 + EXPORT_CELL x cells +
 /// EXPORT_BYTES_16 x bytes / 16`). A `_BYTES_16` constant is a count of
 /// sixteenths of a byte, so a measure under a byte a byte is not rounded up
@@ -782,7 +785,10 @@ pub const SAMPLE: usize = 64 << 10;
 /// with rows and cells alone, the 4 KB rows' Parquet export took seven times
 /// the estimate. The 4 KB rows were first held out of the fit: the fit of the
 /// rest, half as much again, covered each of their runs at 1.2 times its
-/// peak or more.
+/// peak or more. The `native` terms were fitted on that engine's own runs of
+/// the CSV pairs over what the text terms leave; with the 4 KB rows, the
+/// narrow and key pairs, or the 1M and 100,000- against 10,000-row pairs held
+/// out in turn, the fit of the rest covered them at 1.26 times or more.
 pub mod need {
     /// Whatever the inputs: the program's own data and reserves.
     pub const FIXED: u64 = 8 << 20;
@@ -825,6 +831,21 @@ pub mod need {
     /// The same a byte, Parquet, in sixteenths. Measured 1.92 B (30.7
     /// sixteenths).
     pub const PARQUET_EXPORT_BYTES_16: u64 = 47;
+    /// Each row of a text input the `native` engine reads, on top of the
+    /// text terms: it holds the rows themselves, where the other engines
+    /// index a file they map, and each row has its place and its key's entry.
+    /// Fitted on `native`'s own runs (gen-data's CSV pairs above, at 1, 4,
+    /// 16 and 64 threads and each output) over what the text terms leave.
+    /// Measured 34.0 B.
+    pub const NATIVE_ROW: u64 = 51;
+    /// Each byte of a text input the `native` engine reads, in sixteenths:
+    /// the rows' text and each cell's end. Measured 1.63 B (26.0
+    /// sixteenths). By bytes alone, 3-column rows of 37 bytes needed 2.54 B
+    /// a byte, which put rows 4 KB wide at 2.5 times their peak. `native` writes
+    /// an export from the rows it holds, so the export terms are not added
+    /// to these: measured, an export took it no more than the same run
+    /// without one.
+    pub const NATIVE_BYTES_16: u64 = 39;
     /// The rows a report may show, in [`super::Outputs::report_rows`]: each
     /// section's (changed rows show both sides, added and removed rows one).
     pub const REPORT_SECTIONS: u64 = 4;
@@ -835,28 +856,33 @@ fn sixteenths_of(bytes: u64, sixteenths: u64) -> u64 {
     u64::try_from(u128::from(bytes) * u128::from(sixteenths) / 16).unwrap_or(u64::MAX)
 }
 
-/// A conservative estimate of the heap a comparison of `inputs` on `threads`
-/// threads writing `outputs` needs, from what is known before either input is
-/// opened ([`input`]), and the heap its decoders hold. `Err` says why there
-/// is none: an input read from standard input or a URL, a compressed file
-/// whose expansion nothing bounds, or a directory or glob of too many parts
-/// or of such a file.
+/// A conservative estimate of the heap a comparison of `inputs` by `engine`
+/// on `threads` threads writing `outputs` needs, from what is known before
+/// either input is opened ([`input`]), and the heap its decoders hold.
+/// `engine` is the one that will run as far as that is known before the run
+/// ([`crate::engine::resolve_engine`]); only [`Engine::Native`] changes the
+/// estimate. `Err` says why there is none: an input read from standard input
+/// or a URL, a compressed file whose expansion nothing bounds, or a directory
+/// or glob of too many parts or of such a file.
 pub fn estimated_need(
     inputs: [&str; 2],
+    engine: Engine,
     threads: usize,
     outputs: Outputs,
 ) -> std::result::Result<u64, &'static str> {
     let ((a, held_a), (b, held_b)) = (sized(inputs[0])?, sized(inputs[1])?);
     // The two sides are opened at once, each decompressed by a decoder of
     // its own.
-    Ok(need_of([a, b], threads, outputs)
+    Ok(need_of([a, b], engine, threads, outputs)
         .saturating_add(held_a)
         .saturating_add(held_b))
 }
 
 /// [`estimated_need`] of two inputs already looked at.
-pub fn need_of(inputs: [Input; 2], threads: usize, outputs: Outputs) -> u64 {
+pub fn need_of(inputs: [Input; 2], engine: Engine, threads: usize, outputs: Outputs) -> u64 {
     use need::*;
+    // `native` holds a text file's rows; it reads no other format.
+    let holds_rows = engine == Engine::Native;
     let parquet = inputs.iter().any(|i| matches!(i, Input::Parquet { .. }));
     let text = inputs.iter().any(|i| matches!(i, Input::Text { .. }));
     let rows = inputs[0].rows().saturating_add(inputs[1].rows());
@@ -865,6 +891,9 @@ pub fn need_of(inputs: [Input; 2], threads: usize, outputs: Outputs) -> u64 {
     let mut total = FIXED.saturating_add(THREAD.saturating_mul(threads as u64));
     for side in inputs {
         total = total.saturating_add(match side {
+            Input::Text { rows, bytes, .. } if holds_rows => (TEXT_ROW + NATIVE_ROW)
+                .saturating_mul(rows)
+                .saturating_add(sixteenths_of(bytes, NATIVE_BYTES_16)),
             Input::Text { rows, .. } => TEXT_ROW.saturating_mul(rows),
             Input::Parquet {
                 rows,
@@ -890,7 +919,8 @@ pub fn need_of(inputs: [Input; 2], threads: usize, outputs: Outputs) -> u64 {
             .saturating_add(per_cell.saturating_mul(shown.saturating_mul(columns)))
             .saturating_add(sixteenths_of(shown_bytes, per_16));
     }
-    if outputs.export {
+    // `native` writes an export from the rows it holds.
+    if outputs.export && !holds_rows {
         let per_cell = dearer(TEXT_EXPORT_CELL, PARQUET_EXPORT_CELL);
         let per_16 = dearer(TEXT_EXPORT_BYTES_16, PARQUET_EXPORT_BYTES_16);
         total = total
@@ -905,9 +935,9 @@ pub fn need_of(inputs: [Input; 2], threads: usize, outputs: Outputs) -> u64 {
 pub const ENV_ROW_BYTES: u64 = 184;
 
 /// The most rows of a 20-column text pair of [`ENV_ROW_BYTES`]-byte rows, both
-/// sides together, that a run on `threads` threads writing a default report
-/// may compare under `limit` and still get an arena a thread ([`arenas`]);
-/// for `compara env`.
+/// sides together, that a run of the default engine on `threads` threads
+/// writing a default report may compare under `limit` and still get an
+/// arena a thread ([`arenas`]); for `compara env`.
 pub fn most_rows_for_arenas(limit: u64, threads: usize) -> u64 {
     let room = limit / ROOM_FOR_ARENAS;
     let need = |rows: u64| {
@@ -920,7 +950,7 @@ pub fn most_rows_for_arenas(limit: u64, threads: usize) -> u64 {
             report_rows: Some(50_000),
             export: false,
         };
-        need_of([side, side], threads, outputs)
+        need_of([side, side], Engine::Auto, threads, outputs)
     };
     let (mut lo, mut hi) = (0u64, 1u64 << 40);
     if need(0) > room {
@@ -1803,6 +1833,139 @@ mod tests {
         );
     }
 
+    /// `native`'s estimate is at least half as much again as its dearest runs
+    /// measured for its constants (`VmData`, no limit, an arena a thread; 4
+    /// cores, so fewer threads count as 4), each pair's tightest.
+    #[test]
+    fn native_s_estimate_covers_what_it_was_measured_to_hold() {
+        const MB: u64 = 1 << 20;
+        let o = |report_rows, export| Outputs {
+            report_rows,
+            export,
+        };
+        let (none, rep, exp) = (o(None, false), o(Some(50_000), false), o(None, true));
+        // (what, rows in A and B, columns, bytes of both, threads, outputs,
+        // peak in MB); "+1K", "+4K": a note that much longer on every row,
+        // "dis": no key in common, "keys": the key columns alone.
+        let measured = [
+            (
+                "3 columns 1M",
+                1_000_100,
+                1_000_050,
+                3,
+                74_007_188,
+                4,
+                none,
+                229.2,
+            ),
+            ("+4K", 20_002, 20_001, 20, 171_211_599, 4, none, 276.4),
+            ("dis +4K", 20_002, 20_001, 20, 171_210_720, 4, exp, 276.1),
+            ("100k / 10k", 100_010, 10_001, 20, 20_238_124, 4, none, 45.3),
+            ("200k", 200_020, 200_010, 20, 73_585_579, 4, none, 125.2),
+            ("1M", 1_000_100, 1_000_050, 20, 367_930_613, 16, none, 591.2),
+            ("1M", 1_000_100, 1_000_050, 20, 367_930_613, 4, rep, 563.9),
+            ("dis +1K", 50_005, 50_003, 20, 120_804_658, 1, none, 167.4),
+            (
+                "keys 1M", 1_000_100, 1_000_050, 2, 58_004_386, 64, none, 269.6,
+            ),
+        ];
+        for (what, a, b, columns, bytes, threads, outputs, peak) in measured {
+            let side = |rows: u64| Input::Text {
+                rows,
+                columns,
+                bytes: bytes * rows / (a + b),
+            };
+            let pair = [side(a), side(b)];
+            let need = need_of(pair, Engine::Native, threads.max(4), outputs);
+            let peak = (peak * MB as f64) as u64;
+            assert!(
+                need >= peak / 2 * 3,
+                "{what}: estimate {} MB under 1.5x the {} MB measured",
+                need / MB,
+                peak / MB
+            );
+            // The engines that index a file they map do not hold its rows
+            // (an export they write from rows they make).
+            if !outputs.export {
+                let indexed = need_of(pair, Engine::Turbo, threads.max(4), outputs);
+                assert!(indexed < need, "{what}");
+            }
+        }
+    }
+
+    /// Only `native` adds its terms, and only to text: it reads no other
+    /// format, and refuses a Parquet input.
+    #[test]
+    fn only_native_on_text_is_estimated_to_hold_the_rows() {
+        let text = Input::Text {
+            rows: 200_000,
+            columns: 20,
+            bytes: 200_000 * ENV_ROW_BYTES,
+        };
+        let parquet = Input::Parquet {
+            rows: 200_000,
+            columns: 20,
+            bytes: 200_000 * ENV_ROW_BYTES,
+        };
+        let none = Outputs {
+            report_rows: None,
+            export: false,
+        };
+        for pair in [[text, text], [parquet, parquet], [text, parquet]] {
+            let auto = need_of(pair, Engine::Auto, 4, none);
+            for engine in [Engine::Turbo, Engine::SortMerge] {
+                assert_eq!(need_of(pair, engine, 4, none), auto);
+            }
+        }
+        assert_eq!(
+            need_of([parquet, parquet], Engine::Native, 4, none),
+            need_of([parquet, parquet], Engine::Auto, 4, none)
+        );
+        let held = (need::TEXT_ROW + need::NATIVE_ROW) * 200_000
+            + sixteenths_of(200_000 * ENV_ROW_BYTES, need::NATIVE_BYTES_16);
+        assert_eq!(
+            need_of([text, text], Engine::Native, 4, none),
+            need_of([text, text], Engine::Auto, 4, none) + 2 * (held - need::TEXT_ROW * 200_000)
+        );
+        // It writes an export from the rows it holds.
+        let exp = Outputs {
+            report_rows: None,
+            export: true,
+        };
+        assert_eq!(
+            need_of([text, text], Engine::Native, 4, exp),
+            need_of([text, text], Engine::Native, 4, none)
+        );
+        assert!(
+            need_of([text, text], Engine::Auto, 4, exp)
+                > need_of([text, text], Engine::Auto, 4, none)
+        );
+    }
+
+    /// `auto` hands a text pair `turbo` declines to `native`, rather than
+    /// `sortmerge`, only under a heap limit below sortmerge's floor, which
+    /// the estimate cannot know before the run. It need not: no estimate is
+    /// small enough for a run there to get an arena a thread.
+    #[test]
+    fn no_run_under_sortmerge_s_floor_gets_an_arena_a_thread() {
+        let empty = Input::Text {
+            rows: 0,
+            columns: 1,
+            bytes: 0,
+        };
+        let none = Outputs {
+            report_rows: None,
+            export: false,
+        };
+        let least = need_of([empty, empty], Engine::Auto, 1, none);
+        let floor = crate::engine::SORTMERGE_FLOOR;
+        assert!(least * ROOM_FOR_ARENAS > floor);
+        assert!(matches!(
+            arenas(Some(floor - 1), Ok(least)),
+            Arenas::One { .. }
+        ));
+    }
+
     /// The estimate is at least half as much again as every peak measured for
     /// the constants (`VmData`, no limit, an arena a thread; 4 cores, so
     /// fewer threads count as 4): the dearest of each kind and output.
@@ -1993,7 +2156,7 @@ mod tests {
                     },
                 }
             };
-            let need = need_of([side(a), side(b)], threads.max(4), outputs);
+            let need = need_of([side(a), side(b)], Engine::Auto, threads.max(4), outputs);
             let peak = (peak * MB as f64) as u64;
             assert!(
                 need >= peak / 2 * 3,
@@ -2011,19 +2174,22 @@ mod tests {
         };
         let narrow = [text(200_000, 20), text(200_000, 20)];
         let wider = [wide(200_000), wide(200_000)];
-        assert_eq!(need_of(wider, 4, none), need_of(narrow, 4, none));
-        assert!(need_of(wider, 4, rep) > need_of(narrow, 4, rep));
-        assert!(need_of(wider, 4, exp) > need_of(narrow, 4, exp));
+        assert_eq!(
+            need_of(wider, Engine::Auto, 4, none),
+            need_of(narrow, Engine::Auto, 4, none)
+        );
+        assert!(need_of(wider, Engine::Auto, 4, rep) > need_of(narrow, Engine::Auto, 4, rep));
+        assert!(need_of(wider, Engine::Auto, 4, exp) > need_of(narrow, Engine::Auto, 4, exp));
         // Each output and each thread adds to it.
         let pair = [text(200_000, 20), text(200_000, 20)];
-        let bare = need_of(pair, 4, none);
-        assert!(need_of(pair, 4, rep) > bare);
-        assert!(need_of(pair, 4, exp) > bare);
-        assert_eq!(need_of(pair, 5, none), bare + need::THREAD);
+        let bare = need_of(pair, Engine::Auto, 4, none);
+        assert!(need_of(pair, Engine::Auto, 4, rep) > bare);
+        assert!(need_of(pair, Engine::Auto, 4, exp) > bare);
+        assert_eq!(need_of(pair, Engine::Auto, 5, none), bare + need::THREAD);
         // The report shows at most so many rows, so past them it stops growing.
         let big = [text(10_000_000, 20), text(10_000_000, 20)];
         let bigger = [text(10_000_001, 20), text(10_000_000, 20)];
-        let more = need_of(bigger, 4, rep) - need_of(big, 4, rep);
+        let more = need_of(bigger, Engine::Auto, 4, rep) - need_of(big, Engine::Auto, 4, rep);
         assert_eq!(more, need::TEXT_ROW);
     }
 
@@ -2140,8 +2306,8 @@ mod tests {
             report_rows: None,
             export: false,
         };
-        assert!(estimated_need([&spec(&csv), "-"], 1, outputs).is_err());
-        assert!(estimated_need([&spec(&csv), &spec(&csv)], 1, outputs).is_ok());
+        assert!(estimated_need([&spec(&csv), "-"], Engine::Auto, 1, outputs).is_err());
+        assert!(estimated_need([&spec(&csv), &spec(&csv)], Engine::Auto, 1, outputs).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2314,8 +2480,9 @@ mod tests {
         };
         let csv = write("a.csv", &text);
         assert!(
-            estimated_need([&one_spec, &one_spec], 1, outputs).unwrap()
-                > estimated_need([&csv, &csv], 1, outputs).unwrap() + 2 * ZSTD_DECODER
+            estimated_need([&one_spec, &one_spec], Engine::Auto, 1, outputs).unwrap()
+                > estimated_need([&csv, &csv], Engine::Auto, 1, outputs).unwrap()
+                    + 2 * ZSTD_DECODER
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
