@@ -57,6 +57,7 @@ use text::{
 use crate::alloc;
 use crate::columns::{Resolved, Typed, compare_keys, differs, empty_to_null, normalise, resolve};
 use crate::contract::{Cell, CellDiff, Counts, EngineResult, Section, Val};
+use crate::engine::Stage;
 use crate::engine::sortmerge::{ADDED, Capped as ReportList, PackedReport, REMOVED};
 use crate::error::{Error, Result};
 use crate::keyhash;
@@ -5729,6 +5730,18 @@ pub fn compare(
     opt: &Options,
     want_packed: bool,
 ) -> Result<EngineResult> {
+    compare_staged(a_path, b_path, opt, want_packed, &mut Stage::Reading)
+}
+
+/// [`compare`], with `stage` moved on once both files are read, so a failure
+/// in the join, the report or the export is not said as one in the read.
+pub(crate) fn compare_staged(
+    a_path: &Path,
+    b_path: &Path,
+    opt: &Options,
+    want_packed: bool,
+    stage: &mut Stage,
+) -> Result<EngineResult> {
     let total = opt.thread_budget();
     let a_input = Input::open(a_path, opt)?;
     let b_input = Input::open(b_path, opt)?;
@@ -5812,6 +5825,7 @@ pub fn compare(
     });
     let (a, mut ai) = from_a?;
     let (b, mut bi) = from_b?;
+    *stage = Stage::Comparing;
     let mut phases = Phases::new("");
 
     // Both sections are empty when the caller asked for no rows: the duplicate

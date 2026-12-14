@@ -44,6 +44,7 @@ use super::turbo::parquet::{ValueKind, value_kinds};
 use crate::alloc;
 use crate::columns::{compare_keys, resolve};
 use crate::contract::{Cell, ColumnStat, Counts, EngineResult, Section, Val};
+use crate::engine::Stage;
 use crate::engine::sortmerge::{ADDED, Capped as ReportList, PackedReport, REMOVED};
 use crate::error::{Error, Result};
 use crate::keyhash::{self, tail_word};
@@ -1445,6 +1446,19 @@ pub fn compare(
     opt: &Options,
     want_packed: bool,
 ) -> Result<EngineResult> {
+    compare_staged(a_path, b_path, opt, want_packed, &mut Stage::Reading)
+}
+
+/// [`compare`], with `stage` moved on as the run passes from reading the files
+/// to comparing them, writing the export files and making the report, so a
+/// failure can be said with the stage it met.
+pub(crate) fn compare_staged(
+    a_path: &Path,
+    b_path: &Path,
+    opt: &Options,
+    want_packed: bool,
+    stage: &mut Stage,
+) -> Result<EngineResult> {
     let mut phases = Phases::new("");
     let a_map = map(a_path)?;
     let b_map = map(b_path)?;
@@ -2259,6 +2273,7 @@ pub fn compare(
     }
 
     phases.mark("compared columns (par)");
+    *stage = Stage::Comparing;
     if phases.on() {
         phases.detail(&format!("{lanes} at once, {per} thread(s) each"));
         for &c in &order {
@@ -2297,6 +2312,7 @@ pub fn compare(
 
     // --- the export -------------------------------------------------------
     if let Some((added_list, removed_list)) = &export_lists {
+        *stage = Stage::Export;
         // Which pairs changed is known only now, after every column.
         let mut changed_found: Vec<usize> =
             alloc::sized(changed_total as usize, "the changed pairs")?;
@@ -2395,6 +2411,7 @@ pub fn compare(
     }
 
     // --- the report -------------------------------------------------------
+    *stage = Stage::Report;
     // Every list below is sized before it is filled and every value is
     // checked: these are the report's rows, up to `cap + 1` a section, and at
     // a heap limit the last of them is where the ceiling is met.

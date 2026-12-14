@@ -109,6 +109,38 @@ fn compare_inner(
     ))
 }
 
+/// How far a run on Parquet got, so that its failure names the stage it met:
+/// a refusal met writing the export files once said "reading the Parquet
+/// files", and sent whoever read it to the inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// Reading the files, and with the columnar path comparing each column
+    /// as it is read.
+    Reading,
+    /// Both files read: the join, and with `turbo` the report's rows and the
+    /// export files, which it makes as it joins.
+    Comparing,
+    /// Writing `--export-dir`'s files.
+    Export,
+    /// The report's rows.
+    Report,
+}
+
+impl Stage {
+    /// What a failure at this stage is said after; `pair` when both files are
+    /// Parquet.
+    pub(crate) fn context(self, pair: bool) -> &'static str {
+        match (self, pair) {
+            (Stage::Reading, true) => "reading the Parquet files: ",
+            (Stage::Reading, false) => "reading the Parquet file: ",
+            (Stage::Comparing, true) => "comparing the Parquet files: ",
+            (Stage::Comparing, false) => "comparing the files: ",
+            (Stage::Export, _) => "writing the export files: ",
+            (Stage::Report, _) => "making the report: ",
+        }
+    }
+}
+
 /// Runs the comparison, and reports the engine label the run actually earned.
 fn run(
     requested: Engine,
@@ -150,9 +182,10 @@ fn run(
         if requested == Engine::Turbo {
             // A damaged file is the usual reason this fails: say what was
             // being read, not that an engine broke.
-            return turbo::compare(a, b, opt, want_packed)
+            let mut stage = Stage::Reading;
+            return turbo::compare_staged(a, b, opt, want_packed, &mut stage)
                 .map(|r| (r, Engine::Turbo.label().to_string()))
-                .map_err(|e| e.context_unless_input("reading the Parquet files: "));
+                .map_err(|e| e.context_unless_input(stage.context(true)));
         }
         // The columnar path reads a narrow slice of Parquet on purpose -- PLAIN
         // and dictionary v1 pages of byte arrays and word-sized types -- and
@@ -162,28 +195,37 @@ fn run(
         // `--engine turbo` did not help because this branch ran first. So a
         // refusal on capability grounds -- and only that, never a corrupt file
         // or a missing column -- falls through to `turbo` instead.
-        match pqdiff::compare(a, b, opt, want_packed) {
+        let mut stage = Stage::Reading;
+        match pqdiff::compare_staged(a, b, opt, want_packed, &mut stage) {
             Ok(result) => return Ok((result, "parquet".to_string())),
             Err(e) if e.is_unsupported() => {
-                return turbo::compare(a, b, opt, want_packed)
+                let mut turbo_stage = Stage::Reading;
+                return turbo::compare_staged(a, b, opt, want_packed, &mut turbo_stage)
                     .map(|r| (r, Engine::Turbo.label().to_string()))
                     .map_err(|turbo_err| {
+                        // Read, and then stopped: the fast path's refusal to
+                        // read them is no longer what the user needs to know.
+                        if turbo_stage != Stage::Reading {
+                            return turbo_err.context_unless_input(turbo_stage.context(true));
+                        }
                         // Both refusals: the first says what the fast path could
                         // not read, the second what actually stopped the run.
                         Error::new(format!(
-                            "reading the Parquet files: {e}; the slower reader, which \
-handles more of the format, could not read them either: {turbo_err}"
+                            "{}{e}; the slower reader, which handles more of the format, \
+could not read them either: {turbo_err}",
+                            stage.context(true)
                         ))
                     });
             }
             Err(e) if e.is_input() => return Err(e),
-            Err(e) => return Err(Error::new(format!("reading the Parquet files: {e}"))),
+            Err(e) => return Err(Error::new(format!("{}{e}", stage.context(true)))),
         }
     }
     if a_pq || b_pq {
-        return turbo::compare(a, b, opt, want_packed)
+        let mut stage = Stage::Reading;
+        return turbo::compare_staged(a, b, opt, want_packed, &mut stage)
             .map(|r| (r, Engine::Turbo.label().to_string()))
-            .map_err(|e| e.context_unless_input("reading the Parquet file: "));
+            .map_err(|e| e.context_unless_input(stage.context(false)));
     }
 
     // Below this, the sortmerge engine's own buffers and threads don't fit

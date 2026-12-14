@@ -1602,6 +1602,83 @@ fn the_export_of_a_parquet_pair_refuses_at_the_heap_limit_rather_than_abort() {
     export_band(&dir, &a, &b, &export, &out_flag, &[188, 192, 196, 200]);
 }
 
+/// A refusal met writing a Parquet pair's export files says so, not that the
+/// files were being read: every failure `pqdiff` returned but the inputs'
+/// own was said after "reading the Parquet files: ", which sent whoever read
+/// it to the inputs. The limits just below the one the run answers at are
+/// where the export meets the ceiling (about 40 MB of them on this pair at 4
+/// threads), so the scan walks down from above them and looks at the first
+/// refusals it meets.
+#[test]
+fn a_refusal_in_the_export_of_a_parquet_pair_names_the_export() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-pq-stage-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    for rows in ["200k", "100k"] {
+        let made = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+            .args(["--rows", rows, "--format", "parquet", "--out-dir"])
+            .arg(&dir)
+            .output()
+            .expect("gen-data");
+        assert!(made.status.success(), "{made:?}");
+    }
+    let (a, b) = (dir.join("200k_a.parquet"), dir.join("100k_b.parquet"));
+    let export = dir.join("x");
+    let out_flag = format!(
+        "--threads 4 -o {} --export-dir {}",
+        dir.join("r.html").display(),
+        export.display()
+    );
+
+    let mut failed = Vec::new();
+    let mut refusals = Vec::new();
+    for cap_mb in (64..=208).rev().step_by(4) {
+        let _ = fs::remove_dir_all(&export);
+        let run = run_script(cap_mb * 1024, &a, &b, &out_flag);
+        let said = run
+            .stderr
+            .lines()
+            .find(|l| !l.starts_with("note"))
+            .unwrap_or("")
+            .to_string();
+        match run.code {
+            Some(0 | 1) => {}
+            Some(2) if said.contains("out of memory") && said.contains("needs") => {
+                refusals.push(format!("{cap_mb} MB: {said}"));
+                if refusals.len() == 3 {
+                    break;
+                }
+            }
+            _ => failed.push(format!(
+                "{cap_mb} MB: exit {:?}{}: {said}",
+                run.code,
+                if run.hung { " (hung)" } else { "" },
+            )),
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "runs that neither answered nor refused:\n{}",
+        failed.join("\n")
+    );
+    let reading: Vec<&String> = refusals
+        .iter()
+        .filter(|r| r.contains("reading the Parquet files"))
+        .collect();
+    assert!(
+        reading.is_empty(),
+        "refusals below the answering limit said the files were being read:\n{}",
+        refusals.join("\n")
+    );
+    assert!(
+        refusals
+            .iter()
+            .any(|r| r.contains("writing the export files: out of memory")),
+        "no run was refused in the export:\n{}",
+        refusals.join("\n")
+    );
+}
+
 /// The export files of a CSV pair are written at a heap limit where the run
 /// aborted before. Every added and removed row's cells were copied, a
 /// `String` each, before the file was written: for 90,000 rows removed from
