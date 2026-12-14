@@ -1756,8 +1756,11 @@ impl PackedList {
 }
 
 impl PackedRow for PackedList {
+    /// The rows the report shows: the list holds one past its cap, which says
+    /// only that the cap was reached ([`Capped::truncated`]), and is not shown,
+    /// as [`Section::capped`] does not show it.
     fn len(&self) -> usize {
-        self.cap.rows.len()
+        self.cap.rows.len().min(self.cap.cap)
     }
 
     fn cols(&self) -> &[String] {
@@ -2371,6 +2374,25 @@ mod tests {
                 want_changed,
                 "tolerance {tolerance}"
             );
+        }
+    }
+
+    /// A list shows its cap's rows and no more: the one past the cap that it
+    /// holds says only that the cap was reached.
+    #[test]
+    fn a_packed_list_shows_its_cap_and_no_more() {
+        let mut row = Packed::new(1);
+        row.push([Some("r")]).unwrap();
+        for cap in [0, 1, 3, 100] {
+            for pushed in [0, 1, cap, cap + 1, cap + 2, 300] {
+                let mut list = Capped::new(cap, false, ADDED, 1);
+                for _ in 0..pushed {
+                    list.push_row(&row).unwrap();
+                }
+                let list = PackedList::new(list, vec!["c".to_string()]);
+                assert_eq!(list.len(), pushed.min(cap), "cap {cap}, {pushed} rows");
+                assert_eq!(list.truncated(), pushed > cap, "cap {cap}, {pushed} rows");
+            }
         }
     }
 
