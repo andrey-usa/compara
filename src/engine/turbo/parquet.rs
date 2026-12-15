@@ -1283,6 +1283,10 @@ fn push_bool(arena: &mut Vec<u8>, value: bool) -> Result<Field> {
 
 /// A byte-array or fixed-length value, which is its bytes unless the column says
 /// those bytes are a decimal.
+///
+/// Inlined into [`plain`]'s loop, which calls it once per value: with the
+/// checks [`push_bytes`] makes, it is past what the compiler inlines unasked.
+#[inline(always)]
 fn push_scalar(
     arena: &mut Vec<u8>,
     scratch: &mut Vec<u8>,
