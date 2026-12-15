@@ -31,7 +31,7 @@ use std::path::Path;
 
 use super::codec::{Codec, decompress};
 use super::encoding::{Hybrid, bit_width, delta_binary_packed};
-use super::field::{ABSENT, Field, is_real, pack};
+use super::field::{ABSENT, Field, MAX_FIELD_LEN, TOO_LONG, is_real, pack};
 use super::slab::Slab;
 use super::thrift::{self, kind};
 use crate::alloc;
@@ -138,6 +138,8 @@ struct RowGroup {
 /// An open Parquet file: mapped, with its footer read.
 pub(super) struct Reader {
     slab: Slab,
+    /// The file, as its errors name it.
+    path: String,
     columns: Vec<ColumnInfo>,
     row_groups: Vec<RowGroup>,
     rows: usize,
@@ -254,6 +256,7 @@ impl Reader {
         let (columns, row_groups, rows) = read_metadata(&data[from..end - 8])?;
         Ok(Reader {
             slab,
+            path: path.display().to_string(),
             columns,
             row_groups,
             rows,
@@ -883,6 +886,19 @@ impl Reader {
             let mut dictionary: Vec<Field> = Vec::new();
             let mut seen = 0i64;
             let group_from = out.fields.len();
+            // The only input error a page can give is a value too long to
+            // pack, and only here are the file and the column known.
+            let said = |e: Error| {
+                if e.is_input() {
+                    e.context(format!(
+                        "{}: column {}: ",
+                        self.path,
+                        crate::columns::shown_name(&info.name, true)
+                    ))
+                } else {
+                    e
+                }
+            };
 
             while at < end && seen < chunk.num_values {
                 let header = read_page_header(data, at)?;
@@ -900,7 +916,8 @@ impl Reader {
                             info,
                             &mut out.arena,
                             &mut scratch,
-                        )?;
+                        )
+                        .map_err(said)?;
                     }
                     0 | 3 => {
                         seen += header.num_values as i64;
@@ -912,7 +929,8 @@ impl Reader {
                             &dictionary,
                             &mut out,
                             &mut scratch,
-                        )?;
+                        )
+                        .map_err(said)?;
                     }
                     // An index page carries no values; anything else is a page
                     // type that did not exist when this was written.
@@ -1228,12 +1246,35 @@ const ARENA: &str = "the decoded values of a Parquet column";
 /// A value's bytes, appended to the column's arena. The arena grows with the
 /// column, doubling, so its growth is checked: the last doubling of a long text
 /// column is the largest single allocation the reader makes.
+///
+/// A value longer than a field's length is refused, not packed: packed, it is
+/// [`TOO_LONG`], which the join reads as no value, and two different values
+/// of nine megabytes compared as equal. The test is the one `pack` makes.
 #[inline]
 fn push_bytes(arena: &mut Vec<u8>, bytes: &[u8]) -> Result<Field> {
+    let field = pack(arena.len() as u64, bytes.len() as u64, false);
+    if field == TOO_LONG {
+        return Err(too_long(bytes.len()));
+    }
     alloc::room(arena, bytes.len(), ARENA)?;
-    let at = arena.len() as u64;
     arena.extend_from_slice(bytes);
-    Ok(pack(at, bytes.len() as u64, false))
+    Ok(field)
+}
+
+/// The refusal of a value [`push_bytes`] cannot pack; the column and the file
+/// are named where they are known ([`Reader::decode_column`]). The columnar
+/// reader refuses the same value, so no engine here reads it.
+#[cold]
+#[inline(never)]
+fn too_long(len: usize) -> Error {
+    Error::input(format!(
+        "a value of {len} bytes is longer than compara reads in one field \
+         ({MAX_FIELD_LEN} bytes)"
+    ))
+    .with_hint(
+        "; no engine reads a longer Parquet value: leave the column out of the comparison \
+         (--ignore), or write it shorter",
+    )
 }
 
 fn push_bool(arena: &mut Vec<u8>, value: bool) -> Result<Field> {
@@ -1558,5 +1599,86 @@ mod tests {
         assert_eq!(text(|o| write_decimal(o, -5, 3)), "-0.005");
         assert_eq!(text(|o| write_decimal(o, 7, 0)), "7");
         assert_eq!(text(|o| write_decimal(o, 12, -2)), "1200");
+    }
+
+    /// A ULEB128 varint, and one of a zigzag-encoded value: the delta
+    /// encodings' header fields.
+    fn varint(mut n: u64, out: &mut Vec<u8>) {
+        while n >= 0x80 {
+            out.push(n as u8 | 0x80);
+            n >>= 7;
+        }
+        out.push(n as u8);
+    }
+
+    /// A DELTA_BINARY_PACKED run of one value: its header alone.
+    fn one_delta(value: i64, out: &mut Vec<u8>) {
+        for n in [128, 4, 1] {
+            varint(n, out);
+        }
+        varint(((value << 1) ^ (value >> 63)) as u64, out);
+    }
+
+    /// One value of `len` bytes, page by page as each encoding lays it out:
+    /// plain, a dictionary page, delta-length, delta byte array, and a
+    /// fixed-length column. A value one byte past a field is refused by each,
+    /// as an input error that says its length; one that fits is read whole.
+    #[test]
+    fn a_value_longer_than_a_field_is_refused_in_every_encoding() {
+        for len in [MAX_FIELD_LEN as usize, MAX_FIELD_LEN as usize + 1] {
+            let value = vec![b'x'; len];
+            let text = ColumnInfo {
+                name: "v".to_string(),
+                physical: Physical::ByteArray,
+                render: Render::Text,
+                type_length: 0,
+                max_def_level: 0,
+            };
+            let fixed = ColumnInfo {
+                physical: Physical::FixedLen,
+                type_length: len,
+                name: "v".to_string(),
+                render: Render::Text,
+                max_def_level: 0,
+            };
+            let mut plain_page = (len as u32).to_le_bytes().to_vec();
+            plain_page.extend_from_slice(&value);
+            let mut delta_length = Vec::new();
+            one_delta(len as i64, &mut delta_length);
+            delta_length.extend_from_slice(&value);
+            let mut delta_bytes = Vec::new();
+            one_delta(0, &mut delta_bytes);
+            one_delta(len as i64, &mut delta_bytes);
+            delta_bytes.extend_from_slice(&value);
+
+            let cases: [(&str, &ColumnInfo, &[u8], Option<i32>); 5] = [
+                ("plain", &text, &plain_page, Some(0)),
+                ("dictionary page", &text, &plain_page, None),
+                ("delta-length", &text, &delta_length, Some(6)),
+                ("delta byte array", &text, &delta_bytes, Some(7)),
+                ("fixed-length", &fixed, &value, Some(0)),
+            ];
+            for (what, info, page, encoding) in cases {
+                let (mut arena, mut scratch) = (Vec::new(), Vec::new());
+                let got = match encoding {
+                    Some(e) => decode_values(page, e, 1, info, &[], &mut arena, &mut scratch),
+                    None => decode_dictionary(page, 1, info, &mut arena, &mut scratch),
+                };
+                if len as u64 <= MAX_FIELD_LEN {
+                    let fields = got.unwrap_or_else(|e| panic!("{what}, {len} bytes: {e}"));
+                    assert_eq!(fields.len(), 1, "{what}");
+                    assert_eq!(super::super::field::len_of(fields[0]), len, "{what}");
+                    assert_eq!(arena, value, "{what}");
+                } else {
+                    let e = got.expect_err(&format!("{what}, {len} bytes"));
+                    assert!(e.is_input(), "{what}: {e}");
+                    assert!(
+                        e.to_string().contains(&format!("{len} bytes")),
+                        "{what}: {e}"
+                    );
+                    assert!(arena.is_empty(), "{what}: nothing is kept of it");
+                }
+            }
+        }
     }
 }

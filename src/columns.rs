@@ -222,7 +222,7 @@ const SHOWN_NAME: usize = 64;
 /// `name` as a message shows it, quoted (as `{:?}` writes it) or not: whole
 /// up to [`SHOWN_NAME`] bytes, else its first [`SHOWN_NAME`] bytes or less,
 /// at a character boundary, then `…` and its length.
-fn shown_name(name: &str, quoted: bool) -> String {
+pub(crate) fn shown_name(name: &str, quoted: bool) -> String {
     let mut end = name.len().min(SHOWN_NAME);
     while !name.is_char_boundary(end) {
         end -= 1;
