@@ -143,6 +143,11 @@ fn run_script_with(cap_kb: usize, env: &[(&str, &str)], a: &Path, b: &Path, out_
     // and a hung suite reads as an infrastructure problem rather than as this
     // bug.
     let deadline = Instant::now() + Duration::from_secs(60);
+    // Most runs here end within a few milliseconds, refused or answered, so
+    // the first looks come soon and the pause grows from there: a fixed 50 ms
+    // made each run cost at least that, which a band of a hundred runs pays
+    // a hundred times.
+    let mut pause = Duration::from_millis(1);
     loop {
         match child.try_wait().expect("wait") {
             Some(status) => {
@@ -168,7 +173,10 @@ fn run_script_with(cap_kb: usize, env: &[(&str, &str)], a: &Path, b: &Path, out_
                     hung: true,
                 };
             }
-            None => std::thread::sleep(Duration::from_millis(50)),
+            None => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(50));
+            }
         }
     }
 }
