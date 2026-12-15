@@ -148,15 +148,18 @@ pub(crate) fn read_error(path: &Path, e: csv::Error, engine: &str) -> Error {
 /// room. Weighed in place of the one it replaces, a promise no longer counts
 /// that room twice, so the larger promises refuse no earlier.
 ///
-/// The doubled size is promised, the most a doubling can add: `realloc`
+/// The doubled size is promised first, the most a doubling can add: `realloc`
 /// copies a buffer that lives in the heap, the old and the new held at once,
 /// and grows one in a mapping of its own in place (`mremap`), adding only the
 /// old size; which it does depends on the C library's state. Promising the
-/// old size let a 6 MB field abort under `auto`, where `turbo` had run first,
-/// at 16-28 MB; promising the new one refuses a record within a doubling of
-/// the limit that an in-place growth would have fitted: a row of two million
-/// fields under `sortmerge` at 96-128 MB, both sides growing 16 MB of field
-/// ends at once, which the run without the check answered.
+/// old size whatever the buffer let a 6 MB field abort under `auto`, where
+/// `turbo` had run first, at 16-28 MB: its buffers were in the heap. Where
+/// the doubled size is refused, a buffer of [`Capped::LOOKED_FROM`] or more
+/// that is in a mapping of its own ([`crate::memory::mapped_alone`]) is
+/// promised its growth alone: a row of two million fields under `sortmerge`
+/// at 96-128 MB, both sides growing 16 MB of field ends at once, was refused
+/// for the 64 MB two copies would take, where the run without the check
+/// answered in the 32 MB `mremap` took.
 pub(crate) struct Capped<R> {
     inner: R,
     /// Bytes handed to the reader. It reads ahead only when what it has is
@@ -180,6 +183,12 @@ pub(crate) struct Capped<R> {
     /// How many copies of the header the reader makes once it has read it
     /// ([`read_record`]: two; [`headers`]: one).
     header_copies: u64,
+    /// This reader's number for the blocks its records grow
+    /// ([`crate::memory::reader`]), and whether they are being remembered
+    /// ([`crate::memory::watch_growth`]): from the first block checked in a
+    /// record until the record is read.
+    reader: u64,
+    watching: bool,
     /// Each room asked for, and the record it was for.
     #[cfg(test)]
     asked: Vec<(u64, u64)>,
@@ -209,6 +218,14 @@ impl<R: Read + Seek> Capped<R> {
     /// ([`crate::memory::BESIDE_PROMISES_FROM`]), can land in between.
     const SLACK: u64 = 256 * 1024;
 
+    /// The size in bytes from which a buffer can have grown only while its
+    /// record was checked, so that the blocks it grew into were remembered
+    /// ([`crate::memory::grew`]): under [`Capped::FLOOR`] a record's bytes
+    /// can end up to that many fields, 512 KB of field ends, unlooked at.
+    /// Below it, a block remembered at the same size may be the other
+    /// buffer's, and a buffer is promised as if copied.
+    const LOOKED_FROM: u64 = 2 * Self::FLOOR * size_of::<usize>() as u64;
+
     pub(crate) fn new(inner: R, delimiter: u8) -> Self {
         if crate::memory::heap_limit().is_some() {
             Self::with_floors(inner, delimiter, Self::HEADER_FLOOR, Self::FLOOR)
@@ -233,6 +250,8 @@ impl<R: Read + Seek> Capped<R> {
             scan_start: 0,
             held: None,
             header_copies: 2,
+            reader: 0,
+            watching: false,
             #[cfg(test)]
             asked: Vec::new(),
         }
@@ -264,13 +283,33 @@ impl<R: Read + Seek> Capped<R> {
         if self.scanned != before || (self.scan.blind && self.scan_start != self.start) {
             self.rescan(before)?;
         }
-        let mut need = 0u64;
+        // From here the reader grows only its two buffers: the blocks it
+        // grows them into are remembered, so that a later doubling can be
+        // told whether its buffer has a mapping of its own.
+        if !self.watching {
+            if self.reader == 0 {
+                self.reader = crate::memory::reader();
+            }
+            self.watching = true;
+            crate::memory::watch_growth(self.reader);
+        }
         let mut grown = 0u64;
+        // Each buffer's size in bytes before its first doubling here, and
+        // the sizes its doublings here take it to, summed.
+        let mut cells = (0u64, 0u64);
+        let mut ends = (0u64, 0u64);
         let mut at = 0;
         let mut cut = None;
         while let Some((taken, more)) = self.scan.until_doubling(&block[at..]) {
             at += taken;
-            need = need.saturating_add(more);
+            for (buffer, to) in [(&mut cells, more.cells), (&mut ends, more.ends)] {
+                if to > 0 {
+                    if buffer.1 == 0 {
+                        buffer.0 = to / 2;
+                    }
+                    buffer.1 = buffer.1.saturating_add(to);
+                }
+            }
             grown += 1;
             // Cut the block after the byte, so the reader doubles the buffer
             // before it reads on; where it cannot be, the rest is scanned
@@ -284,16 +323,18 @@ impl<R: Read + Seek> Capped<R> {
             self.given = before + at as u64;
         }
         self.scanned = self.given;
-        if need > 0 {
-            need = need.saturating_add(grown.saturating_mul(Self::SLACK));
+        let doubled = cells.1.saturating_add(ends.1);
+        if doubled > 0 {
+            let mut besides = grown.saturating_mul(Self::SLACK);
             // The header is the first record, and the reader copies it once
             // read: each copy both buffers, as large as they are by then. They
             // are as large as they are now unless one doubles again, and then
             // this promise is replaced by one that covers that.
             if self.start == 0 {
                 let copy = self.scan.buffers().saturating_add(2 * Self::SLACK);
-                need = need.saturating_add(copy.saturating_mul(self.header_copies));
+                besides = besides.saturating_add(copy.saturating_mul(self.header_copies));
             }
+            let mut need = doubled.saturating_add(besides);
             #[cfg(test)]
             self.asked.push((self.start, need));
             // Only the header's promise is still held here, and this one
@@ -301,7 +342,22 @@ impl<R: Read + Seek> Capped<R> {
             // doublings have grown the buffers, and the copies are counted
             // again above.
             let replaced = self.held.take().map(|(room, _)| room);
-            match crate::memory::promise_instead(replaced, need) {
+            let mut kept = crate::memory::promise_instead(replaced, need);
+            if kept.is_err() {
+                // Refused the doubled sizes, which a copy of each buffer
+                // takes: a buffer with a mapping of its own grows in place,
+                // by its growth alone, and is promised that. Either is
+                // weighed again once room promised elsewhere, for growth
+                // that may have landed, is given back.
+                let growth = self.growth(cells).saturating_add(self.growth(ends));
+                if growth < doubled {
+                    need = growth.saturating_add(besides);
+                    #[cfg(test)]
+                    self.asked.push((self.start, need));
+                }
+                kept = crate::memory::promise_waiting(need);
+            }
+            match kept {
                 Ok(room) => self.held = Some((room, self.start)),
                 Err(_) => {
                     return Err(std::io::Error::other(crate::alloc::refuse(
@@ -312,6 +368,34 @@ impl<R: Read + Seek> Capped<R> {
             }
         }
         Ok(cut.unwrap_or(block.len()))
+    }
+
+    /// What a buffer's doublings in one block add to what the process uses,
+    /// given its size before them and the sizes they take it to, summed.
+    /// Copied, each holds its new size beside the old; grown in place, as
+    /// glibc grows a block with a mapping of its own (`mremap`), only the
+    /// difference, half the new size. A block grown that way stays in its
+    /// mapping, so what holds for the first doubling holds for the rest.
+    fn growth(&self, (before, to): (u64, u64)) -> u64 {
+        if before >= Self::LOOKED_FROM
+            && usize::try_from(before)
+                .is_ok_and(|size| crate::memory::mapped_alone(self.reader, size))
+        {
+            to / 2
+        } else {
+            to
+        }
+    }
+
+    /// The record is read: the room promised for it is given back, and the
+    /// blocks this thread grows are no longer its buffers.
+    #[inline]
+    fn done(&mut self) {
+        self.held = None;
+        if self.watching {
+            self.watching = false;
+            crate::memory::watch_growth(0);
+        }
     }
 
     /// Starts the scan again at the record's start, reading what the reader
@@ -378,6 +462,14 @@ struct Scan {
     ends_full: u64,
 }
 
+/// The sizes in bytes the reader's buffers double to at one byte: its cells',
+/// its field ends'; 0 for one that does not double there.
+#[derive(Clone, Copy, Default)]
+struct Doubled {
+    cells: u64,
+    ends: u64,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Quoting {
     /// At a field's first byte.
@@ -430,11 +522,11 @@ impl Scan {
     }
 
     /// Scans `bytes` up to and including the first that makes a buffer
-    /// double: how many that is, and the doubled buffer's size in bytes.
+    /// double: how many that is, and the doubled buffers' sizes in bytes.
     /// `None` when no byte does. The sizes the buffers have before the
     /// first look are not known, but nothing past them has been promised
     /// either, so each count's next power of two is where a doubling is due.
-    fn until_doubling(&mut self, bytes: &[u8]) -> Option<(usize, u64)> {
+    fn until_doubling(&mut self, bytes: &[u8]) -> Option<(usize, Doubled)> {
         self.cells_full = self.cells_full.max(self.cells.next_power_of_two());
         self.ends_full = self.ends_full.max(self.ends.next_power_of_two());
         let d = self.delimiter;
@@ -444,27 +536,26 @@ impl Scan {
             } else {
                 self.byte(c, d)
             };
-            let mut more = 0u64;
+            let mut more = Doubled::default();
             if cell {
                 self.cells += 1;
                 if self.cells > self.cells_full {
                     self.cells_full = self.cells_full.saturating_mul(2);
-                    more = self.cells_full;
+                    more.cells = self.cells_full;
                 }
             }
             if end {
                 self.ends += 1;
                 if self.ends > self.ends_full {
                     self.ends_full = self.ends_full.saturating_mul(2);
-                    more = more
-                        .saturating_add(self.ends_full.saturating_mul(size_of::<usize>() as u64));
+                    more.ends = self.ends_full.saturating_mul(size_of::<usize>() as u64);
                 }
                 if !self.blind && self.state == Quoting::Start && (c == b'\n' || c == b'\r') {
                     self.cells = 0;
                     self.ends = 0;
                 }
             }
-            if more > 0 {
+            if more.cells > 0 || more.ends > 0 {
                 return Some((i + 1, more));
             }
         }
@@ -563,7 +654,7 @@ pub(crate) fn read_record<R: Read + Seek>(
     let at = rdr.position().byte();
     rdr.get_mut().start = at;
     let read = rdr.read_record(record);
-    rdr.get_mut().held = None;
+    rdr.get_mut().done();
     read
 }
 
@@ -573,8 +664,9 @@ pub(crate) fn headers<R: Read + Seek>(
     rdr: &mut csv::Reader<Capped<R>>,
 ) -> csv::Result<&csv::StringRecord> {
     rdr.get_mut().header_copies = 1;
-    rdr.headers()?;
-    rdr.get_mut().held = None;
+    let read = rdr.headers().map(|_| ());
+    rdr.get_mut().done();
+    read?;
     rdr.headers()
 }
 

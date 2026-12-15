@@ -72,7 +72,9 @@ fn retried(size: usize, mut attempt: impl FnMut() -> *mut u8) -> *mut u8 {
 }
 
 // SAFETY: every call is forwarded to `System` with the caller's arguments, and
-// the advice afterwards neither moves nor frees the block. A failed call is
+// the advice afterwards neither moves nor frees the block, nor does noting a
+// large block's address ([`crate::memory::grew`]), which allocates nothing
+// and touches only this thread's own slots. A failed call is
 // made again with the same arguments, after a reserve chunk is freed.
 unsafe impl GlobalAlloc for HugePages {
     #[inline]
@@ -113,6 +115,9 @@ unsafe impl GlobalAlloc for HugePages {
         // A block that grew past the line, or moved to a fresh mapping, has
         // not been advised yet.
         advise(p, new_size);
+        if !p.is_null() && layout.size().max(new_size) >= crate::memory::GROWN_FROM {
+            crate::memory::grew(ptr as usize, p as usize, new_size);
+        }
         p
     }
 }

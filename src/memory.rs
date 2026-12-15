@@ -321,18 +321,300 @@ pub fn beside_promises(bytes: usize, take: impl FnOnce() -> bool) -> bool {
         if since.elapsed() >= PROMISE_WAIT {
             return false;
         }
-        // Until a promise is given back: a few turns given up, then naps,
-        // as a thread start is waited for (`crate::parallel`).
-        while PROMISED.load(std::sync::atomic::Ordering::Acquire) >= promised
-            && since.elapsed() < PROMISE_WAIT
-        {
-            if turns < 4 {
-                turns += 1;
-                std::thread::yield_now();
-            } else {
-                std::thread::sleep(std::time::Duration::from_micros(50));
+        wait_for_less_promised(promised, since, &mut turns);
+    }
+}
+
+/// Waits until less than `promised` is promised, or until [`PROMISE_WAIT`]
+/// from `since` is up: a few turns given up, then naps, as a thread start is
+/// waited for (`crate::parallel`).
+fn wait_for_less_promised(promised: u64, since: std::time::Instant, turns: &mut u32) {
+    while PROMISED.load(std::sync::atomic::Ordering::Acquire) >= promised
+        && since.elapsed() < PROMISE_WAIT
+    {
+        if *turns < 4 {
+            *turns += 1;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+    }
+}
+
+/// [`promise`], where what is promised elsewhere leaves too little room:
+/// waits for promised room to be given back, up to [`PROMISE_WAIT`], and
+/// weighs again. A promise is held from before its growth until after it,
+/// so for a while the growth it was for is counted twice, in what is in use
+/// and in what is promised: two `sortmerge` sides doubling 16 MB of field
+/// ends each, the second weighed while the first zeroed what it had grown,
+/// saw 17 MB more taken than the two growths together. Room that is short
+/// with nothing else promised is refused at once.
+pub fn promise_waiting(bytes: u64) -> std::result::Result<Promise, Short> {
+    let since = std::time::Instant::now();
+    let mut turns = 0u32;
+    loop {
+        match promise(bytes) {
+            Ok(room) => return Ok(room),
+            Err(short)
+                if short.promised == 0
+                    || short.used.saturating_add(bytes) > short.limit
+                    || since.elapsed() >= PROMISE_WAIT =>
+            {
+                return Err(short);
+            }
+            Err(short) => wait_for_less_promised(short.promised, since, &mut turns),
+        }
+    }
+}
+
+/// The size from which a block grown on a thread is remembered there while
+/// a CSV reader's record is read ([`watch_growth`]): glibc's lowest mapping
+/// threshold, below which no block has a mapping of its own.
+pub const GROWN_FROM: usize = 128 << 10;
+
+/// How many grown blocks a thread remembers: a record's two buffers, and the
+/// two of the header the reader keeps, with room to spare.
+const GROWN_SLOTS: usize = 6;
+
+/// A block remembered: where it is, its size, and the reader whose record
+/// grew it ([`reader`]); 0 for none.
+type Grown = (usize, usize, u64);
+
+thread_local! {
+    /// The reader whose record this thread is reading past its floor, if
+    /// any (0): the blocks it grows meanwhile are that record's buffers.
+    static WATCHING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Blocks of [`GROWN_FROM`] or more this thread grew while watching.
+    static GROWN: std::cell::Cell<[Grown; GROWN_SLOTS]> =
+        const { std::cell::Cell::new([(0, 0, 0); GROWN_SLOTS]) };
+    /// Set for good once a reader's grown block found no slot: a buffer not
+    /// remembered could then share its size with one that is.
+    static LOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A number for a new CSV reader, never 0, so the blocks its records grow
+/// are told from another reader's ([`watch_growth`]).
+pub fn reader() -> u64 {
+    static READERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    READERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Remembers the blocks this thread grows ([`grew`]) as `reader`'s, or
+/// stops with 0: on while a CSV reader reads a record past its floor, whose
+/// growth is its two buffers', and off once it is read.
+pub fn watch_growth(reader: u64) {
+    let _ = WATCHING.try_with(|w| w.set(reader));
+}
+
+/// Called by the global allocator when a block of [`GROWN_FROM`] or more
+/// (before or after) was reallocated from `old` to `new`, `size` bytes now.
+/// A block remembered is followed wherever it goes; a new one is remembered
+/// only while watching, in place of another reader's if no slot is free. A
+/// block freed is not forgotten: what it leaves behind is another reader's,
+/// which [`mapped_alone`] does not look at, or its own reader's, beside the
+/// buffer that is still growing and remembered too, and every block of a
+/// size must be mapped for that size to count, so a slot left behind can
+/// only make the answer no. With no slot for a reader's own block, nothing
+/// this thread grows counts as mapped from then on: a reader has four, so
+/// that is never expected.
+// Called only on a reallocation: a hook on every free, inlined into the
+// hot loops that drop vectors, cost turbo's sweep and join 0.4-1.0% of
+// their instructions on the perf gate's pair.
+#[cold]
+#[inline(never)]
+pub fn grew(old: usize, new: usize, size: usize) {
+    let _ = GROWN.try_with(|grown| {
+        let mut slots = grown.get();
+        let keep = size >= GROWN_FROM;
+        let watching = WATCHING.try_with(std::cell::Cell::get).unwrap_or(0);
+        if let Some(slot) = slots.iter_mut().find(|s| s.0 == old && s.2 != 0) {
+            *slot = if keep { (new, size, slot.2) } else { (0, 0, 0) };
+        } else if keep && watching != 0 {
+            let free = slots.iter().position(|s| s.2 == 0);
+            match free.or_else(|| slots.iter().position(|s| s.2 != watching)) {
+                Some(i) => slots[i] = (new, size, watching),
+                None => {
+                    let _ = LOST.try_with(|lost| lost.set(true));
+                    return;
+                }
+            }
+        } else {
+            return;
+        }
+        grown.set(slots);
+    });
+}
+
+/// Whether every block of `size` bytes this thread grew while reading
+/// `reader`'s records, and at least one, lives in a mapping of its own, as
+/// glibc puts a block it maps (`mmap`): then `realloc` grows it with
+/// `mremap`, and growing it adds only the growth to what the process uses,
+/// where a block in the heap may be copied, the old and the new held at
+/// once.
+///
+/// What says so is the block's place in `/proc/self/maps`: not in the
+/// program break's heap, and in an anonymous private mapping that holds its
+/// chunk header too. That tells a mapped block from one in the heap only
+/// where the heap is the program break's alone: with one arena, chosen
+/// before any other thread ran ([`main_arena_only`]). An arena of another
+/// thread is an anonymous mapping too, and huge-page advice can split it
+/// at a block. glibc moves the main arena into mappings only where the
+/// program break cannot grow and a mapping can, which under a data limit
+/// (which counts both alike) is never. Elsewhere, or if anything is not as
+/// expected, `false`.
+pub fn mapped_alone(reader: u64, size: usize) -> bool {
+    if reader == 0 || !main_arena_only() || LOST.try_with(std::cell::Cell::get).unwrap_or(true) {
+        return false;
+    }
+    let blocks = GROWN
+        .try_with(std::cell::Cell::get)
+        .unwrap_or([(0, 0, 0); GROWN_SLOTS])
+        .map(|(at, len, of)| if of == reader { (at, len) } else { (0, 0) });
+    std::fs::File::open("/proc/self/maps").is_ok_and(|maps| all_mapped(maps, &blocks, size))
+}
+
+/// Whether every block of `size` bytes among `blocks`, and at least one,
+/// lies with its chunk header in an anonymous mapping of `maps`.
+fn all_mapped(maps: impl std::io::Read, blocks: &[(usize, usize)], size: usize) -> bool {
+    let wanted = |&(at, len): &(usize, usize)| at != 0 && len == size;
+    if !blocks.iter().any(wanted) {
+        return false;
+    }
+    let mut found = [false; GROWN_SLOTS];
+    for (start, end, kind) in maps::Mappings::new(maps) {
+        if kind != maps::Kind::Anonymous {
+            continue;
+        }
+        for (i, block) in blocks.iter().enumerate().take(GROWN_SLOTS) {
+            if wanted(block)
+                && start <= block.0.saturating_sub(CHUNK_HEADER)
+                && block.0.saturating_add(size) <= end
+            {
+                found[i] = true;
             }
         }
+    }
+    blocks
+        .iter()
+        .enumerate()
+        .all(|(i, block)| !wanted(block) || found.get(i) == Some(&true))
+}
+
+/// What glibc puts before a block it hands out: its chunk's header, in the
+/// same mapping as the block.
+const CHUNK_HEADER: usize = 16;
+
+/// Set once [`arenas_for`] has chosen one arena with no other thread running
+/// ([`main_arena_only`]).
+static MAIN_ARENA_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether every block glibc hands out comes from the program break's heap
+/// or a mapping of its own: one arena, set before any other thread could
+/// have made another ([`arenas_for`]), with glibc.
+pub fn main_arena_only() -> bool {
+    cfg!(all(target_os = "linux", target_env = "gnu"))
+        && MAIN_ARENA_ONLY.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Reading `/proc/self/maps` a line at a time, from a buffer on the stack:
+/// it is read where the heap may have no room to spare.
+mod maps {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Kind {
+        /// Private, writable, backed by no file and named nothing but what
+        /// glibc names a block it maps.
+        Anonymous,
+        /// Anything else: the program break's heap, a stack, a file.
+        Other,
+    }
+
+    /// A line this long is cut: anything longer names a file.
+    const LINE: usize = 160;
+
+    pub struct Mappings<R> {
+        from: R,
+        buf: [u8; 4096],
+        at: usize,
+        len: usize,
+        done: bool,
+    }
+
+    impl<R: std::io::Read> Mappings<R> {
+        pub fn new(from: R) -> Self {
+            Mappings {
+                from,
+                buf: [0; 4096],
+                at: 0,
+                len: 0,
+                done: false,
+            }
+        }
+    }
+
+    impl<R: std::io::Read> Iterator for Mappings<R> {
+        type Item = (usize, usize, Kind);
+
+        fn next(&mut self) -> Option<Self::Item> {
+            let mut line = [0u8; LINE];
+            let mut n = 0;
+            loop {
+                if self.at == self.len {
+                    if self.done {
+                        return (n > 0).then(|| parse(&line[..n])).flatten();
+                    }
+                    match self.from.read(&mut self.buf) {
+                        Ok(0) | Err(_) => {
+                            self.done = true;
+                            continue;
+                        }
+                        Ok(got) => (self.at, self.len) = (0, got),
+                    }
+                }
+                let c = self.buf[self.at];
+                self.at += 1;
+                if c == b'\n' {
+                    match parse(&line[..n]) {
+                        Some(m) => return Some(m),
+                        None => {
+                            n = 0;
+                            continue;
+                        }
+                    }
+                }
+                if n < LINE {
+                    line[n] = c;
+                    n += 1;
+                }
+            }
+        }
+    }
+
+    /// One line: `start-end perms offset device inode [name]`, the range in
+    /// hex. `None` if it is not one.
+    pub fn parse(line: &[u8]) -> Option<(usize, usize, Kind)> {
+        let text = std::str::from_utf8(line).ok()?;
+        let mut fields = text.splitn(6, ' ');
+        let (start, end) = fields.next()?.split_once('-')?;
+        let start = usize::from_str_radix(start, 16).ok()?;
+        let end = usize::from_str_radix(end, 16).ok()?;
+        let perms = fields.next()?;
+        let _offset = fields.next()?;
+        let _device = fields.next()?;
+        let inode = fields.next()?;
+        let name = fields.next().unwrap_or("").trim();
+        let anonymous = perms == "rw-p"
+            && inode == "0"
+            && (name.is_empty() || name == "[anon: glibc: malloc]")
+            && line.len() < LINE;
+        Some((
+            start,
+            end,
+            if anonymous {
+                Kind::Anonymous
+            } else {
+                Kind::Other
+            },
+        ))
     }
 }
 
@@ -703,7 +985,9 @@ static ARENAS: std::sync::OnceLock<Arenas> = std::sync::OnceLock::new();
 /// called with another already running, it keeps one arena, as a limit always
 /// did. Returns what it chose, which [`arenas_chosen`] also gives.
 pub fn arenas_for(need: std::result::Result<u64, &'static str>) -> Arenas {
-    let need = match threads_running() {
+    let running = threads_running();
+    let alone = running == Some(1);
+    let need = match running {
         Some(1) => need,
         Some(_) => Err("other threads were already running"),
         None => Err("the threads running could not be counted"),
@@ -711,6 +995,7 @@ pub fn arenas_for(need: std::result::Result<u64, &'static str>) -> Arenas {
     let chosen = arenas(heap_limit(), need);
     if matches!(chosen, Arenas::One { .. }) {
         one_heap_under_limit();
+        MAIN_ARENA_ONLY.store(alone, std::sync::atomic::Ordering::Release);
     }
     let _ = ARENAS.set(chosen);
     chosen
@@ -1740,6 +2025,136 @@ mod os {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `/proc/self/maps` says of a block decides whether its growth is
+    /// promised as a copy or in place, so only a private writable mapping
+    /// with no file and no name but glibc's own counts as a block's own: the
+    /// program break's heap, a file, a stack or a read-only mapping does not.
+    #[test]
+    fn a_mapping_is_a_block_s_own_only_if_anonymous() {
+        let kind = |line: &str| maps::parse(line.as_bytes()).map(|(_, _, k)| k);
+        let anon = Some(maps::Kind::Anonymous);
+        let other = Some(maps::Kind::Other);
+        assert_eq!(
+            maps::parse(b"7f56bcf84000-7f56bd185000 rw-p 00000000 00:00 0 "),
+            Some((0x7f56_bcf8_4000, 0x7f56_bd18_5000, maps::Kind::Anonymous))
+        );
+        assert_eq!(
+            kind("7f0000000000-7f0000100000 rw-p 00000000 00:00 0"),
+            anon
+        );
+        assert_eq!(
+            kind("7f0000000000-7f0000100000 rw-p 00000000 00:00 0   [anon: glibc: malloc]"),
+            anon
+        );
+        assert_eq!(
+            kind("55d0a000-55d0c000 rw-p 00000000 00:00 0      [heap]"),
+            other
+        );
+        assert_eq!(
+            kind("7f0000000000-7f0000100000 rw-p 00000000 00:00 0   [anon: glibc: malloc arena]"),
+            other
+        );
+        assert_eq!(
+            kind("7ffc0000-7ffd0000 rw-p 00000000 00:00 0      [stack]"),
+            other
+        );
+        assert_eq!(
+            kind("7f0000000000-7f0000100000 r--p 00000000 00:00 0"),
+            other
+        );
+        assert_eq!(
+            kind("7f0000000000-7f0000100000 rw-p 00001000 08:01 1234   /usr/lib/libc.so.6"),
+            other
+        );
+        assert_eq!(kind("not a mapping"), None);
+    }
+
+    /// A block counts as mapped only if it and its chunk header lie inside
+    /// one anonymous mapping; every remembered block of the size asked for
+    /// must, and a size nothing was remembered at is not mapped. Lines past
+    /// what a line holds, and the last line without its newline, are read.
+    #[test]
+    fn every_block_of_a_size_must_lie_in_its_own_mapping() {
+        let long = format!("10000-20000 r-xp 00000000 08:01 7 /{}\n", "x".repeat(400));
+        let maps = format!(
+            "{long}100000-200000 rw-p 00000000 00:00 0 \n\
+             200000-300000 rw-p 00000000 00:00 0      [heap]\n\
+             400000-500000 rw-p 00000000 00:00 0 "
+        );
+        let all = |blocks: &[(usize, usize)], size| all_mapped(maps.as_bytes(), blocks, size);
+        assert!(all(&[(0x100010, 0x1000)], 0x1000));
+        assert!(all(&[(0x400010, 0xfff0)], 0xfff0));
+        // Its header outside the mapping, or its end.
+        assert!(!all(&[(0x100008, 0x1000)], 0x1000));
+        assert!(!all(&[(0x1ff000, 0x2000)], 0x2000));
+        // In the heap, in a file, or nowhere.
+        assert!(!all(&[(0x200010, 0x1000)], 0x1000));
+        assert!(!all(&[(0x10010, 0x1000)], 0x1000));
+        assert!(!all(&[(0x300010, 0x1000)], 0x1000));
+        // Two of the size, one in the heap: not all.
+        assert!(!all(&[(0x100010, 0x1000), (0x200010, 0x1000)], 0x1000));
+        // Two of the size, both mapped; one of another size, in the heap.
+        assert!(all(
+            &[(0x100010, 0x1000), (0x400010, 0x1000), (0x200010, 8)],
+            0x1000
+        ));
+        // Nothing of that size remembered.
+        assert!(!all(&[(0x100010, 0x1000)], 0x2000));
+        assert!(!all(&[], 0x1000));
+    }
+
+    /// A block is remembered only if it was grown while watching, as the
+    /// reader watching's, and followed when grown again with or without
+    /// watching; a new reader's block takes another reader's slot, never one
+    /// of its own reader's, and with every slot its reader's, none is
+    /// trusted again rather than one guessed at.
+    #[test]
+    fn grown_blocks_are_followed_and_kept_by_reader() {
+        std::thread::spawn(|| {
+            let slots = || GROWN.with(std::cell::Cell::get);
+            let held = |at: usize| slots().iter().find(|s| s.0 == at).map(|s| s.2);
+            let lost = || LOST.with(std::cell::Cell::get);
+            let big = GROWN_FROM;
+            let (one, two) = (reader(), reader());
+            assert!(one != 0 && two != 0 && one != two);
+            grew(0x1000, 0x2000, big);
+            assert_eq!(held(0x2000), None, "remembered without watching");
+            watch_growth(one);
+            grew(0x1000, 0x2000, big);
+            grew(0x3000, 0x4000, big - 1);
+            assert_eq!(held(0x2000), Some(one));
+            assert_eq!(held(0x4000), None, "remembered below the size");
+            watch_growth(0);
+            grew(0x2000, 0x5000, 2 * big);
+            assert_eq!(held(0x2000), None);
+            assert!(slots().contains(&(0x5000, 2 * big, one)), "not followed");
+            // Shrunk below the size, it is forgotten.
+            grew(0x5000, 0x5000, 4096);
+            assert_eq!(held(0x5000), None);
+            watch_growth(one);
+            for at in 1..=GROWN_SLOTS {
+                grew(at, at << 20, big);
+            }
+            assert!(slots().iter().all(|s| s.2 == one));
+            watch_growth(two);
+            grew(0x99, 0x9900, big);
+            assert_eq!(held(0x9900), Some(two), "another reader's slot not taken");
+            assert!(!lost());
+            watch_growth(one);
+            for at in 0x100..0x100 + GROWN_SLOTS {
+                grew(at, at << 12, big);
+            }
+            assert!(lost(), "a reader's own block guessed at");
+            watch_growth(0);
+            // Not with one arena chosen here, nor once lost, nor for no
+            // reader, is anything counted as mapped.
+            assert!(!mapped_alone(one, big));
+            assert!(!mapped_alone(0, big));
+        })
+        .join()
+        .expect("thread");
+    }
 
     #[test]
     fn sizes_parse() {

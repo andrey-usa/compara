@@ -2365,6 +2365,64 @@ fn a_csv_record_of_a_few_megabytes_is_refused_not_aborted() {
     );
 }
 
+/// A row of two million empty fields is read under `sortmerge` at 112 and
+/// 128 MB, as it is without the reader's check. Both sides double 16 MB of
+/// field ends to 32 MB at once, and the room for that was counted as two
+/// copies, 64 MB, so the record was refused ("a CSV record needs 32 MB"),
+/// though glibc grows a buffer that large in its own mapping, in place,
+/// adding 16 MB a side. A buffer in a mapping of its own is promised its
+/// growth alone where the copies do not fit. The answer is checked against
+/// the same run with no limit, in this process.
+#[test]
+fn a_wide_csv_row_is_read_where_its_buffers_grow_in_place() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-wide-row-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let made = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+        .args(["--rows", "50k", "--out-dir"])
+        .arg(&dir)
+        .output()
+        .expect("gen-data");
+    assert!(made.status.success(), "{made:?}");
+    let mut sides = Vec::new();
+    for side in ["a", "b"] {
+        let text = fs::read(dir.join(format!("50k_{side}.csv"))).expect("read");
+        let mut lines: Vec<&[u8]> = text.split(|&c| c == b'\n').collect();
+        let row = lines[1000];
+        let cut = row.iter().rposition(|&c| c == b',').expect("cells") + 1;
+        let wide = [&row[..cut], &vec![b','; 2 << 20][..]].concat();
+        lines[1000] = &wide;
+        let path = dir.join(format!("wide_{side}.csv"));
+        fs::write(&path, lines.join(&b'\n')).expect("write");
+        sides.push(path);
+    }
+    let report = dir.join("r.html");
+    let flags = format!("--engine sortmerge --threads 4 -o {}", report.display());
+    let free = run_script(64 << 20, &sides[0], &sides[1], &flags);
+    assert_eq!(free.code, Some(1), "no limit: {}", free.stderr);
+    let mut failed = Vec::new();
+    for cap_mb in [112, 128] {
+        let run = run_script(cap_mb * 1024, &sides[0], &sides[1], &flags);
+        if run.code != free.code {
+            failed.push(format!(
+                "{cap_mb} MB: exit {:?}{}: {}",
+                run.code,
+                if run.hung { " (hung)" } else { "" },
+                run.stderr
+                    .lines()
+                    .find(|l| !l.starts_with("note"))
+                    .unwrap_or("")
+            ));
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} runs did not answer as without a limit:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
 /// A CSV pair whose header holds a column name of 6 MB, alone or beside a
 /// field of 6 MB, is compared or refused under a heap limit. Each engine
 /// copies the names several times (the resolved columns, the report's and the
