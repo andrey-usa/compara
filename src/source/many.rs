@@ -1163,6 +1163,9 @@ impl Combined {
         // and those it has, by their place in it, replaced in each row.
         let mut take: Vec<usize> = Vec::new();
         let mut replace: Vec<(usize, usize)> = Vec::new();
+        // What each row gets for the columns it lacks, made once a part: made
+        // a row, it was an allocation per row and column.
+        let mut appended: Vec<u8> = Vec::new();
         // CSV with a column to replace: the record read so far, which a
         // quoted field can carry across lines.
         let mut record: Vec<u8> = Vec::new();
@@ -1239,6 +1242,8 @@ impl Combined {
                     for &i in &take {
                         put(&mut w, &[delimiter]).map_err(cannot)?;
                         put(&mut w, &field(&self.partitions[i], delimiter)).map_err(cannot)?;
+                        appended.push(delimiter);
+                        appended.extend_from_slice(&field(&values[i], delimiter));
                     }
                     put(&mut w, ending).map_err(cannot)?;
                     continue;
@@ -1295,11 +1300,8 @@ impl Combined {
                 }
                 record.clear();
             }
-            if row_ends {
-                for &i in &take {
-                    put(&mut w, &[delimiter]).map_err(cannot)?;
-                    put(&mut w, &field(&values[i], delimiter)).map_err(cannot)?;
-                }
+            if row_ends && !appended.is_empty() {
+                put(&mut w, &appended).map_err(cannot)?;
             }
             put(&mut w, ending).map_err(cannot)?;
         }
