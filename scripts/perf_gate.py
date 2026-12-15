@@ -3,6 +3,7 @@
 
     perf_gate.py --head BIN [--base BIN] --small A B --large A B
                  [--json A B [--json-spaced A B]]
+                 [--parquet A B] [--parquet-plain A B]
                  [--engines sortmerge,turbo] [--counter auto|perf|cachegrind]
                  [--max-ratio 5.5] [--max-growth 0.05] [--max-spaced 1.1]
                  [--require] -- COMPARE OPTIONS (keys, ignores)
@@ -32,6 +33,15 @@ tokens; it is held to the growth bound and to one more:
            twice. The bound is that 1.04 and the growth bound's 5% on top.
            It holds whatever the base: against a base that read spaced rows
            at twice the cost, growth alone would let most of that back in.
+
+With --parquet, a Parquet pair written with dictionary pages (compara-gen-data's
+default) is counted by turbo, which decodes the pages itself, and by auto, which
+takes the columnar reader for two Parquet files; --parquet-plain gives the same
+rows written with plain pages (--dict-limit 1). Each is held to the growth
+bound. A plain page is decoded value by value where a dictionary page is
+decoded once per distinct value, so a cost a reader adds per value shows on
+the plain pair at several times its share of the dictionary pair, and the
+CSV and NDJSON rows, read by other code, need not show it at all.
 
 turbo's counts repeat to about 0.01% between runs (threads and the
 per-process hash keys included), so its bounds hold on a busy shared
@@ -85,6 +95,10 @@ def main():
     ap.add_argument("--json", nargs=2, metavar=("A", "B"), help="an NDJSON pair, counted by turbo")
     ap.add_argument("--json-spaced", nargs=2, metavar=("A", "B"),
                     help="the --json rows as json.dumps writes them by default")
+    ap.add_argument("--parquet", nargs=2, metavar=("A", "B"),
+                    help="a Parquet pair with dictionary pages, counted by turbo and by auto")
+    ap.add_argument("--parquet-plain", nargs=2, metavar=("A", "B"),
+                    help="the --parquet rows written with plain pages")
     ap.add_argument("--engines", default="sortmerge,turbo")
     ap.add_argument("--counter", default="auto", choices=["auto", "perf", "cachegrind"])
     ap.add_argument("--max-ratio", type=float, default=5.5)
@@ -141,6 +155,22 @@ def main():
             bad.append(f"NDJSON spaced: {hj['spaced'] / hj['compact']:.2f}x the instructions of the same rows "
                        f"written compactly (bound {a.max_spaced:.2f}x)")
 
+    parquet_rows = []
+    pages = [("dictionary", a.parquet), ("plain", a.parquet_plain)]
+    for kind, files in [(k, f) for k, f in pages if f]:
+        for eng in ("turbo", "auto"):
+            extra = [*a.compare_args, "--engine", eng]
+            h = count(counter, a.head, files, extra, head_env)["instructions"]
+            line = [kind, eng, f"{h:,}"]
+            if a.base:
+                b = count(counter, a.base, files, extra, {})["instructions"]
+                g = h / b - 1
+                line += [f"{b:,}", f"{g:+.2%}"]
+                if g > a.max_growth:
+                    bad.append(f"Parquet {kind} pages, {eng}: {g:+.2%} instructions against the base "
+                               f"(bound +{a.max_growth:.0%})")
+            parquet_rows.append(line)
+
     cols = ["engine", "small", "large", "ratio"]
     if a.base:
         cols += ["base small", "base large", "change small", "change large"]
@@ -164,6 +194,15 @@ def main():
         print("| " + " | ".join(cols) + " |")
         print("|" + "---|" * len(cols))
         for r in json_rows:
+            print("| " + " | ".join(r) + " |")
+        print()
+    if parquet_rows:
+        cols = ["Parquet pages", "engine", "head"]
+        if a.base:
+            cols += ["base", "change"]
+        print("| " + " | ".join(cols) + " |")
+        print("|" + "---|" * len(cols))
+        for r in parquet_rows:
             print("| " + " | ".join(r) + " |")
         print()
     for b in bad:
