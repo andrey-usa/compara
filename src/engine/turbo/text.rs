@@ -13,10 +13,11 @@
 #[cfg(target_arch = "x86_64")]
 use super::field::Wide512;
 use super::field::{
-    ABSENT, Delims, Field, Scan, Swar, Wide, count_byte, next_of1, next_of1_with, next_of2,
-    next_of2_or_control, next_of2_with, next_of3_with, pack, skip_quoted, skip_quoted_with,
+    ABSENT, Delims, Field, MAX_FIELD_LEN, Scan, Swar, TOO_LONG, Wide, count_byte, next_of1,
+    next_of1_with, next_of2, next_of2_or_control, next_of2_with, next_of3_with, pack, skip_quoted,
+    skip_quoted_with,
 };
-use super::slab::{Dialect, LogicalBytes, Slab, json_string, name_of, text_of};
+use super::slab::{Dialect, LogicalBytes, Slab, json_string, key_name_of, name_of, text_of};
 use crate::alloc;
 use crate::error::{Error, Result};
 use std::collections::HashMap;
@@ -197,6 +198,26 @@ pub(super) fn csv_header(slab: &Slab, delimiter: u8, path: &Path) -> Result<(Vec
                  (tr '\\r' '\\n' < file > copy)",
             ));
         }
+        // A name longer than a field can be is packed as no bytes at all, and
+        // read so it would be the column "": two files' different long names
+        // would be compared as one column. The engines built on the `csv`
+        // crate read it whole.
+        if field == TOO_LONG {
+            let mut to = next;
+            if to > pos && data[to - 1] == b'\r' {
+                to -= 1;
+            }
+            return Err(Error::declined(
+                format!(
+                    "{}: the name of column {}, {}, is longer than the turbo engine reads \
+                     in one field ({MAX_FIELD_LEN} bytes)",
+                    path.display(),
+                    names.len() + 1,
+                    shown_long(&data[pos..to]),
+                ),
+                "; --engine sortmerge or native reads it",
+            ));
+        }
         let name = name_of(slab, field).map_err(|e| whole(e, names.len(), pos))?;
         alloc::push(&mut names, name, alloc::COLUMN_NAMES)
             .map_err(|e| whole(e, names.len(), pos))?;
@@ -208,6 +229,20 @@ pub(super) fn csv_header(slab: &Slab, delimiter: u8, path: &Path) -> Result<(Vec
         }
         pos = next + 1;
     }
+}
+
+/// A name too long for a message, as one shows it: its first 64 bytes as
+/// written, cut at a character boundary, quoted, then its length.
+fn shown_long(raw: &[u8]) -> String {
+    let mut end = raw.len().min(64);
+    while end > 0 && end < raw.len() && raw[end] & 0xC0 == 0x80 {
+        end -= 1;
+    }
+    format!(
+        "{:?}… ({} bytes)",
+        String::from_utf8_lossy(&raw[..end]),
+        raw.len()
+    )
 }
 
 /// A JSON file has no header row, so the column names start with the keys of
@@ -275,7 +310,7 @@ pub(super) fn json_header(slab: &Slab, path: &Path) -> Result<Vec<String>> {
         // A name repeated in the object is one column (its last value wins),
         // not two.
         if !matches!(data[pos], b',' | b'}') {
-            let name = name_of(slab, pack(from as u64, (close - 1 - from) as u64, escaped))?;
+            let name = key_name_of(slab, from, close - 1, escaped)?;
             if !names.contains(&name) {
                 names.push(name);
             }
@@ -746,10 +781,7 @@ fn later_keys<S: Scan, const LINES: bool>(
                 }
                 if valued {
                     // Copied with a check: a key is as long as its file allows.
-                    let name = name_of(
-                        slab,
-                        pack(key_from as u64, (key_end - 1 - key_from) as u64, escaped),
-                    )?;
+                    let name = key_name_of(slab, key_from, key_end - 1, escaped)?;
                     if let Some(&at) = seen.get(name.as_str()) {
                         place = Some(at);
                     } else if let Some(&at) = later.get(&name) {
@@ -5016,6 +5048,58 @@ mod tests {
             assert_eq!(walk(false), (vec!["w".to_string()], 3, false));
             assert_eq!(walk(false), walk(true));
         }
+    }
+
+    /// A key one byte longer than a field can be is its own column, read
+    /// whole as written or escaped, in the first object and past it: packed,
+    /// it was no bytes at all, the column "" a real "" key also names.
+    #[test]
+    fn a_key_longer_than_a_field_is_read_whole() {
+        let long = "n".repeat(MAX_FIELD_LEN as usize + 1);
+        for written in [long.clone(), format!("\\u006e{}", &long[1..])] {
+            let text = format!("{{\"k\":1,\"{written}\":2,\"\":3}}\n");
+            let names = json_header(&json_slab(&text), Path::new("x")).expect("a header");
+            assert!(names == ["k", long.as_str(), ""], "{}", names[1].len());
+            let text = format!("{{\"k\":1,\"\":3}}\n{{\"k\":2,\"{written}\":4}}\n");
+            let found = walk(&text);
+            assert!(
+                found.names == [long.as_str()],
+                "{:?}",
+                found.names.first().map(String::len)
+            );
+            assert!(!found.repeats);
+        }
+    }
+
+    /// A CSV name longer than a field can be is declined, with its start
+    /// and length, for an engine that reads it whole: packed, it was no
+    /// bytes at all, and two files' different long names were one column.
+    /// One byte shorter, it is read whole.
+    #[test]
+    fn a_csv_name_longer_than_a_field_is_declined() {
+        let long = "n".repeat(MAX_FIELD_LEN as usize + 1);
+        for (written, len) in [
+            (long.clone(), long.len()),
+            (format!("\"{long}\""), long.len() + 2),
+        ] {
+            let text = format!("k,{written},v\r\n1,2,3\r\n");
+            let slab = Slab::guarded(text.as_bytes(), Dialect::Csv);
+            let Err(e) = csv_header(&slab, b',', Path::new("x.csv")) else {
+                panic!("a {len}-byte name was read");
+            };
+            assert!(e.is_unsupported() && e.is_input());
+            let said = e.to_string();
+            assert!(said.len() < 400, "{said}");
+            assert!(
+                said.contains("column 2") && said.contains(&format!("({len} bytes)")),
+                "{said}"
+            );
+        }
+        let fits = &long[1..];
+        let text = format!("k,{fits},v\n1,2,3\n");
+        let slab = Slab::guarded(text.as_bytes(), Dialect::Csv);
+        let (names, _) = csv_header(&slab, b',', Path::new("x.csv")).expect("a header");
+        assert!(names == ["k", fits, "v"]);
     }
 
     /// A piece's first row teaches the spelling it gives a name at the

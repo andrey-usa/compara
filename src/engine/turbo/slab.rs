@@ -331,11 +331,17 @@ impl Slab {
         if !is_real(f) || !is_escaped(f) {
             return Mode::Raw;
         }
+        self.escaped_mode(offset_of(f))
+    }
+
+    /// [`Self::mode`] of escaped bytes that start at `at`.
+    #[inline]
+    fn escaped_mode(&self, at: usize) -> Mode {
         match self.dialect {
             Dialect::Raw => Mode::Raw,
             Dialect::Csv => Mode::Csv,
             Dialect::Json => {
-                let (at, data) = (offset_of(f), self.data());
+                let data = self.data();
                 if matches!(data.get(at), Some(b'{' | b'[')) && at > 0 && data[at - 1] != b'"' {
                     Mode::Nested
                 } else {
@@ -1923,16 +1929,40 @@ pub(super) fn text_of(slab: &Slab, f: Field) -> String {
 /// header and can be megabytes long, and its copy is taken as the heap limit
 /// allows, or refused. Once per name, not per row.
 pub(super) fn name_of(slab: &Slab, f: Field) -> crate::Result<String> {
-    let mode = slab.mode(f);
+    name_from(slab.raw(f), slab.mode(f))
+}
+
+/// The name of the JSON key whose bytes, between its quotes, are
+/// `data[from..to]`, `escaped` where they hold a backslash: read from where
+/// it stands, not from a field word, so a key longer than a field can be
+/// ([`super::field::MAX_FIELD_LEN`]) is read whole. Packed, such a key
+/// would be a field too long to hold, which reads as no bytes at all: the
+/// column "", the same column as a file's real "" key.
+pub(super) fn key_name_of(
+    slab: &Slab,
+    from: usize,
+    to: usize,
+    escaped: bool,
+) -> crate::Result<String> {
+    let mode = if escaped {
+        slab.escaped_mode(from)
+    } else {
+        Mode::Raw
+    };
+    name_from(&slab.data()[from..to], mode)
+}
+
+/// [`name_of`] of `raw`, read as `mode` reads it.
+fn name_from(raw: &[u8], mode: Mode) -> crate::Result<String> {
     if mode == Mode::Raw {
-        let raw = slab.raw(f);
         return match std::str::from_utf8(raw) {
             Ok(s) => crate::alloc::name(s),
             Err(_) => lossy_checked(raw),
         };
     }
-    let mut bytes: Vec<u8> = crate::alloc::sized(f_len_hint(f), crate::alloc::COLUMN_NAME)?;
-    bytes.extend(slab.logical(f));
+    // Decoding only ever removes bytes, so the raw length is room enough.
+    let mut bytes: Vec<u8> = crate::alloc::sized(raw.len(), crate::alloc::COLUMN_NAME)?;
+    bytes.extend(LogicalBytes::new(raw, mode));
     if mode == Mode::Nested {
         return Ok(as_written(bytes));
     }
