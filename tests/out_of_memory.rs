@@ -112,6 +112,11 @@ fn run_capped(cap_mb: usize, a: &Path, b: &Path, report: &Path) -> Run {
 
 /// The same, at `cap_kb` kilobytes and with whatever output flag is given.
 fn run_script(cap_kb: usize, a: &Path, b: &Path, out_flag: &str) -> Run {
+    run_script_with(cap_kb, &[], a, b, out_flag)
+}
+
+/// [`run_script`] with `env` set in the child as well.
+fn run_script_with(cap_kb: usize, env: &[(&str, &str)], a: &Path, b: &Path, out_flag: &str) -> Run {
     let script = format!(
         "ulimit -d {}; exec {} compare {} {} -k account_id,txn_id {}",
         cap_kb,
@@ -127,6 +132,7 @@ fn run_script(cap_kb: usize, a: &Path, b: &Path, out_flag: &str) -> Run {
         // inherited, so the test does not pass or fail with the shell it ran in.
         .env("RUST_BACKTRACE", "1")
         .env_remove("COMPARA_BACKTRACE")
+        .envs(env.iter().copied())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -1810,6 +1816,122 @@ fn a_compressed_input_is_expanded_at_the_heap_limit_rather_than_abort() {
                     run.code,
                     if run.hung { " (hung)" } else { "" },
                     run.stderr.lines().next().unwrap_or("")
+                )),
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} of {runs} runs neither answered nor refused:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
+/// A table of gzip or zstd parts, partitioned by directory or not, a gzip
+/// input expanded to a temporary file, and a gzip input on standard input
+/// are compared or refused under a heap limit. Each was copied or written
+/// through a buffer with no failure path but the abort: a part's gzip
+/// `BufReader` (1 MB) or zstd decoder's own (128 KB), the `BufWriter` (1 MB)
+/// a part with no partitions was copied through, the one a gzip input was
+/// expanded to disk through, and the one standard input was spooled through.
+/// At `ulimit -d` from 1 to 16 MB the 200,000-row pair, in these six shapes
+/// and the same with zstd expanded to disk, ended on signal 6 ("memory
+/// allocation of 1048576 bytes failed") in 336 of 2,023 runs, and the
+/// 50,000-row pair here in 61 of these 150.
+#[test]
+fn compressed_parts_and_spooled_inputs_are_copied_at_the_heap_limit_rather_than_abort() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("compara-oom-gz-parts-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let made = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+        .args(["--rows", "50k", "--out-dir"])
+        .arg(&dir)
+        .output()
+        .expect("gen-data");
+    assert!(made.status.success(), "{made:?}");
+    let gzip = |text: &[u8]| {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(text).expect("gzip");
+        gz.finish().expect("gzip")
+    };
+    let zstd = |text: &[u8]| zstd::bulk::compress(text, 3).expect("zstd");
+    for side in ["a", "b"] {
+        let text = fs::read(dir.join(format!("50k_{side}.csv"))).expect("read");
+        let header = text.iter().position(|&c| c == b'\n').expect("header") + 1;
+        let half = header + (text.len() - header) / 2;
+        let half = half + text[half..].iter().position(|&c| c == b'\n').expect("row") + 1;
+        let halves = [
+            text[..half].to_vec(),
+            [&text[..header], &text[half..]].concat(),
+        ];
+        for (ext, pack) in [("gz", &gzip as &dyn Fn(&[u8]) -> Vec<u8>), ("zst", &zstd)] {
+            let part = dir.join(format!("part-{ext}-{side}/date=2026-10-01"));
+            fs::create_dir_all(&part).expect("part dir");
+            fs::write(part.join(format!("x.csv.{ext}")), pack(&text)).expect("write");
+            let plain = dir.join(format!("plain-{ext}-{side}"));
+            fs::create_dir_all(&plain).expect("plain dir");
+            for (k, half) in halves.iter().enumerate() {
+                fs::write(plain.join(format!("p{k}.csv.{ext}")), pack(half)).expect("write");
+            }
+        }
+        fs::write(dir.join(format!("{side}.csv.gz")), gzip(&text)).expect("write");
+    }
+    let report = dir.join("r.html");
+    let out_flag = format!("--threads 16 -o {}", report.display());
+    let stdin_flag = format!("{out_flag} < {}", dir.join("a.csv.gz").display());
+    let (a_gz, b_gz) = (dir.join("a.csv.gz"), dir.join("b.csv.gz"));
+    let (part_gz, part_zst, plain_gz, plain_zst) = (
+        [dir.join("part-gz-a"), dir.join("part-gz-b")],
+        [dir.join("part-zst-a"), dir.join("part-zst-b")],
+        [dir.join("plain-gz-a"), dir.join("plain-gz-b")],
+        [dir.join("plain-zst-a"), dir.join("plain-zst-b")],
+    );
+    let stdin = Path::new("-");
+    // What, its two sides, the child's environment, the output flag.
+    type Shape<'a> = (&'a str, [&'a Path; 2], &'a [(&'a str, &'a str)], &'a str);
+    let shapes: [Shape; 6] = [
+        (
+            "partitioned gzip parts",
+            [&part_gz[0], &part_gz[1]],
+            &[],
+            &out_flag,
+        ),
+        (
+            "partitioned zstd parts",
+            [&part_zst[0], &part_zst[1]],
+            &[],
+            &out_flag,
+        ),
+        ("gzip parts", [&plain_gz[0], &plain_gz[1]], &[], &out_flag),
+        ("zstd parts", [&plain_zst[0], &plain_zst[1]], &[], &out_flag),
+        // A budget of 1 MB sends the expanded input to a temporary file.
+        (
+            "gzip expanded to disk",
+            [&a_gz, &b_gz],
+            &[("COMPARA_MEMORY", "1M")],
+            &out_flag,
+        ),
+        ("gzip on standard input", [stdin, &b_gz], &[], &stdin_flag),
+    ];
+    let mut failed = Vec::new();
+    let mut runs = 0;
+    for (what, [a, b], env, flag) in shapes {
+        for cap_kb in (1_024..=4_096).step_by(128) {
+            runs += 1;
+            let run = run_script_with(cap_kb, env, a, b, flag);
+            match run.code {
+                Some(0 | 1) => {}
+                Some(2) if run.stderr.contains("out of memory") => {}
+                _ => failed.push(format!(
+                    "{what} at {cap_kb} KB: exit {:?}{}: {}",
+                    run.code,
+                    if run.hung { " (hung)" } else { "" },
+                    run.stderr
+                        .lines()
+                        .find(|l| !l.starts_with("note") && !l.starts_with(['A', 'B']))
+                        .unwrap_or("")
                 )),
             }
         }

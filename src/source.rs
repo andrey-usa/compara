@@ -27,13 +27,13 @@
 //! takes 150 MB/s, against 3.5 s, the decoder's own pace, into memory.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use crate::buffered::Buffered;
+use crate::buffered::{Buffered, Flushed};
 use crate::error::{Error, Result};
 use crate::options::Options;
 
@@ -483,8 +483,15 @@ impl Source {
             held: None,
             parts: Vec::new(),
         };
-        let mut out = BufWriter::with_capacity(1 << 20, crate::memory::WriteBehind::new(file));
-        let n = std::io::copy(input, &mut out)
+        // Taken with a check, where a `BufWriter`'s megabyte had no failure
+        // path but the abort.
+        let mut out = Flushed::new(
+            crate::memory::WriteBehind::new(file),
+            1 << 20,
+            "the buffer standard input is spooled through",
+        )?;
+        let n = out
+            .copy_from(input)
             .and_then(|n| out.flush().map(|_| n))
             .map_err(|e| Error::new(format!("cannot read standard input: {e}")))?;
         source.stored = n;
@@ -563,7 +570,7 @@ impl Source {
         let memory = memfd::create();
         let mut out = match memory {
             Some(file) => Sink::Memory(file),
-            None => Sink::disk(&mut self.temps)?,
+            None => Sink::disk(&mut self.temps, &self.spec)?,
         };
         let read = std::rc::Rc::new(std::cell::Cell::new(0u64));
         let input = Counted(input, read.clone());
@@ -591,7 +598,7 @@ impl Source {
             if let Sink::Memory(file) = &mut out
                 && written + k as u64 > budget
             {
-                out = Sink::spill(file, &mut self.temps)?;
+                out = Sink::spill(file, &mut self.temps, &self.spec)?;
             }
             out.write_all(&buf[..k]).map_err(bad)?;
             written += k as u64;
@@ -636,23 +643,30 @@ impl Source {
 /// Where a decompressed input goes.
 enum Sink {
     Memory(File),
-    Disk(BufWriter<crate::memory::WriteBehind>, PathBuf),
+    Disk(Flushed<crate::memory::WriteBehind>, PathBuf),
 }
 
 impl Sink {
-    fn disk(temps: &mut Vec<Temp>) -> Result<Sink> {
+    /// A temporary file `spec` is expanded to, written through a buffer taken
+    /// with a check, where a `BufWriter`'s megabyte had no failure path but
+    /// the abort.
+    fn disk(temps: &mut Vec<Temp>, spec: &str) -> Result<Sink> {
         let (temp, file) = temp_file("plain")?;
         let path = temp.path().to_path_buf();
         temps.push(temp);
-        let out = BufWriter::with_capacity(1 << 20, crate::memory::WriteBehind::new(file));
+        let out = Flushed::new(
+            crate::memory::WriteBehind::new(file),
+            1 << 20,
+            &format!("the buffer {spec} is expanded to disk through"),
+        )?;
         Ok(Sink::Disk(out, path))
     }
 
     /// A temporary file holding what the in-memory one does, which it
     /// replaces.
-    fn spill(memory: &mut File, temps: &mut Vec<Temp>) -> Result<Sink> {
+    fn spill(memory: &mut File, temps: &mut Vec<Temp>, spec: &str) -> Result<Sink> {
         use std::io::{Seek, SeekFrom};
-        let mut disk = Sink::disk(temps)?;
+        let mut disk = Sink::disk(temps, spec)?;
         memory.seek(SeekFrom::Start(0))?;
         std::io::copy(memory, &mut disk)?;
         Ok(disk)

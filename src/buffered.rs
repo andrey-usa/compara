@@ -133,6 +133,30 @@ impl<W: Write> Flushed<W> {
         Ok(self.inner)
     }
 
+    /// All of `from` copied through the buffer, read straight into its free
+    /// room as `std::io::copy` reads into a `BufWriter`'s, so the bytes are
+    /// not copied once more on the way; the bytes copied.
+    pub(crate) fn copy_from<R: Read + ?Sized>(&mut self, from: &mut R) -> std::io::Result<u64> {
+        if self.buf.is_empty() {
+            return std::io::copy(from, &mut self.inner);
+        }
+        let mut copied = 0u64;
+        loop {
+            if self.len == self.buf.len() {
+                self.drain()?;
+            }
+            match from.read(&mut self.buf[self.len..]) {
+                Ok(0) => return Ok(copied),
+                Ok(n) => {
+                    self.len += n;
+                    copied += n as u64;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// [`Write::write_all`] for what does not fit: the buffer is written
     /// out first, and what is as large as the buffer goes straight through.
     #[cold]
@@ -275,6 +299,26 @@ mod tests {
             }
             let got = w.into_inner().unwrap();
             assert_eq!(got, want, "capacity {capacity}");
+        }
+    }
+
+    #[test]
+    fn a_copy_through_the_buffer_gives_the_bytes_in_order() {
+        let want = text(10_000);
+        for capacity in [0, 1, 7, 64, 4096, 20_000] {
+            // From a reader that trickles and is interrupted, after a write.
+            for step in [1, 100, 5000] {
+                let mut w = Flushed::new(Vec::new(), capacity, "a buffer").unwrap();
+                w.write_all(&want[..10]).unwrap();
+                let mut from = Trickle {
+                    data: &want[10..],
+                    step,
+                    interrupt: false,
+                };
+                assert_eq!(w.copy_from(&mut from).unwrap(), (want.len() - 10) as u64);
+                w.flush().unwrap();
+                assert_eq!(w.inner, want, "capacity {capacity}, step {step}");
+            }
         }
     }
 

@@ -1087,10 +1087,7 @@ impl Combined {
             // copied: the one case that rewrites a part rather than copying it.
             let reader: Box<dyn Read> = match compression(&head[..n]) {
                 None => Box::new(input),
-                Some("gzip") => Box::new(flate2::read::MultiGzDecoder::new(
-                    std::io::BufReader::with_capacity(1 << 20, input),
-                )),
-                Some("zstd") => Box::new(zstd::stream::read::Decoder::new(input)?),
+                Some(kind @ ("gzip" | "zstd")) => decoder(kind, input, name)?,
                 Some(other) => {
                     return Err(Error::new(format!(
                         "{name} is {other}-compressed, which is not read here; gzip and zstd are"
@@ -1102,25 +1099,20 @@ impl Combined {
             return self.placed(name, base, written, false, values);
         }
         let written = match compression(&head[..n]) {
-            None => std::io::copy(&mut input, &mut self.file).inspect(|&n| {
-                crate::memory::write_behind(&self.file, base, n, Some((base, n)));
-            }),
-            Some("gzip") => {
-                let mut d = flate2::read::MultiGzDecoder::new(std::io::BufReader::with_capacity(
-                    1 << 20,
-                    input,
-                ));
-                copy_buffered(&mut d, out, base)
+            None => std::io::copy(&mut input, &mut self.file)
+                .inspect(|&n| {
+                    crate::memory::write_behind(&self.file, base, n, Some((base, n)));
+                })
+                .map_err(|e| Error::new(format!("cannot read {name}: {e}")))?,
+            Some(kind @ ("gzip" | "zstd")) => {
+                copy_buffered(&mut decoder(kind, input, name)?, out, base, name)?
             }
-            Some("zstd") => zstd::stream::read::Decoder::new(input)
-                .and_then(|mut d| copy_buffered(&mut d, out, base)),
             Some(other) => {
                 return Err(Error::new(format!(
                     "{name} is {other}-compressed, which is not read here; gzip and zstd are"
                 )));
             }
-        }
-        .map_err(|e| Error::new(format!("cannot read {name}: {e}")))?;
+        };
         self.end = base + written;
         self.placed(name, base, written, false, values)
     }
@@ -1956,11 +1948,43 @@ impl JsonRows {
     }
 }
 
-fn copy_buffered(input: &mut impl Read, out: File, at: u64) -> std::io::Result<u64> {
-    let mut w = std::io::BufWriter::with_capacity(1 << 20, crate::memory::WriteBehind::at(out, at));
-    let n = std::io::copy(input, &mut w)?;
-    w.flush()?;
-    Ok(n)
+/// A gzip or zstd part's decoder. The part is read through one buffer taken
+/// with a check, where a `BufReader`'s megabyte (gzip) or the zstd decoder's
+/// own (128 KB) had no failure path but the abort: both sides' parts are
+/// copied at once, and when the other side took the heap, the run ended on
+/// signal 6 rather than in a refusal that says what to raise. zstd's is the
+/// size its decoder takes in at a time, as it was.
+fn decoder(kind: &str, input: File, name: &str) -> Result<Box<dyn Read>> {
+    let size = match kind {
+        "gzip" => 1 << 20,
+        _ => zstd::zstd_safe::DCtx::in_size(),
+    };
+    let input = Buffered::new(
+        input,
+        size,
+        &format!("the buffer {name} is decompressed from"),
+    )?;
+    Ok(match kind {
+        "gzip" => Box::new(flate2::bufread::MultiGzDecoder::new(input)),
+        _ => Box::new(
+            zstd::stream::read::Decoder::with_buffer(input)
+                .map_err(|e| Error::new(format!("cannot read {name}: {e}")))?,
+        ),
+    })
+}
+
+/// `input`, a decompressed part, copied to `out` at `at` through a buffer
+/// taken with a check, where a `BufWriter`'s megabyte had no failure path but
+/// the abort; the bytes copied.
+fn copy_buffered(input: &mut dyn Read, out: File, at: u64, name: &str) -> Result<u64> {
+    let mut w = Flushed::new(
+        crate::memory::WriteBehind::at(out, at),
+        1 << 20,
+        &format!("the buffer {name} is copied through"),
+    )?;
+    w.copy_from(input)
+        .and_then(|n| w.flush().map(|()| n))
+        .map_err(|e| Error::new(format!("cannot read {name}: {e}")))
 }
 
 #[cfg(unix)]
