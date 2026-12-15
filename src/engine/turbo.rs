@@ -5584,8 +5584,9 @@ impl Input {
                 repeats,
             } = json_keys_after_the_first(&slab, &header, rows, opt).map_err(|e| {
                 // A file that is not what it is read as is the input's
-                // fault, and is said so, not as an engine that failed.
-                if e.is_input() {
+                // fault, and is said so, not as an engine that failed; a
+                // name with no room stays a refusal for want of memory.
+                if e.is_input() || e.is_out_of_memory() {
                     e.context(format!("{}: ", path.display()))
                 } else {
                     Error::new(format!("{}: {e}", path.display()))
@@ -5668,16 +5669,14 @@ impl Input {
                 let build = |names: &[&String]| -> Result<RowParser> {
                     let place = &place[..names.len()];
                     if json {
-                        Ok(RowParser::json(
-                            names
-                                .iter()
-                                .zip(place)
-                                .map(|(n, at)| at.map(|_| (*n).clone()))
-                                .collect(),
-                            key_size,
-                            array,
-                        )
-                        .names_unique(names_unique))
+                        // The parser looks its columns up by name, so it
+                        // holds a copy of each, taken with a check: a key is
+                        // as long as its file allows.
+                        let mut wanted = alloc::sized(names.len(), alloc::COLUMN_NAMES)?;
+                        for (n, at) in names.iter().zip(place) {
+                            wanted.push(at.map(|_| alloc::name(n)).transpose()?);
+                        }
+                        Ok(RowParser::json(wanted, key_size, array).names_unique(names_unique))
                     } else {
                         let mut source = alloc::sized(names.len(), alloc::COLUMN_LOOKUP)?;
                         source.extend_from_slice(place);

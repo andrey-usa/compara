@@ -16,7 +16,7 @@ use super::field::{
     ABSENT, Delims, Field, Scan, Swar, Wide, count_byte, next_of1, next_of1_with, next_of2,
     next_of2_or_control, next_of2_with, next_of3_with, pack, skip_quoted, skip_quoted_with,
 };
-use super::slab::{Dialect, Slab, json_string, name_of, text_of};
+use super::slab::{Dialect, LogicalBytes, Slab, json_string, name_of, text_of};
 use crate::alloc;
 use crate::error::{Error, Result};
 use std::collections::HashMap;
@@ -745,10 +745,11 @@ fn later_keys<S: Scan, const LINES: bool>(
                     return Err(name_not_utf8(data, key_from));
                 }
                 if valued {
-                    let name = text_of(
+                    // Copied with a check: a key is as long as its file allows.
+                    let name = name_of(
                         slab,
                         pack(key_from as u64, (key_end - 1 - key_from) as u64, escaped),
-                    );
+                    )?;
                     if let Some(&at) = seen.get(name.as_str()) {
                         place = Some(at);
                     } else if let Some(&at) = later.get(&name) {
@@ -1113,7 +1114,10 @@ fn spellings<const LINES: bool>(
     }
     let (comma, colon) = first_row_spellings::<LINES>(slab, at, end, known, &mut spelled);
     for (place, (name, text)) in known.iter().zip(spelled.iter_mut()).enumerate() {
-        if !text.is_empty() || name.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20) {
+        if !text.is_empty()
+            || name.len() > SPELLING_MAX
+            || name.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20)
+        {
             continue;
         }
         if place > 0 {
@@ -1127,6 +1131,13 @@ fn spellings<const LINES: bool>(
     spelled
 }
 
+/// The longest spelling a member is given ([`spellings`]); a longer one
+/// takes the walk, which compares the name where it stands. Each piece of a
+/// file keeps its own spellings, and a 6 MB name spelled in each of four
+/// aborted a run under a heap limit that the comparison fitted in; the
+/// comparison of a spelling that long costs what the walk's does.
+const SPELLING_MAX: usize = 4096;
+
 #[cfg(test)]
 thread_local! {
     /// No member spelled: the walk tells every name as it reads it, the
@@ -1135,6 +1146,9 @@ thread_local! {
     /// The walk eight bytes at a time on any CPU, the reference its vector
     /// scans are tested against.
     static NARROW_WALK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Every long escaped member name looked up as it is read, as one too
+    /// long to copy is.
+    static NAMES_AS_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The spellings the object at `data[at]` gives the first object's names it
@@ -1195,7 +1209,10 @@ fn first_row_spellings<'d, const LINES: bool>(
             break;
         }
         if escaped {
-            if std::str::from_utf8(key).is_err() {
+            // Decoded to be told from the name, which a name too long to
+            // spell is not worth: the members after it keep the spellings
+            // `spellings` gives them.
+            if key.len() > SPELLING_MAX || std::str::from_utf8(key).is_err() {
                 break;
             }
             let spells = text_of(
@@ -1209,7 +1226,9 @@ fn first_row_spellings<'d, const LINES: bool>(
             break;
         }
         text.clear();
-        text.extend_from_slice(&data[from..value]);
+        if value - from <= SPELLING_MAX {
+            text.extend_from_slice(&data[from..value]);
+        }
         if place > 0 {
             comma = &data[from..key_from - 1];
         }
@@ -2166,9 +2185,78 @@ fn name_hash(s: &[u8]) -> u64 {
     } else {
         (0, 0)
     };
+    name_hash_of(a, b, n)
+}
+
+/// [`name_hash`] from its parts: for a name of eight bytes or more, its
+/// first and last eight read as little-endian words.
+#[inline(always)]
+fn name_hash_of(a: u64, b: u64, n: usize) -> u64 {
     let h =
         (a ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ n as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     h ^ (h >> 31)
+}
+
+/// The longest escaped member name, as written, that
+/// [`RowParser::slot_for_escaped`] copies to look up; a longer one is looked
+/// up as it is read, which reads it twice but holds no copy of it.
+const ESCAPED_COPY_MAX: usize = 64 << 10;
+
+/// A decoded member name's bytes as [`RowParser::slot_for_name`] looks them
+/// up, one at a time: an escaped lone surrogate, the only bytes a name's
+/// decoding gives that are not UTF-8 (the name as written is UTF-8, or the
+/// key walk refused its file), is read as `String::from_utf8_lossy` reads
+/// it, three replacement characters.
+struct Spelled<'a> {
+    chars: LogicalBytes<'a>,
+    held: [u8; 9],
+    len: u8,
+    at: u8,
+}
+
+impl<'a> Spelled<'a> {
+    fn new(chars: LogicalBytes<'a>) -> Self {
+        Spelled {
+            chars,
+            held: [0; 9],
+            len: 0,
+            at: 0,
+        }
+    }
+}
+
+impl Iterator for Spelled<'_> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<u8> {
+        if self.at < self.len {
+            self.at += 1;
+            return Some(self.held[self.at as usize - 1]);
+        }
+        let b = self.chars.next()?;
+        if b != 0xED {
+            return Some(b);
+        }
+        // 0xED leads U+D000..U+D7FF with a second byte below 0xA0, and a
+        // surrogate, which UTF-8 has no room for, with one from 0xA0.
+        let Some(second) = self.chars.next() else {
+            return Some(b);
+        };
+        if second < 0xA0 {
+            self.held[0] = second;
+            (self.len, self.at) = (1, 0);
+            return Some(b);
+        }
+        // Each of its three bytes is a sequence of its own to the lossy
+        // reading, and a replacement character each.
+        let _ = self.chars.next();
+        const MARK: [u8; 3] = [0xEF, 0xBF, 0xBD];
+        for i in 0..3 {
+            self.held[3 * i..3 * i + 3].copy_from_slice(&MARK);
+        }
+        (self.len, self.at) = (9, 1);
+        Some(MARK[0])
+    }
 }
 
 /// Where the wanted part of a row ends, when two files agree closely enough for
@@ -3135,9 +3223,38 @@ impl RowParser {
             }
             n += 1;
         }
-        let mut heap = stack.to_vec();
-        heap.extend(chars);
-        self.slot_for_name(&heap)
+        // Most longer names are copied as they were, into room taken with a
+        // check: undoing escapes never lengthens a name, so the name as
+        // written is room enough.
+        #[cfg(test)]
+        let copied = !NAMES_AS_READ.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let copied = true;
+        if copied && key.len() <= ESCAPED_COPY_MAX {
+            let mut heap = Vec::new();
+            if heap.try_reserve_exact(key.len()).is_ok() {
+                heap.extend_from_slice(&stack);
+                heap.extend(chars);
+                return self.slot_for_name(&heap);
+            }
+        }
+        // A name longer still, or one with no room for its copy, is looked
+        // up as it is read: a name is as long as its file allows, and this is
+        // asked of every row that writes it. Read once for its length and
+        // hash, and again for each name of its hash.
+        let spelled = || Spelled::new(json_string(key));
+        let (mut first, mut last, mut n) = (0u64, 0u64, 0usize);
+        for b in spelled() {
+            if n < 8 {
+                first |= (b as u64) << (8 * n);
+            }
+            last = (last >> 8) | (b as u64) << 56;
+            n += 1;
+        }
+        // At least as long as the stack, so its hash is of words.
+        self.slot_by(name_hash_of(first, last, n), |w| {
+            w.len() == n && w.iter().copied().eq(spelled())
+        })
     }
 
     /// A decoded name's slot. One that is not UTF-8 (an escaped lone
@@ -3151,6 +3268,12 @@ impl RowParser {
     }
 
     pub(super) fn slot_for(&self, key: &[u8]) -> Option<usize> {
+        self.slot_by(name_hash(key), |w| w == key)
+    }
+
+    /// The slot of the wanted name of `hash` that `is` holds for.
+    #[inline(always)]
+    fn slot_by(&self, hash: u64, is: impl Fn(&[u8]) -> bool) -> Option<usize> {
         let RowParser::Json {
             wanted,
             slots,
@@ -3160,13 +3283,16 @@ impl RowParser {
         else {
             return None;
         };
-        let mut at = (name_hash(key) as usize) & slot_mask;
+        let mut at = (hash as usize) & slot_mask;
         loop {
             let i = slots[at];
             if i < 0 {
                 return None;
             }
-            if wanted[i as usize].as_deref().map(str::as_bytes) == Some(key) {
+            if wanted[i as usize]
+                .as_deref()
+                .is_some_and(|w| is(w.as_bytes()))
+            {
                 return Some(i as usize);
             }
             at = (at + 1) & slot_mask;
@@ -4649,6 +4775,74 @@ mod tests {
     }
 
     #[test]
+    fn a_long_escaped_name_is_looked_up_as_its_decoded_copy_was() {
+        // Past the stack buffer a name too long to copy is looked up as it is
+        // read; it finds what the copy finds, lone surrogates read lossily
+        // included. Each name has an escaped `x` in its middle; a wanted name
+        // with a `y` there has its length, first and last eight bytes and so
+        // its hash, and is passed over.
+        let pieces = [
+            "a",
+            "\\u00e9",
+            "\\ud800",
+            "\\udfff",
+            "\\ud83d\\ude00",
+            "\\ud800\\u0041",
+            "\\ud7ff",
+            "\u{d7ff}",
+            "\u{e9}",
+            "\\/",
+            "\\\\",
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut half = || {
+            let mut k = String::new();
+            let len = 400 + next(300);
+            while k.len() < len {
+                k.push_str(pieces[next(pieces.len())]);
+            }
+            k
+        };
+        let decoded = |k: &str| {
+            let bytes: Vec<u8> = json_string(k.as_bytes()).collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        let (mut written, mut wanted) = (Vec::new(), Vec::new());
+        for i in 0..400 {
+            let (head, tail) = (half(), half());
+            let k = format!("{head}\\u0078{tail}");
+            if i % 2 == 0 {
+                wanted.push(Some(decoded(&k)));
+            }
+            if i % 3 == 0 {
+                wanted.push(Some(decoded(&format!("{head}y{tail}"))));
+            }
+            written.push(k);
+        }
+        let parser = RowParser::json(wanted, 0, false);
+        for as_read in [false, true] {
+            NAMES_AS_READ.with(|c| c.set(as_read));
+            let mut found = 0;
+            for (i, k) in written.iter().enumerate() {
+                let copied: Vec<u8> = json_string(k.as_bytes()).collect();
+                assert!(copied.len() > 128, "{k}");
+                let slot = parser.slot_for_escaped(k.as_bytes());
+                assert_eq!(slot, parser.slot_for_name(&copied), "{k}");
+                assert_eq!(slot.is_some(), i % 2 == 0, "{k}");
+                found += slot.is_some() as usize;
+            }
+            NAMES_AS_READ.with(|c| c.set(false));
+            assert_eq!(found, 200);
+        }
+    }
+
+    #[test]
     fn null_and_a_missing_key_are_absent_and_a_nested_value_is_its_text() {
         let text = "{\"k\":\"1\",\"v\":null,\"w\":{\"deep\":[1,\"]}\"]},\"x\":[1, 2],\"y\":3}\n";
         let slab = json_slab(text);
@@ -4784,6 +4978,44 @@ mod tests {
         assert_eq!(found.names, ["a\\u0062"]);
         assert_eq!(found.rows, 5);
         assert!(!found.repeats);
+    }
+
+    /// A name longer than a spelling may be has none, as written or escaped,
+    /// and is told by the walk where it stands; the members after it keep
+    /// theirs. The walk finds what it finds with no spellings at all.
+    #[test]
+    fn a_name_too_long_to_spell_is_told_by_the_walk() {
+        let long = "n".repeat(SPELLING_MAX + 1);
+        let known: Vec<String> = ["k", &long, "v"].iter().map(|n| n.to_string()).collect();
+        for written in [long.clone(), format!("\\u006e{}", &long[1..])] {
+            let text = format!(
+                "{{\"k\":1,\"{written}\":2,\"v\":3}}\n{{\"k\":4,\"{long}\":5,\"v\":6}}\n\
+                 {{\"v\":7,\"{written}\":8,\"k\":9,\"w\":0}}\n"
+            );
+            let slab = json_slab(&text);
+            let taught: Vec<Vec<u8>> = spellings::<true>(&slab, 0, text.len(), None, &known);
+            assert_eq!(
+                taught,
+                [b"\"k\":".to_vec(), Vec::new(), b",\"v\":".to_vec()]
+            );
+            let walk = |plain: bool| {
+                NO_SPELLINGS.with(|c| c.set(plain));
+                let got = json_later_keys(
+                    &slab,
+                    0,
+                    text.len(),
+                    false,
+                    &known,
+                    usize::MAX,
+                    &KeyBudget::new(None, None),
+                )
+                .map(|k| (k.names, k.rows, k.repeats));
+                NO_SPELLINGS.with(|c| c.set(false));
+                got.expect("a walk")
+            };
+            assert_eq!(walk(false), (vec!["w".to_string()], 3, false));
+            assert_eq!(walk(false), walk(true));
+        }
     }
 
     /// A piece's first row teaches the spelling it gives a name at the
