@@ -281,6 +281,19 @@ All notable changes to this project are documented here. The format follows
   is refused (exit 2, "out of memory: a column name needs ..."; `auto` hands
   the pair to `sortmerge` where it has room). Names are copied once per
   header, never per row, and two copies no run read are no longer made.
+- An error that names columns copied each name whole into its message: a
+  key not found beside a 6 MB column name made a 6 MB error, an `-i` or
+  `-c` name in neither file and a column named twice 12 MB, and under a
+  heap limit those copies aborted the run (exit 134) somewhere from 16 to
+  64 MB under every engine. An error now shows a name's first 64 bytes or
+  less, then `…` and its length in bytes. A JSON key first met in a later
+  object was copied without a check, kept so by `turbo`'s reader, and,
+  written with an escape, decoded into a copy in every row that holds it;
+  one in the first object was copied for each piece of the file read on a
+  thread of its own: a 6 MB key aborted `turbo` from 4 to 64 MB. Each copy
+  is now checked or not made, the escaped key is looked up as it is read,
+  and a key too long for the heap is refused (exit 2, "out of memory: a
+  column name needs ..."). The answers are unchanged.
 - `sortmerge` refused a row of a few megabytes, read back from a sorted run
   under a heap limit, with "error: the sortmerge engine failed: out of
   memory" and nothing else (a 6 MB field at 48 to 60 MB, every run). It now

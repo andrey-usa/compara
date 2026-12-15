@@ -117,13 +117,22 @@ fn run_script(cap_kb: usize, a: &Path, b: &Path, out_flag: &str) -> Run {
 
 /// [`run_script`] with `env` set in the child as well.
 fn run_script_with(cap_kb: usize, env: &[(&str, &str)], a: &Path, b: &Path, out_flag: &str) -> Run {
-    let script = format!(
-        "ulimit -d {}; exec {} compare {} {} -k account_id,txn_id {}",
-        cap_kb,
-        env!("CARGO_BIN_EXE_compara"),
+    let args = format!(
+        "{} {} -k account_id,txn_id {}",
         a.display(),
         b.display(),
-        out_flag,
+        out_flag
+    );
+    run_compare(cap_kb, env, &args)
+}
+
+/// `compare` with `args` under a heap limit of `cap_kb` kilobytes.
+fn run_compare(cap_kb: usize, env: &[(&str, &str)], args: &str) -> Run {
+    let script = format!(
+        "ulimit -d {}; exec {} compare {}",
+        cap_kb,
+        env!("CARGO_BIN_EXE_compara"),
+        args,
     );
     let mut child = Command::new("bash")
         .arg("-c")
@@ -137,6 +146,16 @@ fn run_script_with(cap_kb: usize, env: &[(&str, &str)], a: &Path, b: &Path, out_
         .stderr(Stdio::piped())
         .spawn()
         .expect("bash");
+    // Read as it is written, not after the exit: a child whose error passes
+    // what a pipe holds (64 KB) waits for room there, and read only after
+    // its exit, it waited out the deadline below and read as hung.
+    let mut pipe = child.stderr.take().expect("stderr");
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut raw = Vec::new();
+        let _ = pipe.read_to_end(&mut raw);
+        String::from_utf8_lossy(&raw).into_owned()
+    });
 
     // A deadline rather than `wait`, because the failure this test exists to
     // catch included a deadlock: `wait` on a hung child is a hung test suite,
@@ -151,22 +170,16 @@ fn run_script_with(cap_kb: usize, env: &[(&str, &str)], a: &Path, b: &Path, out_
     loop {
         match child.try_wait().expect("wait") {
             Some(status) => {
-                let mut stderr = String::new();
-                if let Some(mut pipe) = child.stderr.take() {
-                    use std::io::Read;
-                    let mut raw = Vec::new();
-                    let _ = pipe.read_to_end(&mut raw);
-                    stderr = String::from_utf8_lossy(&raw).into_owned();
-                }
                 return Run {
                     code: status.code(),
-                    stderr,
+                    stderr: reader.join().unwrap_or_default(),
                     hung: false,
                 };
             }
             None if Instant::now() > deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader.join();
                 return Run {
                     code: None,
                     stderr: String::new(),
@@ -2502,6 +2515,154 @@ fn a_column_name_of_a_few_megabytes_is_refused_not_aborted() {
     assert!(
         failed.is_empty(),
         "{} runs neither answered nor refused:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
+/// A 6 MB column name in an error, or as a JSON key, is refused or answered
+/// under a heap limit, never aborted, and an error shows only its start. The
+/// error that named it copied it whole: a missing key, an `-i` or `-c` name
+/// in neither file, a name twice (12 MB), each aborted somewhere from 16 to
+/// 64 MB. A key first met in a later object was read without a check, kept
+/// by the JSON parser without one, and decoded in every row that wrote it
+/// with an escape; one in the first object was spelled in every piece of
+/// the file. Those aborted from 4 to 64 MB.
+#[test]
+fn a_long_column_name_in_an_error_or_a_later_json_key_is_not_aborted() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-name-shown-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let made = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+        .args(["--rows", "50k", "--out-dir"])
+        .arg(&dir)
+        .output()
+        .expect("gen-data");
+    assert!(made.status.success(), "{made:?}");
+    let long = "n".repeat(6 << 20);
+    for side in ["a", "b"] {
+        let text = fs::read_to_string(dir.join(format!("50k_{side}.csv"))).expect("read");
+        let mut lines: Vec<&str> = text.lines().collect();
+        let names: Vec<&str> = lines[0].split(',').collect();
+        // One name among the twelve an error lists, then a second of it.
+        let mut early = names.clone();
+        early[4] = &long;
+        let mut twice = early.clone();
+        twice[9] = &long;
+        let rows = lines.split_off(1);
+        for (stem, header) in [("early", &early), ("twice", &twice)] {
+            let text = format!("{}\n{}\n", header.join(","), rows.join("\n"));
+            fs::write(dir.join(format!("{stem}_{side}.csv")), text).expect("write");
+        }
+        // The same rows as objects, the 1,000th or the first with one more
+        // key, as written and with an escape.
+        let plain = format!("\"{long}\"");
+        let escaped = format!("\"\\u006e{}\"", &long[1..]);
+        for (stem, key, at) in [
+            ("late", &plain, 1000),
+            ("late_esc", &escaped, 1000),
+            ("first", &plain, 0),
+            ("first_esc", &escaped, 0),
+        ] {
+            let mut out = String::new();
+            for (i, row) in rows.iter().enumerate() {
+                out.push('{');
+                for (n, (name, value)) in names.iter().zip(row.split(',')).enumerate() {
+                    if n > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&format!("\"{name}\":\"{value}\""));
+                }
+                if i == at {
+                    out.push_str(&format!(",{key}:\"v\""));
+                }
+                out.push_str("}\n");
+            }
+            fs::write(dir.join(format!("{stem}_{side}.ndjson")), out).expect("write");
+        }
+    }
+    let pair = |stem: &str, ext: &str| {
+        format!(
+            "{} {}",
+            dir.join(format!("{stem}_a.{ext}")).display(),
+            dir.join(format!("{stem}_b.{ext}")).display()
+        )
+    };
+    let report = dir.join("r.html");
+    let mut cases = Vec::new();
+    for flags in ["-k nosuch", "-k txn_id -i nosuch", "-k txn_id -c nosuch"] {
+        cases.push((format!("{} {flags}", pair("early", "csv")), "csv"));
+    }
+    cases.push((format!("{} -k txn_id", pair("twice", "csv")), "csv"));
+    for stem in ["late", "late_esc", "first", "first_esc"] {
+        cases.push((
+            format!("{} -k txn_id -o {}", pair(stem, "ndjson"), report.display()),
+            "json",
+        ));
+    }
+    let mut failed = Vec::new();
+    for (args, kind) in &cases {
+        let (engines, caps): (&[&str], &[usize]) = if *kind == "csv" {
+            (&["turbo", "sortmerge", "native"], &[8, 16, 24, 32, 48, 64])
+        } else {
+            (&["turbo"], &[4, 8, 12, 16, 32, 40, 48])
+        };
+        for engine in engines {
+            for &cap_mb in caps {
+                let run = run_compare(
+                    cap_mb * 1024,
+                    &[],
+                    &format!("{args} --engine {engine} --threads 4"),
+                );
+                let said = run
+                    .stderr
+                    .lines()
+                    .find(|l| !l.starts_with("note"))
+                    .unwrap_or("");
+                match run.code {
+                    // An error shows a long name's start, not the name.
+                    Some(0..=2) if run.stderr.len() > 4096 => failed.push(format!(
+                        "{args}, {engine}, {cap_mb} MB: {} bytes of error",
+                        run.stderr.len()
+                    )),
+                    Some(0 | 1) => {}
+                    Some(2)
+                        if *kind == "csv" || said.contains("needs") || said.contains("keys") => {}
+                    _ => failed.push(format!(
+                        "{args}, {engine}, {cap_mb} MB: exit {:?}{}: {said}",
+                        run.code,
+                        if run.hung { " (hung)" } else { "" },
+                    )),
+                }
+            }
+        }
+    }
+    // With room, each CSV case's error is the one about its names, cut short.
+    for (args, kind) in &cases {
+        if *kind == "csv" {
+            let run = run_compare(1 << 30, &[], args);
+            // Quoted where the message quotes names.
+            let cut = format!("… ({} bytes)", long.len());
+            let shown = [
+                format!("{}{cut}", &long[..64]),
+                format!("\"{}\"{cut}", &long[..64]),
+            ];
+            if run.code != Some(2)
+                || !shown.iter().any(|s| run.stderr.contains(s))
+                || run.stderr.len() > 1024
+            {
+                failed.push(format!(
+                    "{args}, no limit: exit {:?}, {} bytes: {}",
+                    run.code,
+                    run.stderr.len(),
+                    &run.stderr[..run.stderr.len().min(300)]
+                ));
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} runs neither answered nor refused in a few lines:\n{}",
         failed.len(),
         failed.join("\n")
     );
