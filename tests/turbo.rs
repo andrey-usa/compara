@@ -1333,3 +1333,80 @@ fn an_ndjson_row_cut_off_inside_a_key_is_not_read_past() {
         );
     }
 }
+
+/// A JSON key one byte longer than a field can be is a column of its own,
+/// on every thread count, written plainly on one side and escaped on the
+/// other. Packed, it was no bytes at all and read as the column "": a file
+/// that also has a real "" key had the two compared as one, and the rows
+/// where one side's value sits under each name came out unchanged.
+#[test]
+fn a_json_key_longer_than_a_field_is_not_merged_with_another() {
+    let long = "n".repeat(8 * 1024 * 1024);
+    let escaped = format!("\\u006e{}", &long[1..]);
+    let rows = |first: &str, second: &str| {
+        let mut s = format!("{{\"id\":\"0\",\"v\":\"x\",\"{first}\":\"p\"}}\n");
+        s.push_str(&format!(
+            "{{\"id\":\"1\",\"v\":\"x\",\"{second}\":\"q\"}}\n"
+        ));
+        for i in 2..200 {
+            s.push_str(&format!("{{\"id\":\"{i}\",\"v\":\"{}\"}}\n", i % 3));
+        }
+        s
+    };
+    // The long key first met in the first object on one side and in a
+    // later one on the other, each value under the other name there.
+    let f = json_fixture(&rows(&long, ""), &rows("", &escaped));
+    for engine in [Engine::Turbo, Engine::Auto] {
+        for threads in [1, 4] {
+            let mut opt = Options::with_key(["id"]);
+            opt.engine = engine.label().to_string();
+            opt.threads = Some(threads);
+            let r = compare(&f.a, &f.b, &mut opt).expect("compare");
+            let mut compared: Vec<usize> = r
+                .meta
+                .engine_meta
+                .compared
+                .iter()
+                .map(String::len)
+                .collect();
+            compared.sort_unstable();
+            assert_eq!(compared, [0, 1, long.len()], "{engine:?} t{threads}");
+            assert!(r.meta.engine_meta.compared.contains(&long));
+            assert_eq!(r.counts.changed, 2, "{engine:?} t{threads}");
+        }
+    }
+}
+
+/// A CSV column name longer than a field can be is declined by turbo with
+/// its start and its length, and `auto` compares the pair with an engine
+/// that reads it whole. Packed, it was no bytes at all: two files' different
+/// long names were read as the one column "" and compared.
+#[test]
+fn a_csv_name_longer_than_a_field_is_not_taken_for_another() {
+    let len = 8 * 1024 * 1024;
+    let (n, m) = ("n".repeat(len), "m".repeat(len));
+    let body = |name: &str, value: &str| {
+        let mut s = format!("id,v,{name}\n");
+        for i in 0..50 {
+            s.push_str(&format!("{i},{},{value}\n", i % 3));
+        }
+        s
+    };
+    let f = Fixture::new(&body(&n, "x"), &body(&m, "y"));
+    let mut opt = Options::with_key(["id"]);
+    opt.engine = Engine::Turbo.label().to_string();
+    let err = compare(&f.a, &f.b, &mut opt).expect_err("declined");
+    let said = err.to_string();
+    assert!(err.is_input() && said.len() < 400, "{said}");
+    assert!(
+        said.contains("\"nnnn") && said.contains(&format!("({len} bytes)")),
+        "{said}"
+    );
+    let mut opt = Options::with_key(["id"]);
+    opt.engine = Engine::Auto.label().to_string();
+    let r = compare(&f.a, &f.b, &mut opt).expect("compare");
+    let meta = &r.meta.engine_meta;
+    assert_eq!(meta.compared, ["v"]);
+    assert!(meta.only_in_a == [n.as_str()] && meta.only_in_b == [m.as_str()]);
+    assert_eq!(r.counts.changed, 0);
+}

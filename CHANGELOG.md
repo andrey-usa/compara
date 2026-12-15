@@ -120,6 +120,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `turbo` read a JSON key or a CSV column name longer than a field can be
+  (8 MB) as no bytes at all, the column "". Such a JSON key was compared as
+  one column with the file's real "" key, and two files' different long CSV
+  names as one column: changes went unreported, or were reported between
+  columns that differ (3,000 rows of 3,000 for two 9 MB names). A JSON key
+  is now read whole at any length, its copy checked. A CSV name that long is
+  declined, with its start and length (exit 2 with `--engine turbo`), and
+  `auto` compares the pair with `sortmerge` or `native`, which read it whole.
 - `turbo` put a change in a column past the 65,536th of a CSV file on the
   wrong column: a change in column 70,000 was reported on column 4,463. The
   counts of changed rows were right; the column tallies and the report's
