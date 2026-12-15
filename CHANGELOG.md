@@ -264,11 +264,14 @@ All notable changes to this project are documented here. The format follows
   needs ..."). The room counted is what a copy of the buffers would take
   (three copies for the header, which the reader copies twice once it is
   read), and while it is promised the large checked allocations of other
-  threads (`sortmerge`'s batches among them) keep out of it. So a record
-  within one doubling of the limit can be refused where the C
-  library would have grown it in place (a row of two million fields under
-  `sortmerge` at 96-128 MB). Records are read as before, and no record under
-  64 KB, nor any run without a heap limit, is looked at.
+  threads (`sortmerge`'s batches among them) keep out of it. Where that
+  room is not there, a buffer of a megabyte or more that the C library
+  keeps in a mapping of its own, and so grows in place, is counted by its
+  growth alone, and the room is weighed again once what other threads
+  promised for growth already made is given back: a row of two million
+  fields under `sortmerge` at 96-128 MB, which counting copies refused, is
+  read as it was without the check. Records are read as before, and no
+  record under 64 KB, nor any run without a heap limit, is looked at.
 - A column name is a field of the header, and every engine copies the
   names a few times (the resolved columns, the report's and the export's
   headers) with no failure path, so under a heap limit a long name aborted
