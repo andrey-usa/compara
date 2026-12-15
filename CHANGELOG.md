@@ -111,6 +111,12 @@ All notable changes to this project are documented here. The format follows
   were found a byte at a time. Copying two 1,000,000-row parts takes 58%
   fewer instructions, with the column replaced (10.8 to 4.6 billion) and
   with it appended (2.7 to 1.1 billion). The bytes copied are unchanged.
+- A CSV table partitioned by directory whose parts lack a partition column
+  is copied with fewer instructions: the fields each row gets for it are
+  made once a part, where each was made, in an allocation of its own, for
+  every row. Comparing two 1,000,000-row parts takes 5.9% fewer
+  instructions (9.86 to 9.27 billion), and 3.9% with the parts gzipped
+  (17.23 to 16.55 billion). The bytes copied are unchanged.
 
 ### Fixed
 
@@ -180,6 +186,16 @@ All notable changes to this project are documented here. The format follows
   files:", "writing the export files:" or "making the report:"; the same
   with `--engine turbo`, and for a Parquet file against a text one
   ("comparing the files:"). Exit codes and answers are unchanged.
+- A gzip or zstd part of a directory or glob, a gzip or zstd input
+  expanded to a temporary file, or standard input under a heap limit could
+  abort (exit 134, "memory allocation of 1048576 bytes failed"): the
+  buffer a part was read through (gzip; zstd's decoder's own), the one a
+  part with no partition columns was copied through, the one an input was
+  expanded to disk through and the one standard input was spooled through
+  had no refusal. They are now taken with one; of 2,023 runs of the
+  200,000-row pair in these shapes at limits from 1 to 16 MB, 336 aborted
+  and none now do: they are refused, naming the buffer and the limit
+  (exit 2). The bytes copied are unchanged.
 - A gzip or zstd input under a heap limit could abort (exit 134, "memory
   allocation of 1048576 bytes failed") while it was expanded: its read
   buffer, the zstd decoder's own and the buffer it is expanded into had no
