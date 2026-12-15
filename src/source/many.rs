@@ -1092,7 +1092,16 @@ impl<W: Write> Write for Flushed<W> {
 /// Whether `bytes` hold an odd number of quotes: a field opened and not yet
 /// closed.
 fn quote_open(bytes: &[u8]) -> bool {
-    bytes.iter().filter(|&&b| b == b'"').count() % 2 == 1
+    // The parity of a count is the parity of the XOR of the blocks' masks.
+    let (blocks, rest) = bytes.as_chunks::<SPAN_BLOCK>();
+    let mut folded = 0u64;
+    for block in blocks {
+        folded ^= block_masks(block, b'"', b'"').0;
+    }
+    if !rest.is_empty() {
+        folded ^= last_block_masks(bytes, rest.len(), b'"', b'"').0;
+    }
+    folded.count_ones() % 2 == 1
 }
 
 /// A header as compared between parts: no byte-order mark, no line ending.
@@ -1379,7 +1388,7 @@ impl Combined {
                 put(&mut w, ending).map_err(cannot)?;
                 continue;
             }
-            quoted ^= body.iter().filter(|&&b| b == b'"').count() % 2 == 1;
+            quoted ^= quote_open(body);
             // A row ends where a line ends outside quotes; a blank line is
             // not a row and gets nothing.
             let row_ends = !quoted && !body.is_empty() && body != b"\r";
@@ -1755,7 +1764,7 @@ fn field_spans(
     crate::alloc::push(spans, (from, record.len()), what)
 }
 
-/// The bytes [`field_spans`] takes a block at a time: one
+/// The bytes [`field_spans`] and [`quote_open`] take a block at a time: one
 /// bit of a `u64` a byte.
 const SPAN_BLOCK: usize = 64;
 
@@ -2700,6 +2709,8 @@ mod tests {
                 "case {case}: {:?}",
                 String::from_utf8_lossy(&record)
             );
+            let quotes = record.iter().filter(|&&b| b == b'"').count();
+            assert_eq!(quote_open(&record), quotes % 2 == 1, "case {case}");
         }
     }
 
