@@ -2635,3 +2635,96 @@ fn a_header_of_a_hundred_thousand_columns_is_refused_not_aborted() {
         failed.join("\n")
     );
 }
+
+/// Every engine compares or refuses a pair with a 1 MB value under a heap
+/// limit of 2 to 16 MB: a quoted field of 1 MB, a row of a million empty
+/// fields, a column name of 1 MB, and that name beside that field. The tests
+/// above find the same aborts with 6 MB values over a wider band; this one
+/// keeps both classes, the record and the header, under every engine in a
+/// few seconds. Before records and names were checked, both classes
+/// aborted here ("memory allocation of 1048576 bytes failed"): the quoted
+/// field in `native` at 2-6 MB, the wide row in `native` at every limit and
+/// in `sortmerge` at 12 and 16 MB, past the floor it refuses below, and the
+/// name in every engine. Limits of 12 and 16 MB are here for `sortmerge`.
+/// What each limited run is held to is the answer the same pair gets with
+/// no limit, taken first, so a run under the limit may refuse but not answer
+/// otherwise.
+#[test]
+fn a_value_of_a_megabyte_is_compared_or_refused_by_every_engine_at_a_few_megabytes() {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "compara-oom-mb-value-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let report = dir.join("r.html");
+    let field = [b"\"".as_slice(), &vec![b'x'; 1 << 20], b"\""].concat();
+    let commas = vec![b','; 1 << 20];
+    let name = vec![b'n'; 1 << 20];
+    let mut failed = Vec::new();
+    for shape in ["long", "wide", "name", "both"] {
+        let mut sides = Vec::new();
+        for side in ["a", "b"] {
+            let mut text = b"account_id,txn_id,amount,".to_vec();
+            text.extend_from_slice(if matches!(shape, "name" | "both") {
+                &name
+            } else {
+                b"note"
+            });
+            text.push(b'\n');
+            for row in 0..64 {
+                // One row in eight differs, so each pair has an answer to
+                // keep, and row 32 holds the long value.
+                let amount = if side == "b" && row % 8 == 0 { 1 } else { 0 };
+                let note: &[u8] = match shape {
+                    "long" | "both" if row == 32 => &field,
+                    "wide" if row == 32 => &commas,
+                    _ => b"x",
+                };
+                text.extend_from_slice(format!("a{},t{row},{amount},", row % 7).as_bytes());
+                text.extend_from_slice(note);
+                text.push(b'\n');
+            }
+            let path = dir.join(format!("{shape}_{side}.csv"));
+            fs::write(&path, text).expect("write");
+            sides.push(path);
+        }
+        for engine in ["turbo", "native", "sortmerge", "auto"] {
+            let flags = format!("--engine {engine} --threads 4 -o {}", report.display());
+            let free = run_script(64 << 20, &sides[0], &sides[1], &flags);
+            if free.code != Some(1) {
+                failed.push(format!(
+                    "{shape}, {engine}, no limit: exit {:?}: {}",
+                    free.code,
+                    free.stderr.lines().next().unwrap_or("")
+                ));
+                continue;
+            }
+            for cap_mb in [2, 4, 6, 8, 12, 16] {
+                let run = run_script(cap_mb * 1024, &sides[0], &sides[1], &flags);
+                match run.code {
+                    code if code == free.code => {}
+                    // Out of memory, saying what needed the room.
+                    Some(2) if run.stderr.contains("needs") => {}
+                    _ => failed.push(format!(
+                        "{shape}, {engine}, {cap_mb} MB: exit {:?}{}: {}",
+                        run.code,
+                        if run.hung { " (hung)" } else { "" },
+                        run.stderr
+                            .lines()
+                            .find(|l| !l.starts_with("note"))
+                            .unwrap_or("")
+                    )),
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} runs neither answered as without a limit nor refused:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
