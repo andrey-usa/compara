@@ -105,6 +105,12 @@ All notable changes to this project are documented here. The format follows
   took 131 MB), and gets an arena a thread from a heap limit of 684 MB,
   where it got one from 784 MB. The other engines' estimates, and
   `native`'s without a report, are unchanged.
+- A CSV table partitioned by directory is copied with fewer instructions:
+  each line's quotes, and with the part's own partition column replaced
+  each record's fields, are found 64 bytes at a time with masks, where they
+  were found a byte at a time. Copying two 1,000,000-row parts takes 58%
+  fewer instructions, with the column replaced (10.8 to 4.6 billion) and
+  with it appended (2.7 to 1.1 billion). The bytes copied are unchanged.
 
 ### Fixed
 
