@@ -348,10 +348,24 @@ pub fn grow<T>(v: &mut Vec<T>, extra: usize, what: &str) -> Result<()> {
 /// reserve reallocates and copies on every call, so a column's worth of hits
 /// would be quadratic. This asks for at least `extra` and lets the vector take
 /// the usual doubling, so the checks are amortised to nothing.
+///
+/// Some callers take room once per value (a Parquet column's arena), so the
+/// test for room left is inlined and the growth is not: with the growth's
+/// weighing against promises in it, the whole is too big to inline, and a
+/// call per value is a measurable share of decoding a plain Parquet page
+/// (the perf gate's Parquet rows).
+#[inline]
 pub fn room<T>(v: &mut Vec<T>, extra: usize, what: &str) -> Result<()> {
     if v.capacity() - v.len() >= extra {
         return Ok(());
     }
+    more_room(v, extra, what)
+}
+
+/// [`room`]'s growth: the doubling, made beside what is promised.
+#[cold]
+#[inline(never)]
+fn more_room<T>(v: &mut Vec<T>, extra: usize, what: &str) -> Result<()> {
     let to = v
         .len()
         .saturating_add(extra)
