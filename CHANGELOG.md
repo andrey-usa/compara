@@ -305,6 +305,17 @@ All notable changes to this project are documented here. The format follows
   read, and the copies are refused (exit 2, "out of memory: the header of
   ... needs ...") when the heap has no room for them.
 - serde 1.0.230: 1.0.229, which the lockfile had, was yanked upstream.
+- Under a heap limit (`ulimit -d`, or a container's), `native` and
+  `sortmerge` could leave the room held for the reader's copies of a wide
+  CSV header short of what the copies took: each time one of the header's
+  two buffers grew, the room held was replaced by room for that buffer's
+  copies alone, so a header of 100,000 short names held 3.9 MB for 4.2-4.7
+  MB, and one long name followed by a few more held 0.8 MB for 8 MB. A
+  check in another thread before the copies could take the rest, and a
+  copy could then abort (exit 134). The room held now covers the copies of
+  both buffers, and each new hold replaces the last in one weighing, so a
+  header that fits is read as before and one that does not is refused
+  (exit 2).
 
 ## [0.9.1] - 2026-12-03
 
