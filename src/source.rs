@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use crate::buffered::Buffered;
 use crate::error::{Error, Result};
 use crate::options::Options;
 
@@ -549,7 +550,7 @@ impl Source {
         // output buffer aborted the run where a refusal says what to raise.
         // The decoders read through this one buffer rather than a second
         // layer of their own.
-        let input = many::Buffered::new(
+        let input = Buffered::new(
             open_input(&self.path)
                 .map_err(|e| Error::new(format!("cannot read {}: {e}", self.spec)))?,
             1 << 20,

@@ -29,6 +29,7 @@ use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 
+use crate::buffered::{Buffered, Flushed};
 use crate::columns::{differs_text, resolve};
 use crate::contract::{Cell, CellDiff, ColumnStat, Counts, EngineResult, Section, Val};
 use crate::error::{Error, Result};
@@ -291,11 +292,11 @@ fn stream_into(
     let spill = |batch: &Packed, n: usize, rowbuf: &mut Vec<u8>| -> Result<String> {
         let name = format!("run-{n}.bin");
         let order = sorted_order(batch, key_size)?;
-        let mut w = RunWriter::create(dir.create(&name)?, RUN_BUFFER_MAX, SPILL_BUFFER)?;
+        let mut w = create_run(dir.create(&name)?, RUN_BUFFER_MAX, SPILL_BUFFER)?;
         for row in order {
             write_row(&mut w, batch, row as usize, rowbuf)?;
         }
-        let file = w.finish()?;
+        let file = w.into_inner()?;
         crate::memory::write_out(&file);
         Ok(name)
     };
@@ -675,13 +676,13 @@ fn merge_runs(
 ) -> Result<()> {
     let buffer = run_buffer(budget, runs.len() + 1);
     let mut from = MergeCursor::open(dir, runs, width, key_size, buffer)?;
-    let mut to = RunWriter::create(dir.create(name)?, buffer, MERGE_BUFFER)?;
+    let mut to = create_run(dir.create(name)?, buffer, MERGE_BUFFER)?;
     let mut rowbuf = Vec::new();
     while let Some((rows, row)) = from.peek() {
         write_row(&mut to, rows, row, &mut rowbuf)?;
         from.next()?;
     }
-    let file = to.finish()?;
+    let file = to.into_inner()?;
     crate::memory::write_out(&file);
     Ok(())
 }
@@ -735,144 +736,22 @@ fn run_buffer_of(size: usize, what: &str) -> Result<Vec<u8>> {
 /// A spilled run read through a buffer of the size the merge chose, taken
 /// from the allocator with a refusal rather than the abort a `BufReader`'s
 /// would end in.
-struct RunReader {
-    file: File,
-    buf: Box<[u8]>,
-    at: usize,
-    end: usize,
-}
+type RunReader = Buffered<File>;
 
-impl RunReader {
-    fn open(file: File, size: usize) -> Result<Self> {
-        let mut buf = run_buffer_of(size, MERGE_BUFFER)?;
-        buf.resize(size, 0);
-        Ok(RunReader {
-            file,
-            buf: buf.into_boxed_slice(),
-            at: 0,
-            end: 0,
-        })
-    }
-}
-
-impl Read for RunReader {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if self.at == self.end && out.len() >= self.buf.len() {
-            return self.file.read(out);
-        }
-        let have = self.fill_buf()?;
-        let n = have.len().min(out.len());
-        out[..n].copy_from_slice(&have[..n]);
-        self.consume(n);
-        Ok(n)
-    }
-
-    /// What the buffer holds already is copied without a call per piece:
-    /// a row is read as two of these.
-    #[inline]
-    fn read_exact(&mut self, mut out: &mut [u8]) -> std::io::Result<()> {
-        if self.end - self.at >= out.len() {
-            out.copy_from_slice(&self.buf[self.at..self.at + out.len()]);
-            self.at += out.len();
-            return Ok(());
-        }
-        while !out.is_empty() {
-            match self.read(out) {
-                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
-                Ok(n) => out = &mut out[n..],
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
-}
-
-impl BufRead for RunReader {
-    #[inline]
-    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
-        if self.at >= self.end {
-            self.end = loop {
-                match self.file.read(&mut self.buf) {
-                    Ok(n) => break n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e),
-                }
-            };
-            self.at = 0;
-        }
-        Ok(&self.buf[self.at..self.end])
-    }
-
-    #[inline]
-    fn consume(&mut self, n: usize) {
-        self.at = (self.at + n).min(self.end);
-    }
+fn open_run(file: File, size: usize) -> Result<RunReader> {
+    let mut buf = run_buffer_of(size, MERGE_BUFFER)?;
+    buf.resize(size, 0);
+    Ok(Buffered::with_buffer(file, buf.into_boxed_slice()))
 }
 
 /// A run written by the sort or a merge pass, through a buffer taken as
 /// [`RunReader`]'s is.
-struct RunWriter {
-    file: File,
-    buf: Vec<u8>,
-}
+type RunWriter = Flushed<File>;
 
-impl RunWriter {
-    fn create(file: File, size: usize, what: &str) -> Result<Self> {
-        let buf = run_buffer_of(size, what)?;
-        Ok(RunWriter { file, buf })
-    }
-
-    fn finish(mut self) -> Result<File> {
-        self.flush()?;
-        Ok(self.file)
-    }
-}
-
-impl Write for RunWriter {
-    #[inline]
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        if self.buf.len() + data.len() > self.buf.capacity() {
-            self.flush()?;
-        }
-        if data.len() >= self.buf.capacity() {
-            return self.file.write(data);
-        }
-        self.buf.extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    /// What fits is copied without the loop the default runs, as
-    /// `BufWriter`'s does: a row is written as two of these.
-    #[inline]
-    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
-        if self.buf.capacity() - self.buf.len() >= data.len() {
-            self.buf.extend_from_slice(data);
-            return Ok(());
-        }
-        self.write_all_past(data)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file.write_all(&self.buf)?;
-        self.buf.clear();
-        Ok(())
-    }
-}
-
-impl RunWriter {
-    /// [`Write::write_all`] for what does not fit: the buffer is written
-    /// out first, and what is as large as the buffer goes straight through.
-    #[cold]
-    #[inline(never)]
-    fn write_all_past(&mut self, data: &[u8]) -> std::io::Result<()> {
-        self.flush()?;
-        if data.len() >= self.buf.capacity() {
-            return self.file.write_all(data);
-        }
-        self.buf.extend_from_slice(data);
-        Ok(())
-    }
+fn create_run(file: File, size: usize, what: &str) -> Result<RunWriter> {
+    let mut buf = run_buffer_of(size, what)?;
+    buf.resize(size, 0);
+    Ok(Flushed::with_buffer(file, buf.into_boxed_slice()))
 }
 
 /// One ordered pass over sorted rows.
@@ -1131,7 +1010,7 @@ impl MergeCursor {
             return Err(no_room_to_merge(n * each));
         }
         for name in names {
-            c.readers.push(RunReader::open(dir.open(name)?, buffer)?);
+            c.readers.push(open_run(dir.open(name)?, buffer)?);
             c.heads.push(Packed::new(width));
         }
         for run in 0..c.readers.len() {

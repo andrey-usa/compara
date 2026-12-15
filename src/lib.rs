@@ -22,6 +22,7 @@
 //! tool, so a report from any of them is interchangeable.
 
 pub mod alloc;
+pub(crate) mod buffered;
 pub mod columns;
 pub mod contract;
 pub mod engine;
