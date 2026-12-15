@@ -137,7 +137,16 @@ pub(crate) fn read_error(path: &Path, e: csv::Error, engine: &str) -> Error {
 /// `sortmerge` sides reading a 6 MB column name at once held 21 MB each
 /// against 16 MB promised, and the second copy aborted ("memory allocation
 /// of 8388608 bytes failed", an ARM runner at 96 MB; on x86 with a pause after
-/// each promise, at 84-88 MB).
+/// each promise, at 84-88 MB). Each of the header's promises replaces the one
+/// before ([`crate::memory::promise_instead`]), so each covers the copies of
+/// both buffers, not only of the one that doubled: promised for that one, a
+/// header whose cell buffer doubled last to 4 MB, and its field ends after
+/// that, held 0.8 MB for 8 MB of copies, and one of 100,000 short names 3.9
+/// MB for 4.2-4.7 (x86, one thread). Only the promise being replaced, still
+/// counted as the new one was weighed, covered the rest, and only for that
+/// weighing: a weighing in another thread before the copies saw the smaller
+/// room. Weighed in place of the one it replaces, a promise no longer counts
+/// that room twice, so the larger promises refuse no earlier.
 ///
 /// The doubled size is promised, the most a doubling can add: `realloc`
 /// copies a buffer that lives in the heap, the old and the new held at once,
@@ -278,13 +287,21 @@ impl<R: Read + Seek> Capped<R> {
         if need > 0 {
             need = need.saturating_add(grown.saturating_mul(Self::SLACK));
             // The header is the first record, and the reader copies it once
-            // read, each copy as large as the buffers it fills.
+            // read: each copy both buffers, as large as they are by then. They
+            // are as large as they are now unless one doubles again, and then
+            // this promise is replaced by one that covers that.
             if self.start == 0 {
-                need = need.saturating_mul(1 + self.header_copies);
+                let copy = self.scan.buffers().saturating_add(2 * Self::SLACK);
+                need = need.saturating_add(copy.saturating_mul(self.header_copies));
             }
             #[cfg(test)]
             self.asked.push((self.start, need));
-            match crate::memory::promise(need) {
+            // Only the header's promise is still held here, and this one
+            // covers all it was for that is still to come: its earlier
+            // doublings have grown the buffers, and the copies are counted
+            // again above.
+            let replaced = self.held.take().map(|(room, _)| room);
+            match crate::memory::promise_instead(replaced, need) {
                 Ok(room) => self.held = Some((room, self.start)),
                 Err(_) => {
                     return Err(std::io::Error::other(crate::alloc::refuse(
@@ -385,6 +402,14 @@ impl Scan {
             cells_full: Self::FIRST,
             ends_full: Self::FIRST,
         }
+    }
+
+    /// The bytes the reader's two buffers take at the sizes they next
+    /// double past: what a copy of the record read into them takes, the
+    /// `csv` crate cloning each buffer whole (csv 1.4's `ByteRecord::clone`).
+    fn buffers(&self) -> u64 {
+        self.cells_full
+            .saturating_add(self.ends_full.saturating_mul(size_of::<usize>() as u64))
     }
 
     /// A record's start.
@@ -858,8 +883,8 @@ mod tests {
     /// is read: two when the first `read_record` reads it (as bytes and as
     /// text: csv 1.4's `Reader::read_byte_record` and `set_headers_impl`), one
     /// when [`headers`] does. A 300 KB name's last doubling grows the cell
-    /// buffer to 512 KB, and the room for it and its copies is asked at once;
-    /// it is given back once the record is read.
+    /// buffer to 512 KB, and the room for it and its copies, cells and field
+    /// ends, is asked at once; it is given back once the record is read.
     #[test]
     fn the_header_is_asked_room_for_the_reader_s_copies() {
         let mut input = b"id,".to_vec();
@@ -880,7 +905,10 @@ mod tests {
                 .map(|&(_, need)| need)
                 .expect("room asked for the header")
         };
-        let grown = (512 << 10) + Capped::<Cursor<Vec<u8>>>::SLACK;
+        let slack = Capped::<Cursor<Vec<u8>>>::SLACK;
+        let grown = (512 << 10) + slack;
+        // Two fields: the ends' first four.
+        let copy = (512 << 10) + 4 * size_of::<usize>() as u64 + 2 * slack;
 
         let mut rdr = open();
         let mut record = csv::StringRecord::new();
@@ -890,12 +918,63 @@ mod tests {
             rows += 1;
         }
         assert_eq!(rows, 2);
-        assert_eq!(last_header(&rdr.get_ref().asked), 3 * grown);
+        assert_eq!(last_header(&rdr.get_ref().asked), grown + 2 * copy);
 
         let mut rdr = open();
         assert_eq!(headers(&mut rdr).expect("header").len(), 2);
         assert!(rdr.get_ref().held.is_none(), "room held past the header");
-        assert_eq!(last_header(&rdr.get_ref().asked), 2 * grown);
+        assert_eq!(last_header(&rdr.get_ref().asked), grown + copy);
+    }
+
+    /// The room the header was last asked for covers the reader's copies of
+    /// both its buffers at their final sizes, whichever doubled last: the
+    /// copies come after the last ask, and that room is all that stands for
+    /// them. A long name and then a few short ones double the cells last but
+    /// the field ends after them; asked for the buffer that doubled, the
+    /// last room was 0.8 MB against 2 MB of copies.
+    #[test]
+    fn the_header_s_last_room_covers_both_buffers_copies() {
+        let wide: Vec<String> = (0..20_000).map(|i| format!("c{i}")).collect();
+        let long = format!("id,{},{}", "n".repeat(600_000), wide[..20].join(","));
+        for header in [long, wide.join(",")] {
+            let cells = header.bytes().filter(|&c| c != b',').count() as u64;
+            let ends = header.bytes().filter(|&c| c == b',').count() as u64 + 1;
+            let buffers = cells.next_power_of_two().max(4)
+                + ends.next_power_of_two().max(4) * size_of::<usize>() as u64;
+            let mut input = header.into_bytes();
+            input.extend_from_slice(b"\n1,a\n");
+            let open = || {
+                csv::ReaderBuilder::new()
+                    .flexible(true)
+                    .from_reader(Capped::with_floor(Cursor::new(input.clone()), b',', 1024))
+            };
+            let last = |rdr: &csv::Reader<Capped<Cursor<Vec<u8>>>>| {
+                let asked = &rdr.get_ref().asked;
+                asked
+                    .iter()
+                    .rev()
+                    .find(|&&(at, _)| at == 0)
+                    .expect("asked")
+                    .1
+            };
+            let mut rdr = open();
+            let mut record = csv::StringRecord::new();
+            while read_record(&mut rdr, &mut record).expect("read") {}
+            assert!(
+                last(&rdr) >= 2 * buffers,
+                "read_record: {} asked for {} of copies",
+                last(&rdr),
+                2 * buffers
+            );
+            let mut rdr = open();
+            headers(&mut rdr).expect("header");
+            assert!(
+                last(&rdr) >= buffers,
+                "headers: {} asked for {} of copies",
+                last(&rdr),
+                buffers
+            );
+        }
     }
 
     /// A header of short names is looked at from the header's floor: 9,000

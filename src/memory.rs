@@ -232,23 +232,44 @@ pub struct Short {
 /// them under [`heap_limit`]. Without a limit, or where what is in use cannot
 /// be read, nothing is counted and the promise is kept regardless.
 pub fn promise(bytes: u64) -> std::result::Result<Promise, Short> {
+    promise_instead(None, bytes)
+}
+
+/// [`promise`], with `old` given back in the same weighing: `bytes` is
+/// weighed against what is in use and promised besides `old`, and the room
+/// promised changes by the difference at once, so no other weighing sees
+/// both promises counted, or neither. For work whose room is promised anew
+/// as it goes, each promise covering all that is still to come: a CSV
+/// header's buffers and the copies the reader makes of them
+/// ([`crate::engine::native`]). Weighed with `old` still counted, the new
+/// promise was refused within `old` of the limit for room `old` already
+/// held. Refused, `old` is given back all the same.
+pub fn promise_instead(old: Option<Promise>, bytes: u64) -> std::result::Result<Promise, Short> {
     use std::sync::atomic::Ordering::AcqRel;
-    let Some(limit) = heap_limit() else {
+    let given = old.map_or(0, |mut old| std::mem::take(&mut old.0));
+    let limit = heap_limit();
+    if limit.is_none() && given == 0 {
         return Ok(Promise(0));
-    };
+    }
     let _weighing = promising();
-    let Some(used) = data_in_use() else {
+    let (Some(limit), Some(used)) = (limit, data_in_use()) else {
+        PROMISED.fetch_sub(given, AcqRel);
         return Ok(Promise(0));
     };
-    let promised = promised();
+    let promised = promised().saturating_sub(given);
     if used.saturating_add(promised).saturating_add(bytes) > limit {
+        PROMISED.fetch_sub(given, AcqRel);
         return Err(Short {
             used,
             promised,
             limit,
         });
     }
-    PROMISED.fetch_add(bytes, AcqRel);
+    if bytes >= given {
+        PROMISED.fetch_add(bytes - given, AcqRel);
+    } else {
+        PROMISED.fetch_sub(given - bytes, AcqRel);
+    }
     Ok(Promise(bytes))
 }
 
