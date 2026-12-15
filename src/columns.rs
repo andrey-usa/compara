@@ -66,9 +66,16 @@ pub fn resolve(a_cols: &[String], b_cols: &[String], opt: &Options) -> Result<Re
             .filter(|c| !c.trim().is_empty() && read(c))
             .find(|c| !seen.insert(c.as_str()))
         {
+            // A name cut short is no name to pass to -i.
+            let leave_out = if twice.len() > SHOWN_NAME {
+                "-i and the whole name".to_string()
+            } else {
+                format!("-i {twice}")
+            };
             return Err(Error::input(format!(
-                "{side} has two columns named {twice:?}; compara matches columns by name, so rename one \
-                 (or leave it out with -i {twice})"
+                "{side} has two columns named {}; compara matches columns by name, so rename one \
+                 (or leave it out with {leave_out})",
+                shown_name(twice, true)
             )));
         }
     }
@@ -78,13 +85,7 @@ pub fn resolve(a_cols: &[String], b_cols: &[String], opt: &Options) -> Result<Re
         let mut list = cols
             .iter()
             .take(12)
-            .map(|c| {
-                if c.trim() == c {
-                    c.clone()
-                } else {
-                    format!("{c:?}")
-                }
-            })
+            .map(|c| shown_name(c, c.trim() != c))
             .collect::<Vec<_>>()
             .join(", ");
         if cols.len() > 12 {
@@ -108,11 +109,11 @@ pub fn resolve(a_cols: &[String], b_cols: &[String], opt: &Options) -> Result<Re
                 "key column {} not in {side} (its columns: {}){}",
                 missing
                     .iter()
-                    .map(|k| format!("{k:?}"))
+                    .map(|k| shown_name(k, true))
                     .collect::<Vec<_>>()
                     .join(", "),
                 shown(cols),
-                near(&missing, cols)
+                near(&missing, cols.iter())
             )));
         }
     }
@@ -134,13 +135,12 @@ pub fn resolve(a_cols: &[String], b_cols: &[String], opt: &Options) -> Result<Re
         .map(String::as_str)
         .collect();
     if !unknown.is_empty() {
-        let either: Vec<String> = a_cols.iter().chain(b_cols).cloned().collect();
         return Err(Error::input(format!(
             "ignore column(s) present in neither file: {} (A has: {}; B has: {}){}",
-            unknown.join(", "),
+            shown_names(&unknown),
             shown(a_cols),
             shown(b_cols),
-            near(&unknown, &either)
+            near(&unknown, a_cols.iter().chain(b_cols))
         )));
     }
 
@@ -160,9 +160,9 @@ pub fn resolve(a_cols: &[String], b_cols: &[String], opt: &Options) -> Result<Re
             if !bad.is_empty() {
                 return Err(Error::input(format!(
                     "compare column(s) not present in both files: {} (in both: {}){}",
-                    bad.join(", "),
+                    shown_names(&bad),
                     shown(&common),
-                    near(&bad, &common)
+                    near(&bad, common.iter())
                 )));
             }
             crate::alloc::names(wanted)?
@@ -212,19 +212,63 @@ pub fn places<'a>(
     Ok(out)
 }
 
+/// How much of a column name an error shows. A name is a field of the
+/// header, as long as the longest record the readers take: a missing key
+/// beside a 6 MB name made a 6 MB message, two of them a 12 MB one, and
+/// their copies aborted a run under a heap limit that the comparison itself
+/// fitted in. The start of a name and its length tell it apart in a message.
+const SHOWN_NAME: usize = 64;
+
+/// `name` as a message shows it, quoted (as `{:?}` writes it) or not: whole
+/// up to [`SHOWN_NAME`] bytes, else its first [`SHOWN_NAME`] bytes or less,
+/// at a character boundary, then `…` and its length.
+fn shown_name(name: &str, quoted: bool) -> String {
+    let mut end = name.len().min(SHOWN_NAME);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let start = &name[..end];
+    let mut out = if quoted {
+        format!("{start:?}")
+    } else {
+        start.to_string()
+    };
+    if end < name.len() {
+        out.push_str(&format!("… ({} bytes)", name.len()));
+    }
+    out
+}
+
+/// A list of names asked for, as a message shows it: [`shown_name`] each.
+fn shown_names(list: &[&str]) -> String {
+    list.iter()
+        .map(|n| shown_name(n, false))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// For a name that was asked for and is not among `cols`: the column that is
 /// the same but for its case or the spaces around it, which is nearly always
 /// the one that was meant. Names are matched exactly, and a header of `ID`
 /// or `id ` answered a key of `id` with a list in which the name seemed to
 /// be there.
-fn near(missing: &[&str], cols: &[String]) -> String {
+fn near<'a>(missing: &[&str], cols: impl Iterator<Item = &'a String> + Clone) -> String {
     let fold = |s: &str| s.trim().to_lowercase();
     let found: Vec<String> = missing
         .iter()
         .filter_map(|name| {
-            cols.iter()
-                .find(|c| c.as_str() != *name && fold(c) == fold(name))
-                .map(|c| format!("{c:?} for {name:?}"))
+            let folded = fold(name);
+            // A character's lower case is a byte at least and the character
+            // four at most, so a column more than four times as long as the
+            // name's lower case cannot fold to it: it is passed over before
+            // its lower case is made, which for a long name is a copy as long.
+            cols.clone()
+                .find(|c| {
+                    c.as_str() != *name
+                        && c.trim().len() <= folded.len().saturating_mul(4)
+                        && fold(c) == folded
+                })
+                .map(|c| format!("{} for {}", shown_name(c, true), shown_name(name, true)))
         })
         .collect();
     if found.is_empty() {
@@ -605,7 +649,7 @@ mod tests {
                         .collect::<Vec<_>>()
                         .join(", "),
                     shown(cols),
-                    near(&missing, cols)
+                    near(&missing, cols.iter())
                 )));
             }
         }
@@ -633,7 +677,7 @@ mod tests {
                 unknown.join(", "),
                 shown(a_cols),
                 shown(b_cols),
-                near(&unknown, &either)
+                near(&unknown, either.iter())
             )));
         }
 
@@ -660,7 +704,7 @@ mod tests {
                         "compare column(s) not present in both files: {} (in both: {}){}",
                         bad.join(", "),
                         shown(&common),
-                        near(&bad, &common)
+                        near(&bad, common.iter())
                     )));
                 }
                 wanted.clone()
@@ -802,6 +846,95 @@ mod tests {
         assert!(err.to_string().ends_with(", … (20 in all))"), "{err}");
         let err = err.context_unless_input("the turbo engine failed: ");
         assert!(!err.to_string().contains("engine failed"), "{err}");
+    }
+
+    /// A name an error shows is cut to its first 64 bytes or less, at a
+    /// character boundary, and says how long it is: one 6 MB name made a
+    /// 6 MB message, two made 12 MB.
+    #[test]
+    fn a_long_name_is_shown_cut_with_its_length() {
+        assert_eq!(shown_name("id", false), "id");
+        assert_eq!(shown_name("id ", true), "\"id \"");
+        let exact = "x".repeat(SHOWN_NAME);
+        assert_eq!(shown_name(&exact, false), exact);
+        let long = format!("{}{}", "x".repeat(63), "\u{e9}".repeat(10));
+        assert_eq!(
+            shown_name(&long, false),
+            format!("{}… ({} bytes)", "x".repeat(63), long.len())
+        );
+        assert_eq!(
+            shown_name(&long, true),
+            format!("\"{}\"… ({} bytes)", "x".repeat(63), long.len())
+        );
+
+        let big = "n".repeat(6 << 20);
+        let start = "n".repeat(SHOWN_NAME);
+        let cut = [
+            format!("{start}… ({} bytes)", big.len()),
+            format!("\"{start}\"… ({} bytes)", big.len()),
+        ];
+        let header = names(&["id", "v", &big]);
+        let errors = [
+            resolve(&header, &header, &opt(&["k"], &[])),
+            resolve(&header, &header, &opt(&["id"], &["w"])),
+            resolve(
+                &header,
+                &header,
+                &Options {
+                    compare: Some(names(&["w"])),
+                    ..opt(&["id"], &[])
+                },
+            ),
+            resolve(&names(&["id", &big, &big]), &header, &opt(&["id"], &[])),
+            resolve(&header, &header, &opt(&[&big[..100]], &[&big[..200]])),
+        ];
+        for err in errors {
+            let err = err.unwrap_err().to_string();
+            assert!(err.len() < 600, "{} bytes: {}", err.len(), &err[..600]);
+            assert!(cut.iter().any(|c| err.contains(c)), "{err}");
+        }
+        let err = resolve(&names(&["id", &big, &big]), &header, &opt(&["id"], &[]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.ends_with("(or leave it out with -i and the whole name)"),
+            "{err}"
+        );
+        // A long name asked for is cut too.
+        let err = resolve(&header, &header, &opt(&[&big[..100]], &[]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with(&format!(
+                "key column \"{}\"… (100 bytes) not in A",
+                &big[..64]
+            )),
+            "{err}"
+        );
+    }
+
+    /// A column many times longer than a name asked for is not lower-cased to
+    /// be compared with it, and one whose spaces make it long still is.
+    #[test]
+    fn a_near_name_is_found_past_a_long_one() {
+        let big = format!("ID{}", "n".repeat(6 << 20));
+        let spaced = format!("{}Id{}", " ".repeat(1000), " ".repeat(1000));
+        let header = names(&["k", &big, &spaced]);
+        let err = resolve(&header, &header, &opt(&["id"], &[]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.ends_with(&format!(
+                "there is {} for \"id\"",
+                shown_name(&spaced, true)
+            )),
+            "{}",
+            &err[err.len().saturating_sub(300)..]
+        );
+        assert_eq!(
+            near(&["id"], names(&["ID"]).iter()),
+            near(&["id"], names(&[&big, "ID"]).iter())
+        );
     }
 
     /// A name that differs from a column only by its case or by spaces
