@@ -691,3 +691,88 @@ fn the_columnar_reports_packed_rows_are_its_cells() {
         }
     }
 }
+
+/// A Parquet value longer than a field packs into is refused by every path
+/// that reads it, never read as no value. Packed, it was a sentinel the join
+/// reads as absent: under `--engine turbo` two different values of 8 MB were
+/// the same, and so under `auto` was a Parquet file against a CSV whose cell
+/// was empty, and `head` showed the cell empty.
+#[test]
+fn a_parquet_value_longer_than_a_field_is_refused_not_read_as_absent() {
+    use compara::gendata::parquet::{Compression, Writer};
+
+    // The longest a field packs (23 bits of length) and one byte more.
+    const MAX: usize = (1 << 23) - 1;
+    let dir = std::env::temp_dir().join(format!(
+        "compara-pq-long-{}-{}",
+        std::process::id(),
+        fixture_id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |name: &str, long: &str, dictionary: bool| {
+        let path = dir.join(name);
+        let mut w = Writer::create(&path, &["id", "v"], Compression::None, 1024).unwrap();
+        if !dictionary {
+            w = w.with_dictionary_limit(0);
+        }
+        for (id, v) in [("1", "a"), ("2", long), ("3", "c"), ("4", "d"), ("5", "e")] {
+            w.write_row([id, v].into_iter()).unwrap();
+        }
+        w.finish().unwrap();
+        path
+    };
+    std::fs::write(dir.join("b.csv"), "id,v\n1,a\n2,\n3,c\n4,d\n5,e\n").unwrap();
+    let csv = dir.join("b.csv");
+    let opt = |engine: Engine, ignore: bool| {
+        let mut o = Options::with_key(["id"]);
+        o.engine = engine.to_string();
+        if ignore {
+            o.ignore = vec!["v".to_string()];
+        }
+        o
+    };
+    let changed = |r: &CompareResult| r.counts.changed;
+
+    for dictionary in [false, true] {
+        let what = if dictionary { "dictionary" } else { "plain" };
+        let (x, y) = ("x".repeat(MAX + 1), "y".repeat(MAX + 1));
+        let a = write(&format!("a-{what}.parquet"), &x, dictionary);
+        let b = write(&format!("b-{what}.parquet"), &y, dictionary);
+        for (engine, other) in [
+            (Engine::Turbo, &b),
+            (Engine::Auto, &b),
+            (Engine::Turbo, &csv),
+            (Engine::Auto, &csv),
+        ] {
+            let err = compare(&a, other, &mut opt(engine, false)).expect_err(&format!(
+                "{what}, {engine:?} against {}: a value of {} bytes is refused",
+                other.display(),
+                MAX + 1
+            ));
+            let said = err.to_string();
+            assert!(said.len() < 400, "{what}, {engine:?}: {said}");
+            // `auto` on a Parquet pair is refused by the columnar reader first.
+            if engine == Engine::Turbo || other == &csv {
+                assert!(
+                    said.contains("column \"v\"") && said.contains(&format!("{} bytes", MAX + 1)),
+                    "{what}, {engine:?}: the refusal names the column and the length: {said}"
+                );
+            }
+            // Without the column, the rest of the file is compared.
+            let r = compare(&a, other, &mut opt(engine, true)).expect("compared without v");
+            assert_eq!(changed(&r), 0, "{what}, {engine:?}, v ignored");
+        }
+        let head = compara::engine::head(&a, 10, &opt(Engine::Auto, false));
+        assert!(head.is_err(), "{what}: head shows the long cell as empty");
+
+        // At the longest a field packs, the values are read whole and differ.
+        let (x, y) = ("x".repeat(MAX), "y".repeat(MAX));
+        let a = write(&format!("a-max-{what}.parquet"), &x, dictionary);
+        let b = write(&format!("b-max-{what}.parquet"), &y, dictionary);
+        for engine in [Engine::Turbo, Engine::Auto] {
+            let r = compare(&a, &b, &mut opt(engine, false)).expect("a field's length is read");
+            assert_eq!(changed(&r), 1, "{what}, {engine:?}, {MAX} bytes");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

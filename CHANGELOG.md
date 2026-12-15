@@ -120,6 +120,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `turbo` read a Parquet value longer than a field can be (8 MB) as no
+  value: two different values of 9 MB were the same (changed 0, exit 0), in
+  any encoding and in a fixed-length column. So did `auto` for a Parquet
+  file against a CSV or JSON one, and for a Parquet pair the columnar path
+  hands to `turbo` (data page v2, fixed-length columns), and `head` showed
+  such a cell empty. Such a value is now refused (exit 2), naming the file,
+  the column and the value's length, as the columnar path already refused
+  it; `--ignore` that column to compare the rest.
 - `turbo` read a JSON key or a CSV column name longer than a field can be
   (8 MB) as no bytes at all, the column "". Such a JSON key was compared as
   one column with the file's real "" key, and two files' different long CSV
