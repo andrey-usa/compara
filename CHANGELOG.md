@@ -65,8 +65,9 @@ All notable changes to this project are documented here. The format follows
   as it does without a limit, without the check against the limit each
   thread start makes near it. Below that line, and for standard input, URLs
   and inputs whose size bounds nothing, it keeps one arena and the check, as
-  before, so no run that answered is refused. `COMPARA_PHASES` prints the
-  choice and `compara env` the rule.
+  before, so no run that answered is refused. With no heap limit nothing is
+  estimated, and no input is read for it. `COMPARA_PHASES` prints the choice
+  and `compara env` the rule.
 - Inside a container, a run that far from its heap limit no longer hands
   the files it writes (the parts of a directory or glob joined into one, an
   expanded input written to disk) to the disk as it goes and waits for them:

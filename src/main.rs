@@ -568,7 +568,13 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
     let engine = opt
         .engine_name()
         .map_or(compara::Engine::Auto, compara::engine::resolve_engine);
-    let need = compara::memory::estimated_need([a_spec, b_spec], engine, threads, outputs);
+    // With no heap limit every thread gets an arena whatever the need, so
+    // the inputs are not looked at for it: a directory's estimate reads up to
+    // 128 of its parts.
+    let need = match compara::memory::heap_limit() {
+        Some(_) => compara::memory::estimated_need([a_spec, b_spec], engine, threads, outputs),
+        None => Err("there is no heap limit"),
+    };
     let arenas = compara::memory::arenas_for(need);
     if std::env::var_os("COMPARA_PHASES").is_some() {
         eprintln!("{}", arenas.describe());
