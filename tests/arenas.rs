@@ -25,18 +25,14 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("compara-arenas-{}", std::process::id()));
+    /// A directory of its own for the test `name` (the tests run at once in
+    /// one process), with a pair of `rows`-row CSV files, a.csv and b.csv,
+    /// one value in ten changed.
+    fn new(name: &str, rows: usize) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("compara-arenas-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let mut a = String::from("account_id,txn_id,v\n");
-        let mut b = a.clone();
-        for i in 0..2000 {
-            a.push_str(&format!("A{i},T{i},{i}\n"));
-            b.push_str(&format!(
-                "A{i},T{i},{}\n",
-                if i % 10 == 0 { i + 1 } else { i }
-            ));
-        }
+        let (a, b) = pair(0..rows);
         std::fs::write(dir.join("a.csv"), a).expect("a.csv");
         std::fs::write(dir.join("b.csv"), b).expect("b.csv");
         Fixture { dir }
@@ -44,6 +40,11 @@ impl Fixture {
 
     fn path(&self, name: &str) -> PathBuf {
         self.dir.join(name)
+    }
+
+    /// `path` as the binary is given it.
+    fn spec(&self, name: &str) -> String {
+        self.path(name).to_string_lossy().into_owned()
     }
 }
 
@@ -53,13 +54,42 @@ impl Drop for Fixture {
     }
 }
 
-/// `compare A B` under `ulimit -d KB`, with `COMPARA_PHASES` set: its exit
-/// code and the line saying which arenas it chose.
-fn run(kb: u64, a: &str, b: &Path, stdin: Option<&Path>) -> (i32, String) {
+/// The A and B sides of `rows`, header first.
+fn pair(rows: std::ops::Range<usize>) -> (String, String) {
+    let mut a = String::from("account_id,txn_id,v\n");
+    let mut b = a.clone();
+    for i in rows {
+        a.push_str(&format!("A{i},T{i},{i}\n"));
+        b.push_str(&format!(
+            "A{i},T{i},{}\n",
+            if i % 10 == 0 { i + 1 } else { i }
+        ));
+    }
+    (a, b)
+}
+
+/// What the binary estimates for `compare A B --threads 1` with no report or
+/// export: it counts `--threads 1`, or the machine's cores if more.
+fn estimate(a: &str, b: &str) -> Result<u64, &'static str> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let outputs = compara::memory::Outputs {
+        report_rows: None,
+        export: false,
+    };
+    compara::memory::estimated_need([a, b], compara::Engine::Auto, threads, outputs)
+}
+
+/// The MB `describe()` names for `bytes`.
+fn mb(bytes: u64) -> u64 {
+    bytes.div_ceil(1 << 20)
+}
+
+/// `compare A B` under `ulimit -d KB`, with `COMPARA_PHASES` and `envs`
+/// set: its exit code and the line saying which arenas it chose. The specs
+/// reach the binary as they are, so a glob is the binary's to expand.
+fn run(kb: u64, a: &str, b: &str, stdin: Option<&Path>, envs: &[(&str, &str)]) -> (i32, String) {
     let script = format!(
-        "ulimit -c 0; ulimit -d {kb}; exec {} compare {a} {} -k account_id,txn_id --threads 1",
-        env!("CARGO_BIN_EXE_compara"),
-        b.display(),
+        "ulimit -c 0; ulimit -d {kb}; exec \"$0\" compare \"$1\" \"$2\" -k account_id,txn_id --threads 1"
     );
     let input = match stdin {
         Some(p) => Stdio::from(std::fs::File::open(p).expect("stdin file")),
@@ -68,8 +98,13 @@ fn run(kb: u64, a: &str, b: &Path, stdin: Option<&Path>) -> (i32, String) {
     let out = Command::new("bash")
         .arg("-c")
         .arg(&script)
+        .arg(env!("CARGO_BIN_EXE_compara"))
+        .arg(a)
+        .arg(b)
         .env("COMPARA_PHASES", "1")
         .env_remove("COMPARA_CONTAIN")
+        .env_remove("COMPARA_MAX_EXPANSION")
+        .envs(envs.iter().copied())
         .stdin(input)
         .output()
         .expect("bash");
@@ -82,50 +117,199 @@ fn run(kb: u64, a: &str, b: &Path, stdin: Option<&Path>) -> (i32, String) {
     (out.status.code().unwrap_or(-1), line)
 }
 
-#[test]
-fn a_comparison_gets_an_arena_a_thread_from_twice_its_need_and_one_below() {
-    let f = Fixture::new();
-    let (a, b) = (f.path("a.csv"), f.path("b.csv"));
-    let a_spec = a.to_string_lossy().into_owned();
-    // What the binary counts: `--threads 1`, or the machine's cores if more.
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let outputs = compara::memory::Outputs {
-        report_rows: None,
-        export: false,
-    };
-    let need = compara::memory::estimated_need(
-        [&a_spec, &b.to_string_lossy()],
-        compara::Engine::Auto,
-        threads,
-        outputs,
-    )
-    .expect("an estimate for two local CSV files");
+/// Runs `A B` at the line from which an estimate of `need` gets an arena a
+/// thread, and a kilobyte under it, and checks what each chose.
+fn at_and_under_the_line(a: &str, b: &str, need: u64) {
     let line = need * compara::memory::ROOM_FOR_ARENAS;
 
     // At the line: an arena a thread, chosen while it was the only thread.
-    let (code, said) = run(line.div_ceil(1024), &a_spec, &b, None);
+    let (code, said) = run(line.div_ceil(1024), a, b, None, &[]);
     assert_eq!(code, 1, "{said}");
-    assert!(said.contains("one a thread (heap limit"), "{said}");
+    assert!(
+        said.contains(&format!(
+            "one a thread (heap limit {} MB, ",
+            (line.div_ceil(1024) * 1024) >> 20
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "the {} MB this run is estimated to need",
+            mb(need)
+        )),
+        "{said}"
+    );
     assert!(
         said.ends_with("; threads start as without a limit"),
         "{said}"
     );
 
     // A kilobyte under it: one shared by every thread, as a heap limit always gave.
-    let (code, said) = run(line / 1024 - 1, &a_spec, &b, None);
+    let (code, said) = run(line / 1024 - 1, a, b, None, &[]);
     assert_eq!(code, 1, "{said}");
     assert!(
         said.contains("one shared by every thread (heap limit"),
         "{said}"
     );
-    assert!(said.contains("under 2x"), "{said}");
+    assert!(
+        said.contains(&format!("under 2x the {} MB", mb(need))),
+        "{said}"
+    );
     assert!(!said.contains("threads start"), "{said}");
+}
+
+#[test]
+fn a_comparison_gets_an_arena_a_thread_from_twice_its_need_and_one_below() {
+    let f = Fixture::new("plain", 2000);
+    let (a, b) = (f.spec("a.csv"), f.spec("b.csv"));
+    let need = estimate(&a, &b).expect("an estimate for two local CSV files");
+    at_and_under_the_line(&a, &b, need);
 
     // Standard input has no size to estimate from: one, however far the limit.
-    let (code, said) = run(line.div_ceil(1024) * 4, "-", &b, Some(&a));
+    let line = need * compara::memory::ROOM_FOR_ARENAS;
+    let (code, said) = run(
+        line.div_ceil(1024) * 4,
+        "-",
+        &b,
+        Some(&f.path("a.csv")),
+        &[],
+    );
     assert_eq!(code, 1, "{said}");
     assert!(
         said.contains("no estimate: an input is standard input"),
+        "{said}"
+    );
+}
+
+/// What `estimate` reads of the text input `spec`: its rows and its bytes
+/// (a compressed input's as it expands).
+fn text(spec: &str) -> (u64, u64) {
+    match compara::memory::input(spec) {
+        Ok(compara::memory::Input::Text { rows, bytes, .. }) => (rows, bytes),
+        other => panic!("{spec}: {other:?}"),
+    }
+}
+
+/// A zstd pair whose frames state what they expand to is estimated from that
+/// size, plus each side's decoder, so it gets an arena a thread from twice
+/// that, as a plain pair does.
+#[test]
+fn a_zstd_pair_that_states_its_size_gets_an_arena_a_thread_from_twice_its_need() {
+    // Past the 64 KiB sample: what each side expands to comes from its frame
+    // header, not from decompressing all of it.
+    let f = Fixture::new("zstd", 20_000);
+    for side in ["a", "b"] {
+        let csv = std::fs::read(f.path(&format!("{side}.csv"))).expect("csv");
+        assert!(csv.len() > compara::memory::SAMPLE, "{}", csv.len());
+        // One frame, written with its content size, as `zstd FILE` writes it.
+        let zst = zstd::bulk::compress(&csv, 3).expect("zstd");
+        assert_ne!(zst[4] & 0xe0, 0, "no content size stated");
+        let spec = f.spec(&format!("{side}.csv.zst"));
+        std::fs::write(&spec, zst).expect("zst");
+        // The size its frame states, not the gigabyte a single compressed
+        // input is bounded by when it states none.
+        assert_eq!(text(&spec).1, csv.len() as u64, "{spec}");
+    }
+    let (a, b) = (f.spec("a.csv.zst"), f.spec("b.csv.zst"));
+    let need = estimate(&a, &b).expect("an estimate for a zstd pair that states its size");
+    let plain = estimate(&f.spec("a.csv"), &f.spec("b.csv")).expect("plain estimate");
+    assert!(need < 1 << 30, "{need}");
+    // Each side's decoder holds at least a megabyte besides its window.
+    assert!(need >= plain + (2 << 20), "{need} against {plain}");
+    at_and_under_the_line(&a, &b, need);
+}
+
+/// A glob of a pair's parts is estimated as the sum of its parts, so it gets
+/// an arena a thread from twice that, as the pair itself does.
+#[test]
+fn a_glob_pair_gets_an_arena_a_thread_from_twice_its_parts_need() {
+    let f = Fixture::new("glob", 2000);
+    for (dir, side) in [("ga", 0), ("gb", 1)] {
+        std::fs::create_dir_all(f.path(dir)).expect("part dir");
+        let (mut rows, mut bytes) = (0, 0);
+        for part in 0..4 {
+            let (a, b) = pair(part * 500..(part + 1) * 500);
+            let path = f.spec(&format!("{dir}/part-{part}.csv"));
+            std::fs::write(&path, if side == 0 { a } else { b }).expect("part");
+            let (r, n) = text(&path);
+            (rows, bytes) = (rows + r, bytes + n);
+        }
+        // Every part's rows and bytes, as each alone is read.
+        let glob = f.spec(&format!("{dir}/*.csv"));
+        assert_eq!(text(&glob), (rows, bytes), "{glob}");
+    }
+    let (a, b) = (f.spec("ga/*.csv"), f.spec("gb/*.csv"));
+    let need = estimate(&a, &b).expect("an estimate for a glob of four parts");
+    let plain = estimate(&f.spec("a.csv"), &f.spec("b.csv")).expect("plain estimate");
+    // No fewer rows than the whole file's, and no more than a header and a
+    // last line more a part, on each side.
+    let slack = 2 * 4 * 2 * compara::memory::need::TEXT_ROW;
+    assert!(
+        (plain..=plain + slack).contains(&need),
+        "{need} against {plain}"
+    );
+    at_and_under_the_line(&a, &b, need);
+}
+
+/// gzip says nothing that bounds what it expands to (its size field is the
+/// last member's, modulo 4 GB): a single gzip input is estimated at the most
+/// it may expand to before it is refused, and a gzip part, which is not
+/// refused, or a single input with that refusal off, gets no estimate. Either
+/// way, one arena far above what the pair needs.
+#[test]
+fn a_gzip_input_keeps_one_arena_and_says_why() {
+    use std::io::Write;
+    let f = Fixture::new("gzip", 20_000);
+    std::fs::create_dir_all(f.path("gz")).expect("gz dir");
+    for side in ["a", "b"] {
+        let csv = std::fs::read(f.path(&format!("{side}.csv"))).expect("csv");
+        assert!(csv.len() > compara::memory::SAMPLE, "{}", csv.len());
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&csv).expect("gzip");
+        let gz = gz.finish().expect("gzip");
+        let spec = f.spec(&format!("{side}.csv.gz"));
+        std::fs::write(&spec, &gz).expect("gz");
+        std::fs::write(f.path(&format!("gz/{side}.csv.gz")), &gz).expect("gz part");
+        // What it may expand to before it is refused, not what its size
+        // field or its own size says.
+        let bound = compara::source::expansion_bound(gz.len() as u64).expect("a bound");
+        assert!(bound >= 1 << 30, "{bound}");
+        assert_eq!(text(&spec).1, bound, "{spec}");
+    }
+    let plain = estimate(&f.spec("a.csv"), &f.spec("b.csv")).expect("plain estimate");
+    // Four times the plain pair's line: far from what either pair needs.
+    let far = (plain * compara::memory::ROOM_FOR_ARENAS * 4).div_ceil(1024);
+    let (a, b) = (f.spec("a.csv.gz"), f.spec("b.csv.gz"));
+
+    // A single input: at least the gigabyte past which more than the
+    // expansion ratio is refused, on each side.
+    let need = estimate(&a, &b).expect("a bound for a single gzip input");
+    assert!(need >= 2 << 30, "{need}");
+    let (code, said) = run(far, &a, &b, None, &[]);
+    assert_eq!(code, 1, "{said}");
+    assert!(
+        said.contains(&format!(
+            "one shared by every thread (heap limit {} MB, under 2x the {} MB",
+            (far * 1024) >> 20,
+            mb(need)
+        )),
+        "{said}"
+    );
+
+    // With that refusal off: no bound, so no estimate.
+    let (code, said) = run(far, &a, &b, None, &[("COMPARA_MAX_EXPANSION", "0")]);
+    assert_eq!(code, 1, "{said}");
+    assert!(
+        said.ends_with("no estimate: a gzip input does not say what it expands to)"),
+        "{said}"
+    );
+
+    // A part is not refused however far it expands: no estimate either.
+    let (pa, pb) = (f.spec("gz/a*.gz"), f.spec("gz/b*.gz"));
+    let (code, said) = run(far, &pa, &pb, None, &[]);
+    assert_eq!(code, 1, "{said}");
+    assert!(
+        said.ends_with("no estimate: a gzip input does not say what it expands to)"),
         "{said}"
     );
 }
