@@ -120,7 +120,10 @@ pub(crate) fn read_error(path: &Path, e: csv::Error, engine: &str) -> Error {
 /// Records up to [`Capped::FLOOR`] are not looked at (the header up to
 /// [`Capped::HEADER_FLOOR`]), nor is anything without a heap limit, so the
 /// cost on the usual path is a subtraction and a compare a block read, and a
-/// store a record ([`read_record`]). Past the floor the
+/// store a record ([`read_record`]); under a heap limit each block's
+/// delimiters are counted too, and a record that could have more field ends
+/// than [`Capped::few`] is counted exactly and, if it has, looked at
+/// from there ([`Capped::few_ends`]). Past the floor the
 /// record is scanned as the reader will parse it ([`Scan`]), from its start,
 /// which is read again for the purpose. At the byte that would make the
 /// reader double a buffer, the room for the doubled buffer is promised
@@ -172,6 +175,16 @@ pub(crate) struct Capped<R> {
     /// `then`.
     floor: u64,
     then: u64,
+    /// Whether each block's delimiters are counted: under a heap limit.
+    counting: bool,
+    /// Delimiters in the blocks read so far, in the last block, and in
+    /// those before the block the record being read starts in: the record
+    /// has at most `delimiters - mark` of them ([`Capped::starts`]).
+    delimiters: u64,
+    last: u64,
+    mark: u64,
+    /// The record whose delimiters `mark` counts exactly ([`Capped::few_ends`]).
+    exact: u64,
     scan: Scan,
     /// How far `scan` has read, and the start of the record it started at:
     /// it follows the reader only while each block is scanned, and is
@@ -192,11 +205,28 @@ pub(crate) struct Capped<R> {
     /// Each room asked for, and the record it was for.
     #[cfg(test)]
     asked: Vec<(u64, u64)>,
+    /// The start of each record scanned, once each.
+    #[cfg(test)]
+    looked: Vec<u64>,
 }
 
 impl<R: Read + Seek> Capped<R> {
-    /// A record this long is read without a look.
+    /// A record this long is read without a look, if its field ends are
+    /// few ([`Capped::few_ends`]): its cells stay within the 64 KB the
+    /// reserve covers ([`crate::alloc::reserve_covers`]).
     const FLOOR: u64 = 64 * 1024;
+
+    /// The most field ends a record under [`Capped::FLOOR`] may have without
+    /// a look: as many as a buffer the reserve covers holds, 64 KB. Its
+    /// bytes can end eight times that many fields, and a row of 60,000
+    /// empty fields doubled the reader's field ends unlooked at, to 128,
+    /// 256 and 512 KB: at the heap limit, with no failure path, that aborted
+    /// ("memory allocation of 524288 bytes failed": 10,000 rows under
+    /// `native` on one thread, at 15 limits of 4.0-6.5 MB a 64 KB step; and
+    /// under `sortmerge` at 24 MB, a 2 MB row read on both sides at once,
+    /// about 1 run in 3,000 under load, the other side's promised growth
+    /// having taken the room).
+    const FEW_ENDS: u64 = (64 << 10) / size_of::<usize>() as u64;
 
     /// The header is looked at from here: each of its bytes can end a field,
     /// a word in the reader's other buffer, so under [`Capped::FLOOR`] that
@@ -205,10 +235,10 @@ impl<R: Read + Seek> Capped<R> {
     /// most. A header of short names, 20,000 columns under `sortmerge` at a
     /// 12 MB limit, both sides reading theirs at once, grew it to 128 KB
     /// within its first 64 KB and aborted ("memory allocation of 131072
-    /// bytes failed"). The records after it are read into the buffers the
-    /// header grew, so only one wider than the header grows them again; the
-    /// header is read once, so looking at it costs nothing, where looking at
-    /// every record past 4 KB slowed a file of 14 KB rows by a quarter.
+    /// bytes failed"). A record after it has its delimiters counted instead
+    /// ([`Capped::few_ends`]): the header is read once, so looking at it
+    /// costs nothing, where looking at every record past 4 KB slowed a file
+    /// of 14 KB rows by a quarter.
     const HEADER_FLOOR: u64 = 4 * 1024;
 
     /// What one buffer the reader grows may take beyond its size: glibc
@@ -221,7 +251,8 @@ impl<R: Read + Seek> Capped<R> {
     /// The size in bytes from which a buffer can have grown only while its
     /// record was checked, so that the blocks it grew into were remembered
     /// ([`crate::memory::grew`]): under [`Capped::FLOOR`] a record's bytes
-    /// can end up to that many fields, 512 KB of field ends, unlooked at.
+    /// can end up to that many fields, 512 KB of field ends, unlooked at
+    /// while they are few ([`Capped::FEW_ENDS`]).
     /// Below it, a block remembered at the same size may be the other
     /// buffer's, and a buffer is promised as if copied.
     const LOOKED_FROM: u64 = 2 * Self::FLOOR * size_of::<usize>() as u64;
@@ -245,6 +276,11 @@ impl<R: Read + Seek> Capped<R> {
             start: 0,
             floor: header,
             then,
+            counting: then != u64::MAX,
+            delimiters: 0,
+            last: 0,
+            mark: 0,
+            exact: u64::MAX,
             scan: Scan::new(delimiter),
             scanned: u64::MAX,
             scan_start: 0,
@@ -254,14 +290,27 @@ impl<R: Read + Seek> Capped<R> {
             watching: false,
             #[cfg(test)]
             asked: Vec::new(),
+            #[cfg(test)]
+            looked: Vec::new(),
         }
     }
 
+    /// The record the reader reads next starts at `at`: in the block read
+    /// last, or just after it, so it has at most the delimiters counted
+    /// from that block's start.
+    #[inline]
+    fn starts(&mut self, at: u64) {
+        self.start = at;
+        self.mark = self.delimiters - self.last;
+    }
+
     /// How much of the block just read (the last `n` bytes) the reader may
-    /// have.
+    /// have; `many` where the record's field ends may pass
+    /// [`Capped::few`] with it, so that it is looked at under the
+    /// floor too.
     #[cold]
     #[inline(never)]
-    fn check(&mut self, block: &[u8]) -> std::io::Result<usize> {
+    fn check(&mut self, block: &[u8], many: bool) -> std::io::Result<usize> {
         // A record read on its own block by block: its growth is done by
         // now. The header's copies are made once it is read, after its last
         // doubling.
@@ -276,8 +325,14 @@ impl<R: Read + Seek> Capped<R> {
             self.floor = self.then;
         }
         let len = self.given - self.start;
-        if len <= self.floor {
+        // Under the floor the reader's cells stay within what the reserve
+        // covers, and its field ends while they are few.
+        if len <= self.floor && !many {
             return Ok(block.len());
+        }
+        #[cfg(test)]
+        if self.looked.last() != Some(&self.start) {
+            self.looked.push(self.start);
         }
         let before = self.given - block.len() as u64;
         if self.scanned != before || (self.scan.blind && self.scan_start != self.start) {
@@ -370,6 +425,78 @@ impl<R: Read + Seek> Capped<R> {
         Ok(cut.unwrap_or(block.len()))
     }
 
+    /// Whether the record being read has fewer than [`Capped::few`] field
+    /// ends past one with `block`, just read and counted: one a delimiter, and one
+    /// for its end. Counted from the start of the block it starts in, it
+    /// may have more only where delimiters are dense; then those before
+    /// `block` are counted from its own start, read again for the purpose,
+    /// once a record. Those of the records after it in `block` count as its
+    /// own, which only counts more. A record whose start cannot be read
+    /// again is not taken to have few.
+    #[cold]
+    #[inline(never)]
+    fn few_ends(&mut self, block: &[u8]) -> std::io::Result<bool> {
+        if self.exact != self.start {
+            self.exact = self.start;
+            let before = self.given - block.len() as u64;
+            let from = usize::try_from(self.start.saturating_sub(before))
+                .map_or(block.len(), |at| at.min(block.len()));
+            let here = count(&block[from..], self.scan.delimiter);
+            self.mark = match self.count_again(self.start, before)? {
+                Some(earlier) => self.delimiters.saturating_sub(here + earlier),
+                None => 0,
+            };
+        }
+        Ok(self.delimiters.saturating_sub(self.mark) < self.few())
+    }
+
+    /// Fewer delimiters than this since a record's start leave its field
+    /// ends within a buffer the reserve covers ([`Capped::FEW_ENDS`]), or
+    /// within the one the reader has: the reader doubles it from four
+    /// entries, so it holds the power of two at or past the most a record
+    /// it read had ([`Scan::seen`]), and the record's last end fits once
+    /// its delimiters' ends do. A file of 10,000 short fields a row, each
+    /// row looked at, took half again the instructions.
+    #[inline]
+    fn few(&self) -> u64 {
+        Self::FEW_ENDS.max(self.scan.seen.next_power_of_two())
+    }
+
+    /// The delimiters among the bytes from `from` to `to`, read again; then
+    /// `inner` is put back where the reader left it. `None` where they
+    /// cannot be read again: an input that cannot seek, or is shorter than
+    /// it was.
+    fn count_again(&mut self, from: u64, to: u64) -> std::io::Result<Option<u64>> {
+        if from >= to {
+            return Ok(Some(0));
+        }
+        if self.inner.seek(SeekFrom::Start(from)).is_err() {
+            return Ok(None);
+        }
+        let mut buf = [0u8; 8192];
+        let (mut at, mut found) = (from, Some(0u64));
+        while at < to {
+            let want = buf.len().min((to - at) as usize);
+            match self.inner.read(&mut buf[..want]) {
+                Ok(0) => {
+                    found = None;
+                    break;
+                }
+                Ok(n) => {
+                    found = found.map(|f| f + count(&buf[..n], self.scan.delimiter));
+                    at += n as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    found = None;
+                    break;
+                }
+            }
+        }
+        self.inner.seek(SeekFrom::Start(self.given))?;
+        Ok(found)
+    }
+
     /// What a buffer's doublings in one block add to what the process uses,
     /// given its size before them and the sizes they take it to, summed.
     /// Copied, each holds its new size beside the old; grown in place, as
@@ -460,6 +587,10 @@ struct Scan {
     /// keeps its buffers from record to record, so these are not reset.
     cells_full: u64,
     ends_full: u64,
+    /// The most field ends a record scanned whole from its start had: the
+    /// reader's buffer holds at least that many, the record it reads into
+    /// being the same one each time ([`read_record`]).
+    seen: u64,
 }
 
 /// The sizes in bytes the reader's buffers double to at one byte: its cells',
@@ -493,6 +624,7 @@ impl Scan {
             ends: 0,
             cells_full: Self::FIRST,
             ends_full: Self::FIRST,
+            seen: 0,
         }
     }
 
@@ -551,6 +683,7 @@ impl Scan {
                     more.ends = self.ends_full.saturating_mul(size_of::<usize>() as u64);
                 }
                 if !self.blind && self.state == Quoting::Start && (c == b'\n' || c == b'\r') {
+                    self.seen = self.seen.max(self.ends);
                     self.cells = 0;
                     self.ends = 0;
                 }
@@ -601,6 +734,27 @@ impl Scan {
     }
 }
 
+/// How many of `bytes` are `delimiter`, in 64 lanes of a byte each, each
+/// lane summed after at most 255 matches: the compiler makes each 64 bytes
+/// a few vector compares and adds. 0.26 instructions a byte on x86-64
+/// against 0.59 summed in runs of 255 and 4.7 counted by `filter` (8 KB
+/// blocks of a 9 MB CSV file, cachegrind).
+fn count(bytes: &[u8], delimiter: u8) -> u64 {
+    const LANES: usize = 64;
+    let lanes = |run: &[u8]| {
+        let mut lanes = [0u8; LANES];
+        let (groups, rest) = run.as_chunks::<LANES>();
+        for group in groups {
+            for (lane, &c) in lanes.iter_mut().zip(group) {
+                *lane = lane.wrapping_add(u8::from(c == delimiter));
+            }
+        }
+        let rest = rest.iter().filter(|&&c| c == delimiter).count();
+        lanes.iter().map(|&n| u64::from(n)).sum::<u64>() + rest as u64
+    };
+    bytes.chunks(LANES * usize::from(u8::MAX)).map(lanes).sum()
+}
+
 impl Capped<File> {
     /// Whether `e` is a refusal [`Capped::check`] made.
     pub(crate) fn refused(e: &csv::Error) -> bool {
@@ -634,8 +788,23 @@ impl<R: Read + Seek> Read for Capped<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.given += n as u64;
-        if self.given - self.start > self.floor || self.held.is_some() {
-            return self.check(&buf[..n]);
+        let mut many = false;
+        if self.counting {
+            self.last = count(&buf[..n], self.scan.delimiter);
+            self.delimiters += self.last;
+            many = self.delimiters.saturating_sub(self.mark) >= self.few()
+                && !self.few_ends(&buf[..n])?;
+        }
+        if self.given - self.start > self.floor || self.held.is_some() || many {
+            let given = self.check(&buf[..n], many)?;
+            // A block cut short is read on from the cut: what is after it
+            // is counted then.
+            if self.counting && given < n {
+                let after = count(&buf[given..n], self.scan.delimiter);
+                self.delimiters -= after;
+                self.last -= after;
+            }
+            return Ok(given);
         }
         Ok(n)
     }
@@ -652,7 +821,7 @@ pub(crate) fn read_record<R: Read + Seek>(
     record: &mut csv::StringRecord,
 ) -> csv::Result<bool> {
     let at = rdr.position().byte();
-    rdr.get_mut().start = at;
+    rdr.get_mut().starts(at);
     let read = rdr.read_record(record);
     rdr.get_mut().done();
     read
@@ -666,6 +835,8 @@ pub(crate) fn headers<R: Read + Seek>(
     rdr.get_mut().header_copies = 1;
     let read = rdr.headers().map(|_| ());
     rdr.get_mut().done();
+    // Read into a record of the reader's own, not the one records are.
+    rdr.get_mut().scan.seen = 0;
     read?;
     rdr.headers()
 }
@@ -966,6 +1137,185 @@ mod tests {
 
     fn rng_capacity(round: usize) -> usize {
         [7, 64, 1000, 8191][round % 4]
+    }
+
+    /// Records read through `Capped` at its own floors, counting each
+    /// block's delimiters, reading records' starts again to count them where
+    /// they are dense, and looking at some, are the records read without it:
+    /// long runs of delimiters make records of 8 to 80 KB with few or many
+    /// fields. Each record whose field ends outgrow both what the reserve
+    /// covers and the buffer the reader has by then is looked at, and the
+    /// delimiters counted are the input's, blocks cut short or not.
+    #[test]
+    fn a_capped_input_counting_field_ends_reads_the_records_an_uncapped_one_does() {
+        let mut rng = Rng(0x00e7_d5c0);
+        for round in 0..60 {
+            let d = if round % 2 == 0 { b',' } else { b';' };
+            let mut input = Vec::new();
+            while input.len() < 300_000 {
+                let c = [d, d, b'a', b'"', b'\n', b'\r'][rng.below(6)];
+                let run = match rng.below(10) {
+                    0 => rng.below(20_000),
+                    1..=3 => rng.below(2_000),
+                    _ => rng.below(8),
+                };
+                input.extend(std::iter::repeat_n(c, run));
+            }
+            let builder = || {
+                let mut b = csv::ReaderBuilder::new();
+                b.delimiter(d).has_headers(round % 3 == 0).flexible(true);
+                if round % 5 != 0 {
+                    b.buffer_capacity(1 + rng_capacity(round));
+                }
+                b
+            };
+            let mut plain = builder().from_reader(&input[..]);
+            let mut capped = builder().from_reader(Capped::with_floors(
+                Cursor::new(&input[..]),
+                d,
+                4 << 10,
+                64 << 10,
+            ));
+            let (mut want, mut got) = (csv::ByteRecord::new(), csv::ByteRecord::new());
+            let mut rows = 0;
+            // The field ends the reader's buffer holds: it doubles from four.
+            let mut holds = 0;
+            loop {
+                let w = plain.read_byte_record(&mut want).expect("plain");
+                let at = capped.position().byte();
+                capped.get_mut().starts(at);
+                let g = capped.read_byte_record(&mut got).expect("capped");
+                capped.get_mut().done();
+                assert_eq!(w, g, "round {round}, row {rows}");
+                assert_eq!(want, got, "round {round}, row {rows}");
+                if !w {
+                    break;
+                }
+                if rows == 0 && round % 3 == 0 {
+                    // The header was read into it first.
+                    let header = capped.byte_headers().expect("header").len();
+                    holds = header.max(4).next_power_of_two();
+                }
+                let few = (Capped::<Cursor<&[u8]>>::FEW_ENDS as usize).max(holds);
+                assert!(
+                    got.len() <= few || capped.get_ref().looked.contains(&at),
+                    "round {round}, row {rows}: {} fields, not looked at",
+                    got.len()
+                );
+                holds = holds.max(got.len().max(4).next_power_of_two());
+                rows += 1;
+            }
+            assert_eq!(
+                capped.get_ref().delimiters,
+                count(&input, d),
+                "round {round}: the delimiters counted"
+            );
+        }
+    }
+
+    /// A record under the floor whose field ends would pass the 64 KB the
+    /// reserve covers is looked at from where they could: 60,000 empty
+    /// fields are asked room for their field ends' doublings to 128, 256 and
+    /// 512 KB, which grew unlooked at and aborted at the heap limit. A
+    /// record of 14 KB and two fields is counted, not looked at.
+    #[test]
+    fn a_record_of_many_fields_under_the_floor_is_looked_at() {
+        let mut input = b"a,b\n1,2\n".to_vec();
+        let wide = input.len() as u64;
+        input.extend(std::iter::repeat_n(b',', 60_000));
+        input.push(b'\n');
+        let long = input.len() as u64;
+        input.extend(std::iter::repeat_n(b'x', 14_000));
+        input.extend_from_slice(b",y\n3,4\n");
+        let mut rdr = csv::ReaderBuilder::new()
+            .flexible(true)
+            .from_reader(Capped::with_floors(
+                Cursor::new(input),
+                b',',
+                4 << 10,
+                64 << 10,
+            ));
+        let mut record = csv::StringRecord::new();
+        let mut fields = Vec::new();
+        while read_record(&mut rdr, &mut record).expect("read") {
+            fields.push(record.len());
+        }
+        assert_eq!(fields, [2, 60_001, 2, 2]);
+        let asked = |start: u64| -> Vec<u64> {
+            rdr.get_ref()
+                .asked
+                .iter()
+                .filter(|&&(at, _)| at == start)
+                .map(|&(_, need)| need)
+                .collect()
+        };
+        let slack = Capped::<Cursor<Vec<u8>>>::SLACK;
+        for kb in [128, 256, 512] {
+            assert!(
+                asked(wide).contains(&((kb << 10) + slack)),
+                "the field ends' doubling to {kb} KB was not asked for: {:?}",
+                asked(wide)
+            );
+        }
+        assert_eq!(asked(long), [0u64; 0]);
+    }
+
+    /// Records of as many fields as one the reader has read are not looked
+    /// at: its field ends' buffer holds them. One of 10,000 is, and the
+    /// thirty after it are not; one of 20,000 is again, and asked room for
+    /// the doubling to 256 KB.
+    #[test]
+    fn records_of_as_many_fields_as_one_read_are_not_looked_at() {
+        let row = |fields: usize| -> Vec<u8> {
+            let mut row = vec![b'1'; 2 * fields];
+            for (i, c) in row.iter_mut().enumerate() {
+                if i % 2 == 1 {
+                    *c = b',';
+                }
+            }
+            *row.last_mut().expect("a field") = b'\n';
+            row
+        };
+        let mut input = b"a,b\n1,2\n".to_vec();
+        let mut starts = Vec::new();
+        for _ in 0..31 {
+            starts.push(input.len() as u64);
+            input.extend(row(10_000));
+        }
+        let wider = input.len() as u64;
+        input.extend(row(20_000));
+        input.extend_from_slice(b"3,4\n");
+        let mut rdr = csv::ReaderBuilder::new()
+            .flexible(true)
+            .from_reader(Capped::with_floors(
+                Cursor::new(input),
+                b',',
+                4 << 10,
+                64 << 10,
+            ));
+        let mut record = csv::StringRecord::new();
+        let mut fields = Vec::new();
+        while read_record(&mut rdr, &mut record).expect("read") {
+            fields.push(record.len());
+        }
+        let mut want = vec![2];
+        want.extend([10_000; 31]);
+        want.extend([20_000, 2]);
+        assert_eq!(fields, want);
+        let capped = rdr.get_ref();
+        let looked: Vec<u64> = capped
+            .looked
+            .iter()
+            .copied()
+            .filter(|&at| at >= starts[0])
+            .collect();
+        assert_eq!(looked, [starts[0], wider]);
+        let slack = Capped::<Cursor<Vec<u8>>>::SLACK;
+        assert!(
+            capped.asked.contains(&(wider, (256 << 10) + slack)),
+            "the field ends' doubling to 256 KB was not asked for: {:?}",
+            capped.asked
+        );
     }
 
     /// A record past the floor, over an input that cannot seek, is counted

@@ -2386,6 +2386,68 @@ fn a_csv_record_of_a_few_megabytes_is_refused_not_aborted() {
     );
 }
 
+/// A row of 60,000 empty fields, 60 KB, under the 64 KB up to which a
+/// record is read without a look, is refused or read under a heap limit,
+/// where it aborted: the reader doubled its field ends to 128, 256 and
+/// 512 KB unlooked at, with no failure path ("memory allocation of 524288
+/// bytes failed"), at 15 of these limits on one thread (about 4.0-4.6 and
+/// 6.1-6.5 MB). The same doubling was the rare abort of
+/// `a_csv_record_of_a_few_megabytes_is_refused_not_aborted` under load:
+/// `sortmerge` at 24 MB, the other side's promised growth having taken the
+/// room. Some limit must refuse the row itself, so that the ladder is known
+/// to pass over it.
+#[test]
+fn a_row_of_many_empty_fields_is_refused_not_aborted() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-many-fields-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let made = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+        .args(["--rows", "10k", "--out-dir"])
+        .arg(&dir)
+        .output()
+        .expect("gen-data");
+    assert!(made.status.success(), "{made:?}");
+    let text = fs::read(dir.join("10k_a.csv")).expect("read");
+    let mut lines: Vec<&[u8]> = text.split(|&c| c == b'\n').collect();
+    // Row 8,000's last cell is replaced, once the rows before it are held.
+    let row = lines[8000];
+    let cut = row.iter().rposition(|&c| c == b',').expect("cells") + 1;
+    let wide = [&row[..cut], &vec![b','; 60_000][..]].concat();
+    lines[8000] = &wide;
+    let a = dir.join("a.csv");
+    fs::write(&a, lines.join(&b'\n')).expect("write");
+    let b = dir.join("10k_b.csv");
+    let report = dir.join("r.html");
+    let flags = format!("--engine native --threads 1 -o {}", report.display());
+    let mut failed = Vec::new();
+    let mut at_row = 0;
+    for cap_kb in (2048..=12288).step_by(64) {
+        let run = run_script(cap_kb, &a, &b, &flags);
+        match run.code {
+            Some(0 | 1) => {}
+            Some(2) if run.stderr.contains("needs") => {
+                at_row += usize::from(run.stderr.contains("a CSV record needs"));
+            }
+            _ => failed.push(format!(
+                "{cap_kb} KB: exit {:?}{}: {}",
+                run.code,
+                if run.hung { " (hung)" } else { "" },
+                run.stderr
+                    .lines()
+                    .find(|l| !l.starts_with("note"))
+                    .unwrap_or("")
+            )),
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} runs neither answered nor refused:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+    assert!(at_row > 0, "no limit refused the row itself");
+}
+
 /// A row of two million empty fields is read under `sortmerge` at 112 and
 /// 128 MB, as it is without the reader's check. Both sides double 16 MB of
 /// field ends to 32 MB at once, and the room for that was counted as two
