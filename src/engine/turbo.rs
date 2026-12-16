@@ -45,7 +45,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use field::{ABSENT, Field, MAX_FIELD_LEN, TOO_LONG, count_byte, next_of1};
+use field::{ABSENT, Field, MAX_FIELD_LEN, TOO_LONG, count_byte, count_lines, next_of1};
 use slab::{Dialect, Slab, cell_text, display_text, same_bytes, text_of_checked};
 pub(crate) use text::refuse_non_text;
 use text::{
@@ -2686,30 +2686,62 @@ fn sweep_checked(
 
 /// A cheap estimate of how many rows start in `data[begin..stop]`, to pre-size
 /// a chunk's lists so the sweep's per-row push does not reallocate (see the
-/// sweep). Newlines in a bounded sample of the range, scaled to the whole
-/// range, then a sixteenth on top for sampling noise on data whose rows are
-/// not all one size; a quoted field may hold a newline, so the sample
-/// overcounts rather than under. The exact count is what the sweep pushes; this
-/// only sizes the buffers. The margin is small because it is reserved by both
+/// sweep). Lines in a bounded sample of the range, scaled to the whole range,
+/// then a sixteenth on top for sampling noise on data whose rows are not all
+/// one size; a quoted field may hold a newline, so the sample overcounts
+/// rather than under. The exact count is what the sweep pushes; this only
+/// sizes the buffers. The margin is small because it is reserved by both
 /// files' sweeps at once and is still held while the first index is built:
 /// half again on top was 6.5 bytes more a row on each side, and under a heap
 /// limit that was the difference between the fit check's early refusal and
 /// running out inside the first build. A range whose rows run shorter than its
 /// sample grows by doubling, as an unsized list would.
+///
+/// Empty lines are not rows (the sweep skips them), and a directory's parts are
+/// joined with every header after the first blanked to newlines, an empty line
+/// for each byte it had (`many::placed`). Counted as rows, a sample crowded
+/// with small parts sized a chunk at many times its rows: a directory of 500
+/// parts, half of them one row each, peaked at 251 MB where the same rows as
+/// one file took 18. So the sample is of bytes on lines that hold something:
+/// empty lines are neither counted nor scaled, and the sample reads on past
+/// them until it has its 32 KiB of them or the range ends. Past the sample, the
+/// range is taken to be as full as the sample's lines, which is an overcount
+/// wherever more empty lines follow, as before.
+///
+/// Kept out of the sweep: inlined, it moved the sweep loop's own code, and a
+/// comparison of 50k rows a side took 0.27-0.44% more instructions, where
+/// out of line this count takes 0.09%.
+#[inline(never)]
 fn chunk_rows_estimate(data: &[u8], begin: usize, stop: usize) -> usize {
     // 32 KiB settles a row size to a few percent on any file big enough to be
     // chunked, and costs far less than the reallocs it prevents.
     const SAMPLE: usize = 32 << 10;
     let len = stop.saturating_sub(begin);
-    let take = len.min(SAMPLE);
-    if take == 0 {
+    if len == 0 {
         return 0;
     }
-    let newlines = count_byte(data, begin, begin + take, b'\n');
-    let rows = newlines
-        .saturating_mul(len)
-        .saturating_div(take)
-        .saturating_add(1);
+    // Read a block at a time, each as long as the sample still wants: one
+    // block where no line is empty. A block is never shorter than a few KiB,
+    // so a long run of empty lines is read in few calls; all of it is at most
+    // the range, which the sweep reads anyway.
+    let (mut at, mut lines, mut empty) = (begin, 0usize, 0usize);
+    while at < stop && (at - begin) - empty < SAMPLE {
+        let want = SAMPLE - ((at - begin) - empty);
+        let to = stop.min(at.saturating_add(want.max(SAMPLE / 8)));
+        let (l, e) = count_lines(data, at, to);
+        lines += l;
+        empty += e;
+        at = to;
+    }
+    let full = (at - begin) - empty;
+    let rows = if full == 0 {
+        0
+    } else {
+        (lines - empty)
+            .saturating_mul(len - empty)
+            .saturating_div(full)
+    }
+    .saturating_add(1);
     rows.saturating_add(rows / 16).saturating_add(1)
 }
 
@@ -6629,6 +6661,78 @@ mod append_tests {
         let room = full.capacity() - full.len();
         assert!(append_in_parallel(&mut full, vec![vec![0; room], vec![1]]).is_err());
         assert_eq!(full, [7]);
+    }
+}
+
+#[cfg(test)]
+mod presize_tests {
+    use super::*;
+
+    /// Parts as `many::placed` joins them: the first keeps its header, every
+    /// later one has it blanked to as many newlines, then its rows, each 180
+    /// bytes and a newline. The bytes, and how many lines in them hold
+    /// something.
+    fn joined(rows_per_part: &[usize]) -> (Vec<u8>, usize) {
+        let header = format!("{}\n", "h".repeat(240));
+        let row = format!("{}\n", "r".repeat(180));
+        let mut data = header.clone().into_bytes();
+        for (i, &k) in rows_per_part.iter().enumerate() {
+            if i > 0 {
+                data.extend(std::iter::repeat_n(b'\n', header.len()));
+            }
+            for _ in 0..k {
+                data.extend_from_slice(row.as_bytes());
+            }
+        }
+        (data, 1 + rows_per_part.iter().sum::<usize>())
+    }
+
+    fn estimate(data: &[u8]) -> usize {
+        chunk_rows_estimate(data, 0, data.len())
+    }
+
+    /// A directory's blanked headers are empty lines, not rows: where small
+    /// parts crowded the sample, counting them sized a chunk at a hundred
+    /// times its rows. Here the first 250 of 500 parts are one row each and
+    /// the rest eighty; 2,000 parts of ten rows; 399 parts that are only a
+    /// header before one of 20,000 rows. The rows are all one size, so the
+    /// estimate is at least the rows, and what it has over them is the margin
+    /// and the empty lines past the sample.
+    #[test]
+    fn a_directory_s_blanked_headers_are_not_counted_as_rows() {
+        let front: Vec<usize> = (0..500).map(|i| if i < 250 { 1 } else { 80 }).collect();
+        let small = vec![10; 2000];
+        let headers_first: Vec<usize> =
+            (0..400).map(|i| if i < 399 { 0 } else { 20_000 }).collect();
+        for (name, parts) in [
+            ("front", front),
+            ("small", small),
+            ("headers first", headers_first),
+        ] {
+            let (data, rows) = joined(&parts);
+            let got = estimate(&data);
+            assert!(
+                got >= rows && got <= rows + rows / 4,
+                "{name}: estimate {got} for {rows} rows in {} bytes",
+                data.len()
+            );
+        }
+    }
+
+    /// With no empty line the estimate is the newlines of the first 32 KiB
+    /// scaled to the range, as it was; a range of empty lines alone holds no
+    /// row; a range shorter than the sample is counted whole.
+    #[test]
+    fn a_range_without_empty_lines_is_estimated_from_its_first_32_kib() {
+        let (data, rows) = joined(&[20_000]);
+        let newlines = data[..32 << 10].iter().filter(|&&b| b == b'\n').count();
+        let scaled = newlines * data.len() / (32 << 10) + 1;
+        assert_eq!(estimate(&data), scaled + scaled / 16 + 1);
+        assert!(estimate(&data) >= rows);
+        assert_eq!(estimate(&vec![b'\n'; 1 << 20]), 2);
+        let (short, rows) = joined(&[3, 0, 2]);
+        let whole = rows + 1;
+        assert_eq!(estimate(&short), whole + whole / 16 + 1);
     }
 }
 

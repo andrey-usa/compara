@@ -120,6 +120,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `turbo` sized its row lists for a directory or glob of many small text
+  parts at many times their rows: each part's header after the first is
+  blanked to newlines where the parts are joined, and the lists were sized
+  from a sample's newlines, those empty lines included. A directory of 500
+  parts of 200,000 rows, the first 250 one row each, peaked at 251 MB of heap
+  where the same rows as one file take 18, and `--engine turbo` needed 256 MB
+  under a heap limit (`ulimit -d`) where the file needs 16. Empty lines are
+  not counted or scaled now: every such directory peaks within 1 MB of the
+  file, and the answers are unchanged.
 - A CSV row with tens of thousands of fields in its first 64 KB (empty or
   short fields) could abort `native` and `sortmerge` under a heap limit
   (`ulimit -d`, or a container's): exit 134, "memory allocation of 524288

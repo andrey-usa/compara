@@ -803,6 +803,39 @@ pub(super) fn count_byte(data: &[u8], from: usize, end: usize, target: u8) -> us
     n
 }
 
+/// How many newlines there are in `data[from..end]`, and how many of those
+/// end an empty line: follow another newline, or stand at the start of `data`.
+///
+/// The second count is what the first overstates as rows: a directory's parts
+/// are joined with every header after the first blanked to newlines
+/// (`many::placed`), so where small parts crowd, most lines are empty.
+pub(super) fn count_lines(data: &[u8], from: usize, end: usize) -> (usize, usize) {
+    let end = end.min(data.len());
+    if from >= end {
+        return (0, 0);
+    }
+    let first = usize::from(data[from] == b'\n');
+    let after = from == 0 || data[from - 1] == b'\n';
+    let (mut lines, mut empty) = (first, first & usize::from(after));
+    // Each byte beside the one before it, counted into a byte a block, which
+    // the compiler vectorises. A block is the most a byte holds rounded down
+    // to whole 32-byte steps of the vector loop, so no block but the last has
+    // a scalar tail.
+    const BLOCK: usize = 224;
+    let (this, before) = (&data[from + 1..end], &data[from..end - 1]);
+    for (a, b) in this.chunks(BLOCK).zip(before.chunks(BLOCK)) {
+        let (mut l, mut e) = (0u8, 0u8);
+        for (&x, &y) in a.iter().zip(b) {
+            let n = u8::from(x == b'\n');
+            l += n;
+            e += n & u8::from(y == b'\n');
+        }
+        lines += usize::from(l);
+        empty += usize::from(e);
+    }
+    (lines, empty)
+}
+
 /// Walks past a quoted field's body, returning the offset after its closing quote.
 /// A doubled quote inside is content, not the end.
 #[inline(always)]
@@ -870,6 +903,49 @@ mod tests {
         for from in 0..d.len() {
             let want = d[from..].iter().filter(|&&b| b == b'"').count();
             assert_eq!(count_byte(d, from, d.len(), b'"'), want, "from {from}");
+        }
+    }
+
+    #[test]
+    fn lines_and_empty_lines_are_counted_as_a_byte_at_a_time_count_does() {
+        let want = |d: &[u8], from: usize, end: usize| {
+            let mut n = (0, 0);
+            for at in from..end {
+                if d[at] == b'\n' {
+                    n.0 += 1;
+                    if at == 0 || d[at - 1] == b'\n' {
+                        n.1 += 1;
+                    }
+                }
+            }
+            n
+        };
+        // Runs of newlines, a newline at each end, and 0x0b, the byte after a
+        // newline that the zero-byte trick misreads.
+        let d = b"\n\nab\n\n\n\x0b\ncd\n\n\n\n\n\n\n\n\n\nef\n\x0b\x0bgh\n\n\x0b\n\n";
+        for from in 0..d.len() {
+            for end in from..=d.len() {
+                assert_eq!(
+                    count_lines(d, from, end),
+                    want(d, from, end),
+                    "{from}..{end}"
+                );
+            }
+        }
+        // Long enough for several counting blocks of 224 bytes, with a run of
+        // newlines across each block's edge and a block of newlines alone.
+        let long: Vec<u8> = (0..1200)
+            .map(|i| match i {
+                220..=230 | 440..=700 => b'\n',
+                _ if i % 7 == 0 || i % 11 == 0 => b'\n',
+                _ => b'x',
+            })
+            .collect();
+        for from in [0, 1, 2, 222, 223, 224, 225, 447, 448, 449, 600, 1199] {
+            for end in from..=long.len() {
+                let got = count_lines(&long, from, end);
+                assert_eq!(got, want(&long, from, end), "{from}..{end}");
+            }
         }
     }
 
