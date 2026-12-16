@@ -40,6 +40,10 @@ harness = false
 default = ["cloud"]
 # The benchmark harness: `cargo run --release --features bench --bin compara-bench`.
 bench = []
+# For the suite only, never a release: a pause of COMPARA_TEST_PROMISE_DELAY_MS
+# milliseconds after each promise a CSV reader keeps, so a test can make two
+# readers both promise before either grows (CI's `cargo test` turns it on).
+promise-delay = []
 # s3://, gs://, az:// and https:// inputs, read through Apache Arrow's
 # object_store with each cloud's own credential chain. Off, the binary reads
 # local files only and carries no network or TLS code.

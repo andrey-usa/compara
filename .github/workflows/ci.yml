@@ -68,7 +68,10 @@ jobs:
           # the other, and a key that is saved with both builds in it (a key
           # restored whole is not saved again).
           cache-key: whole${{ matrix.os == 'ubuntu-24.04' && '-debug-assertions-x86-64-v3' || '' }}
-      - run: cargo test --locked --profile ci
+      # promise-delay: a pause after each promise a CSV reader keeps, for
+      # the out-of-memory test that needs two readers' promises made before
+      # either grows (Cargo.toml); never in a release.
+      - run: cargo test --locked --profile ci --features promise-delay
         env:
           # The `ci` profile inherits release, which compiles `debug_assert!`
           # out: the bounds the vector scans assert before each unaligned
@@ -94,7 +97,7 @@ jobs:
             echo "::error::this runner's CPU is not x86-64-v3 (AVX2, BMI2, FMA, ...): a build for it cannot run here; move this step to a runner that is"
             exit 1
           }
-          t=(--locked --profile ci --target x86_64-unknown-linux-gnu)
+          t=(--locked --profile ci --features promise-delay --target x86_64-unknown-linux-gnu)
           cargo test "${t[@]}"
           cargo test "${t[@]}" --lib -- --list | grep -q '^engine::pqdiff::tests::vector_nonzero_is_the_mask_a_byte_at_a_time: test$' || {
             echo "::error::the build for x86-64-v3 has no vector_nonzero test: the cfg on it no longer matches this build"

@@ -7,7 +7,7 @@ open an issue first so we can agree on the approach.
 
 ```sh
 cargo build --release
-cargo test --release
+cargo test --release --features promise-delay
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 ```

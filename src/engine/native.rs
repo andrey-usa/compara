@@ -358,7 +358,7 @@ impl<R: Read + Seek> Capped<R> {
                 kept = crate::memory::promise_waiting(need);
             }
             match kept {
-                Ok(room) => self.held = Some((room, self.start)),
+                Ok(room) => self.held = Some((paused(room), self.start)),
                 Err(_) => {
                     return Err(std::io::Error::other(crate::alloc::refuse(
                         "a CSV record",
@@ -811,6 +811,32 @@ pub fn head(path: &Path, want: usize, opt: &Options) -> Result<(Vec<String>, Vec
 /// The native engine is always available; it has no optional dependency.
 pub fn available() -> bool {
     true
+}
+
+/// A promise [`Capped`] keeps, passed on as it is. With the `promise-delay`
+/// feature, which only the suite turns on, the reader then pauses for
+/// `COMPARA_TEST_PROMISE_DELAY_MS` milliseconds, if set, so that two readers
+/// mostly both promise before either grows: the order in which an ARM runner
+/// aborted (both `sortmerge` sides holding a long column name's room while
+/// the header's copies were made), which on x86 unpaused was a run in
+/// hundreds.
+#[cfg(not(feature = "promise-delay"))]
+#[inline(always)]
+fn paused(room: crate::memory::Promise) -> crate::memory::Promise {
+    room
+}
+
+#[cfg(feature = "promise-delay")]
+fn paused(room: crate::memory::Promise) -> crate::memory::Promise {
+    static PAUSE: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    let pause = PAUSE.get_or_init(|| {
+        let ms = std::env::var("COMPARA_TEST_PROMISE_DELAY_MS").ok()?;
+        ms.trim().parse().ok().map(std::time::Duration::from_millis)
+    });
+    if let Some(pause) = *pause {
+        std::thread::sleep(pause);
+    }
+    room
 }
 
 #[cfg(test)]
