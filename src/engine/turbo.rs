@@ -3231,14 +3231,9 @@ impl Kept {
         bytes: &[u8],
         cap: usize,
     ) {
-        if arena.capacity() == 0 {
-            const MOST: usize = 64 << 20;
-            let want = (bytes.len() + 16)
-                .saturating_mul(cap.saturating_add(1))
-                .saturating_mul(2);
-            let _ = arena.try_reserve_exact(want.min(MOST));
-        }
-        if arena.try_reserve(bytes.len() + 1).is_err() || rows.try_reserve(1).is_err() {
+        if (arena.capacity() - arena.len() <= bytes.len() || rows.len() == rows.capacity())
+            && !Self::room(arena, rows, bytes.len(), cap)
+        {
             *on = false;
             return;
         }
@@ -3249,6 +3244,48 @@ impl Kept {
         if bytes.last() != Some(&b'\n') {
             arena.push(b'\n');
         }
+    }
+
+    /// Room for a copy of `len` bytes, its newline and its row: [`Self::copy`]'s
+    /// growth, out of its line. The arena is sized at up to 64 MB at once,
+    /// so it grows beside the room promised to other work
+    /// ([`crate::memory::beside_promises`]), as every checked allocation of
+    /// 64 KB or more does: a growth that can fail and took promised room
+    /// turns the promised growth, which cannot fail, into an abort. `false`
+    /// where there is no room, with the arena and the rows as they were.
+    #[cold]
+    #[inline(never)]
+    fn room(arena: &mut Vec<u8>, rows: &mut Vec<(i32, usize)>, len: usize, cap: usize) -> bool {
+        use crate::memory::beside_promises;
+        let extra = len + 1;
+        if arena.capacity() == 0 {
+            const MOST: usize = 64 << 20;
+            let want = (len + 16)
+                .saturating_mul(cap.saturating_add(1))
+                .saturating_mul(2)
+                .min(MOST);
+            let _ = beside_promises(want, || arena.try_reserve_exact(want).is_ok());
+        }
+        if arena.capacity() - arena.len() < extra {
+            let to = arena
+                .len()
+                .saturating_add(extra)
+                .max(arena.capacity().saturating_mul(2));
+            if !beside_promises(to, || arena.try_reserve(extra).is_ok()) {
+                return false;
+            }
+        }
+        if rows.len() == rows.capacity() {
+            let to = rows
+                .capacity()
+                .saturating_mul(2)
+                .max(4)
+                .saturating_mul(size_of::<(i32, usize)>());
+            if !beside_promises(to, || rows.try_reserve(1).is_ok()) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -4882,13 +4919,27 @@ impl KeptRows {
             a_rows: HashMap::new(),
             b_rows: HashMap::new(),
         };
-        let a_rows = parts.iter().map(|s| s.part.kept.a_rows.len()).sum();
-        let b_rows = parts.iter().map(|s| s.part.kept.b_rows.len()).sum();
-        if out.a.try_reserve_exact(parts.len()).is_err()
-            || out.b.try_reserve_exact(parts.len()).is_err()
-            || out.a_rows.try_reserve(a_rows).is_err()
-            || out.b_rows.try_reserve(b_rows).is_err()
-        {
+        let a_rows: usize = parts.iter().map(|s| s.part.kept.a_rows.len()).sum();
+        let b_rows: usize = parts.iter().map(|s| s.part.kept.b_rows.len()).sum();
+        // Taken beside the room promised to other work
+        // ([`crate::memory::beside_promises`]), weighed as the two maps'
+        // tables: a slot and a control byte each, at a load of 7/8 rounded
+        // up to a power of two.
+        let table = |n: usize| {
+            n.saturating_mul(8)
+                .div_ceil(7)
+                .checked_next_power_of_two()
+                .unwrap_or(usize::MAX)
+                .saturating_mul(size_of::<(i32, (usize, usize))>() + 1)
+        };
+        let bytes = table(a_rows).saturating_add(table(b_rows));
+        let made = crate::memory::beside_promises(bytes, || {
+            out.a.try_reserve_exact(parts.len()).is_ok()
+                && out.b.try_reserve_exact(parts.len()).is_ok()
+                && out.a_rows.try_reserve(a_rows).is_ok()
+                && out.b_rows.try_reserve(b_rows).is_ok()
+        });
+        if !made {
             return None;
         }
         for (i, swept) in parts.into_iter().enumerate() {
@@ -6578,6 +6629,44 @@ mod append_tests {
         let room = full.capacity() - full.len();
         assert!(append_in_parallel(&mut full, vec![vec![0; room], vec![1]]).is_err());
         assert_eq!(full, [7]);
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::*;
+
+    /// A copy lands at the arena's end with its row, a row without a newline
+    /// gets one, the first copy sizes the arena for the pick cap, and a copy
+    /// as long as the room the arena has left, its newline one byte past it,
+    /// lands whole.
+    #[test]
+    fn a_copy_finds_room_whatever_the_arena_has_left() {
+        let (mut on, mut arena, mut rows) = (true, Vec::new(), Vec::new());
+        Kept::copy(&mut on, &mut arena, &mut rows, 3, b"a,1\n", 2);
+        assert!(on);
+        assert_eq!(arena.capacity(), (4 + 16) * 3 * 2);
+        Kept::copy(&mut on, &mut arena, &mut rows, 5, b"b,2", 2);
+        assert_eq!(
+            (&arena[..], &rows[..]),
+            (&b"a,1\nb,2\n"[..], &[(3, 0), (5, 4)][..])
+        );
+        // Exactly as many bytes as the arena has left: one more is needed
+        // for the newline.
+        let left = arena.capacity() - arena.len();
+        let long = vec![b'x'; left];
+        Kept::copy(&mut on, &mut arena, &mut rows, 9, &long, 2);
+        assert!(on);
+        assert_eq!(rows.last(), Some(&(9, 8)));
+        assert_eq!(arena.len(), 8 + left + 1);
+        assert!(arena.ends_with(b"xx\n"));
+        // The rows' own list grows too, one row at a time.
+        let had = rows.capacity();
+        while rows.len() <= had {
+            let row = rows.len() as i32;
+            Kept::copy(&mut on, &mut arena, &mut rows, row, b"r\n", 2);
+        }
+        assert!(on && rows.len() == had + 1);
     }
 }
 

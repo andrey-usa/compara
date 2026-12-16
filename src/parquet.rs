@@ -2229,8 +2229,13 @@ fn bytes_in_runs(
             total = total.checked_add(r.bytes.checked_add(SNAPPY_SLACK)?)?;
         }
     }
+    // Taken beside the room promised to other work
+    // ([`crate::memory::beside_promises`]), as every checked allocation of
+    // 64 KB or more is.
     let mut owned: Vec<u8> = Vec::new();
-    owned.try_reserve_exact(total).ok()?;
+    if !crate::memory::beside_promises(total, || owned.try_reserve_exact(total).is_ok()) {
+        return None;
+    }
 
     let decoded: Vec<Option<(ByteRun, usize)>> = {
         let mut rest = &mut owned.spare_capacity_mut()[..total];
@@ -3156,9 +3161,13 @@ pub fn figures(path: &std::path::Path) -> Option<Figures> {
     // footer that said 12 MB aborted the process here, under heap limits of
     // 4-12 MB, before anything was compared. A plain `try_reserve`, since a
     // refusal through [`alloc`] gives up the room kept for saying what ran
-    // out, and nothing is refused here.
+    // out, and nothing is refused here. Beside what is promised, as any
+    // checked allocation of its size ([`crate::memory::beside_promises`]).
     let mut whole = Vec::new();
-    whole.try_reserve_exact(len as usize + 12).ok()?;
+    let want = len as usize + 12;
+    if !crate::memory::beside_promises(want, || whole.try_reserve_exact(want).is_ok()) {
+        return None;
+    }
     whole.resize(len as usize + 12, 0u8);
     whole[..4].copy_from_slice(b"PAR1");
     f.seek(SeekFrom::Start(size - 8 - len)).ok()?;
