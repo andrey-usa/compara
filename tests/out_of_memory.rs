@@ -2463,27 +2463,9 @@ fn a_column_name_of_a_few_megabytes_is_refused_not_aborted() {
         .expect("gen-data");
     assert!(made.status.success(), "{made:?}");
     let report = dir.join("r.html");
-    let name = vec![b'n'; 6 << 20];
-    let field = [b"\"".as_slice(), &vec![b'x'; 6 << 20], b"\""].concat();
     let mut failed = Vec::new();
     for shape in ["name", "both"] {
-        let mut sides = Vec::new();
-        for side in ["a", "b"] {
-            let text = fs::read(dir.join(format!("50k_{side}.csv"))).expect("read");
-            let mut lines: Vec<&[u8]> = text.split(|&c| c == b'\n').collect();
-            // The header's last name is replaced, and for `both`, row 1,000's
-            // last cell too.
-            let cut = |row: &[u8]| row.iter().rposition(|&c| c == b',').expect("cells") + 1;
-            let header = [&lines[0][..cut(lines[0])], &name[..]].concat();
-            lines[0] = &header;
-            let long = [&lines[1000][..cut(lines[1000])], &field[..]].concat();
-            if shape == "both" {
-                lines[1000] = &long;
-            }
-            let path = dir.join(format!("{shape}_{side}.csv"));
-            fs::write(&path, lines.join(&b'\n')).expect("write");
-            sides.push(path);
-        }
+        let sides = long_name_pair(&dir, shape);
         for engine in ["turbo", "sortmerge", "auto"] {
             for cap_mb in [4, 12, 20, 24, 48, 64, 96, 128] {
                 let run = run_script(
@@ -2516,6 +2498,110 @@ fn a_column_name_of_a_few_megabytes_is_refused_not_aborted() {
         failed.is_empty(),
         "{} runs neither answered nor refused:\n{}",
         failed.len(),
+        failed.join("\n")
+    );
+}
+
+/// The 50k pair in `dir` (from `compara-gen-data`) with its header's last
+/// name replaced by 6 MB of `n`, and for `both`, row 1,000's last cell by a
+/// quoted field of 6 MB too, written as `{shape}_a.csv` and `{shape}_b.csv`.
+fn long_name_pair(dir: &Path, shape: &str) -> [PathBuf; 2] {
+    let name = vec![b'n'; 6 << 20];
+    let field = [b"\"".as_slice(), &vec![b'x'; 6 << 20], b"\""].concat();
+    ["a", "b"].map(|side| {
+        let text = fs::read(dir.join(format!("50k_{side}.csv"))).expect("read");
+        let mut lines: Vec<&[u8]> = text.split(|&c| c == b'\n').collect();
+        let cut = |row: &[u8]| row.iter().rposition(|&c| c == b',').expect("cells") + 1;
+        let header = [&lines[0][..cut(lines[0])], &name[..]].concat();
+        lines[0] = &header;
+        let long = [&lines[1000][..cut(lines[1000])], &field[..]].concat();
+        if shape == "both" {
+            lines[1000] = &long;
+        }
+        let path = dir.join(format!("{shape}_{side}.csv"));
+        fs::write(&path, lines.join(&b'\n')).expect("write");
+        path
+    })
+}
+
+/// Both `sortmerge` sides read a 6 MB column name at once, and each pauses
+/// 5 ms after every promise its reader keeps (the `promise-delay` feature),
+/// so that mostly both have promised room for their headers before either
+/// grows. The reader copies a header twice once it is read, as bytes and as
+/// text; with room promised for one copy, the second aborted ("memory
+/// allocation of 8388608 bytes failed"), on an ARM runner at 96 MB. Room for
+/// one copy again, these 14 runs aborted 4 to 9 times in each of 10 tries
+/// paused, and 0 to 4 unpaused (x86, 4 cores). A pause makes a run slower,
+/// never wrong, so on a loaded runner too every run answers or is refused,
+/// and none aborts or hangs. The runs share four threads, 3 s in all idle
+/// and 5 s beside four busy loops.
+#[cfg(feature = "promise-delay")]
+#[test]
+fn a_long_column_name_read_by_both_sortmerge_sides_at_once_is_not_aborted() {
+    let dir =
+        std::env::temp_dir().join(format!("compara-oom-names-at-once-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let made = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+        .args(["--rows", "50k", "--out-dir"])
+        .arg(&dir)
+        .output()
+        .expect("gen-data");
+    assert!(made.status.success(), "{made:?}");
+    let pairs = ["name", "both"].map(|shape| (shape, long_name_pair(&dir, shape)));
+    let runs: Vec<_> = pairs
+        .iter()
+        .flat_map(|(shape, sides)| {
+            (80..=92)
+                .step_by(2)
+                .map(move |cap_mb| (*shape, sides, cap_mb))
+        })
+        .collect();
+    let next = AtomicUsize::new(0);
+    let failed: Vec<String> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut failed = Vec::new();
+                    while let Some(&(shape, sides, cap_mb)) =
+                        runs.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        let report = dir.join(format!("{shape}-{cap_mb}.html"));
+                        let run = run_script_with(
+                            cap_mb * 1024,
+                            &[("COMPARA_TEST_PROMISE_DELAY_MS", "5")],
+                            &sides[0],
+                            &sides[1],
+                            &format!("--engine sortmerge --threads 4 -o {}", report.display()),
+                        );
+                        match run.code {
+                            Some(0 | 1) => {}
+                            Some(2) if run.stderr.contains("out of memory") => {}
+                            _ => failed.push(format!(
+                                "{shape}, {cap_mb} MB: exit {:?}{}: {}",
+                                run.code,
+                                if run.hung { " (hung)" } else { "" },
+                                run.stderr
+                                    .lines()
+                                    .find(|l| !l.starts_with("note"))
+                                    .unwrap_or("")
+                            )),
+                        }
+                    }
+                    failed
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("worker"))
+            .collect()
+    });
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} of {} runs neither answered nor refused:\n{}",
+        failed.len(),
+        runs.len(),
         failed.join("\n")
     );
 }
