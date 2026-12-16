@@ -251,6 +251,38 @@ fn a_glob_pair_gets_an_arena_a_thread_from_twice_its_parts_need() {
     at_and_under_the_line(&a, &b, need);
 }
 
+/// A glob of more than [`compara::memory::MOST_PARTS`] parts is estimated
+/// from that many of them, the rest scaled by bytes: at no fewer rows than
+/// its parts, so it gets an arena a thread from twice that.
+#[test]
+fn a_glob_of_more_parts_than_are_read_gets_an_arena_a_thread_from_twice_its_need() {
+    let f = Fixture::new("sampled", 4000);
+    for (dir, side) in [("sa", 0), ("sb", 1)] {
+        std::fs::create_dir_all(f.path(dir)).expect("part dir");
+        let (mut rows, mut bytes, mut from) = (0, 0, 0);
+        // 200 parts: one in four of 68 rows, the rest of 4.
+        for part in 0..200 {
+            let n = if part % 4 == 1 { 68 } else { 4 };
+            let (a, b) = pair(from..from + n);
+            from += n;
+            let path = f.spec(&format!("{dir}/part-{part:03}.csv"));
+            std::fs::write(&path, if side == 0 { a } else { b }).expect("part");
+            let (r, n) = text(&path);
+            (rows, bytes) = (rows + r, bytes + n);
+        }
+        assert_eq!(from, 4000);
+        let glob = f.spec(&format!("{dir}/*.csv"));
+        let (r, n) = text(&glob);
+        assert_eq!(n, bytes, "{glob}");
+        assert!(r >= rows, "{glob}: {r} rows against its parts' {rows}");
+    }
+    let (a, b) = (f.spec("sa/*.csv"), f.spec("sb/*.csv"));
+    let need = estimate(&a, &b).expect("an estimate for a glob of 200 parts");
+    let plain = estimate(&f.spec("a.csv"), &f.spec("b.csv")).expect("plain estimate");
+    assert!(need >= plain, "{need} against {plain}");
+    at_and_under_the_line(&a, &b, need);
+}
+
 /// gzip says nothing that bounds what it expands to (its size field is the
 /// last member's, modulo 4 GB): a single gzip input is estimated at the most
 /// it may expand to before it is refused, and a gzip part, which is not

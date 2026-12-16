@@ -1306,7 +1306,8 @@ pub fn most_rows_for_arenas(limit: u64, threads: usize) -> u64 {
 /// What [`estimated_need`] knows of the input `spec`: a local file read where
 /// it is, a gzip or zstd file whose expanded size is bounded before it is
 /// read ([`compressed`]), or a directory, glob or Delta table of at most
-/// [`MOST_PARTS`] such files, their rows summed.
+/// [`MOST_PARTS`] such files, their rows summed, or of more uncompressed text
+/// files, from [`MOST_PARTS`] of them scaled by bytes ([`sampled`]).
 pub fn input(spec: &str) -> std::result::Result<Input, &'static str> {
     sized(spec).map(|(input, _)| input)
 }
@@ -1329,9 +1330,10 @@ fn sized(spec: &str) -> std::result::Result<(Input, u64), &'static str> {
     }
 }
 
-/// The most parts of a directory, glob or Delta table [`input`] looks at,
-/// each read for [`SAMPLE`] bytes at either end, or for its footer: past
-/// them a run keeps one arena rather than read more before it starts.
+/// The most parts of a directory, glob or Delta table [`input`] reads, each
+/// for [`SAMPLE`] bytes at either end, or for its footer: past them, it reads
+/// this many and scales them by bytes ([`sampled`]), rather than read more
+/// before the run starts.
 pub const MOST_PARTS: usize = 128;
 
 /// [`sized`] of a directory, glob or Delta table: its parts as the comparison
@@ -1341,8 +1343,9 @@ fn parts(spec: &str) -> std::result::Result<(Input, u64), &'static str> {
     let (files, partitions) = crate::source::local_parts(spec)
         .map_err(|_| "a directory or glob could not be listed")?
         .ok_or("an input is not a file")?;
+    let partitions = partitions as u64;
     if files.len() > MOST_PARTS {
-        return Err("a directory or glob has more than 128 parts");
+        return Ok((with_partitions(sampled(&files)?, partitions), 0));
     }
     let mut sum: Option<(Input, u64)> = None;
     for path in files {
@@ -1401,30 +1404,129 @@ fn parts(spec: &str) -> std::result::Result<(Input, u64), &'static str> {
         });
     }
     let (input, held) = sum.ok_or("a directory or glob has no parts")?;
-    let partitions = partitions as u64;
-    Ok((
-        match input {
-            Input::Text {
-                rows,
-                columns,
-                bytes,
-            } => Input::Text {
-                rows,
-                columns: columns.saturating_add(partitions),
-                bytes,
-            },
-            Input::Parquet {
-                rows,
-                columns,
-                bytes,
-            } => Input::Parquet {
-                rows,
-                columns: columns.saturating_add(partitions),
-                bytes,
-            },
+    Ok((with_partitions(input, partitions), held))
+}
+
+/// `input` with the `partitions` columns its parts' paths add.
+fn with_partitions(input: Input, partitions: u64) -> Input {
+    match input {
+        Input::Text {
+            rows,
+            columns,
+            bytes,
+        } => Input::Text {
+            rows,
+            columns: columns.saturating_add(partitions),
+            bytes,
         },
-        held,
-    ))
+        Input::Parquet {
+            rows,
+            columns,
+            bytes,
+        } => Input::Parquet {
+            rows,
+            columns: columns.saturating_add(partitions),
+            bytes,
+        },
+    }
+}
+
+/// The bytes at the start of a part [`sampled`] reads to tell its format:
+/// as many as [`crate::source::compression`] looks at.
+const MAGIC: u64 = 6;
+
+/// [`parts`] of more than [`MOST_PARTS`] parts, `files`: every part's first
+/// [`MAGIC`] bytes, to know it is uncompressed text, and [`MOST_PARTS`] of
+/// them read as [`file_input`] reads a file (at most [`SAMPLE`] bytes at
+/// either end of each): the [`MOST_PARTS`]/2 largest, and as many more spread
+/// evenly in path order over the rest ([`sample`]). Each part left out is
+/// counted at the most lines a byte of any part read has, and one more row
+/// for its end, as a part read is counted ([`text_rows`]).
+///
+/// The largest parts are read so that most of the bytes are counted, not
+/// scaled; the spread ones, so that the lines a byte holds are seen in
+/// parts of every size and place. Parquet parts are not scaled, since how many rows a
+/// stored byte holds goes with how they are encoded, and neither are
+/// compressed ones, since nothing bounds what they expand to: a directory
+/// that holds either gets no estimate.
+fn sampled(files: &[std::path::PathBuf]) -> std::result::Result<Input, &'static str> {
+    use std::io::Read;
+    let mut sizes = Vec::with_capacity(files.len());
+    for path in files {
+        let file = std::fs::File::open(path).map_err(|_| "an input cannot be read")?;
+        let bytes = file
+            .metadata()
+            .map_err(|_| "an input cannot be read")?
+            .len();
+        let mut head = Vec::with_capacity(MAGIC as usize);
+        file.take(MAGIC)
+            .read_to_end(&mut head)
+            .map_err(|_| "an input cannot be read")?;
+        if crate::source::compression(&head).is_some() {
+            return Err("a directory or glob of more than 128 parts holds compressed parts");
+        }
+        if head.starts_with(b"PAR1") {
+            return Err("a directory or glob of more than 128 parts holds Parquet parts");
+        }
+        sizes.push(bytes);
+    }
+    let read = sample(&sizes);
+    let (mut rows, mut columns, mut bytes) = (0u64, 0u64, 0u64);
+    // The most lines a byte of any part read has (its rows but the one its
+    // end adds), as lines over bytes, compared as fractions.
+    let mut densest = (0u64, 1u64);
+    let (mut left_bytes, mut left_parts) = (0u64, 0u64);
+    for ((path, &size), &read) in files.iter().zip(&sizes).zip(&read) {
+        bytes = bytes.saturating_add(size);
+        if !read {
+            left_bytes = left_bytes.saturating_add(size);
+            left_parts += 1;
+            continue;
+        }
+        let Input::Text {
+            rows: r,
+            columns: c,
+            ..
+        } = file_input(path, size, false)?.0
+        else {
+            return Err("a directory or glob of more than 128 parts holds Parquet parts");
+        };
+        rows = rows.saturating_add(r);
+        columns = columns.max(c);
+        let lines = r.saturating_sub(1);
+        if u128::from(lines) * u128::from(densest.1)
+            > u128::from(densest.0) * u128::from(size.max(1))
+        {
+            densest = (lines, size.max(1));
+        }
+    }
+    let scaled = u128::from(left_bytes) * u128::from(densest.0);
+    let scaled = u64::try_from(scaled.div_ceil(u128::from(densest.1))).unwrap_or(u64::MAX);
+    Ok(Input::Text {
+        rows: rows.saturating_add(scaled).saturating_add(left_parts),
+        columns,
+        bytes,
+    })
+}
+
+/// Which of the parts of `sizes` bytes, in path order, [`sampled`] reads:
+/// the [`MOST_PARTS`]/2 largest (the first in path order of equal ones), and
+/// [`MOST_PARTS`]/2 of the rest, evenly spaced from the first. `sizes` holds
+/// more than [`MOST_PARTS`].
+fn sample(sizes: &[u64]) -> Vec<bool> {
+    let mut read = vec![false; sizes.len()];
+    let mut by_size: Vec<usize> = (0..sizes.len()).collect();
+    by_size.sort_by_key(|&i| (std::cmp::Reverse(sizes[i]), i));
+    for &i in by_size.iter().take(MOST_PARTS / 2) {
+        read[i] = true;
+    }
+    let rest: Vec<usize> = (0..sizes.len()).filter(|&i| !read[i]).collect();
+    let spread = MOST_PARTS - MOST_PARTS / 2;
+    // More of the rest than are taken from it, so no two steps land on one.
+    for k in 0..spread.min(rest.len()) {
+        read[rest[k * rest.len() / spread]] = true;
+    }
+    read
 }
 
 /// [`sized`] of one local file of `bytes` bytes. `capped`: whether reading
@@ -2855,8 +2957,9 @@ mod tests {
     }
 
     /// A directory or glob is the sum of its parts, as the comparison lists
-    /// them, with the columns a Hive path adds; one of text and Parquet parts,
-    /// or of more than [`MOST_PARTS`], has no estimate.
+    /// them, with the columns a Hive path adds; one of text and Parquet parts
+    /// has no estimate, and one of more than [`MOST_PARTS`] equal parts is
+    /// their sum too, from a sample of them.
     #[cfg(unix)]
     #[test]
     fn a_directory_s_rows_are_its_parts_rows() {
@@ -2927,10 +3030,117 @@ mod tests {
         );
         assert_eq!(
             input(&spec(&many)),
-            Err("a directory or glob has more than 128 parts")
+            Ok(Input::Text {
+                rows: (MOST_PARTS as u64 + 1) * 3,
+                columns: 3,
+                bytes: (MOST_PARTS as u64 + 1) * size(1),
+            })
         );
-        assert_eq!(MOST_PARTS, 128, "the refusal above names it");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A directory or glob of more than [`MOST_PARTS`] text parts is
+    /// estimated from [`MOST_PARTS`] of them, the rest scaled by bytes: at no
+    /// fewer rows than its parts hold, however unevenly its bytes are spread
+    /// over them, and at all its bytes. One that holds a compressed or a
+    /// Parquet part, wherever it is, has no estimate.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_of_more_parts_is_estimated_from_a_sample_scaled_by_bytes() {
+        let dir = std::env::temp_dir().join(format!("compara-sampled-{}", std::process::id()));
+        let (uneven, gz, pq) = (dir.join("uneven"), dir.join("gz"), dir.join("pq"));
+        for d in [&uneven, &gz, &pq] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // Rows of 12 to 30 bytes, varying within a part and between parts.
+        let part = |n: usize, from: usize| {
+            let mut t = b"account_id,txn_id,v\n".to_vec();
+            for i in from..from + n {
+                t.extend_from_slice(format!("A{i},T{i},{}\n", i * 7919 % 100_003).as_bytes());
+            }
+            t
+        };
+        // 500 parts: most of a few rows; one in five of hundreds, more than
+        // the largest half of the sample reads, so that some are scaled; two
+        // of thousands, past both ends' samples.
+        let (mut rows, mut bytes, mut from) = (0u64, 0u64, 0usize);
+        for i in 0..500 {
+            let n = match i {
+                7 | 401 => 20_000,
+                _ if i % 5 == 2 => 200 + i,
+                _ => 1 + i % 9,
+            };
+            let t = part(n, from);
+            from += n;
+            rows += t.iter().filter(|&&b| b == b'\n').count() as u64 + 1;
+            bytes += t.len() as u64;
+            std::fs::write(uneven.join(format!("{i:04}.csv")), &t).unwrap();
+            std::fs::write(gz.join(format!("{i:04}.csv")), &t).unwrap();
+            std::fs::write(pq.join(format!("{i:04}.csv")), &t).unwrap();
+        }
+        let spec = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let Ok(Input::Text {
+            rows: r,
+            columns: 3,
+            bytes: b,
+        }) = input(&spec(&uneven))
+        else {
+            panic!("{:?}", input(&spec(&uneven)));
+        };
+        assert_eq!(b, bytes);
+        assert!(r >= rows && r <= rows + rows / 4, "{r} against {rows}");
+        // One part of 500 compressed or Parquet, where no sample reads it.
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gzip, &part(3, 0)).unwrap();
+        std::fs::write(gz.join("0250.csv"), gzip.finish().unwrap()).unwrap();
+        let sizes: Vec<u64> = (0..500)
+            .map(|i| {
+                let p = gz.join(format!("{i:04}.csv"));
+                std::fs::metadata(p).unwrap().len()
+            })
+            .collect();
+        assert!(!sample(&sizes)[250]);
+        assert_eq!(
+            input(&spec(&gz)),
+            Err("a directory or glob of more than 128 parts holds compressed parts")
+        );
+        let parquet = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/snappy.parquet");
+        std::fs::copy(parquet, pq.join("0250.csv")).unwrap();
+        assert_eq!(
+            input(&spec(&pq)),
+            Err("a directory or glob of more than 128 parts holds Parquet parts")
+        );
+        assert_eq!(MOST_PARTS, 128, "the refusals above name it");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// [`sample`] reads [`MOST_PARTS`] parts: the largest half, the first
+    /// of equal ones, and the other half spread over the rest from its first.
+    #[test]
+    fn a_sample_is_the_largest_parts_and_the_rest_spread() {
+        for n in [MOST_PARTS + 1, 200, 500, 2000, 100_000] {
+            // Every 7th part is larger, by more the later it comes.
+            let sizes: Vec<u64> = (0..n as u64)
+                .map(|i| if i % 7 == 3 { 1000 + i } else { 10 })
+                .collect();
+            let read = sample(&sizes);
+            assert_eq!(read.iter().filter(|&&r| r).count(), MOST_PARTS, "{n}");
+            let mut largest: Vec<usize> = (0..n).filter(|i| i % 7 == 3).collect();
+            largest.reverse();
+            largest.truncate(MOST_PARTS / 2);
+            assert!(largest.iter().all(|&i| read[i]), "{n}");
+            let first_rest = (0..n).find(|i| !largest.contains(i)).unwrap();
+            assert!(read[first_rest], "{n}");
+        }
+        // Equal parts: the first half in path order, then every other one.
+        let read = sample(&[5; MOST_PARTS * 2]);
+        let picked: Vec<usize> = (0..read.len()).filter(|&i| read[i]).collect();
+        let half = MOST_PARTS / 2;
+        assert_eq!(picked[..half], (0..half).collect::<Vec<_>>());
+        assert_eq!(
+            picked[half..],
+            (0..half).map(|k| half + 3 * k).collect::<Vec<_>>()
+        );
     }
 
     /// A zstd file whose frames say what they expand to is estimated from
