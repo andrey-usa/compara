@@ -1814,7 +1814,14 @@ fn text_columns(head: &[u8]) -> u64 {
 /// takes in what the head misses, short of a file whose head and tail both
 /// hold longer lines than its middle.
 fn text_rows(bytes: u64, head: &[u8], tail: &[u8]) -> u64 {
-    let newlines = |s: &[u8]| s.iter().filter(|&&b| b == b'\n').count() as u64;
+    // A byte count of at most 255 at a time, which the compiler vectorises:
+    // counted into a u64 a byte at a time, it took about 5 instructions a
+    // byte, all of a directory's estimate.
+    let newlines = |s: &[u8]| {
+        s.chunks(255)
+            .map(|c| u64::from(c.iter().fold(0u8, |n, &b| n + u8::from(b == b'\n'))))
+            .sum::<u64>()
+    };
     if (head.len() + tail.len()) as u64 >= bytes || head.is_empty() {
         return newlines(head) + newlines(tail) + 1;
     }
@@ -2857,6 +2864,28 @@ mod tests {
             text_columns(b"{\"account_id\":\"A\",\"txn_id\":\"T\",\"v\":1}\n{\"x\":2}\n"),
             3
         );
+    }
+
+    /// A text input's lines are counted in blocks of at most 255 bytes, each
+    /// in a byte: every block's count, a block of newlines alone included,
+    /// adds up to the count a byte at a time.
+    #[test]
+    fn a_text_input_s_lines_are_counted_across_the_counting_blocks() {
+        for len in [0, 1, 254, 255, 256, 509, 510, 511, 4096, SAMPLE - 1, SAMPLE] {
+            let s: Vec<u8> = (0..len)
+                .map(|i| {
+                    if i % 3 == 0 || i % 254 == 7 {
+                        b'\n'
+                    } else {
+                        b'x'
+                    }
+                })
+                .collect();
+            let n = s.iter().filter(|&&b| b == b'\n').count() as u64;
+            assert_eq!(text_rows(len as u64, &s, b""), n + 1, "{len}");
+        }
+        let s = vec![b'\n'; 1000];
+        assert_eq!(text_rows(1000, &s[..500], &s[500..]), 1001);
     }
 
     /// A file whose first sample holds a few long lines and whose rest is
