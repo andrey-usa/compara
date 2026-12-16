@@ -2806,9 +2806,17 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
         let mut whole_fields = alloc::filled(ABSENT, side.width, ROW_SCRATCH)?;
         let mut pos = begin;
         // Where the next release of what this chunk has read starts, where
-        // the file is released as it is read (`Slab::release_as_read`).
-        let releasing = side.slab.releasing();
+        // the file is released as it is read (`Slab::release_as_read`), and
+        // where the sweep is to make it: never, where the file is not. One
+        // comparison a row; testing whether the file is released and how far
+        // the sweep has come since took two more instructions a row on the
+        // perf gate's 200k-row pair once the presize moved out of the loop.
         let mut released = begin;
+        let mut next_release = if side.slab.releasing() {
+            begin.saturating_add(RELEASE_STEP)
+        } else {
+            usize::MAX
+        };
         // Rows that *start* in this chunk belong to it; the last one is finished
         // past the boundary rather than cut in half.
         while pos < stop {
@@ -2876,8 +2884,9 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
             pos = next;
             // Everything behind `pos` has been parsed and, in the fused join,
             // joined.
-            if releasing && pos - released >= RELEASE_STEP {
+            if pos >= next_release {
                 released = side.slab.release(released, pos);
+                next_release = released.saturating_add(RELEASE_STEP);
             }
         }
         // The chunk's last row ends where the sweep stopped.
