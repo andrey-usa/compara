@@ -48,6 +48,11 @@ fn generate(dir: &Path, prefix: &str, rows: &str, seed: &str, extra: &[&str]) {
 
 /// Exit code, stderr, and the summary without its run facts.
 fn compare(a: &str, b: &str, args: &[&str]) -> (i32, String, String) {
+    compare_under(None, a, b, args)
+}
+
+/// [`compare`], under `ulimit -d KB` when `kb` is given (with no core file).
+fn compare_under(kb: Option<u64>, a: &str, b: &str, args: &[&str]) -> (i32, String, String) {
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let json = std::env::temp_dir().join(format!(
@@ -56,7 +61,18 @@ fn compare(a: &str, b: &str, args: &[&str]) -> (i32, String, String) {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::remove_file(&json);
-    let out = Command::new(env!("CARGO_BIN_EXE_compara"))
+    let mut cmd = match kb {
+        None => Command::new(env!("CARGO_BIN_EXE_compara")),
+        Some(kb) => {
+            let mut c = Command::new("bash");
+            c.arg("-c")
+                .arg(format!("ulimit -c 0; ulimit -d {kb}; exec \"$0\" \"$@\""))
+                .arg(env!("CARGO_BIN_EXE_compara"))
+                .env_remove("COMPARA_CONTAIN");
+            c
+        }
+    };
+    let out = cmd
         .args(["compare", a, b])
         .args(args)
         .arg("--json")
@@ -696,6 +712,60 @@ fn parts_whose_lines_end_in_a_carriage_return_answer_as_line_feeds_do() {
         "{}",
         got.1
     );
+}
+
+/// A directory's parts are joined with every header after the first blanked
+/// to newlines, and turbo sized each chunk's lists from the newlines of a
+/// sample: where small parts crowded it, the blanked headers counted as rows.
+/// 500 parts of 20,000 rows, the first 250 one row each: at four threads
+/// turbo was refused under `ulimit -d` 48 MB where the same rows as one file
+/// answer under 8. Under 32 MB the directory answers as the file does.
+#[cfg(unix)]
+#[test]
+fn many_small_parts_are_compared_by_turbo_in_the_heap_their_rows_take() {
+    let d = scratch("small-parts");
+    generate(&d.0, "p", "20k", "1", &[]);
+    let args = [
+        "-k",
+        "account_id,txn_id",
+        "--engine",
+        "turbo",
+        "--threads",
+        "4",
+    ];
+    for side in ["a", "b"] {
+        let text = std::fs::read_to_string(d.0.join(format!("p_{side}.csv"))).unwrap();
+        let (header, body) = text.split_at(text.find('\n').unwrap() + 1);
+        let rows: Vec<&str> = body.split_inclusive('\n').collect();
+        let dir = d.0.join(side);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 250 parts of one row, then the rest in 250 parts as even as they go.
+        let (ones, rest) = rows.split_at(250);
+        let mut parts: Vec<&[&str]> = ones.chunks(1).collect();
+        parts.extend((0..250).map(|i| &rest[i * rest.len() / 250..(i + 1) * rest.len() / 250]));
+        for (i, part) in parts.iter().enumerate() {
+            std::fs::write(
+                dir.join(format!("part-{i:04}.csv")),
+                header.to_string() + &part.concat(),
+            )
+            .unwrap();
+        }
+    }
+    let path = |p: PathBuf| p.to_string_lossy().into_owned();
+    let file = compare_under(
+        Some(32 << 10),
+        &path(d.0.join("p_a.csv")),
+        &path(d.0.join("p_b.csv")),
+        &args,
+    );
+    assert_eq!(file.0, 1, "{}", file.1);
+    let dir = compare_under(
+        Some(32 << 10),
+        &path(d.0.join("a")),
+        &path(d.0.join("b")),
+        &args,
+    );
+    assert_eq!((dir.0, &dir.2), (1, &file.2), "{}", dir.1);
 }
 
 /// `--exit-zero`: differences are reported and the process still succeeds,
