@@ -120,6 +120,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A CSV row with tens of thousands of fields in its first 64 KB (empty or
+  short fields) could abort `native` and `sortmerge` under a heap limit
+  (`ulimit -d`, or a container's): exit 134, "memory allocation of 524288
+  bytes failed" for a row of 60,000 empty fields at limits of 4.0-6.5 MB,
+  and, rarely, for a 2 MB row read by both of `sortmerge`'s sides at once at
+  24 MB. The reader's list of where each field ends grew to 512 KB with no
+  check, as a row was looked at only past its first 64 KB. Each block's
+  delimiters are now counted, and a row with more fields than the reader
+  has room for is looked at from there: the growth is checked, and a run
+  without the room is refused (exit 2), naming what the row needs.
 - `turbo` read a Parquet value longer than a field can be (8 MB) as no
   value: two different values of 9 MB were the same (changed 0, exit 0), in
   any encoding and in a fixed-length column. So did `auto` for a Parquet
