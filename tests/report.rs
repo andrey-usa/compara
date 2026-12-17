@@ -215,6 +215,65 @@ fn a_packed_report_is_the_report_of_its_cells() {
     fs::remove_dir_all(dir).ok();
 }
 
+/// A section cut at `--max-rows` shows the rows with the least keys under
+/// every engine, keys ordered as the section is sorted: by their text a byte
+/// at a time, a key before every longer key it begins (`k1` < `k10` < `k9`),
+/// a quoted key by what it holds, an empty key cell after every value. The
+/// rows are in no key order, and enough of them that each list is trimmed to
+/// its least keys many times over at the smaller caps.
+#[test]
+fn a_cut_section_shows_the_least_keys_under_every_engine() {
+    let (_, dir) = sample();
+    let (a, b) = (dir.join("least_a.csv"), dir.join("least_b.csv"));
+    let id = |i: u32| match i % 5 {
+        0 => format!("k{i}"),
+        1 => format!("\"k,{i}\""),
+        2 => format!("\"k\"\"{i}\""),
+        3 => format!("é{i}"),
+        _ => format!("K{}", i * 31),
+    };
+    let order = |n: u32| (0..n).map(move |i| (i * 7919) % n);
+    let (mut a_text, mut b_text) = (String::from("id,g,qty\n"), String::from("id,g,qty\n"));
+    for i in order(3000) {
+        // A sixth only in A, a sixth only in B, every third matched row changed;
+        // some rows with an empty second key cell.
+        let g = if i % 7 == 0 { "" } else { "x" };
+        if i % 6 != 5 {
+            a_text.push_str(&format!("{},{g},{i}\n", id(i)));
+        }
+        if i % 6 != 4 {
+            let qty = if i % 3 == 0 { i + 1 } else { i };
+            b_text.push_str(&format!("{},{g},{qty}\n", id(i)));
+        }
+    }
+    fs::write(&a, a_text).expect("write");
+    fs::write(&b, b_text).expect("write");
+    for max_rows in [1, 2, 3, 10, 99, 400, 5000] {
+        let run = |engine: Engine| {
+            let mut opt = Options::with_key(["id", "g"]);
+            opt.engine = engine.label().to_string();
+            opt.max_rows = max_rows;
+            compare(&a, &b, &mut opt).expect("compare")
+        };
+        let native = run(Engine::Native);
+        assert!(native.counts.changed > 0 && native.counts.added > 0 && native.counts.removed > 0);
+        for engine in [Engine::SortMerge, Engine::Turbo] {
+            let got = run(engine);
+            for (name, want, got) in [
+                ("changed", &native.changed, &got.changed),
+                ("added", &native.added, &got.added),
+                ("removed", &native.removed, &got.removed),
+            ] {
+                assert_eq!(
+                    want, got,
+                    "{engine:?} --max-rows {max_rows}: the {name} section shows other rows than native"
+                );
+            }
+        }
+    }
+    fs::remove_dir_all(dir).ok();
+}
+
 /// Every engine but the columnar one keeps a report's rows packed and writes
 /// the payload from them; the report must be the one its rows as cells give,
 /// byte for byte, past `--max-rows` too. A list holds one row past its cap,

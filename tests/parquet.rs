@@ -343,6 +343,42 @@ fn with_a_small_cap() {
     });
 }
 
+/// A section cut at `--max-rows` shows the rows with the least keys, the
+/// first rows of the section sorted, whichever engine made the report and in
+/// whatever order the rows were found. `native` sorts every row, so it is the
+/// reference. `turbo` and the columnar path join in file order: they showed
+/// the first rows they met instead, sorted. The pair is in no key order, with
+/// more keys than one of `turbo`'s join chunks and caps that cut every
+/// section (some 4,000 changed rows, 70 added, 70 removed) or none of them.
+#[test]
+fn a_cut_section_shows_its_least_keys_on_every_engine() {
+    let tool = generator();
+    let Some(f) = Fixture::new(&tool, "70k", PLAIN) else {
+        eprintln!("skipping: could not create the fixture");
+        return;
+    };
+    let key = ["account_id", "txn_id"];
+    for max_rows in [1, 7, 69, 100, 2500, 50_000] {
+        let opt = || options(&key, |o| o.max_rows = max_rows);
+        let (csv_a, csv_b) = (f.path("a", ".csv"), f.path("b", ".csv"));
+        let reference = run(&csv_a, &csv_b, opt(), Engine::Native);
+        for engine in [Engine::SortMerge, Engine::Turbo] {
+            assert_eq!(
+                reference,
+                run(&csv_a, &csv_b, opt(), engine),
+                "--max-rows {max_rows}: csv {engine:?} shows other rows than native"
+            );
+        }
+        same_from_both_readers(
+            &reference,
+            &f.path("a", ".parquet"),
+            &f.path("b", ".parquet"),
+            opt,
+            &format!("--max-rows {max_rows}"),
+        );
+    }
+}
+
 /// One side Parquet and one side text cannot take the columnar path -- there is
 /// no column to compare a byte stream against -- so `turbo` decodes the Parquet
 /// side into rows instead. Slower than the columnar path, and the same answer:
