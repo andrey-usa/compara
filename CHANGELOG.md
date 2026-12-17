@@ -123,6 +123,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `auto` refused a Parquet pair with a text column on version-1 pages in
+  DELTA_LENGTH_BYTE_ARRAY or DELTA_BYTE_ARRAY ("only PLAIN and dictionary
+  parquet encodings are read here", exit 2), though `--engine turbo` reads
+  them: the columnar path called them a broken file rather than declining
+  them. It declines them now, as it does those encodings in a number column
+  and version-2 pages, and `turbo` answers.
 - `turbo` sized its row lists for a directory or glob of many small text
   parts at many times their rows: each part's header after the first is
   blanked to newlines where the parts are joined, and the lists were sized

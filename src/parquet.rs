@@ -2183,7 +2183,9 @@ fn byte_run<A: Arena>(
                         }
                     }
                 } else {
-                    return fail(
+                    // The delta byte array encodings among them, which `turbo`
+                    // reads: declined, so `auto` hands the pair to it.
+                    return unsupported(
                         "only PLAIN and dictionary parquet encodings are read here",
                         path,
                     );
