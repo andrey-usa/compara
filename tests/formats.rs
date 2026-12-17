@@ -62,6 +62,7 @@ fn every_encoding_of_a_parquet_file_reads_the_same_way() {
         "a_plain_zstd.parquet",
         "a_plain_lz4.parquet",
         "a_delta_v2.parquet",
+        "a_dlba_v1.parquet",
         "a_dict_row_groups.parquet",
         "a.ndjson",
         "a.tsv",
@@ -92,6 +93,33 @@ fn every_codec_a_writer_picks_by_default_takes_the_columnar_path() {
         assert_eq!(got.meta.engine, path, "{name}");
         let want = run(&fixture(name), &b, &mut options(&["id"]));
         assert_eq!(whole(&got), whole(&want), "{name}");
+    }
+}
+
+/// Text columns on version-1 pages in either delta byte array encoding, which
+/// the columnar path does not read and `turbo` does, are answered under `auto`
+/// by `turbo`, with the CSV pair's answer. They were refused as a broken file,
+/// so `auto` never tried the reader that takes them. Each encoding is on the
+/// side of its own, since the columnar path stops at the first file it declines.
+#[test]
+fn delta_text_pages_are_answered_under_auto() {
+    let expected = answer(&run(
+        &fixture("a.csv"),
+        &fixture("b.csv"),
+        &mut options(&["id"]),
+    ));
+    for (a, b) in [
+        ("a_dlba_v1.parquet", "b_dict_snappy.parquet"),
+        ("a_dict_snappy.parquet", "b_dba_v1.parquet"),
+        ("a_dlba_v1.parquet", "b_dba_v1.parquet"),
+    ] {
+        let mut auto = options(&["id"]);
+        auto.engine = "auto".to_string();
+        let got = run(&fixture(a), &fixture(b), &mut auto);
+        assert_eq!(got.meta.engine, "turbo", "{a} against {b}");
+        assert_eq!(answer(&got), expected, "{a} against {b}");
+        let want = run(&fixture(a), &fixture(b), &mut options(&["id"]));
+        assert_eq!(whole(&got), whole(&want), "{a} against {b}");
     }
 }
 

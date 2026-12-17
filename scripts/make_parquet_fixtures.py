@@ -207,6 +207,13 @@ def main(argv):
           column_encoding={"id": "DELTA_BYTE_ARRAY", "status": "DELTA_LENGTH_BYTE_ARRAY",
                            "amount": "DELTA_BYTE_ARRAY", "note": "DELTA_LENGTH_BYTE_ARRAY",
                            "maybe": "DELTA_BYTE_ARRAY"})
+    # The same two encodings on version-1 pages, one per file, every text column
+    # in it: a reader may stop at the first column it declines, so each encoding
+    # has a file of its own.
+    for name, table, encoding in (("a_dlba_v1.parquet", table_a, "DELTA_LENGTH_BYTE_ARRAY"),
+                                  ("b_dba_v1.parquet", table_b, "DELTA_BYTE_ARRAY")):
+        write(name, table, compression="none", use_dictionary=False, data_page_version="1.0",
+              column_encoding={column: encoding for column in table.column_names})
     # Several row groups, so a dictionary has to be carried per column chunk.
     write("a_dict_row_groups.parquet", table_a, compression="snappy",
           use_dictionary=True, row_group_size=64)
