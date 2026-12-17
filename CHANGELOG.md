@@ -129,6 +129,15 @@ All notable changes to this project are documented here. The format follows
   them: the columnar path called them a broken file rather than declining
   them. It declines them now, as it does those encodings in a number column
   and version-2 pages, and `turbo` answers.
+- A report section cut at `--max-rows` (changed, added or removed rows)
+  showed different rows under different engines: `native` and `sortmerge`
+  showed the rows with the least keys, the section's first rows in the key
+  order it is sorted in, while `turbo` and the columnar Parquet path (`auto`
+  on two Parquet files) showed the first rows they met in the file, sorted.
+  Every engine now shows the `--max-rows` rows with the least keys, so a
+  report does not depend on `--engine`; what a list holds stays bounded by
+  `--max-rows`, not by the file. Sections that are not cut, the counts and
+  the export are unchanged.
 - `turbo` sized its row lists for a directory or glob of many small text
   parts at many times their rows: each part's header after the first is
   blanked to newlines where the parts are joined, and the lists were sized
