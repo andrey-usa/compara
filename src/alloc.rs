@@ -918,7 +918,15 @@ mod tests {
             (seed >> 33) as u32
         };
         let mut cases: Vec<Vec<(u32, u32)>> = Vec::new();
-        for n in [0, 1, 2, 3, 17, 20, 21, 64, 65, 300, 4096, 50_001] {
+        // Miri interprets every step, and the sort is std's: the long cases
+        // add no unsafe of this crate's under it, only the 45 minutes the
+        // night's run is allowed.
+        let lens: &[u32] = if cfg!(miri) {
+            &[0, 1, 2, 3, 17, 20, 21, 64, 65, 300]
+        } else {
+            &[0, 1, 2, 3, 17, 20, 21, 64, 65, 300, 4096, 50_001]
+        };
+        for &n in lens {
             for distinct in [1, 8, n.max(1)] {
                 cases.push((0..n).map(|i| (next() % distinct, i)).collect());
             }

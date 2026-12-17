@@ -5054,6 +5054,10 @@ mod tests {
     /// whole as written or escaped, in the first object and past it: packed,
     /// it was no bytes at all, the column "" a real "" key also names.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "an 8 MB name, read a step at a time, outlasts the night's run; the scans' unsafe is covered by the short cases"
+    )]
     fn a_key_longer_than_a_field_is_read_whole() {
         let long = "n".repeat(MAX_FIELD_LEN as usize + 1);
         for written in [long.clone(), format!("\\u006e{}", &long[1..])] {
@@ -5076,6 +5080,10 @@ mod tests {
     /// bytes at all, and two files' different long names were one column.
     /// One byte shorter, it is read whole.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "an 8 MB name, read a step at a time, outlasts the night's run; the scans' unsafe is covered by the short cases"
+    )]
     fn a_csv_name_longer_than_a_field_is_declined() {
         let long = "n".repeat(MAX_FIELD_LEN as usize + 1);
         for (written, len) in [
