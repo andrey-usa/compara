@@ -1672,15 +1672,17 @@ struct ZstdFrames {
     window: u64,
 }
 
-/// The most blocks [`zstd_frames`] steps over to find the frames' ends: a
-/// block is at most 128 KB, so this walks a file of a few gigabytes, three
-/// bytes read a block.
-const MOST_ZSTD_BLOCKS: u32 = 1 << 15;
+/// The most blocks and skippable frames [`zstd_frames`] steps over to find
+/// the frames' ends: a block is at most 128 KB, so this walks a file of a few
+/// gigabytes, three bytes read a block. A skippable frame may be as short as
+/// 8 bytes, so they count too: a file of them is walked no further than one
+/// of blocks.
+const MOST_ZSTD_STEPS: u32 = 1 << 15;
 
 /// [`ZstdFrames`] of the zstd file `path` of `bytes` bytes, from its frames'
 /// headers, stepping over each frame's blocks by their headers to the next
 /// frame (skippable frames are stepped over whole); `None` where a header is
-/// not a zstd frame's or the walk would pass [`MOST_ZSTD_BLOCKS`].
+/// not a zstd frame's or the walk would pass [`MOST_ZSTD_STEPS`].
 fn zstd_frames(path: &std::path::Path, bytes: u64) -> Option<ZstdFrames> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
@@ -1688,7 +1690,12 @@ fn zstd_frames(path: &std::path::Path, bytes: u64) -> Option<ZstdFrames> {
         file.seek(SeekFrom::Start(at)).ok()?;
         file.read_exact(buf).ok()
     };
-    let (mut at, mut blocks) = (0u64, 0u32);
+    let mut steps = 0u32;
+    let mut step = || {
+        steps += 1;
+        (steps <= MOST_ZSTD_STEPS).then_some(())
+    };
+    let mut at = 0u64;
     let mut frames = ZstdFrames {
         content: Some(0),
         window: 0,
@@ -1698,6 +1705,7 @@ fn zstd_frames(path: &std::path::Path, bytes: u64) -> Option<ZstdFrames> {
         read(at, &mut word)?;
         let magic = u32::from_le_bytes(word);
         if magic & 0xffff_fff0 == 0x184d_2a50 {
+            step()?;
             read(at + 4, &mut word)?;
             at = at.checked_add(8 + u64::from(u32::from_le_bytes(word)))?;
             continue;
@@ -1746,10 +1754,7 @@ fn zstd_frames(path: &std::path::Path, bytes: u64) -> Option<ZstdFrames> {
         };
         at += 4 + (at_size + size_bytes) as u64;
         loop {
-            blocks += 1;
-            if blocks > MOST_ZSTD_BLOCKS {
-                return None;
-            }
+            step()?;
             let mut bh = [0u8; 3];
             read(at, &mut bh)?;
             let v = u32::from(bh[0]) | u32::from(bh[1]) << 8 | u32::from(bh[2]) << 16;
@@ -3266,6 +3271,54 @@ mod tests {
                 > estimated_need([&csv, &csv], Engine::Auto, 1, outputs).unwrap()
                     + 2 * ZSTD_DECODER
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Skippable frames count toward the walk's bound as blocks do: a file of
+    /// 8-byte skippable frames is walked no further than one of blocks, and
+    /// past the bound its frames give no estimate.
+    #[cfg(unix)]
+    #[test]
+    fn skippable_frames_count_toward_the_walk_bound() {
+        let dir = std::env::temp_dir().join(format!("compara-skip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = [0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0];
+        let frames = |name: &str, head: &[u8], skippable: usize| {
+            let mut bytes = head.to_vec();
+            for _ in 0..skippable {
+                bytes.extend_from_slice(&empty);
+            }
+            let p = dir.join(name);
+            std::fs::write(&p, &bytes).unwrap();
+            let got = zstd_frames(&p, bytes.len() as u64);
+            (p, bytes.len() as u64, got)
+        };
+        let bound = MOST_ZSTD_STEPS as usize;
+        // As many as the bound: stepped over, nothing to expand to.
+        let (_, _, at) = frames("at.zst", &[], bound);
+        assert_eq!(
+            at,
+            Some(ZstdFrames {
+                content: Some(0),
+                window: 0
+            })
+        );
+        // One more, or 40,000 after a sized frame: no estimate from the frames.
+        assert_eq!(frames("past.zst", &[], bound + 1).2, None);
+        let mut text = b"account_id,txn_id,v\n".to_vec();
+        for i in 0..20_000 {
+            text.extend_from_slice(format!("A{i:06},T{i:06},{i:06}\n").as_bytes());
+        }
+        let one = zstd::bulk::compress(&text, 3).unwrap();
+        let (p, bytes, many) = frames("many.csv.zst", &one, 40_000);
+        assert_eq!(many, None);
+        // The input is estimated as one whose frames do not say: from the most
+        // it may expand to.
+        assert!(matches!(
+            input(&p.to_string_lossy()),
+            Ok(Input::Text { bytes: b, .. })
+                if Some(b) == crate::source::expansion_bound(bytes)
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
