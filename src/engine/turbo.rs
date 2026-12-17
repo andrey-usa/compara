@@ -61,6 +61,7 @@ use crate::engine::Stage;
 use crate::engine::sortmerge::{ADDED, Capped as ReportList, PackedReport, REMOVED};
 use crate::error::{Error, Result};
 use crate::keyhash;
+use crate::least::{self, Least};
 use crate::options::{Engine, Options};
 use crate::parallel;
 use crate::phases::Phases;
@@ -3144,20 +3145,35 @@ impl Capped {
     /// first `cap + 1` of their picks (all of them when unbounded) -- what one
     /// list would hold had every pick been pushed to it. Sized once, from
     /// what the lists hold, rather than doubled into.
+    ///
+    /// Where they hold more than that, the list is the `cap + 1` with the
+    /// least keys of them all ([`least`]), `key` giving a pick's.
     fn merged<'p>(
         cap: usize,
         unbounded: bool,
         keep: bool,
         what: &'static str,
         lists: impl Iterator<Item = (&'p [Pick], i64)> + Clone,
+        mut key: impl FnMut(&Pick, &mut Vec<u8>) -> Result<()>,
     ) -> Result<Capped> {
         let held: usize = lists.clone().map(|(picks, _)| picks.len()).sum();
+        let mut out = Capped::new(cap, unbounded, keep, what);
+        if keep && !unbounded && held > most_picks(cap, false) {
+            let mut least = Least::new(cap.saturating_add(1), what);
+            for (picks, total) in lists {
+                for pick in picks {
+                    least.offer(*pick, &mut key)?;
+                }
+                out.total += total;
+            }
+            out.held = least.finish(&mut key)?;
+            return Ok(out);
+        }
         let most = if keep {
             held.min(most_picks(cap, unbounded))
         } else {
             0
         };
-        let mut out = Capped::new(cap, unbounded, keep, what);
         out.held = alloc::sized(most, what)?;
         for (picks, total) in lists {
             let room = most - out.held.len();
@@ -3175,6 +3191,241 @@ fn most_picks(cap: usize, unbounded: bool) -> usize {
     } else {
         cap.saturating_add(1)
     }
+}
+
+/// The most picks a part's list holds while it is joined: twice what it
+/// keeps, so that it is trimmed to the least keys once per `cap + 1` picks
+/// ([`least`]), or every one for an export.
+fn held_picks(cap: usize, unbounded: bool) -> usize {
+    if unbounded {
+        usize::MAX
+    } else {
+        least::held_most(cap.saturating_add(1))
+    }
+}
+
+/// What a refusal to hold the report rows' keys names.
+const PICK_KEYS: &str = "the keys of the report's rows";
+
+/// Appends the key of `side`'s row at `at` (as [`Side::keys_at`] addresses
+/// it) to `out`, encoded for [`least`]: each key cell as the report holds it,
+/// [`value_checked`]'s reading, so that the rows a list keeps are the rows its
+/// section, sorted by key, starts with.
+fn encode_key(
+    side: &Side,
+    at: usize,
+    key_size: usize,
+    opt: &Options,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let mut few = [ABSENT; 8];
+    let mut many: Vec<Field>;
+    let fields: &mut [Field] = if key_size <= few.len() {
+        &mut few[..key_size]
+    } else {
+        many = alloc::filled(ABSENT, key_size, PICK_KEYS)?;
+        &mut many
+    };
+    side.keys_at(at as u64, key_size, fields);
+    for &f in fields.iter() {
+        // `value_checked`'s answer without its copy, for a cell with nothing
+        // to decode or normalise.
+        if field::is_real(f) && !field::is_escaped(f) && !needs_normalising(opt) {
+            let raw = side.slab.raw(f);
+            if !raw.is_empty() && least::plain_ascii(raw) {
+                least::encode_plain(out, raw, PICK_KEYS)?;
+                continue;
+            }
+            if std::str::from_utf8(raw).is_ok() {
+                least::encode_cell(out, (!raw.is_empty()).then_some(raw), PICK_KEYS)?;
+                continue;
+            }
+        }
+        let v = value_checked(&side.slab, f, opt, PICK_KEYS)?;
+        least::encode_cell(out, v.as_deref().map(str::as_bytes), PICK_KEYS)?;
+    }
+    Ok(())
+}
+
+/// What keeps one of a part's pick lists to the least keys: once the list
+/// has been trimmed, each held pick's key and the greatest key kept, at or
+/// past which no row is taken; and in the fused sweep, where A has no index
+/// to find a row through yet, where in A each held pick's row is, as
+/// [`Side::keys_at`] addresses it. Unused for an export, whose lists hold
+/// every pick.
+#[derive(Default)]
+struct PickKeys {
+    at: Vec<usize>,
+    keys: least::Keys,
+    bound: Option<Vec<u8>>,
+    /// The key of the row being offered, reused.
+    key: Vec<u8>,
+}
+
+/// Where in A the `i`-th pick of a part's list is: found through A's index,
+/// or in the fused sweep, kept in `at`.
+fn pick_at(ctx: &JoinCtx, at: &[usize], i: usize, pick: Pick) -> usize {
+    match ctx.ai {
+        Some(ai) => ai.row_at.get(pick.row as usize) as usize,
+        None => at[i],
+    }
+}
+
+/// Offers `pick`, A's row at `at`, to one of a part's lists, and says
+/// whether the list took it. An export's list takes every pick. A report's
+/// keeps the `cap + 1` least keys: it holds up to twice that, and when full
+/// keeps the least ([`least_takes`]), and from then on turns away every row
+/// whose key is at or past the greatest it kept. Until a list first fills,
+/// this costs [`add_pick`] (and a push, in the fused sweep).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn take_pick(
+    ctx: &JoinCtx,
+    list: &mut Vec<Pick>,
+    keys: &mut PickKeys,
+    refused: &mut Option<Error>,
+    pick: Pick,
+    at: usize,
+    what: &'static str,
+) -> bool {
+    if ctx.exporting {
+        return add_pick(list, refused, pick, ctx, what);
+    }
+    let bounded = keys.bound.is_some() || list.len() >= held_picks(ctx.cap, false);
+    if bounded && !least_takes(ctx, list, keys, refused, at, what) {
+        return false;
+    }
+    if !add_pick(list, refused, pick, ctx, what) {
+        return false;
+    }
+    if bounded || ctx.ai.is_none() {
+        return keep_pick_key(ctx, list, keys, refused, at, what);
+    }
+    true
+}
+
+/// What [`take_pick`] keeps beside a pick it took: its key, once the list
+/// keeps keys, and in the fused sweep where its row is.
+#[cold]
+#[inline(never)]
+fn keep_pick_key(
+    ctx: &JoinCtx,
+    list: &mut Vec<Pick>,
+    keys: &mut PickKeys,
+    refused: &mut Option<Error>,
+    at: usize,
+    what: &'static str,
+) -> bool {
+    let kept = (|| {
+        if keys.bound.is_some() {
+            keys.keys.push(&keys.key, what)?;
+        }
+        if ctx.ai.is_none() {
+            alloc::push_upto(&mut keys.at, at, held_picks(ctx.cap, false), what)?;
+        }
+        Ok(())
+    })();
+    match kept {
+        Ok(()) => true,
+        Err(e) => {
+            list.pop();
+            *refused = Some(e);
+            false
+        }
+    }
+}
+
+/// [`take_pick`]'s comparisons, out of its line: trims a full list to its
+/// `cap + 1` least keys, and says whether the row at `at` comes before the
+/// greatest of them, its key left in `keys.key`.
+#[cold]
+#[inline(never)]
+fn least_takes(
+    ctx: &JoinCtx,
+    list: &mut Vec<Pick>,
+    keys: &mut PickKeys,
+    refused: &mut Option<Error>,
+    at: usize,
+    what: &'static str,
+) -> bool {
+    if refused.is_some() {
+        return false;
+    }
+    match least_takes_checked(ctx, list, keys, at, what) {
+        Ok(takes) => takes,
+        Err(e) => {
+            *refused = Some(e);
+            false
+        }
+    }
+}
+
+fn least_takes_checked(
+    ctx: &JoinCtx,
+    list: &mut Vec<Pick>,
+    keys: &mut PickKeys,
+    at: usize,
+    what: &'static str,
+) -> Result<bool> {
+    if list.len() >= held_picks(ctx.cap, false) {
+        trim_picks(ctx, list, keys, what)?;
+    }
+    let Some(bound) = &keys.bound else {
+        return Ok(true);
+    };
+    keys.key.clear();
+    encode_key(ctx.a, at, ctx.key_size, ctx.opt, &mut keys.key)?;
+    Ok(keys.key < *bound)
+}
+
+/// Keeps the `cap + 1` picks of `list` with the least keys, in the order
+/// they were taken, and remembers the greatest of them as the list's bound.
+/// The keys are encoded the first time, and kept from then on.
+fn trim_picks(
+    ctx: &JoinCtx,
+    list: &mut Vec<Pick>,
+    keys: &mut PickKeys,
+    what: &'static str,
+) -> Result<()> {
+    let want = ctx.cap.saturating_add(1);
+    if list.len() <= want {
+        return Ok(());
+    }
+    if keys.keys.len() < list.len() {
+        debug_assert_eq!(keys.keys.len(), 0);
+        for (i, &pick) in list.iter().enumerate() {
+            let at = pick_at(ctx, &keys.at, i, pick);
+            keys.keys.push_with(what, |out| {
+                encode_key(ctx.a, at, ctx.key_size, ctx.opt, out)
+            })?;
+        }
+    }
+    if let Some((order, bound)) = least::least_of(&keys.keys, want, what)? {
+        least::compact(list, &order);
+        keys.keys.compact(&order);
+        if !keys.at.is_empty() {
+            least::compact(&mut keys.at, &order);
+        }
+        keys.bound = Some(bound);
+    }
+    Ok(())
+}
+
+/// Trims a joined part's lists to their `cap + 1` least keys and lets go of
+/// where their rows are: what is merged of a part is its lists, and a part
+/// held up to twice that.
+fn settle_picks(ctx: &JoinCtx, part: &mut Part) -> Result<()> {
+    if ctx.exporting {
+        return Ok(());
+    }
+    for (list, keys, what) in [
+        (&mut part.changed, &mut part.changed_keys, CHANGED_PICKS),
+        (&mut part.removed, &mut part.removed_keys, REMOVED_PICKS),
+    ] {
+        trim_picks(ctx, list, keys, what)?;
+        *keys = PickKeys::default();
+    }
+    Ok(())
 }
 
 /// Adds `pick` to one of a part's lists, and says whether it did.
@@ -3197,7 +3448,7 @@ fn add_pick(
         if refused.is_some() {
             return false;
         }
-        if let Err(e) = alloc::room_upto(list, most_picks(ctx.cap, ctx.exporting), what) {
+        if let Err(e) = alloc::room_upto(list, held_picks(ctx.cap, ctx.exporting), what) {
             *refused = Some(e);
             return false;
         }
@@ -3218,6 +3469,9 @@ struct Part {
     filled_per: Vec<i64>,
     changed: Vec<Pick>,
     removed: Vec<Pick>,
+    /// What keeps `changed` and `removed` to their least keys.
+    changed_keys: PickKeys,
+    removed_keys: PickKeys,
     changed_total: i64,
     removed_total: i64,
     /// The rows the report may show, copied while the fused sweep has them in
@@ -3396,6 +3650,9 @@ fn ways_for(keys: usize) -> usize {
 /// builds one too, so both paths join a row with the same code.
 struct JoinCtx<'a> {
     a: &'a Side,
+    /// A's index, where the join runs after it is built: a pick's row is
+    /// then found through it. `None` in the fused sweep, which builds it.
+    ai: Option<&'a RowIndex>,
     b: &'a Side,
     bi: &'a RowIndex,
     opt: &'a Options,
@@ -3569,6 +3826,8 @@ impl Part {
             filled_per: alloc::filled(0, nc, TALLIES)?,
             changed: Vec::new(),
             removed: Vec::new(),
+            changed_keys: PickKeys::default(),
+            removed_keys: PickKeys::default(),
             changed_total: 0,
             removed_total: 0,
             kept: Kept {
@@ -3777,12 +4036,13 @@ fn join_row(
         Fast::Missed => {
             out.removed_total += 1;
             if ctx.keep_picks
-                && (ctx.exporting || out.removed.len() <= ctx.cap)
-                && add_pick(
+                && take_pick(
+                    ctx,
                     &mut out.removed,
+                    &mut out.removed_keys,
                     &mut out.refused,
                     Pick { row, mate: -1 },
-                    ctx,
+                    from,
                     REMOVED_PICKS,
                 )
                 && out.kept.on
@@ -3870,12 +4130,13 @@ fn join_row(
     ) else {
         out.removed_total += 1;
         if ctx.keep_picks
-            && (ctx.exporting || out.removed.len() <= ctx.cap)
-            && add_pick(
+            && take_pick(
+                ctx,
                 &mut out.removed,
+                &mut out.removed_keys,
                 &mut out.refused,
                 Pick { row, mate: -1 },
-                ctx,
+                from,
                 REMOVED_PICKS,
             )
             && out.kept.on
@@ -3957,12 +4218,13 @@ fn join_row(
     if any {
         out.changed_total += 1;
         if ctx.keep_picks
-            && (ctx.exporting || out.changed.len() <= ctx.cap)
-            && add_pick(
+            && take_pick(
+                ctx,
                 &mut out.changed,
+                &mut out.changed_keys,
                 &mut out.refused,
                 Pick { row, mate },
-                ctx,
+                from,
                 CHANGED_PICKS,
             )
             && out.kept.on
@@ -3974,9 +4236,18 @@ fn join_row(
     mate
 }
 
+/// The most rows of one side a part copies: a list that keeps the least keys
+/// takes a row it later drops, and a row not copied is read from the file.
+fn kept_most(cap: usize) -> usize {
+    held_picks(cap, false).saturating_mul(2)
+}
+
 /// Copies A's row `row`, bytes `from..end`, into the part's kept rows.
 fn keep_a(ctx: &JoinCtx, out: &mut Part, row: i32, from: usize, end: usize) {
     let kept = &mut out.kept;
+    if kept.a_rows.len() >= kept_most(ctx.cap) {
+        return;
+    }
     let bytes = &ctx.a.slab.data()[from..end];
     Kept::copy(
         &mut kept.on,
@@ -3996,6 +4267,9 @@ fn keep_b(ctx: &JoinCtx, out: &mut Part, row: i32) {
         row_end(ctx.bi, row, data.len()),
     );
     let kept = &mut out.kept;
+    if kept.b_rows.len() >= kept_most(ctx.cap) {
+        return;
+    }
     Kept::copy(
         &mut kept.on,
         &mut kept.b,
@@ -4105,6 +4379,7 @@ fn join_setup<'a>(
 
     let ctx = JoinCtx {
         a,
+        ai: None,
         b,
         bi,
         opt,
@@ -4137,7 +4412,8 @@ fn join(
     exporting: bool,
     threads: usize,
 ) -> Result<PackedReport> {
-    let (ctx, seen) = join_setup(a, b, bi, opt, compared.len(), exporting);
+    let (mut ctx, seen) = join_setup(a, b, bi, opt, compared.len(), exporting);
+    ctx.ai = Some(ai);
     // With no rows to list, the bitmap only counts B's unmatched keys, and
     // that count is B's keys less the matched ones: a key of A matches at most
     // one key of B, and no two keys of A the same one. So nothing is marked.
@@ -4180,6 +4456,7 @@ fn join(
                 &seen,
             );
         }
+        settle_picks(&ctx, &mut out)?;
         Ok(out)
     };
 
@@ -4237,16 +4514,49 @@ fn join_tail(
     let b_keys = bi.first_row.len();
     let b_ways = if seen.is_empty() { 0 } else { ways_for(b_keys) };
 
+    // A pick's key, A's row's or B's, for the lists that keep the least keys.
+    let a_key = |p: &Pick, out: &mut Vec<u8>| {
+        encode_key(
+            a,
+            ai.row_at.get(p.row as usize) as usize,
+            key_size,
+            opt,
+            out,
+        )
+    };
+    let b_key = |p: &Pick, out: &mut Vec<u8>| {
+        encode_key(
+            b,
+            bi.row_at.get(p.row as usize) as usize,
+            key_size,
+            opt,
+            out,
+        )
+    };
     let b_range = |p: usize| -> Result<Capped> {
         let mut added = Capped::new(cap, exporting, keep_picks, ADDED_PICKS);
+        // A report's list keeps the least keys; an export's, every row.
+        let mut least =
+            (keep_picks && !exporting).then(|| Least::new(cap.saturating_add(1), ADDED_PICKS));
+        let mut key = b_key;
         let lo = b_keys * p / b_ways;
         let hi = b_keys * (p + 1) / b_ways;
         // `first_row` is in file order, so the bits are read in ascending order
         // and this walk is sequential where the probe it replaces was random.
         for &row in &bi.first_row[lo..hi] {
             if !matched_already(row) {
-                added.push(Pick { row, mate: -1 })?;
+                let pick = Pick { row, mate: -1 };
+                match &mut least {
+                    Some(least) => {
+                        added.total += 1;
+                        least.offer(pick, &mut key)?;
+                    }
+                    None => added.push(pick)?,
+                }
             }
+        }
+        if let Some(least) = least {
+            added.held = least.finish(&mut key)?;
         }
         Ok(added)
     };
@@ -4278,6 +4588,7 @@ fn join_tail(
         keep_picks,
         ADDED_PICKS,
         chunks.iter().map(|c| (c.held.as_slice(), c.total)),
+        b_key,
     )?;
     drop(chunks);
     if seen.is_empty() {
@@ -4286,7 +4597,7 @@ fn join_tail(
 
     phases.mark("  join chunks (par)");
     // Merged in chunk order, so the rows kept under the cap are the same rows
-    // one thread would have kept.
+    // one thread would have kept: the least keys, a tie to the earlier row.
     let changed = Capped::merged(
         cap,
         exporting,
@@ -4295,6 +4606,7 @@ fn join_tail(
         parts
             .iter()
             .map(|p| (p.changed.as_slice(), p.changed_total)),
+        a_key,
     )?;
     let removed = Capped::merged(
         cap,
@@ -4304,6 +4616,7 @@ fn join_tail(
         parts
             .iter()
             .map(|p| (p.removed.as_slice(), p.removed_total)),
+        a_key,
     )?;
     let mut matched = 0i64;
     let mut changed_per = alloc::filled(0i64, nc, TALLIES)?;
@@ -5050,21 +5363,27 @@ impl PickList {
 
     fn take(self, part: &mut Part) -> Vec<Pick> {
         match self {
-            PickList::Changed => std::mem::take(&mut part.changed),
-            PickList::Removed => std::mem::take(&mut part.removed),
+            PickList::Changed => {
+                part.changed_keys = PickKeys::default();
+                std::mem::take(&mut part.changed)
+            }
+            PickList::Removed => {
+                part.removed_keys = PickKeys::default();
+                std::mem::take(&mut part.removed)
+            }
         }
     }
 }
 
 /// The rows one list of the report keeps, from the fused sweep's parts.
 ///
-/// The ordinary join's list is the first `cap + 1` rows to land in it, in file
-/// order, among the rows that are their key's first. Each sweep part kept its
-/// chunk's first `cap + 1`, repeats included, so dropping the repeats leaves
-/// every first row up to the last one the part held -- and if the part stopped
-/// keeping, the places the repeats held may belong to rows after that one.
-/// Those rows are joined again, from there until the list is full: a little of
-/// A read twice, against all of it.
+/// The ordinary join's list is the `cap + 1` rows with the least keys among
+/// the rows that are their key's first. Each sweep part kept its chunk's
+/// least `cap + 1`, repeats included: dropping the repeats leaves the least
+/// of the part's first rows where the part kept every row it found, or kept
+/// no repeat. Otherwise the places the repeats held may belong to rows the
+/// part turned away, so that part's rows are joined again, repeats passed
+/// over -- a part of A read twice, against all of it.
 fn fused_picks(
     ctx: &JoinCtx,
     ai: &RowIndex,
@@ -5077,32 +5396,30 @@ fn fused_picks(
     let repeat = |row: usize| ai.later.binary_search(&(row as i32)).is_ok();
     let data_len = ctx.a.slab.data().len();
     let runs_len = ctx.runs.as_ref().map_or(0, Runs::len);
-    // Sized once: no more than the cap takes, nor than the parts found.
-    let found: i64 = parts.iter().map(|s| list.of(&s.part).1).sum();
-    let mut out = alloc::sized(want.min(found.max(0) as usize), list.what())?;
+    let mut key = |p: &Pick, out: &mut Vec<u8>| {
+        encode_key(
+            ctx.a,
+            ai.row_at.get(p.row as usize) as usize,
+            ctx.key_size,
+            ctx.opt,
+            out,
+        )
+    };
+    let mut least = Least::new(want, list.what());
     for swept in parts {
-        if out.len() >= want {
-            break;
-        }
         let (held, total) = list.of(&swept.part);
-        for pick in held {
-            if out.len() >= want {
-                break;
+        let turned_away = total > held.len() as i64;
+        if !(turned_away && held.iter().any(|p| repeat(p.row as usize))) {
+            for pick in held {
+                if !repeat(pick.row as usize) {
+                    least.offer(*pick, &mut key)?;
+                }
             }
-            if !repeat(pick.row as usize) {
-                alloc::push_upto(&mut out, *pick, want, list.what())?;
-            }
-        }
-        if out.len() >= want || total <= held.len() as i64 {
             continue;
         }
-        let from = held.last().map_or(swept.rows.start, |p| p.row as usize + 1);
         let mut part = Part::blank(ctx.nc)?;
         let mut scratch = RowScratch::new(ctx.width, runs_len)?;
-        for row in from..swept.rows.end {
-            if out.len() >= want {
-                break;
-            }
+        for row in swept.rows.clone() {
             if repeat(row) {
                 continue;
             }
@@ -5120,11 +5437,11 @@ fn fused_picks(
             );
             part.refusal()?;
             for pick in list.take(&mut part) {
-                alloc::push_upto(&mut out, pick, want, list.what())?;
+                least.offer(pick, &mut key)?;
             }
         }
     }
-    Ok(out)
+    least.finish(&mut key)
 }
 
 /// Bytes of A to read ahead per row of B while B's rows are inserted: the

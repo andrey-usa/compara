@@ -1,0 +1,305 @@
+//! Which rows a capped report section shows: the `cap` least by key, the
+//! order every engine sorts a section in, whatever order the rows were found
+//! in. An engine that sorts every row (native) or reads them in key order
+//! (sortmerge) has them first; one that finds them in file order keeps the
+//! least so far, in memory bounded by the cap rather than by the file, so
+//! that which rows a report shows does not depend on `--engine`.
+//!
+//! A list holds up to twice what it keeps. When it fills, the `want` least
+//! are found with a selection (linear, not a sort) and the rest dropped, and
+//! the greatest key kept becomes a bound: a row at or past it can never be
+//! shown, so it is turned away on one comparison. A row offered later than
+//! another breaks a tie in the other's favour, as a row's place does in the
+//! sorts.
+
+use crate::alloc;
+use crate::error::Result;
+
+/// Appends one key cell to `out`, encoded so that two keys' encodings, each
+/// a run of cells, compare byte by byte as the report orders keys: cell by
+/// cell, a value by its bytes, an absent value after every present one.
+///
+/// A present value is 1, its bytes with each 0 written as 0 255, then 0 0, so
+/// that a value sorts before every longer value it begins; an absent one is 2.
+#[inline]
+pub fn encode_cell(out: &mut Vec<u8>, cell: Option<&[u8]>, what: &str) -> Result<()> {
+    let Some(bytes) = cell else {
+        return alloc::push(out, 2, what);
+    };
+    alloc::room(out, bytes.len() + 3, what)?;
+    out.push(1);
+    if bytes.contains(&0) {
+        for &b in bytes {
+            alloc::push(out, b, what)?;
+            if b == 0 {
+                alloc::push(out, 255, what)?;
+            }
+        }
+    } else {
+        out.extend_from_slice(bytes);
+    }
+    out.extend_from_slice(&[0, 0]);
+    Ok(())
+}
+
+/// [`encode_cell`] of a present value known to hold no zero byte (ASCII
+/// text from 1 to 127, say), without looking for one.
+#[inline]
+pub fn encode_plain(out: &mut Vec<u8>, bytes: &[u8], what: &str) -> Result<()> {
+    debug_assert!(!bytes.contains(&0));
+    alloc::room(out, bytes.len() + 3, what)?;
+    out.push(1);
+    out.extend_from_slice(bytes);
+    out.extend_from_slice(&[0, 0]);
+    Ok(())
+}
+
+/// Whether `bytes` are ASCII with no zero byte: text [`encode_plain`] takes
+/// as it is, and that a cell's decoding leaves as it is.
+#[inline]
+pub fn plain_ascii(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| b.wrapping_sub(1) < 0x7f)
+}
+
+/// The most a list holds before it is trimmed.
+pub fn held_most(want: usize) -> usize {
+    want.saturating_mul(2).max(2)
+}
+
+/// Encoded keys end to end, one an item of a list.
+#[derive(Default)]
+pub struct Keys {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl Keys {
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub fn get(&self, i: usize) -> &[u8] {
+        let from = if i == 0 { 0 } else { self.ends[i - 1] };
+        &self.bytes[from..self.ends[i]]
+    }
+
+    /// Appends the key `encode` writes.
+    pub fn push_with(
+        &mut self,
+        what: &str,
+        encode: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        encode(&mut self.bytes)?;
+        alloc::push(&mut self.ends, self.bytes.len(), what)
+    }
+
+    pub fn push(&mut self, key: &[u8], what: &str) -> Result<()> {
+        self.push_with(what, |out| {
+            alloc::room(out, key.len(), what)?;
+            out.extend_from_slice(key);
+            Ok(())
+        })
+    }
+
+    /// Keeps the keys at `order` (ascending), in that order, in place.
+    pub fn compact(&mut self, order: &[u32]) {
+        let mut to = 0;
+        for (j, &i) in order.iter().enumerate() {
+            let i = i as usize;
+            let from = if i == 0 { 0 } else { self.ends[i - 1] };
+            let end = self.ends[i];
+            // `order` ascends, so a key moves down over bytes already read.
+            self.bytes.copy_within(from..end, to);
+            to += end - from;
+            self.ends[j] = to;
+        }
+        self.bytes.truncate(to);
+        self.ends.truncate(order.len());
+    }
+}
+
+/// Which `want` of the items whose keys `keys` holds have the least keys, in
+/// the order they were held, and the greatest key among them; `None` where
+/// there are no more than `want`, so every item is kept.
+pub fn least_of(keys: &Keys, want: usize, what: &str) -> Result<Option<(Vec<u32>, Vec<u8>)>> {
+    let n = keys.len();
+    if n <= want {
+        return Ok(None);
+    }
+    debug_assert!(want >= 1 && n <= u32::MAX as usize);
+    let mut order: Vec<u32> = alloc::sized(n, what)?;
+    order.extend(0..n as u32);
+    // The place as the last key: no two compare equal, and a tie goes to the
+    // item held first.
+    let of = |i: u32| keys.get(i as usize);
+    order.select_nth_unstable_by(want - 1, |&x, &y| of(x).cmp(of(y)).then(x.cmp(&y)));
+    let greatest = of(order[want - 1]);
+    let mut bound: Vec<u8> = alloc::sized(greatest.len(), what)?;
+    bound.extend_from_slice(greatest);
+    // Back in the order held: marked, then read off, rather than sorted.
+    let mut kept = alloc::filled(false, n, what)?;
+    for &i in &order[..want] {
+        kept[i as usize] = true;
+    }
+    order.clear();
+    order.extend((0..n as u32).filter(|&i| kept[i as usize]));
+    Ok(Some((order, bound)))
+}
+
+/// Keeps the items at `order` (ascending), in that order, in place.
+pub fn compact<T: Copy>(items: &mut Vec<T>, order: &[u32]) {
+    for (to, &from) in order.iter().enumerate() {
+        items[to] = items[from as usize];
+    }
+    items.truncate(order.len());
+}
+
+/// A list that keeps the `want` items with the least keys of all it is
+/// offered, holding no more than [`held_most`] at a time. An item's key is
+/// encoded once: none is until the list first fills, and from then on each
+/// item held keeps its key beside it.
+pub struct Least<T> {
+    want: usize,
+    items: Vec<T>,
+    /// The keys of `items`, once the list has been trimmed; empty before.
+    keys: Keys,
+    /// The greatest key kept at the last trim: an item whose key is not less
+    /// cannot be among the least.
+    bound: Option<Vec<u8>>,
+    /// The key of the item being offered, reused.
+    key: Vec<u8>,
+    what: &'static str,
+}
+
+impl<T: Copy> Least<T> {
+    pub fn new(want: usize, what: &'static str) -> Self {
+        Least {
+            want: want.max(1),
+            items: Vec::new(),
+            keys: Keys::default(),
+            bound: None,
+            key: Vec::new(),
+            what,
+        }
+    }
+
+    /// Offers `item`, whose encoded key `key` appends to a buffer.
+    pub fn offer(
+        &mut self,
+        item: T,
+        key: &mut impl FnMut(&T, &mut Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        let most = held_most(self.want);
+        if let Some(bound) = &self.bound {
+            self.key.clear();
+            key(&item, &mut self.key)?;
+            if self.key >= *bound {
+                return Ok(());
+            }
+            self.keys.push(&self.key, self.what)?;
+        }
+        alloc::push_upto(&mut self.items, item, most, self.what)?;
+        if self.items.len() >= most {
+            self.trim(key)?;
+        }
+        Ok(())
+    }
+
+    fn trim(&mut self, key: &mut impl FnMut(&T, &mut Vec<u8>) -> Result<()>) -> Result<()> {
+        if self.items.len() <= self.want {
+            return Ok(());
+        }
+        if self.keys.len() < self.items.len() {
+            debug_assert_eq!(self.keys.len(), 0);
+            for item in &self.items {
+                self.keys.push_with(self.what, |out| key(item, out))?;
+            }
+        }
+        if let Some((order, bound)) = least_of(&self.keys, self.want, self.what)? {
+            compact(&mut self.items, &order);
+            self.keys.compact(&order);
+            self.bound = Some(bound);
+        }
+        Ok(())
+    }
+
+    /// The `want` least items offered (all of them where there were no more),
+    /// in the order they were offered.
+    pub fn finish(
+        mut self,
+        key: &mut impl FnMut(&T, &mut Vec<u8>) -> Result<()>,
+    ) -> Result<Vec<T>> {
+        self.trim(key)?;
+        Ok(self.items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enc(cells: &[Option<&str>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for c in cells {
+            encode_cell(&mut out, c.map(str::as_bytes), "test").unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn encoded_keys_order_as_the_report_does() {
+        // Cell by cell, by bytes, a prefix first, an absent cell last.
+        let ordered = [
+            enc(&[Some(""), Some("b")]),
+            enc(&[Some("a"), Some("z")]),
+            enc(&[Some("a"), None]),
+            enc(&[Some("a\0"), Some("a")]),
+            enc(&[Some("a\0x"), Some("a")]),
+            enc(&[Some("ab"), Some("")]),
+            enc(&[Some("\u{ff}"), Some("")]),
+            enc(&[None, Some("a")]),
+            enc(&[None, None]),
+        ];
+        for w in ordered.windows(2) {
+            assert!(w[0] < w[1], "{:?} < {:?}", w[0], w[1]);
+        }
+    }
+
+    #[test]
+    fn a_least_list_keeps_the_least_keys_in_the_order_offered() {
+        // Every order of offer, at caps below, at and past the count.
+        let keys: Vec<u32> = (0..200u32).map(|i| (i * 7919) % 200).collect();
+        for want in [1, 2, 3, 7, 64, 199, 200, 300] {
+            let mut least = Least::new(want, "test");
+            let mut key = |k: &u32, out: &mut Vec<u8>| {
+                encode_cell(out, Some(format!("{k:05}").as_bytes()), "test")
+            };
+            for &k in &keys {
+                least.offer(k, &mut key).unwrap();
+            }
+            let got = least.finish(&mut key).unwrap();
+            let mut want_keys: Vec<u32> = keys.clone();
+            want_keys.sort_unstable();
+            want_keys.truncate(want);
+            let mut sorted = got.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, want_keys, "want {want}");
+            // The order they were offered in.
+            let place = |k: &u32| keys.iter().position(|x| x == k).unwrap();
+            assert!(
+                got.windows(2).all(|w| place(&w[0]) < place(&w[1])),
+                "want {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tie_goes_to_the_item_offered_first() {
+        let mut least = Least::new(2, "test");
+        let mut key = |_: &u32, out: &mut Vec<u8>| encode_cell(out, Some(b"same"), "test");
+        for i in 0..10u32 {
+            least.offer(i, &mut key).unwrap();
+        }
+        assert_eq!(least.finish(&mut key).unwrap(), vec![0, 1]);
+    }
+}

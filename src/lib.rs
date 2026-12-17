@@ -32,6 +32,7 @@ pub mod gendata;
 pub(crate) mod guarded;
 pub mod hugepages;
 pub mod keyhash;
+pub(crate) mod least;
 pub mod memory;
 pub mod options;
 pub mod output;

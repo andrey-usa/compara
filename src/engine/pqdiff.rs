@@ -48,6 +48,7 @@ use crate::engine::Stage;
 use crate::engine::sortmerge::{ADDED, Capped as ReportList, PackedReport, REMOVED};
 use crate::error::{Error, Result};
 use crate::keyhash::{self, tail_word};
+use crate::least::{self, Least};
 use crate::memory;
 use crate::options::Options;
 use crate::parallel;
@@ -959,12 +960,30 @@ impl Capped {
     /// first `cap + 1` of their rows -- one past the cap, so a section can
     /// still report that it was truncated. Sized once, from what the lists
     /// hold, rather than doubled into.
+    ///
+    /// Where they hold more than that, the list is the `cap + 1` with the
+    /// least keys of them all ([`least`]), `key` giving a row's.
     fn merged<'p>(
         cap: usize,
-        what: &str,
+        what: &'static str,
         lists: impl Iterator<Item = (&'p [i32], i64)> + Clone,
+        mut key: impl FnMut(&i32, &mut Vec<u8>) -> Result<()>,
     ) -> Result<Capped> {
         let held: usize = lists.clone().map(|(rows, _)| rows.len()).sum();
+        if held > cap.saturating_add(1) {
+            let mut least = Least::new(cap.saturating_add(1), what);
+            let mut total = 0;
+            for (rows, t) in lists {
+                for row in rows {
+                    least.offer(*row, &mut key)?;
+                }
+                total += t;
+            }
+            return Ok(Capped {
+                held: least.finish(&mut key)?,
+                total,
+            });
+        }
         let most = held.min(cap.saturating_add(1));
         let mut out = Capped {
             held: alloc::sized(most, what)?,
@@ -1082,6 +1101,56 @@ impl Cells {
 
 /// One compared column's cells of the changed pairs: A's, then B's.
 type Sides = (Cells, Cells);
+
+/// What a refusal to hold the report rows' keys names.
+const PICK_KEYS: &str = "the keys of the report's rows";
+
+/// Appends the key of row `row` of `s` to `out`, encoded for [`least`]: each
+/// key cell as the report holds it ([`render`]), so that the rows a list
+/// keeps are the rows its section, sorted by key ([`key_order`]), starts with.
+fn encode_key(
+    s: &KeySide<'_>,
+    key_size: usize,
+    row: usize,
+    opt: &Options,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    for col in &s.col[..key_size] {
+        let cell = col.at(row);
+        // Text with nothing to normalise or replace is its own bytes, as
+        // `render` writes it.
+        if cell.kind.is_none() && !needs_normalising(opt) {
+            if cell.null || cell.bytes.is_empty() {
+                least::encode_cell(out, None, PICK_KEYS)?;
+                continue;
+            }
+            if least::plain_ascii(cell.bytes) {
+                least::encode_plain(out, cell.bytes, PICK_KEYS)?;
+                continue;
+            }
+            if std::str::from_utf8(cell.bytes).is_ok() {
+                least::encode_cell(out, Some(cell.bytes), PICK_KEYS)?;
+                continue;
+            }
+        }
+        // Rendered in place, then made the cell's encoding; a value with a
+        // zero byte in it, which never a word and seldom text is, is
+        // rendered again into one of its own.
+        let at = out.len();
+        if !render(cell, opt, out, PICK_KEYS)? {
+            out.truncate(at);
+            least::encode_cell(out, None, PICK_KEYS)?;
+        } else if out[at..].contains(&0) {
+            let text = out.split_off(at);
+            least::encode_cell(out, Some(&text), PICK_KEYS)?;
+        } else {
+            alloc::room(out, 3, PICK_KEYS)?;
+            out.insert(at, 1);
+            out.extend_from_slice(&[0, 0]);
+        }
+    }
+    Ok(())
+}
 
 /// Appends a cell as the text its [`value_of`] reads as, without the string,
 /// and says whether it is present.
@@ -1696,7 +1765,7 @@ pub(crate) fn compare_staged(
     // Both directions split over contiguous ranges of one side's distinct keys.
     // Each range accumulates into its own lists, and the ranges merge in order,
     // so which rows survive the report cap is the same as one thread would have
-    // kept.
+    // kept: the least keys, a tie to the earlier row.
     #[derive(Default)]
     struct Part {
         pa: Vec<i32>,
@@ -1746,8 +1815,17 @@ pub(crate) fn compare_staged(
     // B's rows against A's, and A's against B's: the table's side first.
     let a_probes_b = KeyEq::new(&as_id, &b_keys, &a_keys, opt);
     let b_probes_a = KeyEq::new(&as_id, &a_keys, &b_keys, opt);
+    // A row's key, for the lists that keep the least keys: a report's, where
+    // it shows rows. An export's lists are every row, and `--summary` keeps
+    // the first rows it meets, which nothing reads.
+    let a_key = |r: &i32, out: &mut Vec<u8>| encode_key(&a_keys, key_size, *r as usize, opt, out);
+    let b_key = |r: &i32, out: &mut Vec<u8>| encode_key(&b_keys, key_size, *r as usize, opt, out);
     let a_range = |p: usize| -> Result<Part> {
         let mut out = Part::default();
+        let mut least = opt
+            .row_lists
+            .then(|| Least::new(cap.saturating_add(1), REMOVED_LIST));
+        let mut key = a_key;
         let lo = ai.firsts.len() * p / a_ways;
         let hi = ai.firsts.len() * (p + 1) / a_ways;
         alloc::grow(&mut out.pa, hi - lo, "one matched row per key, A side")?;
@@ -1763,7 +1841,9 @@ pub(crate) fn compare_staged(
             let mate = lookup(&bi, &a_probes_b, row as usize, ai.hashes[at]);
             if mate < 0 {
                 out.total += 1;
-                if out.held.len() <= cap {
+                if let Some(least) = &mut least {
+                    least.offer(row, &mut key)?;
+                } else if out.held.len() <= cap {
                     alloc::push_upto(&mut out.held, row, cap.saturating_add(1), REMOVED_LIST)?;
                 }
                 if exporting {
@@ -1774,10 +1854,17 @@ pub(crate) fn compare_staged(
             out.pa.push(row);
             out.pb.push(mate);
         }
+        if let Some(least) = least {
+            out.held = least.finish(&mut key)?;
+        }
         Ok(out)
     };
     let b_range = |p: usize| -> Result<Part> {
         let mut out = Part::default();
+        let mut least = opt
+            .row_lists
+            .then(|| Least::new(cap.saturating_add(1), ADDED_LIST));
+        let mut key = b_key;
         let lo = bi.firsts.len() * p / b_ways;
         let hi = bi.firsts.len() * (p + 1) / b_ways;
         for at in lo..hi {
@@ -1792,12 +1879,17 @@ pub(crate) fn compare_staged(
                 continue;
             }
             out.total += 1;
-            if out.held.len() <= cap {
+            if let Some(least) = &mut least {
+                least.offer(row, &mut key)?;
+            } else if out.held.len() <= cap {
                 alloc::push_upto(&mut out.held, row, cap.saturating_add(1), ADDED_LIST)?;
             }
             if exporting {
                 alloc::push(&mut out.all, row, "the added rows")?;
             }
+        }
+        if let Some(least) = least {
+            out.held = least.finish(&mut key)?;
         }
         Ok(out)
     };
@@ -1826,6 +1918,7 @@ pub(crate) fn compare_staged(
         cap,
         ADDED_LIST,
         b_parts.iter().map(|p| (p.held.as_slice(), p.total)),
+        b_key,
     )?;
     let mut added_found: Vec<usize> = Vec::new();
     for p in &b_parts {
@@ -1839,6 +1932,7 @@ pub(crate) fn compare_staged(
         cap,
         REMOVED_LIST,
         a_parts.iter().map(|p| (p.held.as_slice(), p.total)),
+        a_key,
     )?;
     let mut removed_found: Vec<usize> = Vec::new();
     {
@@ -1917,6 +2011,9 @@ pub(crate) fn compare_staged(
     let compared = &resolved.compared;
     let (pa, pb) = (&pair_a, &pair_b);
     let (added_held, removed_held) = (&added.held, &removed.held);
+    // A matched pair's key, A's row's, for the lists that keep the least keys.
+    let pair_key =
+        |p: &usize, out: &mut Vec<u8>| encode_key(&a_keys, key_size, pa[*p] as usize, opt, out);
     // The export's changed rows need every compared column's cell at the pairs
     // that changed, which are known only after every column is compared. Two
     // ways to have them then: read each column a second time, or keep the
@@ -2189,9 +2286,23 @@ pub(crate) fn compare_staged(
                 hits
             };
 
-            // The report's first `cap + 1` changed cells, sized once: up to
-            // fifty thousand of them, a few megabytes a column.
+            // The report's changed cells, sized once: up to fifty thousand of
+            // them, a few megabytes a column. Where the column differs in more
+            // pairs than that, the pairs with the least keys: the report shows
+            // the changed pairs with the least keys, and each of those where
+            // this column differs is among this column's least.
             let most = hits.len().min(cap.saturating_add(1));
+            let shown = if opt.row_lists && hits.len() > most {
+                let mut least = Least::new(most, "the changed cells the report shows");
+                let mut key = pair_key;
+                for &p in &hits {
+                    least.offer(p, &mut key)?;
+                }
+                least.finish(&mut key)?
+            } else {
+                Vec::new()
+            };
+            let mut next = shown.iter().copied().peekable();
             alloc::grow(&mut out.held, most, "the changed cells the report shows")?;
             out.held_a = Cells::with_room(most, CHANGED_CELL)?;
             out.held_b = Cells::with_room(most, CHANGED_CELL)?;
@@ -2206,7 +2317,12 @@ pub(crate) fn compare_staged(
                     out.filled += 1;
                 }
                 out.bits[p >> 6] |= 1u64 << (p & 63);
-                if out.held.len() <= cap {
+                let held = if shown.is_empty() {
+                    out.held.len() <= cap
+                } else {
+                    next.next_if_eq(&p).is_some()
+                };
+                if held {
                     out.held_a.push(x, opt)?;
                     out.held_b.push(y, opt)?;
                     out.held.push(p);
@@ -2298,15 +2414,34 @@ pub(crate) fn compare_staged(
             *w |= *v;
         }
     }
-    let mut changed_total = 0i64;
-    let mut keep: Vec<usize> = Vec::new(); // the first cap+1 changed pairs, in pair order
-    for (w, &word) in any.iter().enumerate() {
-        changed_total += word.count_ones() as i64;
-        let mut bits = word;
-        while bits != 0 && keep.len() <= cap {
-            let bit = bits.trailing_zeros() as usize;
-            alloc::push(&mut keep, w * 64 + bit, "the changed rows the report shows")?;
-            bits &= bits - 1;
+    // The changed pairs the report shows, in pair order: the first cap+1, or
+    // where there are more, the cap+1 with the least keys. Each of those is
+    // among the least of a column it differs in, which that column holds, so
+    // they are chosen from what the columns hold, not from every changed pair.
+    let changed_total: i64 = any.iter().map(|w| w.count_ones() as i64).sum();
+    let mut keep: Vec<usize> = Vec::new();
+    if opt.row_lists && changed_total > cap as i64 + 1 {
+        const SHOWN: &str = "the changed rows the report shows";
+        let mut held: Vec<usize> = alloc::sized(cols.iter().map(|c| c.held.len()).sum(), SHOWN)?;
+        for c in &cols {
+            held.extend_from_slice(&c.held);
+        }
+        held.sort_unstable();
+        held.dedup();
+        let mut least = Least::new(cap.saturating_add(1), SHOWN);
+        let mut key = |p: &usize, out: &mut Vec<u8>| pair_key(p, out);
+        for p in held {
+            least.offer(p, &mut key)?;
+        }
+        keep = least.finish(&mut key)?;
+    } else {
+        for (w, &word) in any.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 && keep.len() <= cap {
+                let bit = bits.trailing_zeros() as usize;
+                alloc::push(&mut keep, w * 64 + bit, "the changed rows the report shows")?;
+                bits &= bits - 1;
+            }
         }
     }
 
