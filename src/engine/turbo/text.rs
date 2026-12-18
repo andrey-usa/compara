@@ -4845,8 +4845,12 @@ mod tests {
             let bytes: Vec<u8> = json_string(k.as_bytes()).collect();
             String::from_utf8_lossy(&bytes).into_owned()
         };
+        // Miri interprets every step: under it, a tenth of the names, each
+        // still past the stack buffer, so the lookup's code runs as natively
+        // and the night's run keeps within its 45 minutes.
+        let names = if cfg!(miri) { 40 } else { 400 };
         let (mut written, mut wanted) = (Vec::new(), Vec::new());
-        for i in 0..400 {
+        for i in 0..names {
             let (head, tail) = (half(), half());
             let k = format!("{head}\\u0078{tail}");
             if i % 2 == 0 {
@@ -4870,7 +4874,7 @@ mod tests {
                 found += slot.is_some() as usize;
             }
             NAMES_AS_READ.with(|c| c.set(false));
-            assert_eq!(found, 200);
+            assert_eq!(found, names / 2);
         }
     }
 

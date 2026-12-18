@@ -941,8 +941,13 @@ mod tests {
                 _ => b'x',
             })
             .collect();
+        // Under Miri, which interprets every step, every 13th end (and the
+        // last): 13 is prime to every block and vector width, so the ends
+        // still fall at each offset within them, at a thirteenth of the cost.
+        let stride = if cfg!(miri) { 13 } else { 1 };
         for from in [0, 1, 2, 222, 223, 224, 225, 447, 448, 449, 600, 1199] {
-            for end in from..=long.len() {
+            let ends = (from..=long.len()).step_by(stride).chain([long.len()]);
+            for end in ends {
                 let got = count_lines(&long, from, end);
                 assert_eq!(got, want(&long, from, end), "{from}..{end}");
             }
