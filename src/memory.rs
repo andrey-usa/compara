@@ -1715,7 +1715,9 @@ fn zstd_frames(path: &std::path::Path, bytes: u64) -> Option<ZstdFrames> {
         }
         // Frame header descriptor, window descriptor, dictionary id, content size.
         let mut h = [0u8; 14];
-        let n = (bytes - at - 4).min(14) as usize;
+        // `bytes` is the size the walk started from: a file grown since may
+        // still read past it, so the header's room is counted from it alone.
+        let n = bytes.saturating_sub(at + 4).min(14) as usize;
         read(at + 4, &mut h[..n])?;
         let fhd = *h.first()?;
         if fhd & 0x08 != 0 {
@@ -3319,6 +3321,23 @@ mod tests {
             Ok(Input::Text { bytes: b, .. })
                 if Some(b) == crate::source::expansion_bound(bytes)
         ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file longer than the size the walk was given (one grown since its
+    /// size was read) gives no estimate past that size, and no overflow.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_grown_past_its_size_gives_no_estimate() {
+        let dir = std::env::temp_dir().join(format!("compara-grown-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("grown.csv.zst");
+        let one = zstd::bulk::compress(b"id,v\n1,2\n", 3).unwrap();
+        std::fs::write(&p, &one).unwrap();
+        assert!(zstd_frames(&p, one.len() as u64).is_some());
+        for short in [1, 2, 4, 5, 7] {
+            assert_eq!(zstd_frames(&p, short), None, "{short}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
