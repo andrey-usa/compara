@@ -123,6 +123,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A CSV file with tens of thousands of columns could abort `sortmerge`
+  under a heap limit (`ulimit -d`, or a container's) on a busy machine:
+  exit 134, "memory allocation of 131072 bytes failed" for a pair of
+  100,000 columns at 47-52 MB, about 1 run in 700 beside four busy loops.
+  The buffer a row is written through to a sorted run grew to 128 KB with
+  no check while the other side's rows had taken the rest of the heap. It
+  is now taken with a check, as is the list the merge reads a row's cells
+  back into, and a run without the room is refused (exit 2), naming what
+  needed it.
 - `--json` built a `serde_json::Value` of every column's statistics before
   printing it, and a 100,000-column table ran a 96 MB heap limit (`ulimit
   -d`) out while the tree grew ("memory allocation of 632 bytes failed",
