@@ -1601,15 +1601,27 @@ pub(crate) fn compare_staged(
         .map(|n| held(&a_meta, n) + held(&b_meta, n))
         .max()
         .unwrap_or(0);
+    // The refusal names the least budget that passes, from the same figure,
+    // so it says what to do. It does not offer `--engine turbo`: that reader
+    // does not keep to a budget (the 200k-row gate pairs, refused here under
+    // 16 MB, it answers holding 92-126 MB of heap whatever the budget), and
+    // nothing here says how much it would hold.
     if let Some(budget) = memory::stated(opt.memory)
         && floor + per_column > budget
     {
+        let least = (floor + per_column).div_ceil(1 << 20);
+        let set = if opt.memory.is_some() {
+            format!("`--memory {least}M`")
+        } else {
+            format!("`COMPARA_MEMORY={least}M`")
+        };
         return Err(Error::new(format!(
             "comparing these files needs about {} MB here (the key columns and their \
              index, and one column of each file at a time), more than the {} MB budget",
             (floor + per_column) >> 20,
             budget >> 20
-        )));
+        ))
+        .with_hint(format!(": give {set} or more")));
     }
     let lanes = match per_column {
         0 => threads,

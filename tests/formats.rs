@@ -470,10 +470,29 @@ fn a_parquet_pair_keeps_to_a_stated_memory_budget() {
     let mut tight = opt.clone();
     tight.memory = Some(4 << 10);
     let err = compare(&a, &b, &mut tight).expect_err("a 4 KB budget is refused");
-    assert!(
-        err.to_string().contains("more than the 0 MB budget"),
-        "{err}"
-    );
+    let said = err.to_string();
+    assert!(said.contains("more than the 0 MB budget"), "{said}");
+
+    // The refusal names a budget, and that budget is enough.
+    let least: u64 = said
+        .split("`--memory ")
+        .nth(1)
+        .and_then(|rest| rest.split("M`").next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no budget named: {said}"));
+    let mut named = opt.clone();
+    named.memory = Some(least << 20);
+    let got = run(&a, &b, &mut named);
+    assert_eq!(got.meta.engine, "parquet");
+    assert_eq!(whole(&got), want);
+    let mut under = opt.clone();
+    under.memory = Some((least << 20) - (1 << 20));
+    if under.memory != Some(0) {
+        assert!(
+            compare(&a, &b, &mut under).is_err(),
+            "{least} MB was not the least"
+        );
+    }
 
     let mut enough = opt.clone();
     enough.memory = Some(64 << 20);
