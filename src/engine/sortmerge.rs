@@ -1096,6 +1096,13 @@ impl Cursor for MergeCursor {
 fn write_row<W: Write>(w: &mut W, rows: &Packed, row: usize, buf: &mut Vec<u8>) -> Result<()> {
     let (ends, text) = rows.row_raw(row);
     buf.clear();
+    // The lengths are as many as the row's cells, so the buffer is taken
+    // with a refusal, beside promised room. Grown by its pushes, it doubled
+    // to 128 KB for 100,000 cells in the thread writing a run while the
+    // readers' batches had taken the heap to its limit, and aborted ("memory
+    // allocation of 131072 bytes failed": sortmerge at 47-50 MB beside four
+    // busy loops, 2 runs in 1,000).
+    crate::alloc::room(buf, row_lengths_most(ends.len(), text.len()), RUN_WRITTEN)?;
     buf.extend_from_slice(&[0; 4]);
     let mut prev = 0u32;
     for &e in ends {
@@ -1109,10 +1116,25 @@ fn write_row<W: Write>(w: &mut W, rows: &Packed, row: usize, buf: &mut Vec<u8>) 
     let len = buf.len() - 4 + text.len();
     let len = u32::try_from(len).map_err(|_| Error::new("a row holds more than 4 GB of text"))?;
     buf[..4].copy_from_slice(&len.to_le_bytes());
+    debug_assert!(
+        buf.len() <= row_lengths_most(ends.len(), text.len()),
+        "a row's lengths past their bound"
+    );
     w.write_all(buf)?;
     w.write_all(text)?;
     Ok(())
 }
+
+/// The most bytes [`write_row`] writes before a row's text: its length,
+/// and a byte a cell, and one more for every 127 bytes of text. A cell's
+/// length takes `k + 1` bytes only from `128^k - 1` bytes long, which is
+/// at least `127 k`.
+fn row_lengths_most(cells: usize, text: usize) -> usize {
+    4usize.saturating_add(cells).saturating_add(text / 127)
+}
+
+/// What [`write_row`] holds, in a refusal.
+const RUN_WRITTEN: &str = "a row written to a sorted run";
 
 fn push_varint(buf: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
@@ -1151,6 +1173,10 @@ fn read_row<R: BufRead>(
         read_long_row(r, scratch, len)?;
     }
     ends.clear();
+    // A cell's end each, as many as the header's columns: taken with a
+    // refusal, where pushed one at a time they doubled unchecked to 512 KB
+    // for 100,000 cells.
+    crate::alloc::room(ends, width, RUN_ROW)?;
     let mut at = 0usize;
     let mut end = 0usize;
     for _ in 0..width {
@@ -1284,6 +1310,44 @@ mod run_format {
         assert_eq!(p.cell(1, 0), None);
         assert_eq!(p.cell(2, 3), None);
         assert_eq!(p.cell(2, 1), Some("y"));
+    }
+
+    /// Each cell's length takes the bytes its size needs, from one to
+    /// three here, and the lengths stay within the room taken for them
+    /// before the row is written: a length of 127 bytes is the first that
+    /// takes two, one of 16,383 the first that takes three.
+    #[test]
+    fn a_row_s_lengths_stay_within_the_room_taken_for_them() {
+        let sizes = [
+            0, 1, 126, 127, 128, 254, 255, 16_382, 16_383, 16_384, 40_000,
+        ];
+        let cells: Vec<String> = sizes.iter().map(|&n| "x".repeat(n)).collect();
+        let mut rows: Vec<Vec<Option<&str>>> = cells
+            .iter()
+            .map(|c| vec![Some(c.as_str()), None, Some(c.as_str())])
+            .collect();
+        rows.push(cells.iter().map(|c| Some(c.as_str())).collect());
+        rows.push(vec![Some("x"); 100_000]);
+        for row in rows {
+            let mut p = Packed::new(row.len());
+            p.push(row.iter().copied()).unwrap();
+            let (mut out, mut buf) = (Vec::new(), Vec::new());
+            write_row(&mut out, &p, 0, &mut buf).unwrap();
+            let (ends, text) = p.row_raw(0);
+            let most = row_lengths_most(ends.len(), text.len());
+            assert!(
+                buf.len() <= most,
+                "{} bytes of lengths, {most} taken",
+                buf.len()
+            );
+            assert!(buf.capacity() >= most);
+            assert_eq!(buf.len() + text.len(), out.len());
+            let back = read_all(&out, row.len()).unwrap();
+            assert_eq!(
+                (0..row.len()).map(|i| back.cell(0, i)).collect::<Vec<_>>(),
+                row
+            );
+        }
     }
 
     #[test]
