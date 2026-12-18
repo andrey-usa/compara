@@ -5516,6 +5516,7 @@ fn compare_fused(
     total: usize,
     release: bool,
     want_packed: bool,
+    plan: &Plan,
 ) -> Result<EngineResult> {
     let nc = resolved.compared.len();
     let exporting = opt.export_dir.is_some();
@@ -5527,8 +5528,8 @@ fn compare_fused(
         Input::Parquet { .. } => b',',
     };
     let json_text = a_input.is_json() != b_input.is_json();
-    let mut b = b_input.project(wanted, key_size, total)?;
-    let mut a = a_input.project(wanted, key_size, total)?;
+    let mut b = b_input.project(wanted, key_size, plan.lanes, plan.rooms[1].as_ref())?;
+    let mut a = a_input.project(wanted, key_size, plan.lanes, plan.rooms[0].as_ref())?;
     b.slab.set_json_text(json_text);
     a.slab.set_json_text(json_text);
     // Past memory, each file's pages are let go of once read
@@ -6059,7 +6060,14 @@ impl Input {
     }
 
     /// Reads the file into the join's representation, keeping only `wanted`.
-    fn project(self, wanted: &[&String], key_size: usize, threads: usize) -> Result<Side> {
+    /// `room` bounds what a Parquet file's decode may hold ([`Room`]).
+    fn project(
+        self,
+        wanted: &[&String],
+        key_size: usize,
+        threads: usize,
+        room: Option<&Room>,
+    ) -> Result<Side> {
         let width = wanted.len();
         match self {
             Input::Text {
@@ -6111,7 +6119,7 @@ impl Input {
                     .collect();
                 let rows = reader.rows();
                 let typed = wanted.iter().map(|n| reader.typed(n)).collect();
-                let (fields, arena) = reader.project(&names, threads, usize::MAX)?;
+                let (fields, arena) = reader.project(&names, threads, usize::MAX, room)?;
                 // The mapping is finished with: everything the join reads now
                 // lives in the arena, so the file's pages can be given back.
                 drop(reader);
@@ -6124,6 +6132,174 @@ impl Input {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// A stated budget and a Parquet file
+// ---------------------------------------------------------------------------
+
+/// How a Parquet file is decoded under the run's budget ([`plan_parquet`]).
+struct Plan {
+    /// Columns a file decodes at once.
+    lanes: usize,
+    /// Per file, A then B: what its decode may hold, under a stated budget.
+    rooms: [Option<Room>; 2],
+}
+
+/// What one Parquet file's decode was planned to hold under a stated budget,
+/// checked as it goes ([`parquet::Reader::project`]).
+pub(super) struct Room {
+    most: u64,
+    budget: u64,
+    /// The budget came from `--memory`, not `COMPARA_MEMORY`.
+    flag: bool,
+}
+
+impl Room {
+    /// Refuses a decode `holding` more than was planned for it.
+    pub(super) fn check(&self, path: &str, holding: u64) -> Result<()> {
+        if holding <= self.most {
+            return Ok(());
+        }
+        let least = self.budget.saturating_add(holding - self.most);
+        let human = crate::source::human;
+        let said = if self.most >= self.budget {
+            // The whole budget was this decode's: it alone is past it.
+            format!(
+                "{path}: its decoded columns took {}, more than the {} budget",
+                human(holding),
+                human(self.budget)
+            )
+        } else {
+            format!(
+                "{path}: its decoded columns took {}, more than the {} of the {} budget \
+                 planned for them (this file's pages decode to more than their size)",
+                human(holding),
+                human(self.most),
+                human(self.budget)
+            )
+        };
+        Err(Error::new(said).with_hint(budget_hint(least, self.flag)))
+    }
+}
+
+/// ": give `--memory NM` or more", or `COMPARA_MEMORY=NM` where the budget came
+/// from there, for `bytes`, rounded up to a megabyte.
+fn budget_hint(bytes: u64, flag: bool) -> String {
+    let least = bytes.div_ceil(1 << 20).max(1);
+    if flag {
+        format!(": give `--memory {least}M` or more")
+    } else {
+        format!(": give `COMPARA_MEMORY={least}M` or more")
+    }
+}
+
+/// Plans the decode of the Parquet files among `inputs` under the budget
+/// someone stated (`--memory`, `COMPARA_MEMORY`), and refuses, before a page
+/// is read, a pair that budget cannot hold.
+///
+/// This engine decodes every compared cell of a Parquet file into memory --
+/// a field word a cell and the values' text ([`parquet::Reader::need`]) --
+/// and indexes its keys; that is what makes it the fast reader, and none of it
+/// can wait for disk. So a budget under that is refused, with the budget that
+/// would do; the columnar path (`--engine auto` on two Parquet files) is the
+/// one that holds a column at a time. What is left over sets how many columns
+/// a file decodes at once, down to one. With no budget stated, or no Parquet
+/// file, nothing is weighed and every file decodes on `per_file` threads.
+///
+/// A Parquet file against a text one has no other path, and the text side's
+/// part is not weighed here, so such a pair is refused only for what the
+/// Parquet file's decode holds for certain ([`parquet::Need::least`]), and
+/// stopped only once that decode, as it goes, holds more than the whole
+/// budget: never a run that would have kept to it.
+fn plan_parquet(
+    inputs: [&Input; 2],
+    wanted: &[&String],
+    opt: &Options,
+    per_file: usize,
+    threads: usize,
+) -> Result<Plan> {
+    let mut plan = Plan {
+        lanes: per_file,
+        rooms: [None, None],
+    };
+    let Some(budget) = crate::memory::stated(opt.memory) else {
+        return Ok(plan);
+    };
+    let [a, b] = inputs.map(|input| match input {
+        Input::Parquet { reader, header } => {
+            let need = reader.need(&crate::columns::places(header, wanted.iter().copied())?);
+            let rows = reader.rows() as u64;
+            let index = index_bytes(rows, Offsets::width(need.held));
+            Ok::<_, Error>(Some((need, index)))
+        }
+        Input::Text { .. } => Ok(None),
+    });
+    let needs = [a?, b?];
+    let parquet = needs.iter().flatten().count() as u64;
+    if parquet == 0 {
+        return Ok(plan);
+    }
+    let fixed = crate::memory::need::FIXED
+        .saturating_add(crate::memory::need::THREAD.saturating_mul(threads as u64));
+    let at = |lanes: u64| {
+        needs.iter().flatten().fold(fixed, |sum, (need, index)| {
+            sum.saturating_add(need.held)
+                .saturating_add(*index)
+                .saturating_add(need.per_column.saturating_mul(lanes))
+        })
+    };
+    let floor = at(1);
+    let flag = opt.memory.is_some();
+    let human = crate::source::human;
+    if parquet == 1 {
+        let least = needs
+            .iter()
+            .flatten()
+            .map(|(need, _)| need.least)
+            .sum::<u64>();
+        if least > budget {
+            return Err(Error::new(format!(
+                "comparing these files with the turbo engine needs at least {} here (the \
+                 Parquet file's compared columns decoded into memory), more than the {} budget",
+                human(least),
+                human(budget)
+            ))
+            .with_hint(budget_hint(least, flag)));
+        }
+    } else if floor > budget {
+        return Err(Error::new(format!(
+            "comparing these files with the turbo engine needs about {} MB here (every \
+             compared column of both files decoded into memory, their key indexes, and one \
+             column of each at a time), more than the {} MB budget",
+            floor.div_ceil(1 << 20),
+            budget >> 20
+        ))
+        .with_hint(budget_hint(floor, flag)));
+    }
+    let lanes = match (budget.checked_sub(floor), at(2) - floor) {
+        // A one-sided pair under its weighed floor: a column at a time.
+        (None, _) => 1,
+        (Some(_), 0) => per_file as u64,
+        (Some(spare), per) => 1 + spare / per,
+    }
+    .clamp(1, per_file.max(1) as u64);
+    let spare = budget.saturating_sub(at(lanes)) / parquet;
+    plan.lanes = lanes as usize;
+    plan.rooms = needs.map(|n| {
+        n.map(|(need, _)| Room {
+            most: if parquet == 1 {
+                budget
+            } else {
+                need.held
+                    .saturating_add(need.per_column.saturating_mul(lanes))
+                    .saturating_add(spare)
+            },
+            budget,
+            flag,
+        })
+    });
+    Ok(plan)
 }
 
 // ---------------------------------------------------------------------------
@@ -6165,8 +6341,13 @@ pub(crate) fn compare_staged(
     let mut wanted: Vec<&String> = alloc::sized(width, alloc::COLUMN_NAMES)?;
     wanted.extend(opt.key.iter().chain(&resolved.compared));
 
+    // The fused join gives each file the whole budget in turn; the ordinary
+    // join reads the two at once, half each.
     let past_memory = fused_active(a_input.text_bytes(), b_input.text_bytes(), opt, total);
-    if past_memory || on_disk(&a_input, &b_input, opt, total) {
+    let fused = past_memory || on_disk(&a_input, &b_input, opt, total);
+    let per_file = if fused { total } else { (total / 2).max(1) };
+    let plan = plan_parquet([&a_input, &b_input], &wanted, opt, per_file, total)?;
+    if fused {
         // Only forced: the size gate never picks it for Parquet. A's rows are
         // joined by the text sweep, which a Parquet file does not have, so the
         // sweep would join none of them and the check below fail on its own
@@ -6191,13 +6372,13 @@ pub(crate) fn compare_staged(
             total,
             past_memory,
             want_packed,
+            &plan,
         );
     }
 
     // The two files share nothing until the join, so they are read at the same
     // time, and each is split further: two files across four cores is two chunks
     // each, so the whole machine is busy rather than half of it.
-    let per_file = (total / 2).max(1);
     let first = AtomicU64::new(UNCOUNTED);
     // Unknown size (Parquet): the widest offset, as before.
     let width = Offsets::width(
@@ -6208,25 +6389,27 @@ pub(crate) fn compare_staged(
     );
     let fits = fits_counted(crate::memory::heap_limit(), &first, width);
     let json_text = a_input.is_json() != b_input.is_json();
-    let prepare = |input: Input, tag: &'static str| -> Result<(Side, RowIndex)> {
-        let mut side = input.project(&wanted, key_size, per_file)?;
-        side.slab.set_json_text(json_text);
-        let fits = fits
-            .as_ref()
-            .map(|f| f as &(dyn Fn(usize) -> Result<()> + Sync));
-        let (index, _) = RowIndex::build(&side, key_size, opt, per_file, tag, None, None, fits)?;
-        Ok((side, index))
-    };
+    let prepare =
+        |input: Input, tag: &'static str, room: Option<&Room>| -> Result<(Side, RowIndex)> {
+            let mut side = input.project(&wanted, key_size, plan.lanes, room)?;
+            side.slab.set_json_text(json_text);
+            let fits = fits
+                .as_ref()
+                .map(|f| f as &(dyn Fn(usize) -> Result<()> + Sync));
+            let (index, _) =
+                RowIndex::build(&side, key_size, opt, per_file, tag, None, None, fits)?;
+            Ok((side, index))
+        };
     let b_held = parallel::Once::new(b_input);
     let read_b = || -> Result<(Side, RowIndex)> {
         let input = b_held
             .take()
             .ok_or_else(|| Error::new("the B side was read twice"))?;
-        prepare(input, "B ")
+        prepare(input, "B ", plan.rooms[1].as_ref())
     };
     let (from_a, from_b) = std::thread::scope(|scope| {
         let worker = parallel::spawn(scope, &read_b);
-        let mine = prepare(a_input, "A ");
+        let mine = prepare(a_input, "A ", plan.rooms[0].as_ref());
         let theirs = worker
             .join()
             .unwrap_or_else(|_| Err(Error::new("a file reader panicked")));
@@ -6378,7 +6561,7 @@ pub fn head(path: &Path, want: usize, opt: &Options) -> Result<(Vec<String>, Vec
                 return Ok((header, Vec::new()));
             }
             let names: Vec<Option<&str>> = header.iter().map(|n| Some(n.as_str())).collect();
-            let (fields, arena) = reader.project(&names, opt.thread_budget(), want)?;
+            let (fields, arena) = reader.project(&names, opt.thread_budget(), want, None)?;
             drop(reader);
             let slab = Slab::owned(arena, Dialect::Raw);
             let mut out = Vec::with_capacity(rows);
@@ -7180,7 +7363,7 @@ mod check_tests {
         let opt = Options::with_key(["id"]);
         let input = Input::open(&path, &opt).unwrap();
         let id = "id".to_string();
-        let side = input.project(&[&id], 1, 1).unwrap();
+        let side = input.project(&[&id], 1, 1, None).unwrap();
         let (idx, _) = RowIndex::build(&side, 1, &opt, 1, "", None, None, None).unwrap();
         drop(side);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -7222,7 +7405,7 @@ mod check_tests {
         let opt = Options::with_key(["id"]);
         let input = Input::open(&path, &opt).unwrap();
         let id = "id".to_string();
-        let side = input.project(&[&id], 1, 1).unwrap();
+        let side = input.project(&[&id], 1, 1, None).unwrap();
         let (idx, _) = RowIndex::build(&side, 1, &opt, 1, "", None, None, None).unwrap();
         let mut probe = vec![ABSENT; side.width];
         let mut fields = vec![ABSENT; side.width];
@@ -7314,7 +7497,7 @@ mod stream_tests {
         let opt = Options::with_key(["id"]);
         let input = Input::open(&path, &opt).unwrap();
         let (id, v) = ("id".to_string(), "v".to_string());
-        (dir, input.project(&[&id, &v], 1, 3).unwrap())
+        (dir, input.project(&[&id, &v], 1, 3, None).unwrap())
     }
 
     /// What the join and the duplicate sections read of an index.

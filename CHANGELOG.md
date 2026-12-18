@@ -123,6 +123,22 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `turbo` took no notice of `--memory` (or `COMPARA_MEMORY`) on Parquet,
+  named or taken by `auto` (a Parquet file against a text one, or a pair
+  the columnar path declines): it decoded every compared column whatever
+  the budget, so gen-data's 200,000-row pairs held 96-151 MB under
+  `--memory 16M`. For two Parquet files under a stated budget it now
+  weighs, from the footer and the page headers, what the decode, the key
+  indexes and a column of each file in flight need, and refuses before a
+  page is decoded a budget that cannot hold them, naming the one that
+  would (``give `--memory 117M` or more`` there, on one thread); the budget
+  left over sets how many columns are decoded at once. A file whose pages
+  decode to more than the weighing allowed (prefix-shared byte arrays) is
+  stopped between columns. A Parquet file against a text one is refused
+  only a budget under what its decode holds for certain (the dictionary
+  pair's A against the CSV pair's B: ``give `--memory 40M` or more``), and
+  stopped only once its decode holds more than the whole budget. With no
+  budget stated nothing changes.
 - A CSV file with tens of thousands of columns could abort `sortmerge`
   under a heap limit (`ulimit -d`, or a container's) on a busy machine:
   exit 134, "memory allocation of 131072 bytes failed" for a pair of

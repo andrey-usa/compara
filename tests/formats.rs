@@ -501,6 +501,82 @@ fn a_parquet_pair_keeps_to_a_stated_memory_budget() {
     assert_eq!(whole(&got), want);
 }
 
+/// `--engine turbo` decodes every compared column of two Parquet files into
+/// memory, so a stated budget under that is refused before a page is decoded,
+/// naming the least budget that passes; that budget answers as no budget
+/// does, and a megabyte less is refused. It used to take any budget and hold
+/// what it needed regardless.
+#[test]
+fn turbo_keeps_a_parquet_pair_to_a_stated_memory_budget() {
+    for (a, b) in [
+        ("words_a.parquet", "words_b.parquet"),
+        ("a_dict_snappy.parquet", "b_dict_snappy.parquet"),
+        ("a_plain_zstd.parquet", "b_dba_v1.parquet"),
+    ] {
+        let (a, b) = (fixture(a), fixture(b));
+        let opt = options(&["id"]);
+        let want = whole(&run(&a, &b, &mut opt.clone()));
+
+        let mut tight = opt.clone();
+        tight.memory = Some(4 << 10);
+        let said = compare(&a, &b, &mut tight)
+            .expect_err("a 4 KB budget is refused")
+            .to_string();
+        assert!(said.contains("with the turbo engine needs about"), "{said}");
+        let least: u64 = said
+            .split("`--memory ")
+            .nth(1)
+            .and_then(|rest| rest.split("M`").next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no budget named: {said}"));
+        let mut named = opt.clone();
+        named.memory = Some(least << 20);
+        let got = run(&a, &b, &mut named);
+        assert_eq!(got.meta.engine, "turbo");
+        assert_eq!(whole(&got), want, "{}", a.display());
+        let mut under = opt.clone();
+        under.memory = Some((least - 1) << 20);
+        let said = compare(&a, &b, &mut under)
+            .expect_err("a megabyte under the named budget is refused")
+            .to_string();
+        assert!(said.contains(&format!("`--memory {least}M`")), "{said}");
+    }
+}
+
+/// A Parquet file against a text one is refused a stated budget only for
+/// what its decode holds for certain, which names the least budget that
+/// passes; the text side and the engine's own needs are not weighed, so that
+/// budget answers as no budget does, though it is far under what two Parquet
+/// files of the same table are refused (their whole weighing).
+#[test]
+fn turbo_refuses_a_parquet_and_text_pair_only_what_its_parquet_side_holds() {
+    for (a, b) in [
+        ("a_dict_snappy.parquet", "b.csv"),
+        ("a.csv", "b_dict_snappy.parquet"),
+        ("a_plain_none.parquet", "b.csv"),
+    ] {
+        let (a, b) = (fixture(a), fixture(b));
+        let opt = options(&["id"]);
+        let want = whole(&run(&a, &b, &mut opt.clone()));
+
+        let mut tight = opt.clone();
+        tight.memory = Some(4 << 10);
+        let said = compare(&a, &b, &mut tight)
+            .expect_err("a 4 KB budget is refused")
+            .to_string();
+        assert!(
+            said.contains("with the turbo engine needs at least"),
+            "{said}"
+        );
+        assert!(said.contains("give `--memory 1M` or more"), "{said}");
+        let mut named = opt.clone();
+        named.memory = Some(1 << 20);
+        let got = run(&a, &b, &mut named);
+        assert_eq!(got.meta.engine, "turbo");
+        assert_eq!(whole(&got), want, "{} {}", a.display(), b.display());
+    }
+}
+
 /// The three files `--export-dir` writes, as they read back.
 fn exported(dir: &Path) -> [String; 3] {
     ["added.csv", "removed.csv", "changed.csv"].map(|name| {

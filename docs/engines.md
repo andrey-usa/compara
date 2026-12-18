@@ -65,6 +65,16 @@ bytes, booleans `true`/`false`, integers and decimals in full, floats in the
 shortest round-trip form, dates `YYYY-MM-DD`, timestamps ISO 8601.
 `tests/fixtures/formats/typed.csv` is that rule written down.
 
+Every compared column of a Parquet file is decoded into memory, a word per
+cell and its values' text, before the join. Under a stated budget
+(`--memory`, `COMPARA_MEMORY`) the footer and page headers say how much that
+is, and a budget that cannot hold it, the key indexes and a column of each
+file in flight is refused before a page is decoded, with the budget that
+would do; the budget left over sets how many columns are decoded at once.
+A Parquet file against a text one is refused only a budget under what its
+decode holds for certain (a word per cell, and the text of pages that give
+its length), and stopped only once its decode holds more than the budget.
+
 Two Parquet files take a columnar path instead, which never builds a row: it
 joins on the key columns, then compares one column at a time, string columns
 by dictionary id or bytes and booleans, integers, floats, dates, times,

@@ -108,7 +108,8 @@ pub struct Options {
     /// large pair is joined after both files are indexed or inside A's sweep.
     /// For two Parquet files it decides how many columns are decoded at once,
     /// and a pair that needs more than a budget set here even one column at a
-    /// time is refused.
+    /// time is refused; `turbo`, which decodes every compared column of a
+    /// Parquet file, is refused a budget set here that cannot hold them.
     #[serde(skip)]
     pub memory: Option<u64>,
 

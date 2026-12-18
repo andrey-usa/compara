@@ -128,6 +128,12 @@ struct Chunk {
     data_page_offset: u64,
     dictionary_page_offset: Option<u64>,
     total_compressed_size: i64,
+    /// What the chunk's pages expand to, headers included: a bound on the
+    /// bytes its text values decode to ([`Reader::need`]).
+    total_uncompressed_size: i64,
+    /// The encodings the chunk's pages use, a bit each (the footer's list),
+    /// with bit 31 for one this reader has no number for.
+    encodings: u32,
 }
 
 struct RowGroup {
@@ -290,6 +296,51 @@ impl Reader {
         }
     }
 
+    /// What [`Reader::project`] of `wanted` holds, from the footer and the
+    /// page headers, so a budget it cannot keep to is refused before a page
+    /// is decoded.
+    ///
+    /// Every cell is a field word, eight bytes, row-major, and every value
+    /// that is not a dictionary index is its text in the arena. Text values
+    /// are no more than the pages they come from expand to, less the length
+    /// before each where the page says how many there are; a typed value is
+    /// no more than its widest rendering. The one encoding that can outgrow
+    /// both, a prefix-shared byte array, is taken at its pages' size, and
+    /// `project`'s own check (its `room`) stops it past that.
+    ///
+    /// `leaves[i]` is the schema column that fills slot `i`, as
+    /// [`crate::columns::places`] finds it in [`Reader::column_names`];
+    /// `None` leaves the slot absent.
+    pub(super) fn need(&self, leaves: &[Option<usize>]) -> Need {
+        let rows = self.rows as u64;
+        let fields = rows
+            .saturating_mul(leaves.len() as u64)
+            .saturating_mul(FIELD_BYTES);
+        let (mut arena, mut widest, mut exact) = (0u64, 0u64, 0u64);
+        for &leaf in leaves.iter().flatten() {
+            let info = &self.columns[leaf];
+            let (column, known) = self
+                .row_groups
+                .iter()
+                .map(|g| self.decoded_bound(&g.chunks[leaf], info))
+                .fold((0u64, 0u64), |(c, k), (b, l)| {
+                    (c.saturating_add(b), k.saturating_add(l))
+                });
+            arena = arena.saturating_add(column);
+            widest = widest.max(column);
+            exact = exact.saturating_add(known);
+        }
+        Need {
+            held: fields.saturating_add(arena),
+            least: fields.saturating_add(exact),
+            // A column in flight has a field a row of its own, and its arena,
+            // which doubles as it fills, at up to twice what it ends with.
+            per_column: rows
+                .saturating_mul(FIELD_BYTES)
+                .saturating_add(widest.saturating_mul(2)),
+        }
+    }
+
     /// Decodes the wanted columns into row-major field words and the arena they
     /// point into. `wanted[i]` is the name whose values belong in slot `i`; a name
     /// this file does not have leaves that slot absent in every row.
@@ -304,11 +355,17 @@ impl Reader {
     /// file: pass `usize::MAX` for the whole thing. Decoding stops on a page
     /// boundary at or past the limit, so a ten-row preview of a four-gigabyte
     /// file reads one page per column rather than all of them.
+    ///
+    /// `room`, under a stated budget, is what this file's decode was planned
+    /// to hold at most; a wave that leaves it holding more is refused there,
+    /// before the next wave, so an estimate [`Reader::need`] could not bound
+    /// still keeps the run within one wave of its plan.
     pub(super) fn project(
         &self,
         wanted: &[Option<&str>],
         threads: usize,
         limit: usize,
+        room: Option<&super::Room>,
     ) -> Result<(Vec<Field>, Vec<u8>)> {
         let width = wanted.len();
         let rows = self.rows.min(limit);
@@ -346,6 +403,18 @@ impl Reader {
             let mut columns: Vec<Decoded> = Vec::with_capacity(wave.len());
             for column in decoded {
                 columns.push(column?);
+            }
+            if let Some(room) = room {
+                let column_bytes = |c: &Decoded| {
+                    (c.fields.capacity() as u64)
+                        .saturating_mul(FIELD_BYTES)
+                        .saturating_add(c.arena.capacity() as u64)
+                };
+                let holding = (fields.capacity() as u64)
+                    .saturating_mul(FIELD_BYTES)
+                    .saturating_add(arena.capacity() as u64)
+                    .saturating_add(columns.iter().map(column_bytes).sum::<u64>());
+                room.check(&self.path, holding)?;
             }
             // The wave's bytes join the arena in one exact step, and the first
             // column's are moved rather than copied while the arena is empty.
@@ -385,6 +454,146 @@ impl Reader {
             }
         }
         Ok((fields, arena))
+    }
+}
+
+/// What decoding some columns of a file holds ([`Reader::need`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Need {
+    /// From the decode to the end of the join: the field words and the arena.
+    pub(super) held: u64,
+    /// What the decode holds for certain: the field words, and the text of
+    /// the values whose pages say exactly how long they are (a dictionary of
+    /// text, and plain pages of a text column with no nulls). Never more than
+    /// the decode holds, so a budget under it is one the run cannot keep to.
+    pub(super) least: u64,
+    /// On top of `held` for each column decoded at once.
+    pub(super) per_column: u64,
+}
+
+/// A field word.
+const FIELD_BYTES: u64 = size_of::<Field>() as u64;
+
+/// The widest text a typed value is written as; `None` for a value that is
+/// its bytes.
+fn widest(info: &ColumnInfo) -> Option<u64> {
+    Some(match info.render {
+        Render::Text => return None,
+        Render::Bool => 5,
+        Render::Int { .. } => match info.physical {
+            Physical::Int32 => 11,
+            _ => 20,
+        },
+        // Shortest round-trip digits, up to 21 of them written out before
+        // the point.
+        Render::Float => 24,
+        Render::Double => 26,
+        Render::Decimal { scale } => {
+            let digits = match info.physical {
+                Physical::Int32 => 10,
+                Physical::Int64 => 19,
+                _ => 39,
+            };
+            digits + 3 + u64::from(scale.unsigned_abs())
+        }
+        Render::Date => match info.physical {
+            Physical::Int32 => 16,
+            _ => 26,
+        },
+        Render::Time { .. } => 18,
+        Render::Timestamp { .. } => 40,
+    })
+}
+
+/// [`Reader::decoded_bound`] from the footer alone, for a chunk whose page
+/// headers do not read: what its pages expand to for text, and every value
+/// at its widest for a typed column, no more of them than PLAIN or a
+/// dictionary has room for.
+fn footer_bound(chunk: &Chunk, info: &ColumnInfo) -> u64 {
+    let values = chunk.num_values.max(0) as u64;
+    let expanded = chunk.total_uncompressed_size.max(0) as u64;
+    let Some(widest) = widest(info) else {
+        return expanded;
+    };
+    // PLAIN, PLAIN_DICTIONARY, RLE and BIT_PACKED (levels, booleans) and
+    // RLE_DICTIONARY store each value, or each dictionary entry, whole.
+    let stored_whole = chunk.encodings & !(1 << 0 | 1 << 2 | 1 << 3 | 1 << 4 | 1 << 8) == 0;
+    let width = match info.physical {
+        Physical::Boolean => 0,
+        Physical::Int32 | Physical::Float => 4,
+        Physical::Int64 | Physical::Double => 8,
+        Physical::Int96 => 12,
+        Physical::FixedLen => info.type_length as u64,
+        // A length before each value.
+        Physical::ByteArray => 4,
+    };
+    let count = if stored_whole && width > 0 {
+        values.min(expanded / width)
+    } else {
+        values
+    };
+    count.saturating_mul(widest)
+}
+
+impl Reader {
+    /// At most how many bytes a column chunk's values take in the arena as
+    /// text ([`Reader::need`]), from its page headers: a dictionary's entries
+    /// once, nothing for a page of dictionary indices, and a page of values
+    /// at what it expands to (text, less a length a value where every value
+    /// is there) or its values at their widest (typed). Then how many of
+    /// those bytes are certain: the pages whose size is their text's, a
+    /// dictionary of text and a plain page of text with no nulls.
+    fn decoded_bound(&self, chunk: &Chunk, info: &ColumnInfo) -> (u64, u64) {
+        let data = self.slab.data();
+        let start = match chunk.dictionary_page_offset {
+            Some(dict) if dict < chunk.data_page_offset => dict,
+            _ => chunk.data_page_offset,
+        } as usize;
+        let end = start
+            .saturating_add(chunk.total_compressed_size.max(0) as usize)
+            .min(data.len());
+        let widest = widest(info);
+        // The text a page of whole values holds: its size, less the length
+        // before each value of a byte array.
+        let lengths = info.physical == Physical::ByteArray;
+        let text = |header: &PageHeader| {
+            if lengths {
+                header.uncompressed.saturating_sub(4 * header.num_values) as u64
+            } else {
+                header.uncompressed as u64
+            }
+        };
+        let (mut at, mut seen, mut bound, mut exact) = (start, 0i64, 0u64, 0u64);
+        while at < end && seen < chunk.num_values {
+            let Ok(header) = read_page_header(data, at) else {
+                return (footer_bound(chunk, info), 0);
+            };
+            at = header.body_at.saturating_add(header.compressed);
+            let values = header.num_values as u64;
+            let (page, certain) = match header.kind {
+                2 => match widest {
+                    // A dictionary has no nulls: every entry is there whole.
+                    None => (text(&header), true),
+                    Some(w) => (values.saturating_mul(w), false),
+                },
+                0 | 3 => {
+                    seen += header.num_values as i64;
+                    match (header.encoding, widest) {
+                        (2 | 8, _) => (0, true),
+                        (_, Some(w)) => (values.saturating_mul(w), false),
+                        // PLAIN text with no nulls: no levels, every value whole.
+                        (0, None) if info.max_def_level == 0 => (text(&header), true),
+                        (_, None) => (header.uncompressed as u64, false),
+                    }
+                }
+                _ => (0, true),
+            };
+            bound = bound.saturating_add(page);
+            if certain {
+                exact = exact.saturating_add(page);
+            }
+        }
+        (bound, exact)
     }
 }
 
@@ -704,6 +913,8 @@ fn read_column_chunk(r: &mut thrift::Reader) -> Result<Chunk> {
         data_page_offset: 0,
         dictionary_page_offset: None,
         total_compressed_size: 0,
+        total_uncompressed_size: 0,
+        encodings: 0,
     };
     let mut external = false;
     r.read_struct(|r, f| match f.id {
@@ -713,12 +924,29 @@ fn read_column_chunk(r: &mut thrift::Reader) -> Result<Chunk> {
         }
         3 => {
             r.read_struct(|r, g| match g.id {
+                2 => {
+                    let (n, element) = r.list_begin()?;
+                    for _ in 0..n {
+                        let bit = if element == kind::I32 {
+                            r.i32()?.clamp(0, 31)
+                        } else {
+                            r.skip(element)?;
+                            31
+                        };
+                        chunk.encodings |= 1 << bit;
+                    }
+                    Ok(true)
+                }
                 4 => {
                     chunk.codec = Codec::from_id(r.i32()?)?;
                     Ok(true)
                 }
                 5 => {
                     chunk.num_values = r.i64()?;
+                    Ok(true)
+                }
+                6 => {
+                    chunk.total_uncompressed_size = r.i64()?;
                     Ok(true)
                 }
                 7 => {
@@ -1621,6 +1849,79 @@ mod tests {
             varint(n, out);
         }
         varint(((value << 1) ^ (value >> 63)) as u64, out);
+    }
+
+    /// Every Parquet file in the fixtures, `need` against what `project`
+    /// holds: never under it, except for a prefix-shared byte array, whose
+    /// values can be longer than its pages, which `project`'s room stops; and
+    /// its certain part never over it, prefix-shared or not.
+    #[test]
+    fn the_need_is_never_under_what_a_decode_holds() {
+        let mut files = Vec::new();
+        let mut dirs = vec![std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures"
+        ))];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).expect("fixtures") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "parquet") {
+                    files.push(path);
+                }
+            }
+        }
+        files.sort();
+        assert!(files.len() > 20, "{} fixtures", files.len());
+        // Files whose certain part is all they hold: their pages say it.
+        let mut exact = 0;
+        for path in files {
+            let Ok(reader) = Reader::open(&path) else {
+                continue;
+            };
+            let names = reader.column_names();
+            let wanted: Vec<Option<&str>> = names.iter().map(|n| Some(n.as_str())).collect();
+            let leaves: Vec<Option<usize>> = (0..names.len()).map(Some).collect();
+            let need = reader.need(&leaves);
+            let Ok((fields, arena)) = reader.project(&wanted, 1, usize::MAX, None) else {
+                continue;
+            };
+            let held = (fields.len() * 8 + arena.len()) as u64;
+            assert!(
+                need.least <= held,
+                "{}: {need:?}, {held} held",
+                path.display()
+            );
+            exact += usize::from(need.least == held && !arena.is_empty());
+            let shared = reader
+                .row_groups
+                .iter()
+                .any(|g| g.chunks.iter().any(|c| c.encodings & 1 << 7 != 0));
+            if !shared {
+                assert!(
+                    need.held >= held,
+                    "{}: {need:?}, {held} held",
+                    path.display()
+                );
+                continue;
+            }
+            // Planned at the need, a decode that outgrows it is stopped, and
+            // one that does not holds no more than it.
+            let room = super::super::Room {
+                most: need.held,
+                budget: need.held + (1 << 20),
+                flag: true,
+            };
+            match reader.project(&wanted, 1, usize::MAX, Some(&room)) {
+                Ok(_) => assert!(held <= need.held, "{}: {held} held", path.display()),
+                Err(e) => {
+                    assert!(held > need.held, "{}: {e}", path.display());
+                    assert!(e.to_string().contains("decode to more"), "{e}");
+                }
+            }
+        }
+        assert!(exact > 0, "no fixture's certain part was all it held");
     }
 
     /// One value of `len` bytes, page by page as each encoding lays it out:
