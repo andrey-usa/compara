@@ -45,6 +45,17 @@ code: a note on standard error names it, and the JSON lists such columns as
 JSON; a Parquet column that holds numbers or dates compares by value. A key that appears twice in a file is counted
 under the duplicate keys, and its first row takes part in the join.
 
+## Engines: leave it to auto
+
+Don't pass `--engine`, and don't run a pair a second time under another
+engine to compare: every engine gives the same answer, and the default
+(`auto`, which runs `turbo`) is the fastest. `auto` moves a CSV or TSV pair
+to `sortmerge` by itself, with a note on standard error, only when `turbo`'s
+indexes don't fit the memory limit (a container's, `ulimit -d` or
+`--memory`) or `turbo` declines the file (lines ending in a carriage return
+alone, a column name over 8 MB). Name `--engine sortmerge` only to skip
+that first attempt when you know the indexes won't fit.
+
 ## Safe by default
 
 `compare` writes only what `-o`, `--json` or `--export-dir` name;

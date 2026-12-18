@@ -11,6 +11,23 @@ order.
 | `sortmerge` | external sort, merge join | bounded memory, spills to disk | files past what memory can index |
 | `native` | over the `csv` crate | in-memory, row-oriented | the dependency-light baseline |
 
+**Which to run: leave it to `auto`.** `auto` runs `turbo`, and `turbo` is
+the fastest engine on every input it reads, so naming another engine, or
+running a pair under two engines to compare them, gains nothing: every
+engine gives the same answer. `auto` hands a CSV or TSV pair to
+`sortmerge` by itself, and says so on standard error, in two cases only:
+
+- `turbo`'s indexes do not fit the memory this process may use (a
+  container's limit, `ulimit -d`, or `--memory`), and that limit leaves
+  `sortmerge` at least 10 MB; `sortmerge` spills to the temporary directory
+  and takes a few times as long;
+- `turbo` declines the file for what it is: lines that end in a carriage
+  return alone, or a column name longer than 8 MB.
+
+Name `--engine sortmerge` yourself only to skip `turbo`'s attempt when you
+already know its indexes cannot fit the limit. `sortmerge` and `native`
+read CSV and TSV only; Parquet and JSON are read by `turbo` alone.
+
 All three read values as text, with no type inference, so `1.0` and `1` stay
 different unless a tolerance is set, and all three treat an empty field as
 absent whether or not it is quoted. A Parquet column is the exception, on
