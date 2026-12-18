@@ -4313,7 +4313,7 @@ fn join_setup<'a>(
     opt: &'a Options,
     nc: usize,
     exporting: bool,
-) -> (JoinCtx<'a>, Vec<AtomicU64>) {
+) -> Result<(JoinCtx<'a>, Vec<AtomicU64>)> {
     let key_size = opt.key.len();
     let width = key_size + nc;
     let cap = opt.max_rows;
@@ -4353,9 +4353,10 @@ fn join_setup<'a>(
     let json_span_proof = json_proof
         && !a.parser().is_some_and(RowParser::names_repeat)
         && !b.parser().is_some_and(RowParser::names_repeat);
-    let typed = (0..nc)
-        .map(|i| Typed::of_pair(a.typed[key_size + i], b.typed[key_size + i]))
-        .collect();
+    // A byte a compared column: 100 KB at 100,000 columns, past what the
+    // reserve covers, so it is asked for as the sides' own lists of types are.
+    let mut typed = alloc::sized(nc, "one type per column")?;
+    typed.extend((0..nc).map(|i| Typed::of_pair(a.typed[key_size + i], b.typed[key_size + i])));
     let releases = if b.slab.releasing() {
         Releases::of(bi, b.slab.data().len())
     } else {
@@ -4373,9 +4374,9 @@ fn join_setup<'a>(
     // A's chunks all finish before B's start, or the bitmap would be read while
     // it was still being written; the join is two rounds rather than one queue
     // for that reason alone.
-    let seen: Vec<AtomicU64> = std::iter::repeat_with(|| AtomicU64::new(0))
-        .take(bi.row_at.len().div_ceil(64))
-        .collect();
+    let words = bi.row_at.len().div_ceil(64);
+    let mut seen: Vec<AtomicU64> = alloc::sized(words, "one bit per row of B")?;
+    seen.extend(std::iter::repeat_with(|| AtomicU64::new(0)).take(words));
 
     let ctx = JoinCtx {
         a,
@@ -4398,7 +4399,7 @@ fn join_setup<'a>(
         typed,
         releases,
     };
-    (ctx, seen)
+    Ok((ctx, seen))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4412,7 +4413,7 @@ fn join(
     exporting: bool,
     threads: usize,
 ) -> Result<PackedReport> {
-    let (mut ctx, seen) = join_setup(a, b, bi, opt, compared.len(), exporting);
+    let (mut ctx, seen) = join_setup(a, b, bi, opt, compared.len(), exporting)?;
     ctx.ai = Some(ai);
     // With no rows to list, the bitmap only counts B's unmatched keys, and
     // that count is B's keys less the matched ones: a key of A matches at most
@@ -5093,7 +5094,7 @@ fn fused_join<'x>(
     threads: usize,
 ) -> Result<FusedJoin<'x>> {
     let key_size = opt.key.len();
-    let (ctx, seen) = join_setup(a, b, bi, opt, nc, false);
+    let (ctx, seen) = join_setup(a, b, bi, opt, nc, false)?;
     let width = ctx.width;
     let runs_len = ctx.runs.as_ref().map_or(0, Runs::len);
 

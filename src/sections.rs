@@ -228,7 +228,8 @@ pub(crate) fn write_rows<'a, R: Copy>(
     field: impl Fn(R, usize) -> Option<&'a str>,
 ) -> Result<()> {
     let mut w = dir.file(name, header)?;
-    let mut record: Vec<&str> = Vec::with_capacity(header.len());
+    // Sixteen bytes a column: 1.6 MB at 100,000 columns.
+    let mut record: Vec<&str> = crate::alloc::sized(header.len(), "an exported row")?;
     for row in rows {
         record.clear();
         for i in 0..header.len() {
