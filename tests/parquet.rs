@@ -812,3 +812,386 @@ fn a_parquet_value_longer_than_a_field_is_refused_not_read_as_absent() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// How [`raw_parquet`] stores a column.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stored {
+    /// BYTE_ARRAY, PLAIN, on a version-1 data page: the columnar path reads it.
+    Plain,
+    /// BYTE_ARRAY, PLAIN, on a version-2 data page.
+    PlainV2,
+    /// BYTE_ARRAY, DELTA_LENGTH_BYTE_ARRAY, on a version-1 page.
+    DeltaLength,
+    /// BYTE_ARRAY, DELTA_BYTE_ARRAY, on a version-1 page.
+    Delta,
+    /// FIXED_LEN_BYTE_ARRAY as long as the first value; every value is.
+    Fixed,
+    /// INT64, PLAIN: each value is a number.
+    Int,
+    /// INT64, DELTA_BINARY_PACKED.
+    IntDelta,
+}
+
+/// A Parquet file of two required columns, `id` and `v`, in one row group of
+/// uncompressed pages, written byte by byte so the test can choose each
+/// column's type, encoding and page version. `codec` is what the footer says
+/// the pages are compressed with, whatever they are.
+fn raw_parquet(path: &Path, columns: [(Stored, &[&str]); 2], codec: i32) {
+    fn uv(out: &mut Vec<u8>, mut n: u64) {
+        while n >= 0x80 {
+            out.push(n as u8 | 0x80);
+            n >>= 7;
+        }
+        out.push(n as u8);
+    }
+    fn zz(out: &mut Vec<u8>, n: i64) {
+        uv(out, ((n << 1) ^ (n >> 63)) as u64);
+    }
+    // DELTA_BINARY_PACKED: blocks of 128, four miniblocks of 32 each.
+    fn delta(ints: &[i64]) -> Vec<u8> {
+        let mut out = Vec::new();
+        uv(&mut out, 128);
+        uv(&mut out, 4);
+        uv(&mut out, ints.len() as u64);
+        zz(&mut out, ints.first().copied().unwrap_or(0));
+        let deltas: Vec<i64> = ints.windows(2).map(|w| w[1] - w[0]).collect();
+        for block in deltas.chunks(128) {
+            let min = *block.iter().min().unwrap();
+            zz(&mut out, min);
+            let rel: Vec<u64> = block.iter().map(|d| (d - min) as u64).collect();
+            let minis: Vec<&[u64]> = rel.chunks(32).collect();
+            let width = |m: &[u64]| 64 - m.iter().max().unwrap().leading_zeros();
+            for i in 0..4 {
+                out.push(minis.get(i).map_or(0, |m| width(m)) as u8);
+            }
+            for m in minis {
+                let w = width(m) as usize;
+                let mut bits = vec![0u8; 32 * w / 8];
+                for (i, &x) in m.iter().enumerate() {
+                    for b in 0..w {
+                        if x >> b & 1 == 1 {
+                            bits[(i * w + b) / 8] |= 1 << ((i * w + b) % 8);
+                        }
+                    }
+                }
+                out.extend(bits);
+            }
+        }
+        out
+    }
+    // Thrift's compact protocol: the field headers, stops and lists a footer needs.
+    struct T {
+        b: Vec<u8>,
+        last: Vec<i16>,
+    }
+    impl T {
+        fn field(&mut self, id: i16, ty: u8) {
+            let d = id - *self.last.last().unwrap();
+            if (1..=15).contains(&d) {
+                self.b.push((d as u8) << 4 | ty);
+            } else {
+                self.b.push(ty);
+                zz(&mut self.b, id.into());
+            }
+            *self.last.last_mut().unwrap() = id;
+        }
+        fn i32(&mut self, id: i16, v: i64) {
+            self.field(id, 5);
+            zz(&mut self.b, v);
+        }
+        fn i64(&mut self, id: i16, v: i64) {
+            self.field(id, 6);
+            zz(&mut self.b, v);
+        }
+        fn bin(&mut self, id: i16, v: &[u8]) {
+            self.field(id, 8);
+            uv(&mut self.b, v.len() as u64);
+            self.b.extend_from_slice(v);
+        }
+        fn list(&mut self, id: i16, ty: u8, n: usize) {
+            self.field(id, 9);
+            assert!(n < 15);
+            self.b.push((n as u8) << 4 | ty);
+        }
+        fn begin(&mut self, id: i16) {
+            self.field(id, 12);
+            self.last.push(0);
+        }
+        // A struct that is an element of a list: no field header.
+        fn element(&mut self) {
+            self.last.push(0);
+        }
+        fn end(&mut self) {
+            self.b.push(0);
+            self.last.pop();
+        }
+    }
+    let t = || T {
+        b: Vec::new(),
+        last: vec![0],
+    };
+
+    let rows = columns[0].1.len();
+    let mut file = b"PAR1".to_vec();
+    let mut chunks = Vec::new();
+    for (stored, values) in columns {
+        assert_eq!(values.len(), rows);
+        let ints = || values.iter().map(|v| v.parse::<i64>().unwrap());
+        let plain = || {
+            values.iter().fold(Vec::new(), |mut out, v| {
+                out.extend((v.len() as u32).to_le_bytes());
+                out.extend(v.as_bytes());
+                out
+            })
+        };
+        let (body, encoding) = match stored {
+            Stored::Plain | Stored::PlainV2 => (plain(), 0),
+            Stored::Fixed => (values.concat().into_bytes(), 0),
+            Stored::Int => (ints().flat_map(i64::to_le_bytes).collect(), 0),
+            Stored::IntDelta => (delta(&ints().collect::<Vec<_>>()), 5),
+            Stored::DeltaLength => {
+                let lengths: Vec<i64> = values.iter().map(|v| v.len() as i64).collect();
+                ([delta(&lengths), values.concat().into_bytes()].concat(), 6)
+            }
+            Stored::Delta => {
+                let (mut prefixes, mut suffixes, mut prev) = (Vec::new(), Vec::new(), "");
+                for v in values {
+                    let p = prev
+                        .bytes()
+                        .zip(v.bytes())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    prefixes.push(p as i64);
+                    suffixes.push(&v[p..]);
+                    prev = v;
+                }
+                let lengths: Vec<i64> = suffixes.iter().map(|s| s.len() as i64).collect();
+                (
+                    [
+                        delta(&prefixes),
+                        delta(&lengths),
+                        suffixes.concat().into_bytes(),
+                    ]
+                    .concat(),
+                    7,
+                )
+            }
+        };
+        let mut h = t();
+        h.i32(1, if stored == Stored::PlainV2 { 3 } else { 0 });
+        h.i32(2, body.len() as i64);
+        h.i32(3, body.len() as i64);
+        if stored == Stored::PlainV2 {
+            h.begin(8);
+            h.i32(1, rows as i64);
+            h.i32(2, 0);
+            h.i32(3, rows as i64);
+            h.i32(4, encoding);
+            h.i32(5, 0);
+            h.i32(6, 0);
+            h.field(7, 2);
+        } else {
+            h.begin(5);
+            h.i32(1, rows as i64);
+            h.i32(2, encoding);
+            h.i32(3, 3);
+            h.i32(4, 3);
+        }
+        h.end();
+        h.b.push(0);
+        let at = file.len() as i64;
+        file.extend(h.b);
+        file.extend(body);
+        chunks.push((stored, encoding, at, file.len() as i64 - at));
+    }
+    let physical = |stored: Stored| match stored {
+        Stored::Int | Stored::IntDelta => 2,
+        Stored::Fixed => 7,
+        _ => 6,
+    };
+    let mut m = t();
+    m.i32(1, 1);
+    m.list(2, 12, 3);
+    m.element();
+    m.bin(4, b"schema");
+    m.i32(5, 2);
+    m.end();
+    for ((stored, values), name) in columns.iter().zip(["id", "v"]) {
+        m.element();
+        m.i32(1, physical(*stored));
+        if *stored == Stored::Fixed {
+            m.i32(2, values[0].len() as i64);
+        }
+        m.i32(3, 0);
+        m.bin(4, name.as_bytes());
+        if physical(*stored) == 6 {
+            m.i32(6, 0);
+        }
+        m.end();
+    }
+    m.i64(3, rows as i64);
+    m.list(4, 12, 1);
+    m.element();
+    m.list(1, 12, 2);
+    for ((stored, encoding, at, size), name) in chunks.iter().zip(["id", "v"]) {
+        m.element();
+        m.i64(2, *at);
+        m.begin(3);
+        m.i32(1, physical(*stored));
+        m.list(2, 5, 2);
+        zz(&mut m.b, *encoding);
+        zz(&mut m.b, 3);
+        m.list(3, 8, 1);
+        uv(&mut m.b, name.len() as u64);
+        m.b.extend(name.as_bytes());
+        m.i32(4, codec.into());
+        m.i64(5, rows as i64);
+        m.i64(6, *size);
+        m.i64(7, *size);
+        m.i64(9, *at);
+        m.end();
+        m.end();
+    }
+    m.i64(2, chunks.iter().map(|c| c.3).sum());
+    m.i64(3, rows as i64);
+    m.end();
+    m.b.push(0);
+    file.extend(&m.b);
+    file.extend((m.b.len() as u32).to_le_bytes());
+    file.extend(b"PAR1");
+    std::fs::write(path, file).unwrap();
+}
+
+/// A pair the columnar path declines -- for a text column's encoding or page
+/// version, a word column's encoding, or a column stored as neither text nor
+/// one word-sized type in both files -- goes to `turbo` under `auto`, and when
+/// `turbo` then refuses it for a value longer than a field, that refusal is
+/// said alone: it names the column and the length and says to leave the column
+/// out, where the columnar half ("only PLAIN and dictionary parquet encodings
+/// are read here") said nothing anyone could act on. It is word for word what
+/// a named `turbo` says. A pair neither reader can read for what it is (a
+/// codec) still says both.
+#[test]
+fn a_long_value_the_columnar_path_declines_is_refused_by_turbo_alone() {
+    const MAX: usize = (1 << 23) - 1;
+    let dir = std::env::temp_dir().join(format!(
+        "compara-pq-declined-long-{}-{}",
+        std::process::id(),
+        fixture_id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let opt = |engine: Engine, ignore: bool| {
+        let mut o = Options::with_key(["id"]);
+        o.engine = engine.to_string();
+        if ignore {
+            o.ignore = vec!["v".to_string()];
+        }
+        o
+    };
+    let (x, y) = ("x".repeat(MAX + 1), "y".repeat(MAX + 1));
+    let ids: &[&str] = &["1", "2", "3"];
+    let (long_a, long_b): (&[&str], &[&str]) = (&["a", &x, "c"], &["a", &y, "c"]);
+    // (case, A's id, B's id, v): one per refusal that hands the pair on; the
+    // last two meet the check of how each file stores its columns, the one
+    // through `v` and the other through the key.
+    let cases = [
+        (
+            "delta length",
+            Stored::Plain,
+            Stored::Plain,
+            Stored::DeltaLength,
+        ),
+        ("delta", Stored::Plain, Stored::Plain, Stored::Delta),
+        ("page v2", Stored::Plain, Stored::Plain, Stored::PlainV2),
+        (
+            "word encoding",
+            Stored::IntDelta,
+            Stored::IntDelta,
+            Stored::Plain,
+        ),
+        ("fixed length", Stored::Plain, Stored::Plain, Stored::Fixed),
+        (
+            "key types differ",
+            Stored::Int,
+            Stored::Plain,
+            Stored::Plain,
+        ),
+    ];
+    for (what, id_a, id_b, v) in cases {
+        // Every fixed-length value is as long as the first.
+        let (va, vb): (&[&str], &[&str]) = if v == Stored::Fixed {
+            (&[&x], &[&y])
+        } else {
+            (long_a, long_b)
+        };
+        let ids = &ids[..va.len()];
+        let a = dir.join(format!("{what}-a.parquet"));
+        let b = dir.join(format!("{what}-b.parquet"));
+        raw_parquet(&a, [(id_a, ids), (v, va)], 0);
+        raw_parquet(&b, [(id_b, ids), (v, vb)], 0);
+
+        let turbo = compare(&a, &b, &mut opt(Engine::Turbo, false))
+            .expect_err(&format!(
+                "{what}: turbo refuses a value of {} bytes",
+                MAX + 1
+            ))
+            .to_string();
+        let auto = compare(&a, &b, &mut opt(Engine::Auto, false))
+            .expect_err(&format!(
+                "{what}: auto refuses a value of {} bytes",
+                MAX + 1
+            ))
+            .to_string();
+        assert!(
+            turbo.contains("column \"v\"")
+                && turbo.contains(&format!("{} bytes", MAX + 1))
+                && turbo.contains("--ignore"),
+            "{what}: turbo names the column, the length and what to do: {turbo}"
+        );
+        assert_eq!(auto, turbo, "{what}: auto says turbo's refusal alone");
+        assert!(auto.len() < 400, "{what}: {} bytes: {auto}", auto.len());
+
+        // What it says to do works: without the column, turbo answers.
+        let r = compare(&a, &b, &mut opt(Engine::Auto, true)).expect("compared without v");
+        assert_eq!(r.counts.changed, 0, "{what}, v ignored");
+        // And the same pair with short values is read, by turbo, and differs.
+        // Nine bytes, so a fixed-length column is not one the columnar path
+        // reads as a word.
+        let sa = dir.join(format!("{what}-short-a.parquet"));
+        let sb = dir.join(format!("{what}-short-b.parquet"));
+        let short = |v: &'static str| {
+            if va.len() == 1 {
+                vec![v]
+            } else {
+                vec!["a", v, "c"]
+            }
+        };
+        raw_parquet(&sa, [(id_a, ids), (v, &short("xxxxxxxxx"))], 0);
+        raw_parquet(&sb, [(id_b, ids), (v, &short("yyyyyyyyy"))], 0);
+        let r = compare(&sa, &sb, &mut opt(Engine::Auto, false)).expect("short values are read");
+        assert_eq!(
+            (r.meta.engine.as_str(), r.counts.changed),
+            ("turbo", 1),
+            "{what}, short values"
+        );
+        for p in [a, b, sa, sb] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    // Brotli, which neither reader decodes: the columnar refusal and turbo's
+    // are both said, the first saying what the fast path could not read.
+    let (a, b) = (dir.join("brotli-a.parquet"), dir.join("brotli-b.parquet"));
+    raw_parquet(&a, [(Stored::Plain, ids), (Stored::Plain, long_a)], 4);
+    raw_parquet(&b, [(Stored::Plain, ids), (Stored::Plain, long_b)], 4);
+    let said = compare(&a, &b, &mut opt(Engine::Auto, false))
+        .expect_err("brotli is read by neither reader")
+        .to_string();
+    assert!(
+        said.starts_with("reading the Parquet files: ")
+            && said.contains("could not read them either: ")
+            && said.contains("Brotli"),
+        "{said}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

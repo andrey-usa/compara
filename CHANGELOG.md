@@ -138,6 +138,13 @@ All notable changes to this project are documented here. The format follows
   report does not depend on `--engine`; what a list holds stays bounded by
   `--max-rows`, not by the file. Sections that are not cut, the counts and
   the export are unchanged.
+- `auto` on a Parquet pair the columnar path declines (delta-encoded text,
+  version-2 pages, a fixed-length column, a key stored differently in the
+  two files) and `turbo` then refuses for a value longer than a field said
+  the columnar refusal first ("only PLAIN and dictionary parquet encodings
+  are read here; the slower reader ... could not read them either: ..."),
+  which no one can act on. It says `turbo`'s alone now, as `--engine turbo`
+  does: the column, the length, and to leave the column out (`--ignore`).
 - `turbo` sized its row lists for a directory or glob of many small text
   parts at many times their rows: each part's header after the first is
   blanked to newlines where the parts are joined, and the lists were sized

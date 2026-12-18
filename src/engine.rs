@@ -203,9 +203,13 @@ fn run(
                 return turbo::compare_staged(a, b, opt, want_packed, &mut turbo_stage)
                     .map(|r| (r, Engine::Turbo.label().to_string()))
                     .map_err(|turbo_err| {
-                        // Read, and then stopped: the fast path's refusal to
-                        // read them is no longer what the user needs to know.
-                        if turbo_stage != Stage::Reading {
+                        // Read, and then stopped; or stopped by the input
+                        // itself (a value longer than a field), which no reader
+                        // takes and whose refusal says what to change: the fast
+                        // path's refusal to read them is no longer what the
+                        // user needs to know, and said first it buried the one
+                        // that is.
+                        if turbo_stage != Stage::Reading || turbo_err.is_input() {
                             return turbo_err.context_unless_input(turbo_stage.context(true));
                         }
                         // Both refusals: the first says what the fast path could
