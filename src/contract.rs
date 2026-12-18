@@ -226,4 +226,261 @@ impl CompareResult {
             "columns": self.columns,
         })
     }
+
+    /// Writes the `--json` summary to `w` as pretty JSON: the same bytes
+    /// [`CompareResult::summary`] prints, streamed from the result.
+    ///
+    /// The `Value` tree above holds a four-key map and a value for every
+    /// column: for 100,000 columns that ran a 96 MB heap limit out and
+    /// aborted while the tree grew (T-0190). This borrows every field and
+    /// writes it as it is met, so the summary needs no heap of its own.
+    pub fn write_summary<W: std::io::Write>(&self, w: W) -> std::io::Result<()> {
+        serde_json::to_writer_pretty(w, &Summary(self)).map_err(std::io::Error::from)
+    }
+}
+
+/// The summary as [`CompareResult::write_summary`] streams it: every field in
+/// the order a `serde_json::Value`'s sorted map printed it. The unit test
+/// below pins the bytes to `summary()`'s.
+struct Summary<'a>(&'a CompareResult);
+
+impl Serialize for Summary<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let r = self.0;
+        let mut st = s.serialize_struct("summary", 3)?;
+        st.serialize_field("columns", &SummaryColumns(&r.columns))?;
+        st.serialize_field("counts", &SummaryCounts::of(&r.counts))?;
+        st.serialize_field("meta", &SummaryMeta::of(&r.meta))?;
+        st.end()
+    }
+}
+
+struct SummaryColumns<'a>(&'a [ColumnStat]);
+
+impl Serialize for SummaryColumns<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut seq = s.serialize_seq(Some(self.0.len()))?;
+        for c in self.0 {
+            seq.serialize_element(&SummaryColumn {
+                blanked: c.blanked,
+                changed: c.changed,
+                filled: c.filled,
+                name: &c.name,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct SummaryColumn<'a> {
+    blanked: i64,
+    changed: i64,
+    filled: i64,
+    name: &'a str,
+}
+
+#[derive(Serialize)]
+struct SummaryCounts {
+    a_dup_keys: i64,
+    a_dup_rows: i64,
+    a_keys: i64,
+    a_rows: i64,
+    added: i64,
+    b_dup_keys: i64,
+    b_dup_rows: i64,
+    b_keys: i64,
+    b_rows: i64,
+    changed: i64,
+    matched: i64,
+    removed: i64,
+    unchanged: i64,
+}
+
+impl SummaryCounts {
+    fn of(c: &Counts) -> Self {
+        Self {
+            a_dup_keys: c.a_dup_keys,
+            a_dup_rows: c.a_dup_rows,
+            a_keys: c.a_keys,
+            a_rows: c.a_rows,
+            added: c.added,
+            b_dup_keys: c.b_dup_keys,
+            b_dup_rows: c.b_dup_rows,
+            b_keys: c.b_keys,
+            b_rows: c.b_rows,
+            changed: c.changed,
+            matched: c.matched,
+            removed: c.removed,
+            unchanged: c.unchanged,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SummaryFile<'a> {
+    name: &'a str,
+    path: &'a str,
+    size: u64,
+}
+
+#[derive(Serialize)]
+struct SummaryOptions<'a> {
+    delimiter: Option<char>,
+    empty_is_null: bool,
+    encoding: &'a str,
+    engine: &'a str,
+    export_dir: Option<&'a str>,
+    ignore_case: bool,
+    max_rows: usize,
+    threads: Option<usize>,
+    tolerance: f64,
+    trim: bool,
+}
+
+#[derive(Serialize)]
+struct SummaryMeta<'a> {
+    a: SummaryFile<'a>,
+    a_cols: usize,
+    b: SummaryFile<'a>,
+    b_cols: usize,
+    compared: &'a [String],
+    engine: &'a str,
+    generated: &'a str,
+    key: &'a [String],
+    only_in_a: &'a [String],
+    only_in_b: &'a [String],
+    options: SummaryOptions<'a>,
+    seconds: f64,
+}
+
+impl<'a> SummaryMeta<'a> {
+    fn of(m: &'a Meta) -> Self {
+        let e = &m.engine_meta;
+        let o = &m.options;
+        Self {
+            a: SummaryFile {
+                name: &m.a.name,
+                path: &m.a.path,
+                size: m.a.size,
+            },
+            a_cols: e.a_cols,
+            b: SummaryFile {
+                name: &m.b.name,
+                path: &m.b.path,
+                size: m.b.size,
+            },
+            b_cols: e.b_cols,
+            compared: &e.compared,
+            engine: &m.engine,
+            generated: &m.generated,
+            key: &e.key,
+            only_in_a: &e.only_in_a,
+            only_in_b: &e.only_in_b,
+            options: SummaryOptions {
+                delimiter: o.delimiter,
+                empty_is_null: o.empty_is_null,
+                encoding: &o.encoding,
+                engine: &o.engine,
+                export_dir: o.export_dir.as_deref(),
+                ignore_case: o.ignore_case,
+                max_rows: o.max_rows,
+                threads: o.threads,
+                tolerance: o.tolerance,
+                trim: o.trim,
+            },
+            seconds: m.seconds,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> CompareResult {
+        let options = Options {
+            trim: true,
+            ignore_case: true,
+            empty_is_null: true,
+            tolerance: 0.25,
+            delimiter: Some(';'),
+            encoding: "latin-1".to_string(),
+            engine: "sortmerge".to_string(),
+            threads: Some(4),
+            export_dir: Some("/tmp/out".to_string()),
+            ..Options::default()
+        };
+        CompareResult {
+            meta: Meta {
+                engine_meta: EngineMeta {
+                    key: vec!["id".to_string()],
+                    compared: vec!["a".to_string(), "b".to_string()],
+                    only_in_a: vec!["left".to_string()],
+                    only_in_b: vec![],
+                    a_cols: 4,
+                    b_cols: 3,
+                },
+                a: FileMeta {
+                    name: "a.csv".into(),
+                    path: "data/a.csv".into(),
+                    size: 120,
+                },
+                b: FileMeta {
+                    name: "b.csv".into(),
+                    path: "data/b.csv".into(),
+                    size: 99,
+                },
+                engine: "sortmerge".into(),
+                seconds: 0.125,
+                generated: "2026-12-18T00:00:00+00:00".into(),
+                options,
+            },
+            counts: Counts {
+                a_rows: 3,
+                b_rows: 4,
+                a_keys: 3,
+                b_keys: 3,
+                matched: 2,
+                unchanged: 1,
+                changed: 1,
+                added: 1,
+                removed: 1,
+                a_dup_keys: 0,
+                a_dup_rows: 0,
+                b_dup_keys: 0,
+                b_dup_rows: 0,
+            },
+            columns: vec![
+                ColumnStat {
+                    name: "a".into(),
+                    changed: 1,
+                    blanked: 0,
+                    filled: 1,
+                },
+                ColumnStat {
+                    name: "b".into(),
+                    changed: 0,
+                    blanked: 2,
+                    filled: 0,
+                },
+            ],
+            changed: Section::empty(vec!["id".into(), "a".into()]),
+            added: Section::empty(vec!["id".into(), "a".into()]),
+            removed: Section::empty(vec!["id".into(), "a".into()]),
+            dup_a: Section::empty(vec!["id".into()]),
+            dup_b: Section::empty(vec!["id".into()]),
+        }
+    }
+
+    /// `--json` writes the bytes `summary()` printed, without the `Value`
+    /// tree: same keys in the same order, same spacing, same numbers.
+    #[test]
+    fn the_streamed_json_summary_is_byte_for_byte_the_value_it_replaces() {
+        let result = sample();
+        let value = serde_json::to_string_pretty(&result.summary()).unwrap();
+        let mut streamed = Vec::new();
+        result.write_summary(&mut streamed).unwrap();
+        assert_eq!(String::from_utf8(streamed).unwrap(), value);
+    }
 }

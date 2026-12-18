@@ -655,12 +655,7 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
     // `--json -` is the summary on standard output, for a pipe or a CI step;
     // the counts line goes to standard error so the output stays one document.
     if let Some(path) = args.get("json", None) {
-        let summary = serde_json::to_string_pretty(&result.summary())?;
-        if json_to_stdout {
-            println!("{summary}");
-        } else {
-            write_output(path, summary.as_bytes())?;
-        }
+        write_json_summary(&result, path, json_to_stdout)?;
     }
     if let Some((dest, dir)) = &export_to {
         let mut names = dir.dir().names()?;
@@ -866,6 +861,90 @@ fn write_output(dest: &str, bytes: &[u8]) -> Result<()> {
         return Ok(());
     }
     compara::output::write(Path::new(dest), bytes)
+}
+
+/// Room the JSON summary is written through, in bytes: one fixed buffer,
+/// taken with a checked allocation, so `--json` needs no heap beyond the
+/// result it prints (T-0190: a 100,000-column summary built a `Value` tree
+/// of every column and aborted at a 96 MB heap limit).
+const SUMMARY_ROOM: usize = 64 * 1024;
+
+/// Writes the `--json` summary of `result` to `dest` (`to_stdout`: `-`),
+/// streamed through a fixed buffer: the bytes `summary()` printed, without
+/// the tree (T-0190).
+fn write_json_summary(result: &compara::CompareResult, dest: &str, to_stdout: bool) -> Result<()> {
+    let buf = compara::alloc::sized::<u8>(SUMMARY_ROOM, "the JSON summary")?;
+    if to_stdout {
+        let mut out = FixedBuffer::new(std::io::stdout().lock(), buf);
+        result.write_summary(&mut out)?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+        return Ok(());
+    }
+    if compara::source::is_remote(dest) {
+        let dir = compara::source::TempDir::new("out")?;
+        let mut local = dir.dir().create("output")?;
+        {
+            let mut out = FixedBuffer::new(&mut local, buf);
+            result.write_summary(&mut out)?;
+            out.flush()?;
+        }
+        local.rewind()?;
+        compara::source::upload(local, dest)?;
+        return Ok(());
+    }
+    let path = Path::new(dest);
+    let mut output = compara::output::Output::create(path)?;
+    {
+        let mut out = FixedBuffer::new(&mut output, buf);
+        let written = result.write_summary(&mut out);
+        written
+            .and_then(|()| out.flush())
+            .map_err(|e| compara::output::write_failed(path, &e))?;
+    }
+    output.commit()
+}
+
+/// A writer that gathers small writes in a buffer of fixed size, taken once
+/// with a checked allocation, and passes larger ones straight on: it never
+/// grows, so serializing through it cannot abort at a heap limit (T-0190).
+struct FixedBuffer<W: Write> {
+    sink: W,
+    buf: Vec<u8>,
+}
+
+impl<W: Write> FixedBuffer<W> {
+    fn new(sink: W, buf: Vec<u8>) -> Self {
+        Self { sink, buf }
+    }
+
+    fn write_out(&mut self) -> std::io::Result<()> {
+        if !self.buf.is_empty() {
+            self.sink.write_all(&self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for FixedBuffer<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let room = self.buf.capacity() - self.buf.len();
+        if data.len() > room {
+            self.write_out()?;
+            if data.len() >= self.buf.capacity() {
+                self.sink.write_all(data)?;
+                return Ok(data.len());
+            }
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.write_out()?;
+        self.sink.flush()
+    }
 }
 
 /// `compara env`: what this process sees of the machine, for whoever is

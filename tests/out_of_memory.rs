@@ -2953,6 +2953,77 @@ fn a_header_of_a_hundred_thousand_columns_is_refused_not_aborted() {
     );
 }
 
+/// The `--json` summary of a 100,000-column table is written under a heap
+/// limit that used to abort it. `summary()` built a `serde_json::Value` of
+/// every column's four-key map before anything was printed: at `ulimit -d`
+/// 96 MB the 100,000-column pair aborted under every engine in the same
+/// place ("memory allocation of 632 bytes failed", exit 134) with none of
+/// the 11 MB of JSON written. The summary is now streamed from the result,
+/// and the same pair answers at 96 and 128 MB under every engine.
+#[test]
+fn a_json_summary_of_a_hundred_thousand_columns_is_written_not_aborted() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-json-wide-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let width = 100_000;
+    let names: Vec<String> = (0..width).map(|i| format!("c{i}")).collect();
+    let blanks = ",".repeat(width - 1);
+    let mut sides = Vec::new();
+    for (side, last) in [("a", "x"), ("b", "y")] {
+        let mut text = format!("account_id,txn_id,{}\n", names.join(","));
+        for row in 0..16 {
+            let value = if row % 3 == 0 { last } else { "x" };
+            text.push_str(&format!("{row},{row},{blanks}{value}\n"));
+        }
+        let path = dir.join(format!("w100000_{side}.csv"));
+        fs::write(&path, text).expect("write");
+        sides.push(path);
+    }
+    let summary = dir.join("s.json");
+    let mut failed = Vec::new();
+    for engine in ["turbo", "native", "sortmerge", "auto"] {
+        for cap_mb in [96, 128] {
+            let _ = fs::remove_file(&summary);
+            let run = run_script(
+                cap_mb * 1024,
+                &sides[0],
+                &sides[1],
+                &format!("--engine {engine} --threads 4 --json {}", summary.display()),
+            );
+            let ok = match run.code {
+                Some(1) => match fs::read_to_string(&summary) {
+                    Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                        Ok(v) => {
+                            let cols = v["columns"].as_array().map_or(0, Vec::len);
+                            cols == width && v["counts"]["changed"].as_i64() == Some(6)
+                        }
+                        Err(_) => false,
+                    },
+                    Err(_) => false,
+                },
+                _ => false,
+            };
+            if !ok {
+                failed.push(format!(
+                    "{engine}, {cap_mb} MB: exit {:?}{}: {}",
+                    run.code,
+                    if run.hung { " (hung)" } else { "" },
+                    run.stderr
+                        .lines()
+                        .find(|l| !l.starts_with("note"))
+                        .unwrap_or("")
+                ));
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} runs neither wrote the summary nor stayed inside the limit:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
 /// Every engine compares or refuses a pair with a 1 MB value under a heap
 /// limit of 2 to 16 MB: a quoted field of 1 MB, a row of a million empty
 /// fields, a column name of 1 MB, and that name beside that field. The tests

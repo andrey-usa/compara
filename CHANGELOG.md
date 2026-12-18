@@ -123,6 +123,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `--json` built a `serde_json::Value` of every column's statistics before
+  printing it, and a 100,000-column table ran a 96 MB heap limit (`ulimit
+  -d`) out while the tree grew ("memory allocation of 632 bytes failed",
+  abort, under every engine). The summary is streamed from the result through
+  a fixed, checked buffer instead; its bytes are unchanged, and the same pair
+  answers at 64-128 MB where it aborted.
 - `auto` refused a Parquet pair with a text column on version-1 pages in
   DELTA_LENGTH_BYTE_ARRAY or DELTA_BYTE_ARRAY ("only PLAIN and dictionary
   parquet encodings are read here", exit 2), though `--engine turbo` reads
