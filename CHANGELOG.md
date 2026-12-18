@@ -123,6 +123,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- The estimate of a zstd input whose content is shorter than a sample
+  decompressed the whole file when skippable frames followed the content
+  (the sample's 64 KiB of output was never filled, so the decoder streamed
+  every compressed byte to prove the content had ended: comparing a 64 MB
+  file of them took 0.63-0.69 s, 0.34-0.36 s now). The sample now reads at
+  most 64 KiB + 32,768 x 8 bytes of compressed input; a file cut by that
+  room keeps the bound its frames gave. The sample's decoder buffer and its
+  room are taken with a check, so under a heap limit too small for them the
+  estimate is skipped and the run refuses as before (exit 2). The answers
+  are unchanged.
 - `turbo` took no notice of `--memory` (or `COMPARA_MEMORY`) on Parquet,
   named or taken by `auto` (a Parquet file against a text one, or a pair
   the columnar path declines): it decoded every compared column whatever

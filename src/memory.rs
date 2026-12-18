@@ -1578,6 +1578,52 @@ const ZSTD_DECODER: u64 = 1 << 20;
 /// library's default limit, past which it refuses the frame.
 const ZSTD_WINDOW_MOST: u64 = 1 << 27;
 
+/// The compressed bytes the estimate's sample decode may read: a sample's
+/// worth of output needs no more compressed input than the sample, plus the
+/// walk's [`MOST_ZSTD_STEPS`] steps at 8 bytes each (an empty skippable
+/// frame). A file with content shorter than the sample and a long run of
+/// skippable frames after it made the decoder stream every compressed byte
+/// to prove the content had ended (~0.3 s for 64 MB here); the sample stops
+/// at this room instead.
+const SAMPLE_ROOM: u64 = SAMPLE as u64 + MOST_ZSTD_STEPS as u64 * 8;
+
+/// The buffer a gzip input's sample is read through: what `flate2`'s own
+/// reader takes when it is handed a file, so the file is read as it was.
+const GZIP_SAMPLE_IN: usize = 32 << 10;
+
+/// The file the sample decode reads, stopped at its room: `spent` says the
+/// decoder asked for bytes past the room and the file had one to give (the
+/// cap, not the file's end, stopped the sample).
+struct SampleRoom {
+    file: std::fs::File,
+    left: u64,
+    spent: bool,
+}
+
+impl std::io::Read for SampleRoom {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.left == 0 {
+            // The room is gone: probe the file for one byte, so a file that
+            // grew past the size measured for it is not called ended here,
+            // and one that really ended at the room is not called cut.
+            let mut probe = [0u8; 1];
+            if std::io::Read::read(&mut self.file, &mut probe)? > 0 {
+                self.spent = true;
+            }
+            return Ok(0);
+        }
+        let most = buf
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let n = std::io::Read::read(&mut self.file, &mut buf[..most])?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
 /// [`file_input`] of a gzip or zstd file of `bytes` bytes, where what it
 /// expands to is bounded before it is read:
 ///
@@ -1621,26 +1667,65 @@ fn compressed(
         0
     };
     let file = std::fs::File::open(path).map_err(|_| "an input cannot be read")?;
-    let reader: Box<dyn Read> = if kind == "gzip" {
-        Box::new(flate2::read::MultiGzDecoder::new(std::io::BufReader::new(
-            file,
-        )))
-    } else {
-        Box::new(
-            zstd::stream::read::Decoder::new(file)
-                .map_err(|_| "a compressed input does not decompress")?,
-        )
+    let mut source = SampleRoom {
+        file,
+        left: SAMPLE_ROOM,
+        spent: false,
     };
-    let mut head = Vec::with_capacity(SAMPLE);
-    reader
-        .take(SAMPLE as u64)
-        .read_to_end(&mut head)
-        .map_err(|_| "a compressed input does not decompress")?;
+    // The sample's buffers are taken with a check: the decoder's input
+    // buffer (zstd's 128 KB) and the sample's own room. Taken without one,
+    // they had no failure path but the abort, and under a heap limit of a
+    // megabyte or so the decoder's buffer was the allocation that met it.
+    // Without them the estimate is not made, and the run says what it needs.
+    let size = if kind == "gzip" {
+        GZIP_SAMPLE_IN
+    } else {
+        zstd::zstd_safe::DCtx::in_size()
+    };
+    let (mut buffer, mut head) = (Vec::new(), Vec::new());
+    if !beside_promises(size.saturating_add(SAMPLE), || {
+        buffer.try_reserve_exact(size).is_ok() && head.try_reserve_exact(SAMPLE).is_ok()
+    }) {
+        return Err("a compressed input's sample has no room to be decompressed");
+    }
+    buffer.resize(size, 0u8);
+    let mut failed = false;
+    {
+        let input = crate::buffered::Buffered::with_buffer(&mut source, buffer.into_boxed_slice());
+        let mut reader: Box<dyn Read + '_> = if kind == "gzip" {
+            Box::new(flate2::bufread::MultiGzDecoder::new(input))
+        } else {
+            Box::new(
+                zstd::stream::read::Decoder::with_buffer(input)
+                    .map_err(|_| "a compressed input does not decompress")?,
+            )
+        };
+        let mut chunk = [0u8; 8192];
+        while head.len() < SAMPLE {
+            let want = (SAMPLE - head.len()).min(chunk.len());
+            match reader.read(&mut chunk[..want]) {
+                Ok(0) => break,
+                Ok(n) => head.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+    }
+    // The room, not the file's end, stopped the sample (a byte was there
+    // past the room): the content may go on past it, so the expansion found
+    // above stands unless the sample ended the content within the room.
+    let cut = source.spent;
+    if failed && !cut {
+        return Err("a compressed input does not decompress");
+    }
     if head.starts_with(b"PAR1") || crate::source::compression(&head).is_some() {
         return Err("a compressed input holds Parquet or another compressed file");
     }
     // All of it in the sample: its size is known.
-    let expanded = if head.len() < SAMPLE {
+    let expanded = if head.len() < SAMPLE && !cut {
         head.len() as u64
     } else {
         expanded.max(head.len() as u64)
@@ -3320,6 +3405,76 @@ mod tests {
             input(&p.to_string_lossy()),
             Ok(Input::Text { bytes: b, .. })
                 if Some(b) == crate::source::expansion_bound(bytes)
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A zstd file whose content ends within the sample and is followed by
+    /// more skippable frames than the walk's bound is estimated without the
+    /// sample streaming them: the room is spent after [`SAMPLE_ROOM`]
+    /// compressed bytes and the estimate uses the expansion bound.
+    /// A small file without them is still sized to its content.
+    #[cfg(unix)]
+    #[test]
+    fn a_skippable_heavy_zstd_file_is_not_streamed_past_the_sample_room() {
+        let dir = std::env::temp_dir().join(format!("compara-sample-room-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut text = b"account_id,txn_id,v\n".to_vec();
+        for i in 0..200 {
+            text.extend_from_slice(format!("A{i:06},T{i:06},{i:06}\n").as_bytes());
+        }
+        let one = zstd::bulk::compress(&text, 3).unwrap();
+        let plain = dir.join("plain.csv.zst");
+        std::fs::write(&plain, &one).unwrap();
+        let mut heavy = one.clone();
+        let empty = [0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0];
+        let skippable = 45_000usize;
+        for _ in 0..skippable {
+            heavy.extend_from_slice(&empty);
+        }
+        let heavy_path = dir.join("heavy.csv.zst");
+        std::fs::write(&heavy_path, &heavy).unwrap();
+        let bytes = heavy.len() as u64;
+        assert!(
+            bytes > SAMPLE_ROOM,
+            "the fixture must pass the room: {bytes} <= {SAMPLE_ROOM}"
+        );
+        assert!(skippable > MOST_ZSTD_STEPS as usize);
+        // The small file: its content ends in the sample within the room.
+        assert!(matches!(
+            input(&plain.to_string_lossy()),
+            Ok(Input::Text {
+                rows,
+                columns: 3,
+                bytes: b,
+            }) if b == text.len() as u64 && rows == 202
+        ));
+        // The heavy one: the walk gives up at its bound and the sample stops
+        // at its room, so the size is the expansion bound, not the sample's
+        // bytes.
+        let bound = crate::source::expansion_bound(bytes).unwrap();
+        assert!(matches!(
+            input(&heavy_path.to_string_lossy()),
+            Ok(Input::Text {
+                columns: 3,
+                bytes: b,
+                ..
+            }) if b == bound
+        ));
+        // Measured smaller than it is (it grew since the measurement): the
+        // room still cuts the sample, which is neither a decode error nor a
+        // size taken from the short head.
+        let stale = crate::source::expansion_bound(1000).unwrap();
+        assert!(matches!(
+            compressed(&heavy_path, 1000, "zstd", true),
+            Ok((
+                Input::Text {
+                    columns: 3,
+                    bytes: b,
+                    ..
+                },
+                _
+            )) if b == stale
         ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
