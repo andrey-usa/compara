@@ -130,6 +130,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- An export (`--export-dir`) without a report held the report's first
+  50,001 changed rows, which nothing read, under `turbo` and `sortmerge`
+  (and `sortmerge` decoded them into cells): on a 200,000-row pair whose
+  every cell changed, at `--memory 32M` and 4 threads, 140 and 143 MB.
+  They now hold none: 68 and 18 MB.
+  The export files are unchanged.
 - A report (`-o`) written under a heap limit (`ulimit -d`, or a
   container's) could abort ("memory allocation of 65536 bytes failed", exit
   134) instead of being refused: the room for each gzip compressor was

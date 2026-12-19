@@ -1449,10 +1449,13 @@ fn merge_join(
     // the engine a comparison falls back to for want of memory.
     let cap = if opt.row_lists { opt.max_rows } else { 0 };
     // An export's changed rows are written as the merge finds them, so the
-    // report's list stays at its cap either way.
+    // report's list stays at its cap either way, and holds none without a
+    // report: an export alone held fifty thousand changed rows nothing read,
+    // and decoded them into cells, 125 of the 143 MB the 200,000-row pair
+    // whose every cell changed took.
     // Held packed while the merge runs, as the rows arrive, and decoded into
     // the report's cells only once the merge's buffers are gone.
-    let mut changed = Capped::changed(if exporting { opt.max_rows } else { cap }, key_size);
+    let mut changed = Capped::changed(cap, key_size);
     let mut added = Capped::new(cap, exporting, ADDED, width);
     let mut removed = Capped::new(cap, exporting, REMOVED, width);
     // The compared columns of a matched row that differ, reused row to row.

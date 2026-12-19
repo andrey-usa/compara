@@ -4984,7 +4984,13 @@ where
         p.cmp(&q)
     });
 
-    let report_rows = opt.max_rows.saturating_add(1);
+    // The report's share of the rows, and none without a report: an export
+    // alone held fifty thousand changed rows nothing read.
+    let report_rows = if opt.row_lists {
+        opt.max_rows.saturating_add(1)
+    } else {
+        0
+    };
     let mut shown_rows = ReportList::changed(opt.max_rows, key_size);
     // A block's picks, sized once and reused. A block of them is 256 KB, past
     // what the reserve covers: collected afresh for each block, the list
