@@ -436,7 +436,10 @@ fn a_stated_budget_chooses_the_arenas_as_a_heap_limit_does() {
 /// and the budget named answers, under a heap limit of its size too.
 #[test]
 fn a_budget_on_one_arena_names_half_a_megabyte_a_thread() {
-    let dir = Path::new("tests").join("fixtures").join("formats");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("formats");
     let (a, b) = (
         dir.join("words_a.parquet").to_string_lossy().into_owned(),
         dir.join("words_b.parquet").to_string_lossy().into_owned(),
