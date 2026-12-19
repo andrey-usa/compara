@@ -127,6 +127,11 @@ All notable changes to this project are documented here. The format follows
   every row. Comparing two 1,000,000-row parts takes 5.9% fewer
   instructions (9.86 to 9.27 billion), and 3.9% with the parts gzipped
   (17.23 to 16.55 billion). The bytes copied are unchanged.
+- A report section cut at `--max-rows` chooses the rows it shows with fewer
+  instructions under `turbo` and the columnar Parquet path: a CSV key whose
+  columns are the row's first fields is read straight from the row, a key of
+  plain text is encoded in one piece, and the keys are compared on the bytes
+  after the start they all share. The rows shown are unchanged.
 
 ### Fixed
 
