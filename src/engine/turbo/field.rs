@@ -854,9 +854,81 @@ pub(super) fn skip_quoted_with<S: Scan>(scan: S, data: &[u8], from: usize, end: 
     }
 }
 
+/// Where each of the first `ends.len()` fields of the row starting at `from`
+/// ends -- the offset of the delimiter or newline after it -- for a row whose
+/// fields there are plain: not empty, and every byte from 1 to 127 but a
+/// quote, a carriage return or a newline, so not quoted either. Such a
+/// field's value is its bytes as they stand. Answers `false` where one of
+/// them is not plain, or the row or the data ends before the last of them
+/// does: the field walk reads those.
+///
+/// Eight bytes at a time, stopping at the delimiter and at any byte below
+/// 0x23 or past 0x7f: the quote (0x22), the carriage return, the newline and
+/// a zero byte are among them, and so are a space, `!` and the other control
+/// bytes, which are content and passed over. Each test is exact about the
+/// lowest byte it marks (a borrow disturbs only the bytes above the one it
+/// comes from), so the lowest bit of their union is the first stop.
+pub(super) fn plain_leading_fields(
+    data: &[u8],
+    from: usize,
+    delimiter: u8,
+    ends: &mut [usize],
+) -> bool {
+    let refused = |b: u8| matches!(b, 0 | b'"' | b'\r' | b'\n') || b >= 0x80;
+    if ends.is_empty() || refused(delimiter) {
+        return false;
+    }
+    const LOW: u64 = 0x23 * ONES;
+    let d = broadcast(delimiter);
+    let mut start = from;
+    let mut pos = from;
+    let mut k = 0;
+    loop {
+        let at = if pos + 8 <= data.len() {
+            let w = word_at(data, pos);
+            let stop = (((w.wrapping_sub(LOW) & !w) | w) & HIGH) | match_bits(w, d);
+            if stop == 0 {
+                pos += 8;
+                continue;
+            }
+            pos + (stop.trailing_zeros() / 8) as usize
+        } else {
+            match data[pos..]
+                .iter()
+                .position(|&b| !(0x23..0x80).contains(&b) || b == delimiter)
+            {
+                Some(i) => pos + i,
+                None => return false,
+            }
+        };
+        let b = data[at];
+        if b != delimiter && b != b'\n' {
+            if refused(b) {
+                return false;
+            }
+            pos = at + 1;
+            continue;
+        }
+        if at == start || (at - start) as u64 > MAX_FIELD_LEN {
+            return false;
+        }
+        ends[k] = at;
+        k += 1;
+        if k == ends.len() {
+            return true;
+        }
+        if b == b'\n' {
+            return false;
+        }
+        start = at + 1;
+        pos = start;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::guarded::every;
 
     #[test]
@@ -1210,5 +1282,60 @@ mod tests {
         assert_eq!(offset_of(f), 1 << 30);
         assert_eq!(len_of(f), MAX_FIELD_LEN as usize);
         assert!(is_escaped(f));
+    }
+
+    /// The word-at-a-time walk of a row's leading fields against a byte at a
+    /// time, on rows of bytes drawn mostly from the ones that stop it.
+    #[test]
+    fn plain_leading_fields_is_the_byte_walk() {
+        fn walk(data: &[u8], from: usize, d: u8, n: usize) -> Option<Vec<usize>> {
+            let refused = |b: u8| matches!(b, 0 | b'"' | b'\r' | b'\n') || b >= 0x80;
+            let (mut ends, mut start, mut i) = (Vec::new(), from, from);
+            while ends.len() < n {
+                let b = *data.get(i)?;
+                if b == d || b == b'\n' {
+                    if i == start || (b == b'\n' && ends.len() + 1 < n) {
+                        return None;
+                    }
+                    ends.push(i);
+                    start = i + 1;
+                } else if refused(b) {
+                    return None;
+                }
+                i += 1;
+            }
+            Some(ends)
+        }
+        let alphabet = b"ab,;\t \"\r\n!\x00\x01\x7f\x80\xe9-0";
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..20_000 {
+            let len = (next() % 40) as usize;
+            let data: Vec<u8> = (0..len)
+                .map(|_| {
+                    let r = next();
+                    if r % 3 == 0 {
+                        alphabet[(r >> 8) as usize % alphabet.len()]
+                    } else {
+                        b'k'
+                    }
+                })
+                .collect();
+            let d = b",;\t"[(next() % 3) as usize];
+            let n = 1 + (next() % 3) as usize;
+            let from = if len == 0 { 0 } else { (next() as usize) % len };
+            let mut ends = vec![0; n];
+            let got = plain_leading_fields(&data, from, d, &mut ends).then_some(ends);
+            assert_eq!(
+                got,
+                walk(&data, from, d, n),
+                "{data:?} from {from} delimiter {d} n {n}"
+            );
+        }
     }
 }

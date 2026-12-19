@@ -2785,6 +2785,21 @@ impl RowParser {
         })
     }
 
+    /// The delimiter, where this parser reads a CSV row's first `n` fields
+    /// into its `n` slots in order, one each, and nothing else: then a slot's
+    /// field is the row's field of the same place, which
+    /// [`super::field::plain_leading_fields`] finds without the field walk.
+    pub(super) fn leading_fields(&self, n: usize) -> Option<u8> {
+        match self {
+            RowParser::Csv {
+                delimiter, single, ..
+            } if single.len() == n && single.iter().enumerate().all(|(c, &s)| s == c as i32) => {
+                Some(*delimiter)
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn json(wanted: Vec<Option<String>>, key_size: usize, array: bool) -> Self {
         let mut n = 16usize;
         while n < wanted.len() * 4 {

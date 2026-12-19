@@ -140,6 +140,9 @@ enum Rows {
         /// for the newline rather than a field-by-field walk.
         keys: RowParser,
         from: usize,
+        /// The delimiter, where the key columns are the row's first fields,
+        /// in order ([`RowParser::leading_fields`]).
+        lead: Option<u8>,
     },
     /// Parquet: there is no row to re-read, so the fields are materialised once,
     /// row-major, and a row is an index into them.
@@ -1543,6 +1546,7 @@ impl RowIndex {
             parser: whole,
             keys,
             from,
+            ..
         } = &side.rows
         else {
             return Ok(None);
@@ -2349,9 +2353,9 @@ fn sweep(
     sink: Option<&RowSink<'_>>,
 ) -> Result<(Vec<Chunk>, Vec<Part>)> {
     match &side.rows {
-        Rows::Text { parser, keys, from } => {
-            sweep_text(side, keys, parser, *from, key_size, opt, threads, sink)
-        }
+        Rows::Text {
+            parser, keys, from, ..
+        } => sweep_text(side, keys, parser, *from, key_size, opt, threads, sink),
         Rows::Columnar { rows, .. } => {
             debug_assert!(sink.is_none(), "the fused join is text only");
             sweep_columnar(side, *rows, key_size, opt, threads).map(|c| (c, Vec::new()))
@@ -3222,6 +3226,26 @@ fn encode_key(
     opt: &Options,
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    // Key columns that are the row's first fields, plain, are read straight
+    // from the row: what the field walk and the checks below would make of
+    // them is their bytes, and the walk would go on to find where the row
+    // ends, which a key does not need.
+    if let Rows::Text {
+        lead: Some(delimiter),
+        ..
+    } = side.rows
+    {
+        let mut ends = [0usize; 8];
+        if key_size <= ends.len() && !needs_normalising(opt) {
+            let data = side.slab.data();
+            let ends = &mut ends[..key_size];
+            if field::plain_leading_fields(data, at, delimiter, ends) {
+                let starts = std::iter::once(at).chain(ends.iter().map(|&end| end + 1));
+                let cells = starts.zip(ends.iter()).map(|(from, &to)| &data[from..to]);
+                return least::encode_plains(out, cells, PICK_KEYS);
+            }
+        }
+    }
     let mut few = [ABSENT; 8];
     let mut many: Vec<Field>;
     let fields: &mut [Field] = if key_size <= few.len() {
@@ -6298,9 +6322,15 @@ impl Input {
                 };
                 let parser = build(wanted)?;
                 let keys = build(&wanted[..key_size.min(wanted.len())])?;
+                let lead = keys.leading_fields(key_size);
                 Ok(Side {
                     slab,
-                    rows: Rows::Text { parser, keys, from },
+                    rows: Rows::Text {
+                        parser,
+                        keys,
+                        from,
+                        lead,
+                    },
                     width,
                     typed: alloc::filled(Typed::Text, width, "one type per column")?,
                 })
@@ -7835,6 +7865,85 @@ mod stream_tests {
         let (built, _) = RowIndex::build_trailing(&side, 1, &opt, 3, "", None, None, None).unwrap();
         assert_eq!(built.rows, 20_000);
         assert_eq!(built.dup_keys, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod lead_key_tests {
+    use super::*;
+
+    /// A key read straight from a row's leading fields is the key the field
+    /// walk and the cell checks make of it, row for row: plain fields, and
+    /// every kind the straight read hands back to the walk (quoted, empty,
+    /// a quote or carriage return inside, bytes past ASCII, a row too short,
+    /// the last row with no newline).
+    #[test]
+    fn a_leading_key_reads_as_the_field_walk_reads_it() {
+        let rows = [
+            "ACC-00000001,TXN-0000001,x",
+            "a,b,c",
+            "with space,and!bang\tand tab,v",
+            "\"quoted\",k,v",
+            "q\"mid,k,v",
+            ",empty first,v",
+            "empty second,,v",
+            "caf\u{e9},k,v",
+            "k,\u{2603},v",
+            "short",
+            "cr,k\r",
+            "abcdefgh,ijklmnopqrstuvwxyz0123456789,v",
+            "1234567,12345678,v",
+            "x,y",
+            "last,no newline",
+        ];
+        let mut text = String::from("id,k2,v\n");
+        for r in rows {
+            text.push_str(r);
+            text.push('\n');
+        }
+        text.pop();
+        let dir = std::env::temp_dir().join(format!("compara-lead-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.csv");
+        std::fs::write(&path, &text).unwrap();
+        let opt = Options::with_key(["id", "k2"]);
+        let input = Input::open(&path, &opt).unwrap();
+        let (id, k2, v) = ("id".to_string(), "k2".to_string(), "v".to_string());
+        let mut side = input.project(&[&id, &k2, &v], 2, 1, None).unwrap();
+        let Rows::Text { lead, from, .. } = &side.rows else {
+            panic!("a CSV file is text");
+        };
+        assert_eq!(*lead, Some(b','));
+        let from = *from;
+        let data = side.slab.data().to_vec();
+        let mut starts = vec![from];
+        starts.extend(
+            (from..data.len())
+                .filter(|&i| data[i] == b'\n')
+                .map(|i| i + 1),
+        );
+        starts.retain(|&s| s < data.len());
+        assert_eq!(starts.len(), rows.len());
+        let mut straight = Vec::new();
+        for &at in &starts {
+            let mut out = Vec::new();
+            encode_key(&side, at, 2, &opt, &mut out).unwrap();
+            straight.push(out);
+        }
+        let taken = starts
+            .iter()
+            .filter(|&&at| field::plain_leading_fields(&data, at, b',', &mut [0; 2]))
+            .count();
+        assert_eq!(taken, 6, "rows read straight");
+        if let Rows::Text { lead, .. } = &mut side.rows {
+            *lead = None;
+        }
+        for (&at, want) in starts.iter().zip(&straight) {
+            let mut out = Vec::new();
+            encode_key(&side, at, 2, &opt, &mut out).unwrap();
+            assert_eq!(&out, want, "row at {at}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
