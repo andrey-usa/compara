@@ -2,6 +2,7 @@
 
 pub mod native;
 pub mod pqdiff;
+pub(crate) mod room;
 pub mod sortmerge;
 pub mod turbo;
 

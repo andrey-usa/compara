@@ -589,25 +589,43 @@ fn budget_hint(bytes: u64, opt: &Options) -> String {
     }
 }
 
-/// What the report holds of the rows that changed, were added or were
-/// removed, which the footers cannot say: weighed against a stated budget as
-/// each column is compared, from the cells it keeps for the report.
+/// What the report and the export hold of the rows that changed, were added
+/// or were removed, which the footers cannot say: counted against a stated
+/// budget as each column is compared, from the cells it keeps for them.
 ///
 /// The report's lists are made from those cells while the columns still hold
 /// them, so each byte counts [`REPORT_HELD_16`] sixteenths, on top of what the
 /// run holds whatever columns are in flight and the rows the report shows
-/// ([`Need::report`]). A run whose report takes it past the budget is refused
-/// once that is known, rather than answering over it. The budget it names
-/// counts each column still to come as holding as much as the most any
-/// compared so far did: the columns go costliest first.
+/// ([`Need::report`]); an export's added and removed cells count the same.
+/// The export's changed cells are gathered once every column is compared, so
+/// each column counts their bytes as it finds its changed pairs, at
+/// [`EXPORT_HELD_16`]. Everything weighed is a count, so the same files,
+/// budget and `--threads` answer or are refused the same on every machine,
+/// on every run and in a library call. Once the run's count passes the
+/// budget a column keeps no cells, and the refusal made once every column is
+/// counted ([`ReportRoom::check`]) names the least budget that holds them.
 struct ReportRoom {
     budget: Option<u64>,
-    /// [`Need::held`] and [`Need::report`].
+    /// [`Need::held`] without its threads, and [`Need::report`].
     base: u64,
+    threads: usize,
+    /// The export's columns kept from the first pass, of `bytes`, under a
+    /// budget of `from` or more.
+    stash: Option<Stash>,
+    /// The cells the columns keep for the report and an export's added and
+    /// removed rows, and the export's changed cells to come.
     cells: std::sync::atomic::AtomicU64,
-    most: std::sync::atomic::AtomicU64,
-    done: AtomicUsize,
-    columns: usize,
+    changed: std::sync::atomic::AtomicU64,
+    /// What they are, in a refusal.
+    what: &'static str,
+}
+
+/// The compared columns the export keeps from the first pass: `bytes` of
+/// them, under a budget of `from` or more.
+#[derive(Clone, Copy)]
+struct Stash {
+    bytes: u64,
+    from: u64,
 }
 
 /// What a byte of the cells a column keeps for the report counts, in
@@ -618,38 +636,91 @@ struct ReportRoom {
 /// 1.15 times its heap limit or more.
 const REPORT_HELD_16: u64 = 42;
 
+/// What a byte of the cells the export gathers at its changed pairs counts,
+/// in sixteenths: the cells, held until the file is written, and a column's
+/// copy into the file's order while it is made.
+const EXPORT_HELD_16: u64 = 20;
+
+/// What a changed pair's cell is counted at for the export's gather: its
+/// text, a value read as words at the longest it is written, and its end.
+fn gathered_bytes(c: Look<'_>) -> u64 {
+    let text = if c.null {
+        0
+    } else if c.kind.is_some() {
+        32
+    } else {
+        c.bytes.len() as u64
+    };
+    text + 8
+}
+
 impl ReportRoom {
-    /// Counts the cells one more compared column keeps.
-    fn add(&self, cells: u64, opt: &Options) -> Result<()> {
-        let Some(budget) = self.budget else {
-            return Ok(());
+    /// What the run needs under `budget` with `cells` and `changed` counted.
+    fn need_at(&self, budget: u64, cells: u64, changed: u64) -> u64 {
+        let threads = memory::thread_need_for(budget, self.base, self.threads)
+            .saturating_mul(self.threads as u64);
+        let stash = match self.stash {
+            Some(s) if budget >= s.from => s.bytes,
+            _ => 0,
         };
-        let held = self
+        self.base
+            .saturating_add(threads)
+            .saturating_add(stash)
+            .saturating_add(memory_sixteenths(cells, REPORT_HELD_16))
+            .saturating_add(memory_sixteenths(changed, EXPORT_HELD_16))
+    }
+
+    /// Counts the cells one more compared column keeps, and the export's
+    /// changed cells it found, and says whether the column may keep its
+    /// cells: whether every column counted so far fits.
+    fn add(&self, cells: u64, changed: u64) -> bool {
+        let Some(budget) = self.budget else {
+            return true;
+        };
+        let cells = self
             .cells
             .fetch_add(cells, AtomicOrdering::Relaxed)
             .saturating_add(cells);
-        let most = self
-            .most
-            .fetch_max(cells, AtomicOrdering::Relaxed)
-            .max(cells);
-        let done = self.done.fetch_add(1, AtomicOrdering::Relaxed) + 1;
-        let with = |cells: u64| {
-            self.base
-                .saturating_add(memory_sixteenths(cells, REPORT_HELD_16))
+        let changed = self
+            .changed
+            .fetch_add(changed, AtomicOrdering::Relaxed)
+            .saturating_add(changed);
+        self.need_at(budget, cells, changed) <= budget
+    }
+
+    /// Refuses the run if what every column counted takes it past the
+    /// budget, naming the least that holds it.
+    fn check(&self, opt: &Options) -> Result<()> {
+        let Some(budget) = self.budget else {
+            return Ok(());
         };
-        let now = with(held);
-        if now <= budget {
+        let cells = self.cells.load(AtomicOrdering::Relaxed);
+        let changed = self.changed.load(AtomicOrdering::Relaxed);
+        let need = self.need_at(budget, cells, changed);
+        if need <= budget {
             return Ok(());
         }
-        let rest = most.saturating_mul(self.columns.saturating_sub(done) as u64);
-        Err(Error::new(format!(
-            "comparing these files needs more than the {} budget here: the report's rows \
-             of the {done} of {} columns compared so far take it to {}",
-            crate::source::human(budget),
-            self.columns,
-            crate::source::human(now)
+        // A larger budget may give each thread an arena and keep the export's
+        // columns, which it then holds too: up from the least, to the first
+        // budget that holds what it needs there.
+        let mut least = self.need_at(0, cells, changed).div_ceil(1 << 20) << 20;
+        for _ in 0..4 {
+            let there = self.need_at(least, cells, changed);
+            if there <= least {
+                break;
+            }
+            least = there.div_ceil(1 << 20) << 20;
+        }
+        let without = self.need_at(budget, 0, 0);
+        let human = crate::source::human;
+        Err(Error::input(format!(
+            "{} need {} here beside the {} the run needs without them, more than the {} budget",
+            self.what,
+            human(need.saturating_sub(without)),
+            human(without),
+            human(budget)
         ))
-        .with_hint(budget_hint(with(held.saturating_add(rest)), opt)))
+        .with_hint(budget_hint(least, opt)))
     }
 }
 
@@ -2420,14 +2491,30 @@ pub(crate) fn compare_staged(
         Ok((a_col, b_col))
     };
 
+    // Each thread is counted as the budget alone has the arenas chosen, so
+    // the count is the same on every machine and in a library call.
+    let threads_held = memory::thread_need().saturating_mul(threads as u64);
     let report_room = ReportRoom {
-        budget: if opt.row_lists { stated } else { None },
-        base: need.held.saturating_add(need.report),
+        budget: stated.filter(|_| opt.row_lists || exporting),
+        base: need
+            .held
+            .saturating_sub(threads_held)
+            .saturating_add(need.report),
+        threads,
+        stash: exporting.then_some(Stash {
+            bytes: stash_bytes,
+            from: floor.saturating_add(stash_bytes + stash_bytes / 4),
+        }),
         cells: std::sync::atomic::AtomicU64::new(0),
-        most: std::sync::atomic::AtomicU64::new(0),
-        done: AtomicUsize::new(0),
-        columns: nc,
+        changed: std::sync::atomic::AtomicU64::new(0),
+        what: match (opt.row_lists, exporting) {
+            (true, true) => "the report's and the export's rows",
+            (false, _) => "the export's rows",
+            (true, false) => "the report's rows",
+        },
     };
+    // Whether the export's changed cells are counted as the pairs are found.
+    let gathering = exporting && report_room.budget.is_some();
     let phase_start = std::time::Instant::now();
     // One column, read and compared.
     let column = |c: usize| -> Result<ColOut> {
@@ -2679,10 +2766,14 @@ pub(crate) fn compare_staged(
             out.held_b = Cells::with_room(most, CHANGED_CELL)?;
             out.changed = changed as i64;
             let (mut blanked, mut filled) = (0i64, 0i64);
+            let mut gathered = 0u64;
             let (held_p, held_a, held_b) = (&mut out.held, &mut out.held_a, &mut out.held_b);
             each_set(&out.bits, |p| {
                 let x = a_col.at(pa[p] as usize);
                 let y = b_col.at(pb[p] as usize);
+                if gathering {
+                    gathered += gathered_bytes(x) + gathered_bytes(y);
+                }
                 if absent(y, opt) {
                     blanked += 1;
                 }
@@ -2715,18 +2806,35 @@ pub(crate) fn compare_staged(
                 out.export_added = added_list.cells(&b_col, |r| r, opt)?;
                 out.export_removed = removed_list.cells(&a_col, |r| r, opt)?;
             }
-            report_room.add(
+            let fits = report_room.add(
                 ((out.held.capacity() as u64).saturating_mul(8))
                     .saturating_add(cells_bytes(&out.held_a))
                     .saturating_add(cells_bytes(&out.held_b))
                     .saturating_add(cells_bytes(&out.added_vals))
-                    .saturating_add(cells_bytes(&out.removed_vals)),
-                opt,
-            )?;
+                    .saturating_add(cells_bytes(&out.removed_vals))
+                    .saturating_add(cells_bytes(&out.export_added))
+                    .saturating_add(cells_bytes(&out.export_removed)),
+                gathered,
+            );
+            if !fits {
+                // Past the budget: the run is refused once every column is
+                // counted, and keeps nothing until then.
+                out.held = Vec::new();
+                for cells in [
+                    &mut out.held_a,
+                    &mut out.held_b,
+                    &mut out.added_vals,
+                    &mut out.removed_vals,
+                    &mut out.export_added,
+                    &mut out.export_removed,
+                ] {
+                    *cells = Cells::default();
+                }
+            }
             // Kept for the export's gather below instead of dropped: with the
             // changed pairs known, their cells come out of these columns with
             // no second read of the file.
-            if stash {
+            if stash && fits {
                 *stashed[c].lock().unwrap_or_else(|e| e.into_inner()) = Some((a_col, b_col));
             }
             out.began = (began - phase_start).as_secs_f64();
@@ -2770,6 +2878,7 @@ pub(crate) fn compare_staged(
             }
         }
     }
+    report_room.check(opt)?;
 
     phases.mark("compared columns (par)");
     *stage = Stage::Comparing;
@@ -3173,26 +3282,37 @@ mod tests {
         let room = |budget| ReportRoom {
             budget,
             base: 10 << 20,
+            threads: 1,
+            stash: None,
             cells: std::sync::atomic::AtomicU64::new(0),
-            most: std::sync::atomic::AtomicU64::new(0),
-            done: AtomicUsize::new(0),
-            columns: 4,
+            changed: std::sync::atomic::AtomicU64::new(0),
+            what: "the report's rows",
         };
         // No budget stated: nothing is weighed.
         let free = room(None);
         for _ in 0..4 {
-            assert!(free.add(1 << 30, &opt).is_ok());
+            assert!(free.add(1 << 30, 0));
         }
-        // 2 MB of cells count 5.25 MB: within 20 MB twice, not a third time.
+        assert!(free.check(&opt).is_ok());
+        // A thread under one shared arena counts 0.5 MB, and 2 MB of cells
+        // 5.25 MB: within 20 MB twice, not a third time; every column is
+        // still counted.
         let tight = room(Some(20 << 20));
-        assert!(tight.add(2 << 20, &opt).is_ok());
-        assert!(tight.add(1 << 20, &opt).is_ok());
-        let said = tight.add(2 << 20, &opt).unwrap_err().to_string();
-        assert!(said.contains("3 of 4 columns"), "{said}");
+        assert!(tight.add(2 << 20, 0));
+        assert!(tight.add(1 << 20, 0));
+        assert!(!tight.add(2 << 20, 0));
+        assert!(!tight.add(2 << 20, 0));
+        let said = tight.check(&opt).unwrap_err().to_string();
         assert!(said.contains("more than the 20.0 MB budget"), "{said}");
-        // The column to come counted as the most any held (2 MB): 7 MB of
-        // cells, 18.4 MB, on the 10 MB the run holds.
-        assert!(said.contains("`--memory 29M`"), "{said}");
+        // 7 MB of cells count 18.4 MB, on the 10.5 MB the run holds: 29M,
+        // where the thread would have an arena of its own (4 MB), so 33M.
+        assert!(said.contains("`--memory 33M`"), "{said}");
+        // The same counts in another order say the same.
+        let other = room(Some(20 << 20));
+        for cells in [2 << 20, 2 << 20, 1 << 20, 2 << 20] {
+            other.add(cells, 0);
+        }
+        assert_eq!(other.check(&opt).unwrap_err().to_string(), said);
     }
 
     #[test]

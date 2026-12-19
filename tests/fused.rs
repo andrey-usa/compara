@@ -882,11 +882,13 @@ fn the_parallel_insertion_builds_the_serial_index() {
 
 #[test]
 fn a_stated_memory_budget_does_not_choose_the_join() {
-    // Where page cache ends is the machine's to say: a budget far under the
-    // pair bounds what the process holds, and the join inside A's sweep holds
-    // more, so a pair the machine keeps in memory is joined after both sweeps
-    // under any budget, by flag or by the environment -- and the report is
-    // the same either way, row for row.
+    // Where page cache ends is the machine's to say: a budget far under what
+    // the machine has bounds what the process holds, and the join inside A's
+    // sweep holds more, so a pair the machine keeps in memory is joined after
+    // both sweeps under any budget that holds the run, by flag or by the
+    // environment -- and the report is the same either way, row for row. (A
+    // budget under what the report's rows take it to is refused, naming one
+    // that holds them: this run peaks under 40 MB.)
     let fx = Fixture::with_early_repeats();
     let args = |memory: &'static str| {
         [
@@ -916,7 +918,7 @@ fn a_stated_memory_budget_does_not_choose_the_join() {
     );
     let ordinary = report_payload(&fx.path("report.html"));
 
-    for memory in ["64K", "64G"] {
+    for memory in ["64M", "64G"] {
         let (bcode, bout, berr) = run_with(&fx.0, &args(memory), &phases);
         assert_eq!(bcode, code, "--memory {memory} failed: {berr}");
         assert!(
@@ -930,12 +932,12 @@ fn a_stated_memory_budget_does_not_choose_the_join() {
     let (ecode, eout, eerr) = run_with(
         &fx.0,
         &args("1")[..12],
-        &[("COMPARA_PHASES", "1"), ("COMPARA_MEMORY", "64K")],
+        &[("COMPARA_PHASES", "1"), ("COMPARA_MEMORY", "64M")],
     );
     assert_eq!(ecode, code, "COMPARA_MEMORY run failed: {eerr}");
     assert!(
         !eerr.contains("fused join"),
-        "COMPARA_MEMORY=64K took the fused path:\n{eerr}"
+        "COMPARA_MEMORY=64M took the fused path:\n{eerr}"
     );
     assert_eq!(counts(&eout), counts(&out));
     assert_eq!(report_payload(&fx.path("report.html")), ordinary);

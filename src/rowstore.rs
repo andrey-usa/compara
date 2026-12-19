@@ -12,6 +12,7 @@ use std::ops::Range;
 
 use crate::columns::differs_text;
 use crate::contract::{Cell, ColumnStat, Counts, Section, Val};
+use crate::engine::room::{HELD_ROWS_16, ReportRoom};
 use crate::engine::sortmerge::{ADDED, CHANGED, Capped, PackedReport, REMOVED};
 use crate::error::{Error, Result};
 use crate::memory::beside_promises;
@@ -816,6 +817,22 @@ pub struct Join<'s> {
     changed: Vec<(u32, u32)>,
 }
 
+/// What `native` holds besides the report's lists, for a stated budget's
+/// [`ReportRoom`], counted from its stores: each row's place and key entry
+/// ([`crate::memory::need::NATIVE_ROW`]), each store's rows at twice their
+/// bytes (the room they doubled into), and the program's own. 0 without a
+/// stated budget.
+fn stores_base(stores: [&RowStore; 2], opt: &Options) -> u64 {
+    use crate::memory::need;
+    if crate::memory::stated(opt.memory).is_none() {
+        return 0;
+    }
+    stores.iter().fold(need::FIXED, |sum, store| {
+        sum.saturating_add(need::NATIVE_ROW.saturating_mul(store.rows.len() as u64))
+            .saturating_add((store.rows.bytes() as u64).saturating_mul(2))
+    })
+}
+
 /// The full outer join of two stores on the composite key.
 pub fn join<'s>(a: &'s RowStore, b: &'s RowStore, opt: &Options) -> Result<Join<'s>> {
     let key_size = opt.key.len();
@@ -984,17 +1001,21 @@ impl Join<'_> {
                 0
             }
         };
-        let mut removed = Capped::new(cap, false, REMOVED, a.rows.width());
+        // Under a stated budget the lists' rows are counted as they are held,
+        // beside the stores ([`ReportRoom`]).
+        let room = ReportRoom::of(opt, stores_base([a, b], opt), 0, HELD_ROWS_16, [false; 3]);
+        let room = room.as_ref();
+        let mut removed = Capped::new(cap, false, REMOVED, a.rows.width()).within(room);
         for &r in &self.removed[..shown(self.removed.len())] {
             removed.hold_row_of(&a.rows, r as usize)?;
         }
         removed.set_total(self.counts.removed);
-        let mut added = Capped::new(cap, false, ADDED, b.rows.width());
+        let mut added = Capped::new(cap, false, ADDED, b.rows.width()).within(room);
         for &r in &self.added[..shown(self.added.len())] {
             added.hold_row_of(&b.rows, r as usize)?;
         }
         added.set_total(self.counts.added);
-        let mut changed = Capped::changed(cap, key_size);
+        let mut changed = Capped::changed(cap, key_size).within(room);
         // The compared columns of a changed row that differ, reused row to row.
         let mut differing: Vec<u32> = crate::alloc::sized(a.compared.len(), CHANGED[0])?;
         for &(ra, rb) in &self.changed[..shown(self.changed.len())] {
@@ -1010,6 +1031,9 @@ impl Join<'_> {
             changed.hold_changed_of(&a.rows, ra, &b.rows, rb, key_size, &differing)?;
         }
         changed.set_total(self.counts.changed);
+        if let Some(room) = room {
+            room.check()?;
+        }
         PackedReport::new(
             self.counts,
             self.columns,

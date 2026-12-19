@@ -1110,6 +1110,17 @@ pub fn thread_need() -> u64 {
     arenas_chosen().map_or(need::THREAD, Arenas::thread_need)
 }
 
+/// What each of `threads` threads counts in a need weighed against the
+/// budget someone `stated`, where the run needs `held` besides its threads:
+/// as [`arenas_within`] chooses with no heap limit, from the budget and the
+/// need alone. A refusal weighed on it is the same on every machine and in a
+/// library call, where [`thread_need`] follows the arenas this process chose,
+/// which a heap limit also decides and a library call never sets.
+pub fn thread_need_for(stated: u64, held: u64, threads: usize) -> u64 {
+    let need = held.saturating_add(need::THREAD.saturating_mul(threads as u64));
+    arenas_within(None, Some(stated), Ok(need)).thread_need()
+}
+
 /// How many threads this process has.
 fn threads_running() -> Option<usize> {
     #[cfg(target_os = "linux")]

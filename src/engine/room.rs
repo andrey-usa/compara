@@ -1,0 +1,274 @@
+//! What a run's report and export lists may hold under a stated budget,
+//! shared by the engines that hold them ([`ReportRoom`]).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+use crate::error::{Error, Result};
+use crate::options::Options;
+
+/// What a run's report and export lists may hold under a stated budget
+/// (`--memory`, `COMPARA_MEMORY`), decided from counts alone, so that the
+/// same input, budget, `--threads` and `--max-rows` answer or are refused
+/// the same on every machine and every run, and in a library call.
+///
+/// Each row a list holds is counted at the bytes the list keeps of it
+/// ([`row_bytes`]), whatever the allocator makes of them. The run needs
+/// `base` besides the lists, which its engine counts from what it holds of
+/// the inputs; a counted byte takes `rows_16` sixteenths of a byte, the most
+/// measured for that engine (the lists, the room they doubled into, and the
+/// copies made of them); a report adds [`REPORT_WRITER`]. Once that passes
+/// the budget the lists hold no more rows but go on counting them, so the
+/// run stays within the budget, and the refusal made once they are filled
+/// ([`ReportRoom::check`]) names a `--memory` that holds every row and a
+/// `--max-rows` whose rows fit.
+#[derive(Debug)]
+pub(crate) struct ReportRoom {
+    budget: u64,
+    /// Whether the budget came from `--memory`, not `COMPARA_MEMORY`.
+    flag: bool,
+    /// What the run needs besides its lists and its threads.
+    base: u64,
+    /// The threads the run may start, each counted as the budget has the
+    /// arenas chosen ([`crate::memory::thread_need_for`]).
+    threads: u64,
+    /// The share of the budget the engine sizes its own buffers by, in
+    /// sixteenths: counted beside `base`.
+    keep_16: u64,
+    rows_16: u64,
+    /// The rows a report shows per section (`--max-rows`); `None` without
+    /// a report.
+    shown: Option<u64>,
+    /// Whether each list, changed, added and removed, holds an export's
+    /// every row, which `--max-rows` does not shorten.
+    every: [bool; 3],
+    /// Every list's counted bytes.
+    total: AtomicU64,
+    /// Bytes counted at their own size: an export's changed keys.
+    fixed: AtomicU64,
+    /// Per list, its counted bytes, rows, and the most bytes one row took.
+    bytes: [AtomicU64; 3],
+    rows: [AtomicU64; 3],
+    most: [AtomicU64; 3],
+}
+
+/// What a byte the report's lists hold counts in a budget, in sixteenths,
+/// for the engine that fills them: the lists, the room a list doubled into,
+/// and, for `turbo`, the lists of its threads appended into one and that
+/// one's copy into key order. Measured up to 2.70 times past what the same
+/// run held with no report under `turbo` (200,000-row CSV and Parquet pairs
+/// whose every cell changed, at 1 and 4 threads, the default cap and 1M),
+/// 1.93 under `native` and 1.49 under `sortmerge`.
+pub(crate) const TURBO_ROWS_16: u64 = 56;
+pub(crate) const HELD_ROWS_16: u64 = 40;
+
+/// [`HELD_ROWS_16`] for `sortmerge`'s lists made cells, a `String` a cell,
+/// beside the packed rows, as an export has them. Measured 4.7 times what
+/// they hold packed.
+pub(crate) const CELLS_ROWS_16: u64 = 88;
+
+/// What a run holds past its report's lists while the report is written.
+const REPORT_WRITER: u64 = 4 << 20;
+
+/// The bytes a list holds for a row of `cells` cells and `text` bytes of
+/// text, as [`crate::rowstore::Packed::bytes`] counts them: the text, an end
+/// a cell and a start.
+pub(crate) fn row_bytes(text: usize, cells: usize) -> usize {
+    text.saturating_add(cells.saturating_mul(4))
+        .saturating_add(8)
+}
+
+/// The bytes a changed row's differing cell holds: its two sides, a row of
+/// two cells, and its column.
+pub(crate) fn diff_bytes(x: Option<&str>, y: Option<&str>) -> usize {
+    row_bytes(x.map_or(0, str::len) + y.map_or(0, str::len), 2) + 4
+}
+
+impl ReportRoom {
+    /// The room for a run whose engine needs `base` besides its lists, its
+    /// threads and `keep_16` sixteenths of the budget for buffers it sizes
+    /// by it, a counted byte of the lists taking `rows_16` sixteenths,
+    /// `every` saying which of them (changed, added, removed) hold an
+    /// export's every row; `None` without a stated budget or with no list
+    /// held.
+    pub(crate) fn of(
+        opt: &Options,
+        base: u64,
+        keep_16: u64,
+        rows_16: u64,
+        every: [bool; 3],
+    ) -> Option<Arc<ReportRoom>> {
+        let budget = crate::memory::stated(opt.memory)?;
+        if !opt.row_lists && !every.contains(&true) {
+            return None;
+        }
+        Some(Arc::new(ReportRoom {
+            budget,
+            flag: opt.memory.is_some(),
+            base,
+            threads: opt.thread_budget() as u64,
+            keep_16: keep_16.min(8),
+            rows_16,
+            shown: opt.row_lists.then_some(opt.max_rows as u64),
+            every,
+            total: AtomicU64::new(0),
+            fixed: AtomicU64::new(0),
+            bytes: Default::default(),
+            rows: Default::default(),
+            most: Default::default(),
+        }))
+    }
+
+    /// What the run needs under the budget `budget` besides its lists and
+    /// the share of the budget its engine keeps: `base` and its threads.
+    fn fixed_at(&self, budget: u64) -> u64 {
+        let per_thread = crate::memory::thread_need_for(budget, self.base, self.threads as usize);
+        self.base
+            .saturating_add(per_thread.saturating_mul(self.threads))
+    }
+
+    /// What the run needs besides its lists under the budget `budget`.
+    fn without(&self, budget: u64) -> u64 {
+        self.fixed_at(budget)
+            .saturating_add(budget / 16 * self.keep_16)
+    }
+
+    /// What the run needs under `budget` with lists of `lists` counted bytes
+    /// and `fixed` more, besides the share of the budget its engine keeps.
+    fn rest(&self, budget: u64, lists: u64, fixed: u64) -> u64 {
+        let counted =
+            u64::try_from(u128::from(lists) * u128::from(self.rows_16) / 16).unwrap_or(u64::MAX);
+        let writer = if self.shown.is_some() {
+            REPORT_WRITER
+        } else {
+            0
+        };
+        self.fixed_at(budget)
+            .saturating_add(writer)
+            .saturating_add(fixed)
+            .saturating_add(counted)
+    }
+
+    /// What the run needs under `budget` with lists of `lists` counted bytes
+    /// and `fixed` more.
+    fn need_under(&self, budget: u64, lists: u64, fixed: u64) -> u64 {
+        self.rest(budget, lists, fixed)
+            .saturating_add(budget / 16 * self.keep_16)
+    }
+
+    /// [`ReportRoom::need_under`] the run's budget.
+    fn need(&self, lists: u64, fixed: u64) -> u64 {
+        self.need_under(self.budget, lists, fixed)
+    }
+
+    /// The least budget, in megabytes, that holds lists of `lists` counted
+    /// bytes and `fixed` more. Weighed first as under one arena shared by
+    /// every thread; a budget that large may give each thread its own, which
+    /// counts more a thread, and is then weighed as that.
+    fn least(&self, lists: u64, fixed: u64) -> u64 {
+        let at = |budget: u64| {
+            let named =
+                u128::from(self.rest(budget, lists, fixed)) * 16 / u128::from(16 - self.keep_16);
+            u64::try_from(named)
+                .unwrap_or(u64::MAX)
+                .div_ceil(1 << 20)
+                .max(1)
+        };
+        let shared = at(0);
+        let bytes = shared.saturating_mul(1 << 20);
+        if self.need_under(bytes, lists, fixed) <= bytes {
+            shared
+        } else {
+            at(u64::MAX)
+        }
+    }
+
+    /// Counts a row of `bytes` for list `slot`, and says whether the lists
+    /// may still hold it: whether every row counted so far fits.
+    pub(crate) fn count(&self, slot: usize, bytes: usize) -> bool {
+        let bytes = bytes as u64;
+        self.bytes[slot].fetch_add(bytes, AtomicOrdering::Relaxed);
+        self.rows[slot].fetch_add(1, AtomicOrdering::Relaxed);
+        self.most[slot].fetch_max(bytes, AtomicOrdering::Relaxed);
+        let total = self
+            .total
+            .fetch_add(bytes, AtomicOrdering::Relaxed)
+            .saturating_add(bytes);
+        self.need(total, self.fixed.load(AtomicOrdering::Relaxed)) <= self.budget
+    }
+
+    /// Counts `bytes` held at their own size beside the lists.
+    pub(crate) fn hold(&self, bytes: u64) {
+        self.fixed.fetch_add(bytes, AtomicOrdering::Relaxed);
+    }
+
+    /// Refuses the run if what its lists counted takes it past the budget:
+    /// called once they are filled, before anything is made of them. Every
+    /// figure in the refusal is a count, so it reads the same on every run.
+    pub(crate) fn check(&self) -> Result<()> {
+        let load = |a: &[AtomicU64; 3]| a.each_ref().map(|n| n.load(AtomicOrdering::Relaxed));
+        let (bytes, most) = (load(&self.bytes), load(&self.most));
+        let fixed = self.fixed.load(AtomicOrdering::Relaxed);
+        let lists = bytes.iter().sum::<u64>();
+        let need = self.need(lists, fixed);
+        if std::env::var_os("COMPARA_PHASES").is_some() {
+            eprintln!(
+                "report room: without {} counted {lists} fixed {fixed} rows {:?} need {need} budget {}",
+                self.without(self.budget),
+                load(&self.rows),
+                self.budget
+            );
+        }
+        if need <= self.budget {
+            return Ok(());
+        }
+        let human = crate::source::human;
+        let least = self.least(lists, fixed);
+        let mut hint = if self.flag {
+            format!(": give `--memory {least}M` or more")
+        } else {
+            format!(": give `COMPARA_MEMORY={least}M` or more")
+        };
+        // The most rows a section may show that fit: each list holds one
+        // past them, each row at most the most one took.
+        let fits = |shown: u64| {
+            let lists = (0..3).fold(0u64, |sum, s| {
+                let held = if self.every[s] {
+                    bytes[s]
+                } else {
+                    bytes[s].min(shown.saturating_add(1).saturating_mul(most[s]))
+                };
+                sum.saturating_add(held)
+            });
+            self.need(lists, fixed) <= self.budget
+        };
+        if let Some(cap) = self.shown
+            && cap > 1
+            && fits(1)
+        {
+            let (mut lo, mut hi) = (1u64, cap - 1);
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if fits(mid) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            hint.push_str(&format!(", or `--max-rows {lo}` or fewer"));
+        }
+        let what = match (self.shown.is_some(), self.every.contains(&true)) {
+            (true, true) => "the report's and the export's rows",
+            (false, _) => "the export's rows",
+            (true, false) => "the report's rows",
+        };
+        Err(Error::input(format!(
+            "{what} need {} here beside the {} the run needs without them, more than the {} \
+             budget",
+            human(need.saturating_sub(self.without(self.budget))),
+            human(self.without(self.budget)),
+            human(self.budget),
+        ))
+        .with_hint(hint))
+    }
+}

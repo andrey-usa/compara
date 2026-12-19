@@ -58,6 +58,7 @@ use crate::alloc;
 use crate::columns::{Resolved, Typed, compare_keys, differs, empty_to_null, normalise, resolve};
 use crate::contract::{Cell, CellDiff, Counts, EngineResult, Section, Val};
 use crate::engine::Stage;
+use crate::engine::room::{ReportRoom, TURBO_ROWS_16};
 use crate::engine::sortmerge::{ADDED, Capped as ReportList, PackedReport, REMOVED};
 use crate::error::{Error, Result};
 use crate::keyhash;
@@ -4752,6 +4753,16 @@ fn join_tail(
         Some(values) => Ok(values),
         None => row_values(b, bi, row, opt),
     };
+    // Under a stated budget the lists' rows are counted as they are held,
+    // beside what the run holds of the files ([`ReportRoom`]).
+    let room = ReportRoom::of(
+        opt,
+        report_base([(a, ai), (b, bi)], opt, exporting),
+        0,
+        TURBO_ROWS_16,
+        [false, exporting, exporting],
+    );
+    let room = room.as_ref();
     // Each row is decoded and copied straight into its list, packed: the
     // text of a row and an end per cell, rather than a `String` a cell in a
     // `Vec` a row. Decoded and then made cells, as they were, the 50,001
@@ -4761,13 +4772,13 @@ fn join_tail(
     let mut removed_rows = pack_rows(
         keep_removed,
         threads,
-        || ReportList::new(cap, exporting, REMOVED, a.width),
+        || ReportList::new(cap, exporting, REMOVED, a.width).within(room),
         |p, list| list.hold_values(&a_row(p.row)?),
     )?;
     let mut added_rows = pack_rows(
         keep_added,
         threads,
-        || ReportList::new(cap, exporting, ADDED, b.width),
+        || ReportList::new(cap, exporting, ADDED, b.width).within(room),
         |p, list| list.hold_values(&b_row(p.row)?),
     )?;
     // A changed row is shown as its key and the cells that differ, and only
@@ -4796,13 +4807,16 @@ fn join_tail(
         pack_rows(
             keep_changed,
             threads,
-            || ReportList::changed(cap, key_size),
+            || ReportList::changed(cap, key_size).within(room),
             |p, list| {
                 let (keys, cells) = changed_of(p)?;
                 list.hold_changed_values(&keys, &cells)
             },
         )?
     };
+    if let (Some(room), false) = (room, exporting) {
+        room.check()?;
+    }
     phases.mark("  row values (par)");
     removed_rows = removed_rows.in_key_order(key_size)?;
     added_rows = added_rows.in_key_order(key_size)?;
@@ -4825,7 +4839,13 @@ fn join_tail(
             ctx,
             opt,
             threads,
+            room,
         )?;
+        // Before a file is written from the lists, which hold no more rows
+        // once the budget is passed.
+        if let Some(room) = room {
+            room.check()?;
+        }
         // The added and removed rows are every row, in key order: their
         // export files are written from the lists.
         let dir = ExportDir::of(opt)?;
@@ -4862,6 +4882,35 @@ fn join_tail(
         &opt.key,
         compared,
     )
+}
+
+/// What the run holds besides the report's and export's lists once both
+/// files are read, for a stated budget's [`ReportRoom`]: counted from what was
+/// read, so it is the same on every machine. A text file's rows at their
+/// index entries ([`crate::memory::need::TEXT_ROW`]); a Parquet file's
+/// decoded fields and values as they are, and a row's key, hash and place;
+/// the program's own, and with an export its block of rows decoded and
+/// written. 0 without a stated budget.
+fn report_base(sides: [(&Side, &RowIndex); 2], opt: &Options, exporting: bool) -> u64 {
+    use crate::memory::need;
+    if crate::memory::stated(opt.memory).is_none() {
+        return 0;
+    }
+    let rows = |index: &RowIndex| u64::try_from(index.rows).unwrap_or(0);
+    let held = sides.iter().fold(need::FIXED, |sum, (side, index)| {
+        sum.saturating_add(match &side.rows {
+            Rows::Text { .. } => need::TEXT_ROW.saturating_mul(rows(index)),
+            Rows::Columnar { fields, .. } => need::PARQUET_ROW
+                .saturating_mul(rows(index))
+                .saturating_add((fields.len() * size_of::<Field>()) as u64)
+                .saturating_add(side.slab.data().len() as u64),
+        })
+    });
+    if exporting {
+        held.saturating_add(2 * EXPORT_BLOCK_BYTES as u64)
+    } else {
+        held
+    }
 }
 
 /// Decodes `items`' rows into one packed list across `threads` threads, in
@@ -4951,6 +5000,7 @@ fn export_changed<FA, FB, FC>(
     ctx: &JoinCtx,
     opt: &Options,
     threads: usize,
+    room: Option<&std::sync::Arc<ReportRoom>>,
 ) -> Result<ReportList>
 where
     FA: Fn(i32) -> Result<Vec<Val>> + Sync,
@@ -4985,6 +5035,15 @@ where
             }
         }
     }
+    // The keys and their order are held while the file is written.
+    if let Some(room) = room {
+        room.hold(
+            (spans.len() as u64)
+                .saturating_mul(16)
+                .saturating_add(bytes.len() as u64)
+                .saturating_add((picks.len() as u64).saturating_mul(4)),
+        );
+    }
     let key_at = |pick: usize, col: usize| {
         let (start, len) = spans[pick * key_size + col];
         (len != ABSENT_KEY).then(|| &bytes[start..start + len as usize])
@@ -5016,7 +5075,7 @@ where
     } else {
         0
     };
-    let mut shown_rows = ReportList::changed(opt.max_rows, key_size);
+    let mut shown_rows = ReportList::changed(opt.max_rows, key_size).within(room);
     // A block's picks, sized once and reused. A block of them is 256 KB, past
     // what the reserve covers: collected afresh for each block, the list
     // aborted the export of the 200,000-row pair under a heap limit

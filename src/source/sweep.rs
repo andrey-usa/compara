@@ -1097,9 +1097,11 @@ mod tests {
         fs::write(small.0.join("a.csv"), "id,v\n1,a\n2,b\n").unwrap();
         fs::write(small.0.join("b.csv"), "id,v\n2,c\n3,d\n").unwrap();
         let (sa, sb) = (small.0.join("a.csv"), small.0.join("b.csv"));
-        // A budget whose batches are a megabyte: each file spills runs.
+        // A budget whose batches are a megabyte: each file spills runs. No
+        // report's rows, which that budget does not hold beside them.
         let mut spill = Options::with_key(["id"]);
         spill.memory = Some(16 << 20);
+        spill.row_lists = false;
 
         let mut got = Vec::new();
         for (writer, point, swap, how) in [

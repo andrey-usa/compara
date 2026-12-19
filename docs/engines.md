@@ -95,6 +95,20 @@ A Parquet file against a text one is refused only a budget under what its
 decode holds for certain (a word per cell, and the text of pages that give
 its length), and stopped only once its decode holds more than the budget.
 
+Under every engine, a stated budget also counts the rows a report (`-o`) and
+an export (`--export-dir`) hold, which are known only once the inputs are
+read. Each row the lists of changed, added and removed rows keep is counted
+at its bytes, beside what the engine holds of the inputs (counted from them:
+`turbo`'s index entries or decoded Parquet columns, `native`'s stores,
+`sortmerge`'s merge buffers), and a run they would take past the budget is
+refused once the lists are filled, naming a `--memory` that holds them and,
+for a report, a `--max-rows` that does. Nothing the process or the
+allocator holds is read for it, so the same files, budget, `--threads` and
+`--max-rows` answer or are refused the same on every system and every run,
+and in a library call. Without a report the engines hold none of its rows,
+and under a budget `turbo` writes an export's changed rows a few megabytes
+at a time.
+
 Two Parquet files take a columnar path instead, which never builds a row: it
 joins on the key columns, then compares one column at a time, string columns
 by dictionary id or bytes and booleans, integers, floats, dates, times,
@@ -114,9 +128,10 @@ Under a stated budget each column's cost is read from the footers the same
 way, and a budget that cannot hold the key columns, their index and the
 costliest column is refused before anything is read, naming one that can.
 With a report, what its rows of changed, added and removed cells take is
-known only as the columns are compared: a report that would take the run past
-the budget is refused then, naming the budget it needs, rather than answered
-over it. A budget, like a heap limit, under twice what the run is estimated
+known only as the columns are compared, and so is what an export's changed
+rows will take: each column counts them, and a report or export that would
+take the run past the budget is refused once every column is counted,
+naming the budget it needs, rather than answered over it. A budget, like a heap limit, under twice what the run is estimated
 to need has every thread share one malloc arena and run on a smaller stack,
 so it counts half a megabyte a thread, where an arena each counts four. A column the two files store as
 different types, or with an encoding or page outside PLAIN, dictionary and v1

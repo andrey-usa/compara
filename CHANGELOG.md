@@ -130,6 +130,21 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A stated budget (`--memory`, `COMPARA_MEMORY`) did not count the rows a
+  report (`-o`) or an export (`--export-dir`) holds, under any engine: on a
+  200,000-row pair whose every cell changed, `--memory 32M` took `turbo` to
+  88.9 MB with a report and 303.7 MB with `--max-rows 1000000`, `sortmerge`
+  to 63.2 and 192.4 MB, and `turbo` on Parquet to 177.9 MB at the 118M it
+  named; two Parquet files with an export took 48M to 163.9 MB (4 threads).
+  Now each row the lists keep is counted at its bytes, beside what the
+  engine holds of the inputs, and a run they would take past the budget is
+  refused (exit 2), naming a `--memory` that holds them and, for a report, a
+  `--max-rows` that does. The decision is made from counts alone, so the
+  same files, budget, `--threads` and `--max-rows` answer or are refused the
+  same on every system and every run, and in a library call. A budget near
+  what a run holds without its report may now be refused where it answered:
+  the counts are as conservative as the memory estimates they come from. The
+  answers are unchanged.
 - Under a stated budget (`--memory`, `COMPARA_MEMORY`) `turbo` wrote an
   export's changed rows (`--export-dir`) in blocks of 16,384 rows decoded
   whole, 50 MB on a 200,000-row pair of 20 columns, past a 32 MB budget by

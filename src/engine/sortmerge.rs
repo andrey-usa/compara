@@ -32,6 +32,7 @@ use std::sync::{Arc, mpsc};
 use crate::buffered::{Buffered, Flushed};
 use crate::columns::{differs_text, resolve};
 use crate::contract::{Cell, CellDiff, ColumnStat, Counts, EngineResult, Section, Val};
+use crate::engine::room::{CELLS_ROWS_16, HELD_ROWS_16, ReportRoom, diff_bytes, row_bytes};
 use crate::error::{Error, Result};
 use crate::options::Options;
 use crate::phases::Phases;
@@ -145,6 +146,23 @@ pub(crate) fn compare_after(
 
     let (ca, cb) = (a_runs.sorted()?, b_runs.sorted()?);
 
+    // Under a stated budget the report's and export's rows are counted as
+    // the merge holds them ([`ReportRoom`]); with an export they are made
+    // cells, beside the packed rows. A caller that asks for cells rather than
+    // the packed rows is weighed as the command line is, so the same options
+    // answer or are refused the same either way.
+    let exporting = opt.export_dir.is_some();
+    let room = ReportRoom::of(
+        opt,
+        merge_base([a_path, b_path], a_rows.saturating_add(b_rows), width, opt),
+        MERGE_KEEP_16,
+        if exporting {
+            CELLS_ROWS_16
+        } else {
+            HELD_ROWS_16
+        },
+        [false, exporting, exporting],
+    );
     let mut dup_a = Dups::new(&opt.key, opt.max_rows, opt.row_lists);
     let mut dup_b = Dups::new(&opt.key, opt.max_rows, opt.row_lists);
     let mut join = |mut ca: Box<dyn Cursor>, mut cb: Box<dyn Cursor>| {
@@ -157,7 +175,8 @@ pub(crate) fn compare_after(
             b_rows,
             &mut dup_a,
             &mut dup_b,
-            opt.export_dir.is_some(),
+            exporting,
+            room.as_ref(),
         )
     };
     let merged = if opt.thread_budget() > 2 {
@@ -169,6 +188,9 @@ pub(crate) fn compare_after(
     } else {
         join(ca, cb)?
     };
+    if let Some(room) = &room {
+        room.check()?;
+    }
     // The cursors, their runs' buffers and the read-ahead threads are gone
     // here: the report's rows are built in the room they had, packed, and the
     // cells are decoded only for an engine that has to hand them on.
@@ -1416,6 +1438,35 @@ mod run_format {
 // The join
 // ---------------------------------------------------------------------------
 
+/// The share of a stated budget the merge's buffers take, in sixteenths:
+/// each side's batch or its runs' read buffers, a sixteenth of the budget
+/// each ([`batch_bytes`]), and as much again while a batch grows.
+const MERGE_KEEP_16: u64 = 4;
+
+/// What the merge holds besides its lists and [`MERGE_KEEP_16`], for a stated
+/// budget's [`ReportRoom`], counted from the inputs: the program's own, and
+/// with read-ahead threads ([`Ahead`]) each side's blocks of rows, at the
+/// files' bytes a row packed. 0 without a stated budget.
+fn merge_base(paths: [&Path; 2], rows: i64, width: usize, opt: &Options) -> u64 {
+    use crate::memory::need;
+    if crate::memory::stated(opt.memory).is_none() {
+        return 0;
+    }
+    let threads = opt.thread_budget();
+    let bytes = paths
+        .iter()
+        .map(|p| std::fs::metadata(p).map_or(0, |m| m.len()))
+        .sum::<u64>();
+    let rows = u64::try_from(rows).unwrap_or(0).max(1);
+    let row = (bytes / rows).saturating_add(row_bytes(0, width) as u64);
+    let ahead = if threads > 2 {
+        row.saturating_mul(2 * (AHEAD_BLOCKS + 2) as u64 * AHEAD_ROWS as u64)
+    } else {
+        0
+    };
+    need::FIXED.saturating_add(ahead)
+}
+
 /// Walks two sorted cursors and builds the finished join.
 ///
 /// Every other engine indexes a whole file so it can ask "is this key on the
@@ -1433,6 +1484,7 @@ fn merge_join(
     dup_a: &mut Dups,
     dup_b: &mut Dups,
     exporting: bool,
+    room: Option<&Arc<ReportRoom>>,
 ) -> Result<Merged> {
     let key_size = opt.key.len();
     let nc = compared.len();
@@ -1455,9 +1507,9 @@ fn merge_join(
     // whose every cell changed took.
     // Held packed while the merge runs, as the rows arrive, and decoded into
     // the report's cells only once the merge's buffers are gone.
-    let mut changed = Capped::changed(cap, key_size);
-    let mut added = Capped::new(cap, exporting, ADDED, width);
-    let mut removed = Capped::new(cap, exporting, REMOVED, width);
+    let mut changed = Capped::changed(cap, key_size).within(room);
+    let mut added = Capped::new(cap, exporting, ADDED, width).within(room);
+    let mut removed = Capped::new(cap, exporting, REMOVED, width).within(room);
     // The compared columns of a matched row that differ, reused row to row.
     let mut differing: Vec<u32> = crate::alloc::sized(nc, CHANGED[0])?;
     // The merge visits matched keys in key order, which is the order of the
@@ -1860,6 +1912,13 @@ pub(crate) struct Capped {
     total: i64,
     /// What the list is, in a refusal.
     what: &'static str,
+    /// The stated budget the list is counted in, shared by a run's lists
+    /// ([`Capped::within`]).
+    room: Option<Arc<ReportRoom>>,
+    /// Which of a run's lists this is in its room: changed, added, removed.
+    slot: usize,
+    /// Rows counted but not held, once the room's budget was passed.
+    skipped: usize,
 }
 
 /// The report's row lists, in a refusal. A list held for `--export-dir`
@@ -1878,6 +1937,13 @@ pub(crate) const REMOVED: [&str; 2] = [
 ];
 const FEWER_ROWS: &str = ", or a lower `--max-rows` lists fewer";
 
+/// The bytes of text of the first `n` cells of `rows`' row `at`.
+fn prefix_text(rows: &Packed, at: usize, n: usize) -> usize {
+    (0..n)
+        .map(|i| rows.cell_bytes(at, i).map_or(0, <[u8]>::len))
+        .sum()
+}
+
 impl Capped {
     /// A list of added or removed rows, `width` cells wide.
     pub(crate) fn new(cap: usize, unbounded: bool, what: [&'static str; 2], width: usize) -> Self {
@@ -1891,6 +1957,34 @@ impl Capped {
             unbounded,
             total: 0,
             what: what[usize::from(unbounded)],
+            room: None,
+            slot: if what == ADDED {
+                1
+            } else if what == REMOVED {
+                2
+            } else {
+                0
+            },
+            skipped: 0,
+        }
+    }
+
+    /// The same list, its rows counted in `room`, if any ([`ReportRoom`]).
+    pub(crate) fn within(mut self, room: Option<&Arc<ReportRoom>>) -> Self {
+        self.room = room.cloned();
+        self
+    }
+
+    /// Counts a row of `bytes` in the list's room, if any, and says whether
+    /// to hold it: not once the room's budget is passed. Without a room the
+    /// row is not weighed.
+    fn admit(&mut self, bytes: impl FnOnce() -> usize) -> bool {
+        match &self.room {
+            Some(room) if !room.count(self.slot, bytes()) => {
+                self.skipped += 1;
+                false
+            }
+            _ => true,
         }
     }
 
@@ -1906,13 +2000,13 @@ impl Capped {
     /// section can still report that it was truncated.
     fn count(&mut self) -> bool {
         self.total += 1;
-        self.unbounded || self.rows.len() <= self.cap
+        self.unbounded || self.rows.len() + self.skipped <= self.cap
     }
 
     /// An added or removed row: the first row of `row`.
     fn push_row(&mut self, row: &Packed) -> Result<()> {
         if self.count() {
-            self.keep(row, 0)?;
+            self.hold_row_of(row, 0)?;
         }
         Ok(())
     }
@@ -1936,6 +2030,10 @@ impl Capped {
     /// `turbo`): row `at` of `rows`, held whatever the cap, and not counted
     /// ([`Capped::set_total`] says how many there were).
     pub(crate) fn hold_row_of(&mut self, rows: &Packed, at: usize) -> Result<()> {
+        let n = self.rows.width();
+        if !self.admit(|| row_bytes(prefix_text(rows, at, n), n)) {
+            return Ok(());
+        }
         self.keep(rows, at)
     }
 
@@ -1950,6 +2048,24 @@ impl Capped {
         key_size: usize,
         differing: &[u32],
     ) -> Result<()> {
+        let n = self.rows.width();
+        let cell = |i: u32| {
+            (
+                a.cell(ra, key_size + i as usize),
+                b.cell(rb, key_size + i as usize),
+            )
+        };
+        let bytes = || {
+            differing
+                .iter()
+                .fold(row_bytes(prefix_text(a, ra, n), n) + 4, |sum, &i| {
+                    let (x, y) = cell(i);
+                    sum + diff_bytes(x, y)
+                })
+        };
+        if !self.admit(bytes) {
+            return Ok(());
+        }
         self.keep(a, ra)?;
         for &i in differing {
             let c = key_size + i as usize;
@@ -1961,6 +2077,10 @@ impl Capped {
     /// A row given as its values, held whatever the cap and not counted: an
     /// added or removed row's every cell, or a changed row's key.
     pub(crate) fn hold_values(&mut self, cells: &[Val]) -> Result<()> {
+        let bytes = || row_bytes(cells.iter().flatten().map(String::len).sum(), cells.len());
+        if !self.admit(bytes) {
+            return Ok(());
+        }
         self.hold_cells(cells.iter().map(Option::as_deref))
     }
 
@@ -1982,6 +2102,15 @@ impl Capped {
     /// A changed row given as its key's values and its differing cells,
     /// held whatever the cap and not counted.
     pub(crate) fn hold_changed_values(&mut self, key: &[Val], cells: &[CellDiff]) -> Result<()> {
+        let bytes = || {
+            let text = key.iter().flatten().map(String::len).sum::<usize>();
+            cells.iter().fold(row_bytes(text, key.len()) + 4, |sum, d| {
+                sum + diff_bytes(d.a.as_deref(), d.b.as_deref())
+            })
+        };
+        if !self.admit(bytes) {
+            return Ok(());
+        }
         let diffs = cells
             .iter()
             .map(|d| (d.column, d.a.as_deref(), d.b.as_deref()));
@@ -2118,6 +2247,7 @@ impl Capped {
             diffs: Packed::new(2),
             columns: Vec::new(),
             diff_ends: Vec::new(),
+            room: self.room.clone(),
             ..self
         };
         // Sized once for all of the old list's rows, as far as the allocator

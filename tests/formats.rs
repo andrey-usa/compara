@@ -617,9 +617,11 @@ fn turbo_keeps_a_parquet_pair_to_a_stated_memory_budget() {
 
 /// A Parquet file against a text one is refused a stated budget only for
 /// what its decode holds for certain, which names the least budget that
-/// passes; the text side and the engine's own needs are not weighed, so that
-/// budget answers as no budget does, though it is far under what two Parquet
-/// files of the same table are refused (their whole weighing).
+/// passes; the text side and the engine's own needs are not weighed then,
+/// though it is far under what two Parquet files of the same table are
+/// refused (their whole weighing). The report's rows are counted once both
+/// files are read, beside what the run holds of them: under that budget they
+/// are refused, naming one that holds them, which answers as no budget does.
 #[test]
 fn turbo_refuses_a_parquet_and_text_pair_only_what_its_parquet_side_holds() {
     for (a, b) in [
@@ -643,6 +645,17 @@ fn turbo_refuses_a_parquet_and_text_pair_only_what_its_parquet_side_holds() {
         assert!(said.contains("give `--memory 1M` or more"), "{said}");
         let mut named = opt.clone();
         named.memory = Some(1 << 20);
+        let said = compare(&a, &b, &mut named)
+            .expect_err("the report's rows are past 1 MB")
+            .to_string();
+        assert!(said.contains("the report's rows need"), "{said}");
+        let least: u64 = said
+            .split("`--memory ")
+            .nth(1)
+            .and_then(|s| s.split('M').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{said}"));
+        named.memory = Some(least << 20);
         let got = run(&a, &b, &mut named);
         assert_eq!(got.meta.engine, "turbo");
         assert_eq!(whole(&got), want, "{} {}", a.display(), b.display());
