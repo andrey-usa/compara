@@ -259,7 +259,9 @@ impl Reader {
                 path.display()
             ))
         })?;
-        let (columns, row_groups, rows) = read_metadata(&data[from..end - 8])?;
+        // The footer's refusals say "this Parquet file": which one, said first.
+        let (columns, row_groups, rows) = read_metadata(&data[from..end - 8])
+            .map_err(|e| e.context(format!("{}: ", path.display())))?;
         Ok(Reader {
             slab,
             path: path.display().to_string(),
@@ -1467,6 +1469,10 @@ fn plain(
 // Values as text
 // ---------------------------------------------------------------------------
 
+// The columnar reader's longest value is this reader's longest field: the
+// refusal above names one limit for both.
+const _: () = assert!(crate::parquet::Slice::MAX_LENGTH as u64 == MAX_FIELD_LEN);
+
 /// What a column's fields and its arena are called when they do not fit.
 const FIELDS: &str = "one field per row of a Parquet column";
 const ARENA: &str = "the decoded values of a Parquet column";
@@ -1491,10 +1497,11 @@ fn push_bytes(arena: &mut Vec<u8>, bytes: &[u8]) -> Result<Field> {
 
 /// The refusal of a value [`push_bytes`] cannot pack; the column and the file
 /// are named where they are known ([`Reader::decode_column`]). The columnar
-/// reader refuses the same value, so no engine here reads it.
+/// reader refuses the same value with this same refusal, so no engine here
+/// reads it and every engine says so in the same words.
 #[cold]
 #[inline(never)]
-fn too_long(len: usize) -> Error {
+pub(crate) fn too_long(len: usize) -> Error {
     Error::input(format!(
         "a value of {len} bytes is longer than compara reads in one field \
          ({MAX_FIELD_LEN} bytes)"

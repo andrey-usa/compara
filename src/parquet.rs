@@ -1220,8 +1220,24 @@ fn read_page_head(data: &[u8], at: usize, path: &str) -> Result<PageHead> {
 fn codec_of(id: i64, path: &str) -> Result<Codec> {
     match i32::try_from(id).ok().map(Codec::from_id) {
         Some(Ok(codec)) => Ok(codec),
-        _ => unsupported("this parquet codec is not read here", path),
+        _ => unsupported(
+            &format!(
+                "compression with {} is not read here",
+                crate::engine::turbo::codec::unread_name(id)
+            ),
+            path,
+        ),
     }
+}
+
+/// Every column chunk's codec, checked before anything else is read: a file
+/// with one this reader does not decode is declined for that, by name, rather
+/// than for the schema the footer reader then fails to make of it.
+pub(crate) fn codecs_read(fm: &FileMeta, path: &str) -> Result<()> {
+    for column in fm.groups.iter().flat_map(|g| &g.columns) {
+        codec_of(column.codec, path)?;
+    }
+    Ok(())
 }
 
 /// Appends a compressed page to `out`, expanded. Snappy is decoded in place by
@@ -1656,7 +1672,9 @@ fn plain_slices(
             return fail("a parquet value runs past its page", path);
         }
         if len > Slice::MAX_LENGTH {
-            return fail("a parquet value is larger than eight megabytes", path);
+            // An input refusal, said as `turbo` says it: the caller, which
+            // knows the column, names it and the file.
+            return Err(crate::engine::turbo::parquet::too_long(len as usize));
         }
         out.push(Slice::at(base + at as u64, len));
         at += len as usize;
@@ -1986,6 +2004,18 @@ fn byte_run<A: Arena>(
     path: &str,
 ) -> Result<Option<ByteRun>> {
     let optional = fm.optional[which];
+    // A value too long for a field is the one input refusal a page gives, and
+    // only here is the column known: named as `turbo` names it.
+    let said = |e: Error| {
+        if e.is_input() {
+            e.context(format!(
+                "{path}: column {}: ",
+                crate::columns::shown_name(&fm.names[which], true)
+            ))
+        } else {
+            e
+        }
+    };
     // The column's parts are held as locals rather than in a `Column`, because
     // a page is read *out of* `owned` while its values are pushed *into* `dict`
     // or `values`, and those are only disjoint borrows if they are separate
@@ -2084,7 +2114,7 @@ fn byte_run<A: Arena>(
                 if h.encoding != ENC_PLAIN && h.encoding != ENC_PLAIN_DICTIONARY {
                     return unsupported("only PLAIN parquet dictionaries are read here", path);
                 }
-                plain_slices(body, page_base, h.num_values, &mut dict, path)?;
+                plain_slices(body, page_base, h.num_values, &mut dict, path).map_err(said)?;
             } else if h.ty == PAGE_DATA {
                 let n_vals = h.num_values as usize;
                 let mut vat = 0usize;
@@ -2198,7 +2228,8 @@ fn byte_run<A: Arena>(
                         real as i32,
                         &mut got,
                         path,
-                    )?;
+                    )
+                    .map_err(said)?;
                     if real == n_vals {
                         values.extend_from_slice(&got);
                     } else {

@@ -33,22 +33,31 @@ impl Codec {
             2 => Codec::Gzip,
             6 => Codec::Zstd,
             7 => Codec::Lz4Raw,
-            3 => return Err(unsupported("LZO")),
-            4 => return Err(unsupported("Brotli")),
-            5 => {
-                return Err(unsupported(
-                    "the deprecated LZ4 framing; rewrite it as LZ4_RAW",
-                ));
-            }
-            other => return Err(unsupported(&format!("codec {other}"))),
+            other => return Err(unsupported(other.into())),
         })
     }
 }
 
-fn unsupported(what: &str) -> Error {
+/// What a codec id neither Parquet reader decodes is called in a refusal.
+pub(crate) fn unread_name(id: i64) -> Cow<'static, str> {
+    match id {
+        3 => "LZO".into(),
+        4 => "Brotli".into(),
+        5 => "the deprecated LZ4 framing".into(),
+        other => format!("codec {other}").into(),
+    }
+}
+
+/// Both readers decode pages through here, and nothing else in this binary
+/// reads Parquet, so a codec refused here is one compara does not read: what
+/// to do is to write the file with one it does. The file is named by the
+/// caller, before this.
+fn unsupported(id: i64) -> Error {
     Error::new(format!(
-        "this Parquet file is compressed with {what}, which this reader does not decode"
+        "compressed with {}, which compara does not read",
+        unread_name(id)
     ))
+    .with_hint(": recompress it with Snappy, gzip, zstd, LZ4_RAW or none")
 }
 
 fn truncated() -> Error {

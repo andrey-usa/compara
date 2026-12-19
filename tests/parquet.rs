@@ -787,12 +787,20 @@ fn a_parquet_value_longer_than_a_field_is_refused_not_read_as_absent() {
             ));
             let said = err.to_string();
             assert!(said.len() < 400, "{what}, {engine:?}: {said}");
-            // `auto` on a Parquet pair is refused by the columnar reader first.
-            if engine == Engine::Turbo || other == &csv {
-                assert!(
-                    said.contains("column \"v\"") && said.contains(&format!("{} bytes", MAX + 1)),
-                    "{what}, {engine:?}: the refusal names the column and the length: {said}"
-                );
+            assert!(
+                said.contains("column \"v\"")
+                    && said.contains(&format!("{} bytes", MAX + 1))
+                    && said.contains("--ignore"),
+                "{what}, {engine:?}: the refusal names the column, the length and what to do: \
+                 {said}"
+            );
+            // `auto` on a Parquet pair is refused by the columnar reader, which
+            // reads these pages itself, in turbo's words.
+            if engine == Engine::Auto {
+                let turbo = compare(&a, other, &mut opt(Engine::Turbo, false))
+                    .expect_err("turbo refuses it too")
+                    .to_string();
+                assert_eq!(said, turbo, "{what}, against {}", other.display());
             }
             // Without the column, the rest of the file is compared.
             let r = compare(&a, other, &mut opt(engine, true)).expect("compared without v");
@@ -1193,5 +1201,88 @@ fn a_long_value_the_columnar_path_declines_is_refused_by_turbo_alone() {
             && said.contains("Brotli"),
         "{said}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A codec neither Parquet reader decodes is named by both, and what to do is
+/// said: under `auto` the columnar half names the codec too, where it used to
+/// blame the schema. The pages are never decoded, so the footer's word is the
+/// whole fixture.
+#[test]
+fn a_codec_compara_does_not_read_is_named_with_what_to_do() {
+    let dir = std::env::temp_dir().join(format!(
+        "compara-pq-codec-{}-{}",
+        std::process::id(),
+        fixture_id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ids: &[&str] = &["1", "2", "3"];
+    let opt = |engine: Engine| {
+        let mut o = Options::with_key(["id"]);
+        o.engine = engine.to_string();
+        o
+    };
+    for (codec, name) in [(4, "Brotli"), (3, "LZO"), (5, "the deprecated LZ4 framing")] {
+        let (a, b) = (dir.join("a.parquet"), dir.join("b.parquet"));
+        raw_parquet(
+            &a,
+            [(Stored::Plain, ids), (Stored::Plain, &["a", "x", "c"])],
+            codec,
+        );
+        raw_parquet(
+            &b,
+            [(Stored::Plain, ids), (Stored::Plain, &["a", "y", "c"])],
+            codec,
+        );
+        let turbo = compare(&a, &b, &mut opt(Engine::Turbo))
+            .expect_err(&format!("{name} is read by neither reader"))
+            .to_string();
+        assert_eq!(
+            turbo,
+            format!(
+                "reading the Parquet files: {}: compressed with {name}, which compara does not \
+                 read: recompress it with Snappy, gzip, zstd, LZ4_RAW or none",
+                a.display()
+            )
+        );
+        let auto = compare(&a, &b, &mut opt(Engine::Auto))
+            .expect_err(&format!("{name} is read by neither reader"))
+            .to_string();
+        assert_eq!(
+            auto,
+            format!(
+                "reading the Parquet files: compression with {name} is not read here: {}; the \
+                 slower reader, which handles more of the format, could not read them either: \
+                 {}",
+                a.display(),
+                turbo.trim_start_matches("reading the Parquet files: ")
+            )
+        );
+        assert!(auto.len() < 400, "{name}: {} bytes: {auto}", auto.len());
+        // One such file against a text file is read by turbo alone.
+        std::fs::write(dir.join("b.csv"), "id,v\n1,a\n2,y\n3,c\n").unwrap();
+        let mixed = compare(&a, &dir.join("b.csv"), &mut opt(Engine::Auto))
+            .expect_err(&format!("{name} against a CSV"))
+            .to_string();
+        assert!(
+            mixed.contains(&format!("{}: compressed with {name}", a.display()))
+                && mixed.contains("recompress it with"),
+            "{mixed}"
+        );
+    }
+    // Written uncompressed, the same pair is read, on the columnar path.
+    let (a, b) = (dir.join("a.parquet"), dir.join("b.parquet"));
+    raw_parquet(
+        &a,
+        [(Stored::Plain, ids), (Stored::Plain, &["a", "x", "c"])],
+        0,
+    );
+    raw_parquet(
+        &b,
+        [(Stored::Plain, ids), (Stored::Plain, &["a", "y", "c"])],
+        0,
+    );
+    let r = compare(&a, &b, &mut opt(Engine::Auto)).expect("an uncompressed pair is read");
+    assert_eq!((r.meta.engine.as_str(), r.counts.changed), ("parquet", 1));
     let _ = std::fs::remove_dir_all(&dir);
 }

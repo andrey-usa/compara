@@ -36,7 +36,7 @@
 pub(crate) mod codec;
 mod encoding;
 mod field;
-pub(super) mod parquet;
+pub(crate) mod parquet;
 mod slab;
 mod text;
 mod thrift;

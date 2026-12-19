@@ -1846,6 +1846,8 @@ pub(crate) fn compare_staged(
     // The footer is parsed once per file; every column read below reuses it.
     let a_fm = parquet::read_file_meta(&a_map, &a_name)?;
     let b_fm = parquet::read_file_meta(&b_map, &b_name)?;
+    parquet::codecs_read(&a_fm, &a_name)?;
+    parquet::codecs_read(&b_fm, &b_name)?;
     let a_meta = parquet::read_meta(&a_fm);
     let b_meta = parquet::read_meta(&b_fm);
 

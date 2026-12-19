@@ -278,6 +278,18 @@ All notable changes to this project are documented here. The format follows
   are read here; the slower reader ... could not read them either: ..."),
   which no one can act on. It says `turbo`'s alone now, as `--engine turbo`
   does: the column, the length, and to leave the column out (`--ignore`).
+- `auto` on a Parquet pair whose plain or dictionary pages hold a value
+  longer than a field (8 MB) said only "a parquet value is larger than eight
+  megabytes" and the file. It now says what `--engine turbo` says, word for
+  word: the file, the column, the value's length, and to leave the column out
+  (`--ignore`).
+- A Parquet file compressed with Brotli or LZO, which no engine reads, was
+  refused under `auto` with "the parquet schema is not one this path
+  reads" and the other reader's "this Parquet file is compressed with
+  Brotli", naming neither the file nor what to do. Both halves now name the
+  codec, the second names the file, and the message ends with the codecs to
+  recompress it with (Snappy, gzip, zstd, LZ4_RAW or none). Other refusals
+  of a Parquet footer by `turbo` now name the file too.
 - `turbo` sized its row lists for a directory or glob of many small text
   parts at many times their rows: each part's header after the first is
   blanked to newlines where the parts are joined, and the lists were sized

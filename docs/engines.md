@@ -120,5 +120,6 @@ over it. A budget, like a heap limit, under twice what the run is estimated
 to need has every thread share one malloc arena and run on a smaller stack,
 so it counts half a megabyte a thread, where an arena each counts four. A column the two files store as
 different types, or with an encoding or page outside PLAIN, dictionary and v1
-pages (or LZO or Brotli compression), goes the row-by-row way instead, with
-the same answer.
+pages, goes the row-by-row way instead, with the same answer. A file
+compressed with LZO or Brotli is read by neither way: the refusal names the
+file and the codecs to recompress it with.
