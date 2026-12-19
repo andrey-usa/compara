@@ -2383,7 +2383,16 @@ mod tests {
 
     #[test]
     fn a_stated_budget_does_not_move_the_line() {
-        assert_eq!(streaming_threshold(), machine_free() / 2);
+        // The line is half of what the machine has free, read again by each
+        // call: on a busy machine two readings can differ by some pages, so
+        // the two are compared within 64 MB, far less than any budget would
+        // have moved the line (a 16 MB one put it at 8 MB).
+        let line = streaming_threshold();
+        let half = machine_free() / 2;
+        assert!(
+            line.abs_diff(half) < 64 << 20,
+            "the line {line} is not half of what is free ({half})"
+        );
         assert_eq!(available(Some(4 << 30)), 4 << 30);
     }
 
