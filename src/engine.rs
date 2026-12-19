@@ -82,7 +82,20 @@ fn compare_inner(
     // Parquet pair no longer always takes the columnar path, so which reader
     // actually ran is known only where the choice was made. Saying `parquet`
     // for a run that fell through to `turbo` would claim a path it did not take.
-    let (mut result, label) = run(requested, engine, a_path, b_path, opt, want_packed)?;
+    // The export files are held off their names until the run has its
+    // answer, unless the caller holds them for outputs of its own that come
+    // after: a run that fails part way leaves none of them to be read as its
+    // result.
+    let holding = opt.held.is_none() && opt.export_dir.is_some();
+    if holding {
+        opt.held = Some(std::sync::Arc::default());
+    }
+    let ran = run(requested, engine, a_path, b_path, opt, want_packed);
+    let held = if holding { opt.held.take() } else { None };
+    let (mut result, label) = ran?;
+    if let Some(held) = held {
+        held.land()?;
+    }
     let seconds = (start.elapsed().as_millis() as f64) / 1000.0;
     let packed = result.take_packed();
 
@@ -200,6 +213,7 @@ fn run(
         match pqdiff::compare_staged(a, b, opt, want_packed, &mut stage) {
             Ok(result) => return Ok((result, "parquet".to_string())),
             Err(e) if e.is_unsupported() => {
+                discard_held(opt);
                 let mut turbo_stage = Stage::Reading;
                 return turbo::compare_staged(a, b, opt, want_packed, &mut turbo_stage)
                     .map(|r| (r, Engine::Turbo.label().to_string()))
@@ -291,6 +305,7 @@ could not read them either: {turbo_err}",
                 )
             });
             eprintln!("note: {said}; comparing with the {other} engine");
+            discard_held(opt);
             crate::alloc::hold_reserve();
             let result = match other {
                 Engine::SortMerge => sortmerge::compare_after(a, b, opt, held(), want_packed),
@@ -323,6 +338,7 @@ could not read them either: {turbo_err}",
                 e.without_hint(),
                 std::env::temp_dir().display()
             );
+            discard_held(opt);
             crate::memory::release_free();
             crate::alloc::hold_reserve();
             sortmerge::compare_after(a, b, opt, held(), want_packed)
@@ -332,6 +348,14 @@ could not read them either: {turbo_err}",
         result => result
             .map(|r| (r, engine.label().to_string()))
             .map_err(|e| e.context_unless_input(format!("the {engine} engine failed: "))),
+    }
+}
+
+/// Removes the export files an engine finished before it stopped, for the
+/// engine that takes the pair over and writes them all again.
+fn discard_held(opt: &Options) {
+    if let Some(held) = &opt.held {
+        held.discard();
     }
 }
 

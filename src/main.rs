@@ -655,6 +655,11 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
         }
     }
 
+    // Every file the run writes -- the export, the report, the summary -- is
+    // held off its name until the last of them is written: a run that fails
+    // after the first leaves none of them to be read as its result.
+    let held = std::sync::Arc::new(compara::output::Held::default());
+    opt.held = Some(held.clone());
     let (mut result, packed) = compara::engine::compare_packed(a.path(), b.path(), &mut opt)
         .map_err(|e| as_given(e, &[&a, &b]))?;
     for (meta, source) in [(&mut result.meta.a, &a), (&mut result.meta.b, &b)] {
@@ -690,15 +695,16 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
             written = Some(("standard output".to_string(), html.len() as u64));
         } else {
             let dest = out_path.to_string_lossy().into_owned();
-            let bytes = write_report(&dest, write_to)?;
+            let bytes = write_report(&dest, write_to, &held)?;
             written = Some((dest, bytes));
         }
     }
     // `--json -` is the summary on standard output, for a pipe or a CI step;
     // the counts line goes to standard error so the output stays one document.
     if let Some(path) = args.get("json", None) {
-        write_json_summary(&result, path, json_to_stdout)?;
+        write_json_summary(&result, path, json_to_stdout, &held)?;
     }
+    held.land()?;
     if let Some((dest, dir)) = &export_to {
         let mut names = dir.dir().names()?;
         names.sort();
@@ -859,11 +865,13 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// is moved onto the name once the report is whole: a refusal or a write error
 /// part way leaves whatever was at the name, never part of a report. A name
 /// that is written in place (a FIFO, a device, a directory that takes no new
-/// file) gets the report made whole first, as every output was before. Returns
-/// the report's size in bytes.
+/// file) gets the report made whole first, as every output was before. The
+/// finished report is left with `held`, moved onto its name with the run's
+/// other outputs. Returns the report's size in bytes.
 fn write_report(
     dest: &str,
     write: impl FnOnce(&mut dyn Write) -> std::result::Result<u64, compara::report::WriteError>,
+    held: &std::sync::Arc<compara::output::Held>,
 ) -> Result<u64> {
     use compara::report::WriteError;
     if compara::source::is_remote(dest) {
@@ -878,11 +886,12 @@ fn write_report(
         return Ok(bytes);
     }
     let path = Path::new(dest);
-    let Some(mut out) = compara::output::Output::create_staged(path)? else {
+    let Some(out) = compara::output::Output::create_staged(path)? else {
         let page = compara::report::in_memory(write)?;
         write_output(dest, page.as_bytes())?;
         return Ok(page.len() as u64);
     };
+    let mut out = out.held_by(Some(held));
     let bytes = write(&mut out).map_err(|e| match e {
         WriteError::Refused(e) => e,
         WriteError::Write(e) => compara::output::write_failed(path, &e),
@@ -914,7 +923,12 @@ const SUMMARY_ROOM: usize = 64 * 1024;
 /// Writes the `--json` summary of `result` to `dest` (`to_stdout`: `-`),
 /// streamed through a fixed buffer: the bytes `summary()` printed, without
 /// the tree (T-0190).
-fn write_json_summary(result: &compara::CompareResult, dest: &str, to_stdout: bool) -> Result<()> {
+fn write_json_summary(
+    result: &compara::CompareResult,
+    dest: &str,
+    to_stdout: bool,
+    held: &std::sync::Arc<compara::output::Held>,
+) -> Result<()> {
     let buf = compara::alloc::sized::<u8>(SUMMARY_ROOM, "the JSON summary")?;
     if to_stdout {
         let mut out = FixedBuffer::new(std::io::stdout().lock(), buf);
@@ -936,7 +950,7 @@ fn write_json_summary(result: &compara::CompareResult, dest: &str, to_stdout: bo
         return Ok(());
     }
     let path = Path::new(dest);
-    let mut output = compara::output::Output::create(path)?;
+    let mut output = compara::output::Output::create(path)?.held_by(Some(held));
     {
         let mut out = FixedBuffer::new(&mut output, buf);
         let written = result.write_summary(&mut out);

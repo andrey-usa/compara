@@ -207,6 +207,128 @@ fn an_export_alone_answers_where_its_rows_fit() {
     }
 }
 
+/// The names below `dir`, as `x/changed.csv`, sorted; none where it is not.
+fn files_under(dir: &std::path::Path) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let name = path.strip_prefix(dir).expect("below dir");
+                names.push(name.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+/// A run refused once its rows are counted leaves nothing at the names it
+/// was given: not the changed rows it wrote before the refusal, not a report,
+/// not a summary; and a file an earlier run left in the export directory is
+/// as it was. Before, turbo and sortmerge left a whole `changed.csv` beside
+/// the earlier run's files, which read after exit 2 looked like a result.
+#[test]
+fn a_refused_run_leaves_no_export_report_or_summary_behind() {
+    let pair = Pair::new("leaves");
+    for engine in ["auto", "turbo", "sortmerge", "native"] {
+        let out = pair.dir.join(format!("out-{engine}"));
+        let export = out.join("x");
+        fs::create_dir_all(&export).expect("an export directory");
+        let earlier = "id,v,w,x,y\nfrom an earlier run\n";
+        fs::write(export.join("removed.csv"), earlier).expect("an earlier file");
+        let (report, json) = (out.join("r.html"), out.join("s.json"));
+        let (code, said) = pair.run(
+            engine,
+            &[
+                "--memory",
+                BUDGET,
+                "-o",
+                &report.to_string_lossy(),
+                "--json",
+                &json.to_string_lossy(),
+                "--export-dir",
+                &export.to_string_lossy(),
+            ],
+        );
+        assert_eq!(code, 2, "{engine}: {said}");
+        assert_eq!(files_under(&out), ["x/removed.csv"], "{engine}: {said}");
+        assert_eq!(
+            fs::read_to_string(export.join("removed.csv")).expect("the earlier file"),
+            earlier,
+            "{engine}"
+        );
+    }
+    // A library call holds its export files itself, and lands none of them.
+    let export = pair.dir.join("out-library");
+    let mut opt = compara::options::Options::with_key(["id"]);
+    opt.engine = "turbo".to_string();
+    opt.threads = Some(1);
+    opt.memory = compara::memory::parse_size(BUDGET);
+    opt.export_dir = Some(export.to_string_lossy().into_owned());
+    let refused = compara::engine::compare(&pair.side("a"), &pair.side("b"), &mut opt);
+    assert!(refused.is_err(), "answered in a library call");
+    assert!(opt.held.is_none());
+    assert!(
+        files_under(&export).is_empty(),
+        "{:?}",
+        files_under(&export)
+    );
+}
+
+/// Out of memory under a heap limit, part way through the report's rows, a
+/// run leaves nothing at the names it was given either. Before, sortmerge
+/// left `changed.csv` and native all three export files, every one whole.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_out_of_memory_leaves_no_export_or_report_behind() {
+    let pair = Pair::new("heap-leaves");
+    let mut stopped = 0;
+    for engine in ["auto", "turbo", "sortmerge", "native"] {
+        for mb in [32, 48, 64, 96] {
+            let out = pair.dir.join(format!("out-{engine}-{mb}"));
+            fs::create_dir_all(&out).expect("an output directory");
+            let run = Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "ulimit -d {}; exec {} compare {} {} -k id --threads 1 --engine {engine} \
+                     -o {} --export-dir {}",
+                    mb * 1024,
+                    env!("CARGO_BIN_EXE_compara"),
+                    pair.side("a").display(),
+                    pair.side("b").display(),
+                    out.join("r.html").display(),
+                    out.join("x").display(),
+                ))
+                .env("COMPARA_CONTAIN", "0")
+                .env_remove("COMPARA_MEMORY")
+                .output()
+                .expect("compara runs");
+            let said = String::from_utf8_lossy(&run.stderr);
+            match run.status.code() {
+                Some(0 | 1) => {}
+                Some(2) => {
+                    stopped += 1;
+                    assert!(
+                        files_under(&out).is_empty(),
+                        "{engine} under {mb} MB: {:?} left after {said}",
+                        files_under(&out)
+                    );
+                }
+                code => panic!("{engine} under {mb} MB: {code:?}: {said}"),
+            }
+        }
+    }
+    // The limits reach the report's rows: some of these runs stop.
+    assert!(stopped > 0);
+}
+
 #[test]
 fn without_a_budget_nothing_is_weighed() {
     let pair = Pair::new("free");

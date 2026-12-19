@@ -306,6 +306,77 @@ fn a_report_the_disk_takes_only_part_of_leaves_the_file_there_as_it_was() {
     }
 }
 
+/// A run that fails writing its report leaves none of its outputs: the export
+/// written before the report is held off its names with it, and moved onto
+/// them only once the last output is whole. Before, the export files were at
+/// their names by then, and read after exit 2 they looked like the run's
+/// result. Files an earlier run left at those names stay as they were.
+#[cfg(unix)]
+#[test]
+fn a_run_that_cannot_write_its_report_leaves_no_export_behind() {
+    let dir = std::env::temp_dir().join(format!(
+        "compara-held-{}-{}",
+        std::process::id(),
+        fixture_id()
+    ));
+    fs::create_dir_all(&dir).expect("a temp directory");
+    let fx = Fixture(dir);
+    fs::write(fx.path("a.csv"), "id,name,qty\n1,ann,5\n2,bob,7\n3,cid,9\n").unwrap();
+    fs::write(fx.path("b.csv"), "id,name,qty\n1,ann,5\n2,bob,8\n4,dee,1\n").unwrap();
+    let names = ["ex/added.csv", "ex/changed.csv", "ex/removed.csv", "r.json"];
+    for engine in ["auto", "turbo", "sortmerge", "native"] {
+        for earlier in [false, true] {
+            let _ = fs::remove_dir_all(fx.path("ex"));
+            let _ = fs::remove_file(fx.path("r.json"));
+            if earlier {
+                fs::create_dir_all(fx.path("ex")).unwrap();
+                for name in names {
+                    fs::write(fx.path(name), "from an earlier run\n").unwrap();
+                }
+            }
+            // The export files and the summary are a few hundred bytes, the
+            // report some kilobytes: a file size limit between them (its
+            // signal ignored, so the write fails as a full disk's does) stops
+            // the run at the report.
+            let script = format!(
+                "trap '' XFSZ; ulimit -f 8; exec {BIN} compare a.csv b.csv -k id --engine {engine} \
+                 --export-dir ex --json r.json -o r.html"
+            );
+            let out = Command::new("bash")
+                .current_dir(&fx.0)
+                .args(["-c", &script])
+                .output()
+                .expect("bash");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{engine}: {err}");
+            assert!(err.contains("cannot write r.html"), "{engine}: {err}");
+            let mut left = files(&fx.0);
+            if let Ok(exported) = fs::read_dir(fx.path("ex")) {
+                left.extend(
+                    exported.map(|e| format!("ex/{}", e.unwrap().file_name().to_string_lossy())),
+                );
+            }
+            left.sort();
+            if earlier {
+                let mut want = vec!["ex".to_string()];
+                want.extend(names.iter().map(|n| n.to_string()));
+                assert_eq!(left, want, "{engine}");
+                for name in names {
+                    assert_eq!(
+                        fs::read_to_string(fx.path(name)).unwrap(),
+                        "from an earlier run\n",
+                        "{engine}: {name}"
+                    );
+                }
+            } else {
+                // The export directory is made before any file is written in
+                // it; it holds none of them.
+                assert_eq!(left, ["ex"], "{engine}");
+            }
+        }
+    }
+}
+
 /// `-o -` puts the report on standard output and the counts on standard
 /// error, as `--json -` does for the summary; both at once is refused.
 #[test]

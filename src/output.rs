@@ -45,6 +45,9 @@ pub struct Output {
     /// Written in a directory of compara's own, held open: the temporary's
     /// name and the output's, in it.
     staged: Option<(Arc<WorkDir>, String, String)>,
+    /// Where `commit` leaves the finished file to be landed with the rest of
+    /// its run's outputs, rather than moving it onto its name now.
+    held: Option<Arc<Held>>,
 }
 
 /// Files written in place whose run failed before they were complete.
@@ -249,6 +252,7 @@ impl Output {
                 file: Some(file),
                 emptied: false,
                 staged: None,
+                held: None,
             }));
         }
         refuse_link(dest)?;
@@ -277,6 +281,7 @@ impl Output {
                     file: Some(file),
                     emptied: false,
                     staged: None,
+                    held: None,
                 }));
             }
             Ok(meta) => {
@@ -339,6 +344,7 @@ impl Output {
                         file: Some(file),
                         emptied: false,
                         staged: None,
+                        held: None,
                     }));
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -364,6 +370,7 @@ impl Output {
                         file: Some(file),
                         emptied: true,
                         staged: None,
+                        held: None,
                     }));
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -405,6 +412,7 @@ impl Output {
                         file: Some(file),
                         emptied: false,
                         staged: Some((dir.clone(), temp, name.to_string())),
+                        held: None,
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -417,9 +425,21 @@ impl Output {
         )))
     }
 
+    /// Has [`Output::commit`] leave this output, finished, with `held`, for
+    /// [`Held::land`] to put at its name with the rest of the run's outputs;
+    /// `None` changes nothing.
+    pub fn held_by(mut self, held: Option<&Arc<Held>>) -> Output {
+        self.held = held.cloned();
+        self
+    }
+
     /// Puts the written file at its name, in one step where the name takes a
-    /// rename.
+    /// rename; or, for an output [held](Output::held_by), closes it and leaves
+    /// it with its run's other outputs.
     pub fn commit(mut self) -> Result<()> {
+        if let Some(held) = self.held.take() {
+            return held.keep(self);
+        }
         if let Some(mut file) = self.file.take() {
             file.flush().map_err(|e| cannot(&self.dest, &e))?;
         }
@@ -516,6 +536,75 @@ impl Drop for Output {
             drop(self.file.take());
             let _ = dir.remove(&temp);
         }
+    }
+}
+
+/// The outputs of one run, each finished and held back from its name until
+/// the run as a whole has succeeded.
+///
+/// An output can be complete before its run is: the export's changed rows are
+/// written before a stated budget refuses the run for its report's rows, or
+/// before the added rows run out of memory, and the report is written before
+/// the summary. Moved onto its name as it finished, such a file outlived the
+/// run's failure, and read after the exit it looked like that run's result.
+/// Held, each stays under its temporary name beside its own, closed, until
+/// [`Held::land`] moves them all; dropped instead, the holder removes them, and
+/// every name is as the run found it. Nothing is copied or kept in memory for
+/// this: landing is the rename each output ended with already.
+#[derive(Default)]
+pub struct Held {
+    outputs: Mutex<Vec<Output>>,
+}
+
+impl Held {
+    fn outputs(&self) -> std::sync::MutexGuard<'_, Vec<Output>> {
+        self.outputs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Takes a finished output. One written in place (a FIFO, a device, a name
+    /// that takes no new file) is already at its name, and is finished as it
+    /// was before outputs were held.
+    fn keep(&self, mut out: Output) -> Result<()> {
+        if out.temp.is_none() && out.staged.is_none() {
+            return out.commit();
+        }
+        // Closed now: a run holds a few of these, and Windows moves a file
+        // only when every handle on it allows it.
+        if let Some(mut file) = out.file.take() {
+            file.flush().map_err(|e| cannot(&out.dest, &e))?;
+        }
+        self.outputs().push(out);
+        Ok(())
+    }
+
+    /// Puts every held output at its name, in the order they finished.
+    pub fn land(&self) -> Result<()> {
+        let outputs = std::mem::take(&mut *self.outputs());
+        for out in outputs {
+            out.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Removes every held output, leaving each name as it was: for a run that
+    /// starts over and writes them again.
+    pub fn discard(&self) {
+        drop(std::mem::take(&mut *self.outputs()));
+    }
+}
+
+impl std::fmt::Debug for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Held")
+            .field("outputs", &self.outputs().len())
+            .finish()
+    }
+}
+
+/// The same holder, not two that hold the same files.
+impl PartialEq for Held {
+    fn eq(&self, other: &Held) -> bool {
+        std::ptr::eq(self, other)
     }
 }
 
@@ -617,6 +706,51 @@ mod tests {
         }
         assert_eq!(fs::read(&dest).unwrap(), b"before");
         assert_eq!(left_in(&dir), ["summary.json"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn held_outputs_reach_their_names_only_when_landed_and_never_if_dropped() {
+        let dir = scratch("held");
+        let (one, two) = (dir.join("changed.csv"), dir.join("report.html"));
+        fs::write(&one, b"before").unwrap();
+        for land in [false, true] {
+            let held = Arc::new(Held::default());
+            for (dest, text) in [(&one, b"new one"), (&two, b"new two")] {
+                let mut out = Output::create(dest).unwrap().held_by(Some(&held));
+                out.write_all(text).unwrap();
+                out.commit().unwrap();
+            }
+            // Finished, and still off their names.
+            assert_eq!(fs::read(&one).unwrap(), b"before");
+            assert!(!two.exists());
+            if land {
+                held.land().unwrap();
+                assert_eq!(fs::read(&one).unwrap(), b"new one");
+                assert_eq!(fs::read(&two).unwrap(), b"new two");
+                assert_eq!(left_in(&dir), ["changed.csv", "report.html"]);
+            } else {
+                drop(held);
+                assert_eq!(fs::read(&one).unwrap(), b"before");
+                assert_eq!(left_in(&dir), ["changed.csv"]);
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn discarded_outputs_leave_the_names_as_they_were() {
+        let dir = scratch("discard");
+        let dest = dir.join("added.csv");
+        fs::write(&dest, b"before").unwrap();
+        let held = Arc::new(Held::default());
+        let mut out = Output::create(&dest).unwrap().held_by(Some(&held));
+        out.write_all(b"from the engine that stopped").unwrap();
+        out.commit().unwrap();
+        held.discard();
+        held.land().unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"before");
+        assert_eq!(left_in(&dir), ["added.csv"]);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -135,6 +135,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A run that failed after writing some of its outputs left them at their
+  names: an export file (`--export-dir`) written before a stated budget
+  refused the run for its report's rows, before the report's rows ran out of
+  memory under a heap limit (`sortmerge` left `changed.csv`, `native` all
+  three files), or before the report or the summary could be written. Read
+  after exit 2, such a file looked like the run's result, or replaced the
+  file an earlier run had left there. Now the export files, the report
+  (`-o`) and the summary (`--json`) are each written beside their names and
+  moved onto them together once the last is whole; a run that fails leaves
+  every name as it found it. A library `compare` with an export does the
+  same with its export files. Nothing more is written or held for this: the
+  move is the one each output ended with already. A name written in place (a
+  FIFO, a device, a directory that takes no new file) is written as before.
 - A stated budget (`--memory`, `COMPARA_MEMORY`) did not count the rows a
   report (`-o`) or an export (`--export-dir`) holds, under any engine: on a
   200,000-row pair whose every cell changed, `--memory 32M` took `turbo` to

@@ -8,7 +8,7 @@ use crate::contract::{Cell, EngineMeta, EngineResult, Section};
 use crate::engine::sortmerge::PackedReport;
 use crate::error::{Error, Result};
 use crate::options::Options;
-use crate::output::Output;
+use crate::output::{Held, Output};
 use crate::rowstore::Joined;
 use crate::source::WorkDir;
 
@@ -134,6 +134,7 @@ pub fn create_export_dir(dir: &Path) -> Result<()> {
 pub struct ExportDir {
     path: PathBuf,
     staged: Option<Arc<WorkDir>>,
+    held: Option<Arc<Held>>,
 }
 
 impl ExportDir {
@@ -144,7 +145,11 @@ impl ExportDir {
         if staged.is_none() {
             create_export_dir(&path)?;
         }
-        Ok(ExportDir { path, staged })
+        Ok(ExportDir {
+            path,
+            staged,
+            held: opt.held.clone(),
+        })
     }
 
     /// The export file `name`, for messages.
@@ -153,12 +158,14 @@ impl ExportDir {
     }
 
     /// Opens the export file `name` and writes its header, as
-    /// [`export_file`] does.
+    /// [`export_file`] does; committed, it is held with the run's other
+    /// outputs where the options hold them ([`Options::held`]).
     pub fn file(&self, name: &str, header: &[String]) -> Result<csv::Writer<Output>> {
         let out = match &self.staged {
             Some(dir) => Output::create_in(dir, name)?,
             None => Output::create(&self.path(name))?,
-        };
+        }
+        .held_by(self.held.as_ref());
         let mut w = csv::Writer::from_writer(out);
         w.write_record(header)?;
         Ok(w)

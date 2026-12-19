@@ -102,6 +102,16 @@ pub struct Options {
     /// may swap in a shared temporary directory.
     #[serde(skip)]
     pub export_staged: Option<std::sync::Arc<crate::source::WorkDir>>,
+    /// Where the export files are left once written, off their names, for
+    /// whoever set it to land with [`Held::land`] when the whole run has
+    /// succeeded: the command line, which writes the report and the summary
+    /// after them. Unset, [`compare`] holds them itself and lands them as it
+    /// returns its result, so a run that fails leaves none of them.
+    ///
+    /// [`Held::land`]: crate::output::Held::land
+    /// [`compare`]: crate::engine::compare
+    #[serde(skip)]
+    pub held: Option<std::sync::Arc<crate::output::Held>>,
 
     /// How much memory the comparison may count on, in bytes, or `None` to
     /// ask the machine (see [`crate::memory`]). For text it decides whether a
@@ -148,6 +158,7 @@ impl Default for Options {
             threads: None,
             export_dir: None,
             export_staged: None,
+            held: None,
             memory: None,
             row_lists: true,
         }
