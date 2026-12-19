@@ -130,6 +130,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A report (`-o`) written under a heap limit (`ulimit -d`, or a
+  container's) could abort ("memory allocation of 65536 bytes failed", exit
+  134) instead of being refused: the room for each gzip compressor was
+  checked by asking for its blocks and giving them back, and the C library
+  then placed the compressor's own blocks elsewhere, where the last one
+  found no room. The check now asks twice, the second time from where the
+  compressor starts. A 30,000-row pair with a report, every kilobyte of
+  headroom from 2,480 to 2,510 KB: 79 of 4,960 runs aborted before, none
+  now; the rest answer or are refused as before.
 - Two Parquet files compared under a heap limit (`ulimit -d`, or a
   container's) were refused or answered at random near the limit: the
   columnar path read as many columns at once as it had threads, whatever the

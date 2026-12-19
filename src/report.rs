@@ -1376,10 +1376,28 @@ pub const GZ_ENCODER_STATE: [usize; 8] =
 /// asked for with `try_reserve_exact`, all held at once and in the same order,
 /// then given back for the constructor, called next, to take. The answer is
 /// the allocator's own, free blocks included, rather than a guess against the
-/// heap limit: `false` exactly where the constructor would have aborted, and
-/// only there. The caller sees to it that nothing else on its side allocates
+/// heap limit. The caller sees to it that nothing else on its side allocates
 /// in between.
+///
+/// Asked twice. Given back, the blocks are not where they were before they
+/// were asked for: glibc joins each to the free blocks beside it, so the
+/// constructor's own blocks, asked for next, can land elsewhere, and one
+/// asked for once fit where its turn no longer does. Seen in a report's gzip
+/// lanes at a heap limit: the first block of the check found room only in
+/// the main heap, the other five in the thread's; given back, the thread's
+/// blocks were one free block, the constructor's first block split it, its
+/// fifth took the main heap's room, and its sixth, 64 KB, found none and
+/// aborted (79 of 4,960 runs at 2,480-2,510 KB of headroom, idle or loaded).
+/// The second asking starts where the constructor will, from what the first
+/// gave back, and lands where the constructor's blocks then do; given back,
+/// they leave the same free blocks again.
 fn room_for(sizes: &[usize]) -> bool {
+    (0..2).all(|_| held_at_once(sizes))
+}
+
+/// [`room_for`]'s asking: `sizes` held at once, then given back; whether
+/// every one was had.
+fn held_at_once(sizes: &[usize]) -> bool {
     let mut held: [Vec<u8>; 8] = Default::default();
     debug_assert!(sizes.len() <= held.len());
     for (hold, &n) in held.iter_mut().zip(sizes) {
