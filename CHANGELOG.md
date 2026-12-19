@@ -144,6 +144,30 @@ All notable changes to this project are documented here. The format follows
   draw below. Without a limit the plan is as before; the id table and the
   bits take that pair's dictionary pages 17% fewer instructions under `auto`
   (691 to 572 million). The answers are unchanged.
+- A stated budget (`--memory`, `COMPARA_MEMORY`) for two Parquet files was
+  weighed against a figure under what the columnar path needs: the key
+  columns, their index and one column at a word a row a side, about 25 MB
+  for gen-data's 200,000-row pairs, which need 30-33 MB under a heap limit
+  (`ulimit -d`) and 47-60 MB of VmData without one. A budget that passed
+  was refused partway under a heap limit of its size, or answered over it
+  without one, and the budget a refusal named did not hold the run. The
+  need is now weighed from the footers: the key columns (read in runs, and
+  coded where both files keep a dictionary), the index and the pairs, the
+  threads (with a malloc arena each, as the other engines count them), and
+  each compared column in flight, the costliest first; the columns in
+  flight under a budget are as many as it holds. What a report (`-o`)
+  keeps of the changed, added and removed rows is weighed as the columns
+  are compared, and a report that would take the run past the budget is
+  refused then (exit 2), naming a budget that holds it. Over 120 runs of
+  gen-data's Parquet pairs (10,000 to 1,000,000 rows, dictionary, plain and
+  zstd pages, small row groups, every cell changed, 1 and 4 threads, with a
+  report and without), the least budget that answers is 1.17 times or more
+  the lowest heap limit the run answers under. Budgets that answered before
+  without holding the run are refused: the 200,000-row pairs now need 48 MB
+  (dictionary pages) and 43 MB (plain) at 1 thread, 60 and 55 MB at 4, and
+  44-47 and 39-42 MB under a heap limit of the same size; they needed 26.
+  A budget under a megabyte is said in kilobytes, where a 4 KB budget read
+  as "the 0 MB budget".
 - Without a report (no `-o`), the columnar path held the first 50,001
   changed cells of every compared column, and of the added and removed
   rows, though nothing showed them: two 50,000-row Parquet files that differ

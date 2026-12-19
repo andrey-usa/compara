@@ -471,7 +471,7 @@ fn a_parquet_pair_keeps_to_a_stated_memory_budget() {
     tight.memory = Some(4 << 10);
     let err = compare(&a, &b, &mut tight).expect_err("a 4 KB budget is refused");
     let said = err.to_string();
-    assert!(said.contains("more than the 0 MB budget"), "{said}");
+    assert!(said.contains("more than the 4.0 KB budget"), "{said}");
 
     // The refusal names a budget, and that budget is enough.
     let least: u64 = said
@@ -499,6 +499,78 @@ fn a_parquet_pair_keeps_to_a_stated_memory_budget() {
     let got = run(&a, &b, &mut enough);
     assert_eq!(got.meta.engine, "parquet");
     assert_eq!(whole(&got), want);
+}
+
+/// The budget a refusal names, from its hint.
+fn named_budget(said: &str) -> u64 {
+    said.split("`--memory ")
+        .nth(1)
+        .and_then(|rest| rest.split("M`").next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no budget named: {said}"))
+}
+
+/// What a report keeps of the rows two Parquet files change is weighed
+/// against a stated budget as the columns are compared, since the footers
+/// cannot say it: a budget the footers pass but the report's rows do not is
+/// refused once that is known, naming a budget that holds them, and that
+/// budget answers as no budget does. Without the report's rows the first
+/// budget answers. The columnar path used to answer whatever the report held.
+#[test]
+fn a_parquet_report_is_kept_to_a_stated_memory_budget() {
+    let dir = std::env::temp_dir().join(format!("compara-pq-report-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("a scratch directory");
+    // Every cell changed, a kilobyte each: about 8 MB of changed cells for
+    // the report, where the footers' figure is a few megabytes.
+    let n = 2_000;
+    let cells: Vec<[String; 5]> = (0..n)
+        .map(|i| {
+            [
+                format!("K-{i:05}"),
+                format!("{i}{}", "a".repeat(1000)),
+                format!("{i}{}", "b".repeat(1000)),
+                format!("{i}{}", "c".repeat(1000)),
+                format!("{i}{}", "d".repeat(1000)),
+            ]
+        })
+        .collect();
+    let a: Vec<Vec<&str>> = cells
+        .iter()
+        .map(|c| vec![c[0].as_str(), c[1].as_str(), c[2].as_str()])
+        .collect();
+    let b: Vec<Vec<&str>> = cells
+        .iter()
+        .map(|c| vec![c[0].as_str(), c[3].as_str(), c[4].as_str()])
+        .collect();
+    let (pa, pb) = parquet_pair(&dir, "report", &["id", "v", "w"], &a, &b, true);
+    let mut opt = options(&["id"]);
+    opt.engine = "auto".to_string();
+    let want = whole(&run(&pa, &pb, &mut opt.clone()));
+
+    let mut tight = opt.clone();
+    tight.memory = Some(4 << 10);
+    let footers = named_budget(&compare(&pa, &pb, &mut tight).expect_err("4 KB").to_string());
+    let mut at = opt.clone();
+    at.memory = Some(footers << 20);
+    let said = compare(&pa, &pb, &mut at)
+        .expect_err("the report's rows are past the footers' figure")
+        .to_string();
+    assert!(said.contains("the report's rows"), "{said}");
+    let holds = named_budget(&said);
+    assert!(holds > footers, "{said}");
+    at.memory = Some(holds << 20);
+    let got = run(&pa, &pb, &mut at);
+    assert_eq!(got.meta.engine, "parquet");
+    assert_eq!(whole(&got), want);
+
+    let mut counts = opt.clone();
+    counts.memory = Some(footers << 20);
+    counts.row_lists = false;
+    let got = run(&pa, &pb, &mut counts);
+    assert_eq!(got.meta.engine, "parquet");
+    assert_eq!(answer(&got), answer(&run(&pa, &pb, &mut opt.clone())));
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// `--engine turbo` decodes every compared column of two Parquet files into

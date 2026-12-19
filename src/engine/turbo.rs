@@ -6365,9 +6365,9 @@ fn plan_parquet(
         return Err(Error::new(format!(
             "comparing these files with the turbo engine needs about {} MB here (every \
              compared column of both files decoded into memory, their key indexes, and one \
-             column of each at a time), more than the {} MB budget",
+             column of each at a time), more than the {} budget",
             floor.div_ceil(1 << 20),
-            budget >> 20
+            human(budget)
         ))
         .with_hint(budget_hint(floor, flag)));
     }

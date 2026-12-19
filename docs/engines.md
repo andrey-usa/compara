@@ -109,7 +109,14 @@ at once is set by the budget (`--memory`, `COMPARA_MEMORY`, or what the
 machine has free) and, under a heap limit (a container's limit or
 `ulimit -d`), by the room that limit leaves once the key columns are joined:
 the costliest columns are counted as if they all overlap, so the room a run
-needs does not depend on which columns its threads happen to read together. A column the two files store as
+needs does not depend on which columns its threads happen to read together.
+Under a stated budget each column's cost is read from the footers the same
+way, and a budget that cannot hold the key columns, their index and the
+costliest column is refused before anything is read, naming one that can.
+With a report, what its rows of changed, added and removed cells take is
+known only as the columns are compared: a report that would take the run past
+the budget is refused then, naming the budget it needs, rather than answered
+over it. A column the two files store as
 different types, or with an encoding or page outside PLAIN, dictionary and v1
 pages (or LZO or Brotli compression), goes the row-by-row way instead, with
 the same answer.

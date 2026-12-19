@@ -517,6 +517,200 @@ fn column_costs(s: &ColumnSizes<'_>) -> Result<Vec<u64>> {
     Ok(costs)
 }
 
+/// What the columnar path needs: what it holds whatever columns are in flight
+/// and each compared column's cost while it is ([`column_costs`]), from the
+/// footers, before anything is read.
+struct Need {
+    /// The key columns, their ids and index, the matched pairs, and the
+    /// program's own.
+    held: u64,
+    /// The report's rows, made once every column is compared and the columns
+    /// in flight are gone.
+    report: u64,
+    /// Each compared column's cost in flight, the costliest first.
+    costs: Vec<u64>,
+}
+
+impl Need {
+    /// With `lanes` columns in flight at once: the costliest that many.
+    fn at(&self, lanes: usize) -> u64 {
+        let columns = self
+            .costs
+            .iter()
+            .take(lanes.max(1))
+            .fold(0u64, |sum, &c| sum.saturating_add(c));
+        self.held.saturating_add(columns.max(self.report))
+    }
+
+    /// The most columns in flight that `room` holds, up to `most`; one when
+    /// it holds none.
+    fn lanes_in(&self, room: u64, most: usize) -> usize {
+        (1..=most.max(1))
+            .take_while(|&lanes| lanes == 1 || self.at(lanes) <= room)
+            .last()
+            .unwrap_or(1)
+    }
+}
+
+/// The figures [`Need`] is made of, fitted on the lowest heap limit
+/// (`ulimit -d`, steps of 256 KB, the most of three draws) at which each run
+/// of a spread answered: gen-data's Parquet pairs at 10,000, 50,000, 200,000
+/// and 1M rows a side, with dictionary and plain pages, zstd pages, row
+/// groups of 20,000 rows, 200,000 rows against 50,000, four compared columns,
+/// and a B side with the same keys and other values in every cell; each with
+/// `updated_at` ignored and compared (it changes in every row), at 1 and 4
+/// threads, with a report and without, 120 runs. With what the report's
+/// cells take weighed as the columns go ([`ReportRoom`]), every run is
+/// covered at 1.15 times its limit or more; the gate's 200,000-row pairs at
+/// 1.26-1.47.
+mod need {
+    /// The program's own, whatever the files.
+    pub const FIXED: u64 = 3 << 20;
+    /// Each thread the run may start, with one arena for all of them (under
+    /// a heap limit the run may come near): its stack, which is smaller
+    /// there. With an arena each, a thread counts as the other engines count
+    /// it ([`crate::memory::need::THREAD`]): the runtime's stack and its
+    /// arena's heap, which at 16 threads put gen-data's 200,000-row pair at
+    /// 85 MB of VmData under a 64 MB budget counted at this figure.
+    pub const THREAD: u64 = 512 << 10;
+    /// Each row of either file: its index slot, first row, count and hash,
+    /// and its hash before it is inserted.
+    pub const ROW: u64 = 36;
+    /// Each pair the files may match: both its rows while the ranges gather
+    /// them and again once they are merged.
+    pub const PAIR: u64 = 16;
+    /// Each row the report may show as changed, once the columns are
+    /// compared: its key and place, and the lists made of it.
+    pub const SHOWN_ROW: u64 = 128;
+}
+
+/// ": give `--memory NM` or more", or `COMPARA_MEMORY=NM` where the budget came
+/// from there, for `bytes` rounded up to a megabyte.
+fn budget_hint(bytes: u64, opt: &Options) -> String {
+    let least = bytes.div_ceil(1 << 20).max(1);
+    if opt.memory.is_some() {
+        format!(": give `--memory {least}M` or more")
+    } else {
+        format!(": give `COMPARA_MEMORY={least}M` or more")
+    }
+}
+
+/// What the report holds of the rows that changed, were added or were
+/// removed, which the footers cannot say: weighed against a stated budget as
+/// each column is compared, from the cells it keeps for the report.
+///
+/// The report's lists are made from those cells while the columns still hold
+/// them, so each byte counts [`REPORT_HELD_16`] sixteenths, on top of what the
+/// run holds whatever columns are in flight and the rows the report shows
+/// ([`Need::report`]). A run whose report takes it past the budget is refused
+/// once that is known, rather than answering over it. The budget it names
+/// counts each column still to come as holding as much as the most any
+/// compared so far did: the columns go costliest first.
+struct ReportRoom {
+    budget: Option<u64>,
+    /// [`Need::held`] and [`Need::report`].
+    base: u64,
+    cells: std::sync::atomic::AtomicU64,
+    most: std::sync::atomic::AtomicU64,
+    done: AtomicUsize,
+    columns: usize,
+}
+
+/// What a byte of the cells a column keeps for the report counts, in
+/// sixteenths: the cells, and the report's copy of them while both are
+/// held. Measured up to 2.3 times, past the rows' own [`need::SHOWN_ROW`]
+/// (every cell of 50,000 and 200,000 rows changed, 150,000 rows removed, a
+/// column that changes in every row); 2.625 covers each of those runs at
+/// 1.15 times its heap limit or more.
+const REPORT_HELD_16: u64 = 42;
+
+impl ReportRoom {
+    /// Counts the cells one more compared column keeps.
+    fn add(&self, cells: u64, opt: &Options) -> Result<()> {
+        let Some(budget) = self.budget else {
+            return Ok(());
+        };
+        let held = self
+            .cells
+            .fetch_add(cells, AtomicOrdering::Relaxed)
+            .saturating_add(cells);
+        let most = self
+            .most
+            .fetch_max(cells, AtomicOrdering::Relaxed)
+            .max(cells);
+        let done = self.done.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+        let with = |cells: u64| {
+            self.base
+                .saturating_add(memory_sixteenths(cells, REPORT_HELD_16))
+        };
+        let now = with(held);
+        if now <= budget {
+            return Ok(());
+        }
+        let rest = most.saturating_mul(self.columns.saturating_sub(done) as u64);
+        Err(Error::new(format!(
+            "comparing these files needs more than the {} budget here: the report's rows \
+             of the {done} of {} columns compared so far take it to {}",
+            crate::source::human(budget),
+            self.columns,
+            crate::source::human(now)
+        ))
+        .with_hint(budget_hint(with(held.saturating_add(rest)), opt)))
+    }
+}
+
+/// `sixteenths` sixteenths of `bytes`.
+fn memory_sixteenths(bytes: u64, sixteenths: u64) -> u64 {
+    u64::try_from(u128::from(bytes) * u128::from(sixteenths) / 16).unwrap_or(u64::MAX)
+}
+
+/// What `cells` holds.
+fn cells_bytes(cells: &Cells) -> u64 {
+    (cells.text.capacity() as u64).saturating_add((cells.ends.capacity() as u64).saturating_mul(8))
+}
+
+/// What each thread the run may start takes ([`need::THREAD`]).
+fn thread_cost() -> u64 {
+    match memory::arenas_chosen() {
+        Some(memory::Arenas::One { .. }) => need::THREAD,
+        _ => memory::need::THREAD,
+    }
+}
+
+/// [`Need`] for a comparison, from the footers: the key columns twice over
+/// (read in runs and joined, as a compared column is), their shared ids where
+/// both sides store a dictionary, with an id a row kept for the join.
+fn need_of(s: &ColumnSizes<'_>, key: &[String], rows: (u64, u64), threads: usize) -> Result<Need> {
+    let (a_rows, b_rows) = rows;
+    let side = |(data, fm, meta, path): FileParts<'_>, name: &str| {
+        let at = meta.names.iter().position(|c| c == name).unwrap_or(0);
+        let held = meta.held.get(at).copied().unwrap_or(0);
+        (held, parquet::dictionary_values(data, fm, at, path))
+    };
+    let mut keys = 0u64;
+    for name in key {
+        let ((held_a, dict_a), (held_b, dict_b)) = (side(s.a, name), side(s.b, name));
+        keys = keys.saturating_add(held_a.saturating_add(held_b).saturating_mul(2));
+        if dict_a > 0 && dict_b > 0 {
+            keys = keys
+                .saturating_add(id_table_bytes(dict_a.max(dict_b)))
+                .saturating_add(dict_a.saturating_add(dict_b).saturating_mul(12))
+                .saturating_add(a_rows.saturating_add(b_rows).saturating_mul(4));
+        }
+    }
+    let mut costs = column_costs(s)?;
+    costs.sort_unstable_by(|x, y| y.cmp(x));
+    Ok(Need {
+        held: need::FIXED
+            .saturating_add(thread_cost().saturating_mul(threads as u64))
+            .saturating_add(keys)
+            .saturating_add(a_rows.saturating_add(b_rows).saturating_mul(need::ROW))
+            .saturating_add(a_rows.min(b_rows).saturating_mul(need::PAIR)),
+        report: s.shown.saturating_mul(need::SHOWN_ROW),
+        costs,
+    })
+}
+
 /// About what [`Ids`] takes for `n` values: the hash table's buckets, a power
 /// of two at most seven eighths full, each an entry and a control byte.
 fn id_table_bytes(n: u64) -> u64 {
@@ -1716,48 +1910,44 @@ pub(crate) fn compare_staged(
     // read, rather than taken as a suggestion.
     let (a_rows, b_rows) = (a_meta.rows.max(0) as u64, b_meta.rows.max(0) as u64);
     let held = |meta: &parquet::Meta, n: &str| meta.held[slot_of(&meta.names, n)];
-    let keys: u64 = opt
-        .key
-        .iter()
-        .map(|k| held(&a_meta, k) + held(&b_meta, k))
-        .sum();
-    // Per row, the index's slot, first row, count and hash, and the hash of
-    // every row before it is inserted; per matched pair, its two rows while the
-    // ranges gather them and again once they are merged.
-    let floor = keys + (a_rows + b_rows) * 36 + a_rows.min(b_rows) * 16;
-    let per_column = resolved
-        .compared
-        .iter()
-        .map(|n| held(&a_meta, n) + held(&b_meta, n))
-        .max()
-        .unwrap_or(0);
-    // The refusal names the least budget that passes, from the same figure,
-    // so it says what to do. It does not offer `--engine turbo`: that reader
-    // does not keep to a budget (the 200k-row gate pairs, refused here under
-    // 16 MB, it answers holding 92-126 MB of heap whatever the budget), and
-    // nothing here says how much it would hold.
-    if let Some(budget) = memory::stated(opt.memory)
-        && floor + per_column > budget
-    {
-        let least = (floor + per_column).div_ceil(1 << 20);
-        let set = if opt.memory.is_some() {
-            format!("`--memory {least}M`")
-        } else {
-            format!("`COMPARA_MEMORY={least}M`")
-        };
-        return Err(Error::new(format!(
-            "comparing these files needs about {} MB here (the key columns and their \
-             index, and one column of each file at a time), more than the {} MB budget",
-            (floor + per_column) >> 20,
-            budget >> 20
-        ))
-        .with_hint(format!(": give {set} or more")));
-    }
-    let lanes = match per_column {
-        0 => threads,
-        per => (memory::available(opt.memory).saturating_sub(floor) / per)
-            .clamp(1, threads.max(1) as u64) as usize,
+    // Weighed from the footers ([`Need`]): the key columns, read in runs and
+    // coded, their index and the matched pairs, then each compared column in
+    // flight, the costliest first, or the report's rows once they are gone.
+    let shown_rows = if opt.row_lists {
+        a_rows.min(b_rows).min(cap as u64 + 1)
+    } else {
+        0
     };
+    let need = need_of(
+        &ColumnSizes {
+            compared: &resolved.compared,
+            a: (&a_map, &a_fm, &a_meta, &a_name),
+            b: (&b_map, &b_fm, &b_meta, &b_name),
+            shown: shown_rows,
+        },
+        &opt.key,
+        (a_rows, b_rows),
+        threads,
+    )?;
+    // The refusal names the least budget that passes, from the same figure,
+    // so it says what to do. It does not offer `--engine turbo`, which holds
+    // every compared column of both files at once.
+    let stated = memory::stated(opt.memory);
+    if let Some(budget) = stated
+        && need.at(1) > budget
+    {
+        return Err(Error::new(format!(
+            "comparing these files needs about {} here (the key columns and their \
+             index, and one column of each file at a time), more than the {} budget",
+            crate::source::human(need.at(1)),
+            crate::source::human(budget)
+        ))
+        .with_hint(budget_hint(need.at(1), opt)));
+    }
+    // As many columns at once as the budget holds (what the machine has free
+    // when none is stated), one at least.
+    let lanes = need.lanes_in(memory::available(opt.memory), threads);
+    let floor = need.at(1);
 
     // --- keys -------------------------------------------------------------
     //
@@ -2242,6 +2432,14 @@ pub(crate) fn compare_staged(
         Ok((a_col, b_col))
     };
 
+    let report_room = ReportRoom {
+        budget: if opt.row_lists { stated } else { None },
+        base: need.held.saturating_add(need.report),
+        cells: std::sync::atomic::AtomicU64::new(0),
+        most: std::sync::atomic::AtomicU64::new(0),
+        done: AtomicUsize::new(0),
+        columns: nc,
+    };
     let phase_start = std::time::Instant::now();
     // One column, read and compared.
     let column = |c: usize| -> Result<ColOut> {
@@ -2529,6 +2727,14 @@ pub(crate) fn compare_staged(
                 out.export_added = added_list.cells(&b_col, |r| r, opt)?;
                 out.export_removed = removed_list.cells(&a_col, |r| r, opt)?;
             }
+            report_room.add(
+                ((out.held.capacity() as u64).saturating_mul(8))
+                    .saturating_add(cells_bytes(&out.held_a))
+                    .saturating_add(cells_bytes(&out.held_b))
+                    .saturating_add(cells_bytes(&out.added_vals))
+                    .saturating_add(cells_bytes(&out.removed_vals)),
+                opt,
+            )?;
             // Kept for the export's gather below instead of dropped: with the
             // changed pairs known, their cells come out of these columns with
             // no second read of the file.
@@ -2943,6 +3149,62 @@ mod tests {
         assert_eq!(lanes_in_room(0, &[10, 40]), 1);
         assert_eq!(lanes_in_room(10, &[]), 1);
         assert_eq!(lanes_in_room(u64::MAX, &[u64::MAX, u64::MAX]), 1);
+    }
+
+    #[test]
+    fn the_need_counts_the_costliest_columns_in_flight_or_the_report() {
+        let need = Need {
+            held: 100,
+            report: 30,
+            costs: vec![40, 20, 10, 5],
+        };
+        assert_eq!(need.at(1), 140);
+        assert_eq!(need.at(2), 160);
+        assert_eq!(need.at(4), 175);
+        assert_eq!(need.at(9), 175);
+        // No fewer than one column, and the report's rows when they are more.
+        assert_eq!(need.at(0), 140);
+        let report = Need {
+            held: 100,
+            report: 70,
+            costs: vec![40, 20],
+        };
+        assert_eq!(report.at(1), 170);
+        assert_eq!(report.at(2), 170);
+        // As many columns as the room holds, up to the most asked, one always.
+        assert_eq!(need.lanes_in(160, 8), 2);
+        assert_eq!(need.lanes_in(1000, 3), 3);
+        assert_eq!(need.lanes_in(0, 8), 1);
+        assert_eq!(need.lanes_in(1000, 0), 1);
+    }
+
+    #[test]
+    fn a_report_past_a_stated_budget_is_refused_naming_one_that_holds_it() {
+        let mut opt = Options::with_key(["id"]);
+        opt.memory = Some(20 << 20);
+        let room = |budget| ReportRoom {
+            budget,
+            base: 10 << 20,
+            cells: std::sync::atomic::AtomicU64::new(0),
+            most: std::sync::atomic::AtomicU64::new(0),
+            done: AtomicUsize::new(0),
+            columns: 4,
+        };
+        // No budget stated: nothing is weighed.
+        let free = room(None);
+        for _ in 0..4 {
+            assert!(free.add(1 << 30, &opt).is_ok());
+        }
+        // 2 MB of cells count 5.25 MB: within 20 MB twice, not a third time.
+        let tight = room(Some(20 << 20));
+        assert!(tight.add(2 << 20, &opt).is_ok());
+        assert!(tight.add(1 << 20, &opt).is_ok());
+        let said = tight.add(2 << 20, &opt).unwrap_err().to_string();
+        assert!(said.contains("3 of 4 columns"), "{said}");
+        assert!(said.contains("more than the 20.0 MB budget"), "{said}");
+        // The column to come counted as the most any held (2 MB): 7 MB of
+        // cells, 18.4 MB, on the 10 MB the run holds.
+        assert!(said.contains("`--memory 29M`"), "{said}");
     }
 
     #[test]
