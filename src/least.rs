@@ -161,13 +161,33 @@ pub fn least_of(keys: &Keys, want: usize, what: &str) -> Result<Option<(Vec<u32>
         return Ok(None);
     }
     debug_assert!(want >= 1 && n <= u32::MAX as usize);
+    // Most comparisons are settled by the eight bytes after the ones every
+    // key starts with (a key's first cell is often a code with a fixed
+    // prefix), read as one big-endian word: the words are compared first,
+    // and the keys past those bytes only where two words are equal.
+    let first = keys.get(0);
+    let mut skip = first.len();
+    for i in 1..n {
+        skip = skip.min(common_prefix(first, keys.get(i)));
+        if skip == 0 {
+            break;
+        }
+    }
+    let mut words: Vec<u64> = alloc::sized(n, what)?;
+    words.extend((0..n).map(|i| word_at(keys.get(i), skip)));
     let mut order: Vec<u32> = alloc::sized(n, what)?;
     order.extend(0..n as u32);
     // The place as the last key: no two compare equal, and a tie goes to the
     // item held first.
-    let of = |i: u32| keys.get(i as usize);
-    order.select_nth_unstable_by(want - 1, |&x, &y| of(x).cmp(of(y)).then(x.cmp(&y)));
-    let greatest = of(order[want - 1]);
+    let of = |i: u32| &keys.get(i as usize)[skip..];
+    order.select_nth_unstable_by(want - 1, |&x, &y| {
+        words[x as usize]
+            .cmp(&words[y as usize])
+            .then_with(|| of(x).cmp(of(y)))
+            .then(x.cmp(&y))
+    });
+    drop(words);
+    let greatest = keys.get(order[want - 1] as usize);
     let mut bound: Vec<u8> = alloc::sized(greatest.len(), what)?;
     bound.extend_from_slice(greatest);
     // Back in the order held: marked, then read off, rather than sorted.
@@ -178,6 +198,37 @@ pub fn least_of(keys: &Keys, want: usize, what: &str) -> Result<Option<(Vec<u32>
     order.clear();
     order.extend((0..n as u32).filter(|&i| kept[i as usize]));
     Ok(Some((order, bound)))
+}
+
+/// How many bytes `a` and `b` start with in common.
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        let x = u64::from_le_bytes(a[i..i + 8].try_into().expect("eight bytes"));
+        let y = u64::from_le_bytes(b[i..i + 8].try_into().expect("eight bytes"));
+        if x != y {
+            return i + ((x ^ y).trailing_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    i + a[i..n]
+        .iter()
+        .zip(&b[i..n])
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+/// The eight bytes of `key` from `at`, as a big-endian word, zeros past its
+/// end: two keys' words order as the keys' bytes from `at` do, or are equal.
+fn word_at(key: &[u8], at: usize) -> u64 {
+    let rest = &key[at.min(key.len())..];
+    if rest.len() >= 8 {
+        return u64::from_be_bytes(rest[..8].try_into().expect("eight bytes"));
+    }
+    rest.iter()
+        .enumerate()
+        .fold(0, |w, (i, &b)| w | (b as u64) << (56 - 8 * i))
 }
 
 /// Keeps the items at `order` (ascending), in that order, in place.
@@ -344,6 +395,42 @@ mod tests {
         cases.push(b"abc\0\x01defgh".to_vec());
         for c in &cases {
             assert_eq!(plain_ascii(c), reference(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn the_least_are_found_past_a_shared_prefix_and_its_word() {
+        // Keys that share a long start, then differ in the word after it, past
+        // it, or by one being the start of another; repeats too.
+        let mut keys = Keys::default();
+        let mut plain: Vec<Vec<u8>> = Vec::new();
+        for i in 0..300u32 {
+            let tail = match i % 5 {
+                0 => format!("{:03}", i % 7),
+                1 => format!("{:03}xxxxxxxxx{}", i % 3, i % 11),
+                2 => format!("{:03}xxxxxxxx", i % 3),
+                3 => String::new(),
+                _ => format!("{}", i % 13),
+            };
+            let mut k = Vec::new();
+            encode_cell(
+                &mut k,
+                Some(format!("SHARED-PREFIX-{tail}").as_bytes()),
+                "test",
+            )
+            .unwrap();
+            encode_cell(&mut k, (i % 4 != 0).then_some(b"b"), "test").unwrap();
+            keys.push(&k, "test").unwrap();
+            plain.push(k);
+        }
+        for want in [1, 2, 37, 150, 299] {
+            let (order, bound) = least_of(&keys, want, "test").unwrap().unwrap();
+            let mut by: Vec<u32> = (0..plain.len() as u32).collect();
+            by.sort_by(|&x, &y| plain[x as usize].cmp(&plain[y as usize]).then(x.cmp(&y)));
+            let mut expect = by[..want].to_vec();
+            expect.sort_unstable();
+            assert_eq!(order, expect, "want {want}");
+            assert_eq!(bound, plain[by[want - 1] as usize], "want {want}");
         }
     }
 
