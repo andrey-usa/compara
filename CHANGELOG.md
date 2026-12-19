@@ -159,10 +159,15 @@ All notable changes to this project are documented here. The format follows
   refused (exit 2), naming a `--memory` that holds them and, for a report, a
   `--max-rows` that does. The decision is made from counts alone, so the
   same files, budget, `--threads` and `--max-rows` answer or are refused the
-  same on every system and every run, and in a library call. A budget near
-  what a run holds without its report may now be refused where it answered:
-  the counts are as conservative as the memory estimates they come from. The
-  answers are unchanged.
+  same on every system and every run, and in a library call. What the
+  engine holds is counted as it holds it -- `turbo`'s index and decoded
+  Parquet columns as allocated, `native`'s stores, `sortmerge`'s buffers --
+  not from the memory estimates, which are about twice that: a run whose
+  report fits beside it answers (the 200,000-row pair with a few rows
+  changed peaks at 16.4 MB, and answers at `--memory 24M` and 4 threads),
+  and a refused run names a `--memory` 1.0 to 1.3 times what it then takes
+  (`sortmerge` up to 1.4: its buffers are counted at the share of the budget
+  they may take). The answers are unchanged.
 - Under a stated budget (`--memory`, `COMPARA_MEMORY`) `turbo` wrote an
   export's changed rows (`--export-dir`) in blocks of 16,384 rows decoded
   whole, 50 MB on a 200,000-row pair of 20 columns, past a 32 MB budget by

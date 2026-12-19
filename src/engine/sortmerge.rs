@@ -32,7 +32,7 @@ use std::sync::{Arc, mpsc};
 use crate::buffered::{Buffered, Flushed};
 use crate::columns::{differs_text, resolve};
 use crate::contract::{Cell, CellDiff, ColumnStat, Counts, EngineResult, Section, Val};
-use crate::engine::room::{CELLS_ROWS_16, HELD_ROWS_16, ReportRoom, diff_bytes, row_bytes};
+use crate::engine::room::{self, CELLS_ROWS_16, HELD_ROWS_16, ReportRoom, diff_bytes, row_bytes};
 use crate::error::{Error, Result};
 use crate::options::Options;
 use crate::phases::Phases;
@@ -154,7 +154,7 @@ pub(crate) fn compare_after(
     let exporting = opt.export_dir.is_some();
     let room = ReportRoom::of(
         opt,
-        merge_base([a_path, b_path], a_rows.saturating_add(b_rows), width, opt),
+        merge_base([a_path, b_path], [a_rows, b_rows], width, opt),
         MERGE_KEEP_16,
         if exporting {
             CELLS_ROWS_16
@@ -1446,25 +1446,32 @@ const MERGE_KEEP_16: u64 = 4;
 /// What the merge holds besides its lists and [`MERGE_KEEP_16`], for a stated
 /// budget's [`ReportRoom`], counted from the inputs: the program's own, and
 /// with read-ahead threads ([`Ahead`]) each side's blocks of rows, at the
-/// files' bytes a row packed. 0 without a stated budget.
-fn merge_base(paths: [&Path; 2], rows: i64, width: usize, opt: &Options) -> u64 {
-    use crate::memory::need;
+/// files' bytes a row packed. Nothing without a stated budget.
+fn merge_base(paths: [&Path; 2], rows: [i64; 2], width: usize, opt: &Options) -> room::Base {
     if crate::memory::stated(opt.memory).is_none() {
-        return 0;
+        return room::Base::default();
     }
     let threads = opt.thread_budget();
-    let bytes = paths
-        .iter()
-        .map(|p| std::fs::metadata(p).map_or(0, |m| m.len()))
-        .sum::<u64>();
-    let rows = u64::try_from(rows).unwrap_or(0).max(1);
+    let sizes = paths.map(|p| std::fs::metadata(p).map_or(0, |m| m.len()));
+    let counts = rows.map(|n| u64::try_from(n).unwrap_or(0));
+    let bytes = sizes[0].saturating_add(sizes[1]);
+    let rows = counts[0].saturating_add(counts[1]).max(1);
     let row = (bytes / rows).saturating_add(row_bytes(0, width) as u64);
     let ahead = if threads > 2 {
         row.saturating_mul(2 * (AHEAD_BLOCKS + 2) as u64 * AHEAD_ROWS as u64)
     } else {
         0
     };
-    need::FIXED.saturating_add(ahead)
+    let input = |side: usize| crate::memory::Input::Text {
+        rows: counts[side],
+        columns: width as u64,
+        bytes: sizes[side],
+    };
+    room::Base {
+        held: room::PROGRAM.saturating_add(ahead),
+        ..room::Base::default()
+    }
+    .planned([input(0), input(1)], crate::Engine::SortMerge, opt)
 }
 
 /// Walks two sorted cursors and builds the finished join.
@@ -1703,6 +1710,15 @@ pub struct PackedReport {
 }
 
 impl PackedReport {
+    /// The bytes its lists hold, for a budget that counts them beside a
+    /// second join's.
+    pub(crate) fn held(&self) -> u64 {
+        [&self.changed, &self.added, &self.removed]
+            .iter()
+            .map(|list| list.cap.held())
+            .sum()
+    }
+
     /// The report of a join whose lists, changed, added and removed, are
     /// held packed: by this engine's merge, or by `native` and `turbo` from
     /// the rows they picked out of their stores.
@@ -1945,6 +1961,14 @@ fn prefix_text(rows: &Packed, at: usize, n: usize) -> usize {
 }
 
 impl Capped {
+    /// The bytes the list holds.
+    fn held(&self) -> u64 {
+        let bytes = self.rows.bytes()
+            + self.diffs.bytes()
+            + (self.columns.len() + self.diff_ends.len()) * size_of::<u32>();
+        bytes as u64
+    }
+
     /// A list of added or removed rows, `width` cells wide.
     pub(crate) fn new(cap: usize, unbounded: bool, what: [&'static str; 2], width: usize) -> Self {
         Self {

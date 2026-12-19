@@ -12,7 +12,7 @@ use std::ops::Range;
 
 use crate::columns::differs_text;
 use crate::contract::{Cell, ColumnStat, Counts, Section, Val};
-use crate::engine::room::{HELD_ROWS_16, ReportRoom};
+use crate::engine::room::{self, HELD_ROWS_16, ReportRoom};
 use crate::engine::sortmerge::{ADDED, CHANGED, Capped, PackedReport, REMOVED};
 use crate::error::{Error, Result};
 use crate::memory::beside_promises;
@@ -156,6 +156,11 @@ impl Packed {
     /// The bytes held, for a caller that keeps to a budget.
     pub fn bytes(&self) -> usize {
         self.text.len() + self.ends.len() * 4 + self.starts.len() * 8
+    }
+
+    /// The bytes allocated, the room each buffer grew into included.
+    pub fn held(&self) -> usize {
+        self.text.capacity() + self.ends.capacity() * 4 + self.starts.capacity() * 8
     }
 
     /// Appends one row: a cell per column, `None` where there is no value.
@@ -818,19 +823,32 @@ pub struct Join<'s> {
 }
 
 /// What `native` holds besides the report's lists, for a stated budget's
-/// [`ReportRoom`], counted from its stores: each row's place and key entry
-/// ([`crate::memory::need::NATIVE_ROW`]), each store's rows at twice their
-/// bytes (the room they doubled into), and the program's own. 0 without a
-/// stated budget.
-fn stores_base(stores: [&RowStore; 2], opt: &Options) -> u64 {
-    use crate::memory::need;
+/// [`ReportRoom`], counted from what it holds: each store's rows, counts and
+/// key index as allocated, the join's lists of rows (`beside`), the program's
+/// own and what the allocator kept of the reading ([`room::Base`]). Nothing
+/// without a stated budget.
+fn stores_base(stores: [&RowStore; 2], beside: u64, opt: &Options) -> room::Base {
     if crate::memory::stated(opt.memory).is_none() {
-        return 0;
+        return room::Base::default();
     }
-    stores.iter().fold(need::FIXED, |sum, store| {
-        sum.saturating_add(need::NATIVE_ROW.saturating_mul(store.rows.len() as u64))
-            .saturating_add((store.rows.bytes() as u64).saturating_mul(2))
-    })
+    let (rows, held) = stores.iter().fold((0u64, beside), |(rows, held), store| {
+        let index = (store.index.slots.capacity() + store.index.hashes.capacity()) * 8;
+        let bytes = store.rows.held() + store.counts.capacity() * 4 + index;
+        (
+            rows.saturating_add(store.rows.len() as u64),
+            held.saturating_add(bytes as u64),
+        )
+    });
+    let input = |store: &RowStore| crate::memory::Input::Text {
+        rows: store.rows.len() as u64,
+        columns: store.rows.width() as u64,
+        bytes: store.rows.bytes_text() as u64,
+    };
+    room::Base::of(rows, held).planned(
+        [input(stores[0]), input(stores[1])],
+        crate::Engine::Native,
+        opt,
+    )
 }
 
 /// The full outer join of two stores on the composite key.
@@ -1003,7 +1021,15 @@ impl Join<'_> {
         };
         // Under a stated budget the lists' rows are counted as they are held,
         // beside the stores ([`ReportRoom`]).
-        let room = ReportRoom::of(opt, stores_base([a, b], opt), 0, HELD_ROWS_16, [false; 3]);
+        let lists =
+            self.removed.capacity() * 4 + self.added.capacity() * 4 + self.changed.capacity() * 8;
+        let room = ReportRoom::of(
+            opt,
+            stores_base([a, b], lists as u64, opt),
+            0,
+            HELD_ROWS_16,
+            [false; 3],
+        );
         let room = room.as_ref();
         let mut removed = Capped::new(cap, false, REMOVED, a.rows.width()).within(room);
         for &r in &self.removed[..shown(self.removed.len())] {

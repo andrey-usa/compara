@@ -13,15 +13,16 @@ use crate::options::Options;
 /// the same on every machine and every run, and in a library call.
 ///
 /// Each row a list holds is counted at the bytes the list keeps of it
-/// ([`row_bytes`]), whatever the allocator makes of them. The run needs
-/// `base` besides the lists, which its engine counts from what it holds of
-/// the inputs; a counted byte takes `rows_16` sixteenths of a byte, the most
-/// measured for that engine (the lists, the room they doubled into, and the
-/// copies made of them); a report adds [`REPORT_WRITER`]. Once that passes
-/// the budget the lists hold no more rows but go on counting them, so the
-/// run stays within the budget, and the refusal made once they are filled
-/// ([`ReportRoom::check`]) names a `--memory` that holds every row and a
-/// `--max-rows` whose rows fit.
+/// ([`row_bytes`]), whatever the allocator makes of them. The run needs a
+/// [`Base`] besides the lists, which its engine counts from what it holds;
+/// a counted byte takes `rows_16` sixteenths of a byte, the most measured
+/// for that engine (the lists, the room they doubled into, and the copies
+/// made of them); a report adds [`REPORT_WRITER`]. The lists are made in
+/// the room the allocator kept of the reading ([`Base::retained`]) before
+/// they need more. Once that passes the budget the lists hold no more rows
+/// but go on counting them, so the run stays within the budget, and the
+/// refusal made once they are filled ([`ReportRoom::check`]) names a
+/// `--memory` that holds every row and a `--max-rows` whose rows fit.
 #[derive(Debug)]
 pub(crate) struct ReportRoom {
     budget: u64,
@@ -29,8 +30,13 @@ pub(crate) struct ReportRoom {
     flag: bool,
     /// What the run needs besides its lists and its threads.
     base: u64,
+    /// The room the allocator kept of the reading, which the lists fill
+    /// first ([`Base::retained`]).
+    retained: u64,
+    /// The planning estimate the arenas are chosen on ([`Base::plan`]).
+    plan: u64,
     /// The threads the run may start, each counted as the budget has the
-    /// arenas chosen ([`crate::memory::thread_need_for`]).
+    /// arenas chosen on the planning estimate ([`Base::plan`]).
     threads: u64,
     /// The share of the budget the engine sizes its own buffers by, in
     /// sixteenths: counted beside `base`.
@@ -55,20 +61,93 @@ pub(crate) struct ReportRoom {
 /// What a byte the report's lists hold counts in a budget, in sixteenths,
 /// for the engine that fills them: the lists, the room a list doubled into,
 /// and, for `turbo`, the lists of its threads appended into one and that
-/// one's copy into key order. Measured up to 2.70 times past what the same
-/// run held with no report under `turbo` (200,000-row CSV and Parquet pairs
-/// whose every cell changed, at 1 and 4 threads, the default cap and 1M),
-/// 1.93 under `native` and 1.49 under `sortmerge`.
+/// one's copy into key order. Measured past the run's [`Base`], its threads
+/// and [`REPORT_WRITER`], on gen-data's 50,000-, 200,000- and 1M-row pairs
+/// (mostly the same, and every cell changed; the default cap and 1M): up to
+/// 3.19 times under `turbo` (Parquet at 4 threads, which ranged 2.6 to 3.2
+/// run to run; CSV 2.93 at 16 threads), 1.50 under `native` and 1.41 under
+/// `sortmerge`.
 pub(crate) const TURBO_ROWS_16: u64 = 56;
-pub(crate) const HELD_ROWS_16: u64 = 40;
+pub(crate) const HELD_ROWS_16: u64 = 28;
 
 /// [`HELD_ROWS_16`] for `sortmerge`'s lists made cells, a `String` a cell,
 /// beside the packed rows, as an export has them. Measured 4.7 times what
 /// they hold packed.
 pub(crate) const CELLS_ROWS_16: u64 = 88;
 
-/// What a run holds past its report's lists while the report is written.
-const REPORT_WRITER: u64 = 4 << 20;
+/// What a run holds past its report's lists while the report is written:
+/// measured 0.3 MB with lists of a few rows.
+const REPORT_WRITER: u64 = 1 << 20;
+
+/// What a run holds whatever its inputs: the program's own data and the C
+/// library's and the runtime's. Measured 3.4 to 3.6 MB of `VmData` comparing
+/// two 100-row files, at 1 and 4 threads under one arena.
+pub(crate) const PROGRAM: u64 = 4 << 20;
+
+/// What the allocator still holds, for each row of the inputs, of the room
+/// that reading and joining them took and gave back: freed, but not handed
+/// back to the system. Measured past what the index, the decoded values and
+/// the join's lists hold: 3.5 to 3.7 B a row on gen-data's CSV pairs of
+/// 50,000, 200,000 and 1M rows, 6 to 8 B on its 200,000-row Parquet pairs,
+/// at 1 and 4 threads.
+pub(crate) const RETAINED_ROW: u64 = 8;
+
+/// What a run needs besides its threads and its report's and export's
+/// lists, counted from what it holds, so the same on every machine.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Base {
+    /// The program's own ([`PROGRAM`]) and what the engine holds: its
+    /// indexes, decoded values, stores and the join's own lists.
+    pub held: u64,
+    /// The room the allocator kept of what reading the inputs took and gave
+    /// back ([`RETAINED_ROW`] a row). The lists are made in it before they
+    /// need more, so it counts beside them as the larger of the two.
+    pub retained: u64,
+    /// The planning estimate of the run ([`crate::memory::need_of`]) from
+    /// the inputs as read, which the budget weighs to choose the arenas, as
+    /// the command line chooses them before the inputs are read: each thread
+    /// counts as that choice has it ([`Base::planned`]).
+    pub plan: u64,
+}
+
+impl Base {
+    /// The base of a run that holds `held` bytes besides the program,
+    /// having read `rows` input rows.
+    pub(crate) fn of(rows: u64, held: u64) -> Base {
+        Base {
+            held: PROGRAM.saturating_add(held),
+            retained: RETAINED_ROW.saturating_mul(rows),
+            plan: 0,
+        }
+    }
+
+    /// The base with its planning estimate: [`crate::memory::need_of`] of
+    /// `inputs` as read, by `engine` on the run's threads, with the outputs
+    /// `opt` asks for.
+    pub(crate) fn planned(
+        self,
+        inputs: [crate::memory::Input; 2],
+        engine: crate::Engine,
+        opt: &Options,
+    ) -> Base {
+        let outputs = crate::memory::Outputs {
+            report_rows: opt.row_lists.then_some(opt.max_rows as u64),
+            export: opt.export_dir.is_some(),
+        };
+        Base {
+            plan: crate::memory::need_of(inputs, engine, opt.thread_budget(), outputs),
+            ..self
+        }
+    }
+
+    /// The base plus `bytes` more held.
+    pub(crate) fn and(self, bytes: u64) -> Base {
+        Base {
+            held: self.held.saturating_add(bytes),
+            ..self
+        }
+    }
+}
 
 /// The bytes a list holds for a row of `cells` cells and `text` bytes of
 /// text, as [`crate::rowstore::Packed::bytes`] counts them: the text, an end
@@ -93,7 +172,7 @@ impl ReportRoom {
     /// held.
     pub(crate) fn of(
         opt: &Options,
-        base: u64,
+        base: Base,
         keep_16: u64,
         rows_16: u64,
         every: [bool; 3],
@@ -105,7 +184,9 @@ impl ReportRoom {
         Some(Arc::new(ReportRoom {
             budget,
             flag: opt.memory.is_some(),
-            base,
+            base: base.held,
+            retained: base.retained,
+            plan: base.plan,
             threads: opt.thread_budget() as u64,
             keep_16: keep_16.min(8),
             rows_16,
@@ -119,10 +200,12 @@ impl ReportRoom {
         }))
     }
 
-    /// What the run needs under the budget `budget` besides its lists and
-    /// the share of the budget its engine keeps: `base` and its threads.
+    /// What the run needs under the budget `budget` besides its lists, the
+    /// room the allocator kept and the share of the budget its engine keeps:
+    /// `base` and its threads.
     fn fixed_at(&self, budget: u64) -> u64 {
-        let per_thread = crate::memory::thread_need_for(budget, self.base, self.threads as usize);
+        let per_thread =
+            crate::memory::arenas_within(None, Some(budget), Ok(self.plan)).thread_need();
         self.base
             .saturating_add(per_thread.saturating_mul(self.threads))
     }
@@ -130,6 +213,7 @@ impl ReportRoom {
     /// What the run needs besides its lists under the budget `budget`.
     fn without(&self, budget: u64) -> u64 {
         self.fixed_at(budget)
+            .saturating_add(self.retained)
             .saturating_add(budget / 16 * self.keep_16)
     }
 
@@ -143,10 +227,13 @@ impl ReportRoom {
         } else {
             0
         };
+        // Bytes held at their own size (an export's changed keys) are held
+        // beside the room the allocator kept, not in it: within 1% of the
+        // peak of a Parquet export when they were counted in it.
+        let lists = writer.saturating_add(counted);
         self.fixed_at(budget)
-            .saturating_add(writer)
+            .saturating_add(lists.max(self.retained))
             .saturating_add(fixed)
-            .saturating_add(counted)
     }
 
     /// What the run needs under `budget` with lists of `lists` counted bytes

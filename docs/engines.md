@@ -98,14 +98,14 @@ its length), and stopped only once its decode holds more than the budget.
 Under every engine, a stated budget also counts the rows a report (`-o`) and
 an export (`--export-dir`) hold, which are known only once the inputs are
 read. Each row the lists of changed, added and removed rows keep is counted
-at its bytes, beside what the engine holds of the inputs (counted from them:
-`turbo`'s index entries or decoded Parquet columns, `native`'s stores,
-`sortmerge`'s merge buffers), and a run they would take past the budget is
-refused once the lists are filled, naming a `--memory` that holds them and,
-for a report, a `--max-rows` that does. Nothing the process or the
-allocator holds is read for it, so the same files, budget, `--threads` and
-`--max-rows` answer or are refused the same on every system and every run,
-and in a library call. Without a report the engines hold none of its rows,
+at its bytes, beside what the engine holds (counted as it holds it:
+`turbo`'s index and decoded Parquet columns as allocated, `native`'s stores,
+`sortmerge`'s merge buffers at their share of the budget), and a run they
+would take past the budget is refused once the lists are filled, naming a
+`--memory` that holds them and, for a report, a `--max-rows` that does.
+Nothing the process or the allocator holds is read for it, so the same
+files, budget, `--threads` and `--max-rows` answer or are refused the same
+on every system and every run, and in a library call. Without a report the engines hold none of its rows,
 and under a budget `turbo` writes an export's changed rows a few megabytes
 at a time.
 

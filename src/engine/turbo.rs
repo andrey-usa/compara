@@ -58,7 +58,7 @@ use crate::alloc;
 use crate::columns::{Resolved, Typed, compare_keys, differs, empty_to_null, normalise, resolve};
 use crate::contract::{Cell, CellDiff, Counts, EngineResult, Section, Val};
 use crate::engine::Stage;
-use crate::engine::room::{ReportRoom, TURBO_ROWS_16};
+use crate::engine::room::{self, ReportRoom, TURBO_ROWS_16};
 use crate::engine::sortmerge::{ADDED, Capped as ReportList, PackedReport, REMOVED};
 use crate::error::{Error, Result};
 use crate::keyhash;
@@ -160,6 +160,17 @@ struct Side {
 }
 
 impl Side {
+    /// The bytes this side holds of its file: a Parquet file's fields and
+    /// decoded values, a spooled or decompressed text's bytes; nothing of a
+    /// mapped text file.
+    fn held(&self) -> u64 {
+        let fields = match &self.rows {
+            Rows::Text { .. } => 0,
+            Rows::Columnar { fields, .. } => (fields.capacity() * size_of::<Field>()) as u64,
+        };
+        self.slab.held().saturating_add(fields)
+    }
+
     /// The fields of the row addressed by `at` — a byte offset for a text file,
     /// a row number for a columnar one.
     fn fields_at(&self, at: u64, out: &mut [Field]) {
@@ -1263,6 +1274,24 @@ struct RowIndex {
 }
 
 impl RowIndex {
+    /// The bytes this index holds, from its lists' capacities: a count, the
+    /// same wherever the same file is indexed on the same threads.
+    fn held(&self) -> u64 {
+        let offsets = match &self.row_at {
+            Offsets::Narrow(v) => v.capacity() * 4,
+            Offsets::Mid(v) => v.capacity(),
+            Offsets::Wide(v) => v.capacity() * 8,
+        };
+        let lists = offsets
+            + self.row_hash.capacity() * 4
+            + self.row_check.capacity()
+            + self.table.capacity() * 4
+            + self.first_row.capacity() * 4
+            + self.occurrences.capacity() * 4
+            + self.later.capacity() * 4;
+        lists as u64
+    }
+
     /// Packs a slot: the top `32 - pos_bits` bits of the hash above the
     /// position plus one. Zero tag bits (past two billion rows) degrades to
     /// no tag rather than a wrong answer.
@@ -4526,6 +4555,10 @@ fn join_setup<'a>(
     Ok((ctx, seen))
 }
 
+/// Joins A's rows against B's index. `beside` is what the run holds that
+/// this join neither made nor counts, for a stated budget's room: the fused
+/// join's state and lists, where the forced fused join checks itself
+/// against this one; nothing otherwise.
 #[allow(clippy::too_many_arguments)]
 fn join(
     a: &Side,
@@ -4536,6 +4569,7 @@ fn join(
     compared: &[String],
     exporting: bool,
     threads: usize,
+    beside: Beside,
 ) -> Result<PackedReport> {
     let (mut ctx, seen) = join_setup(a, b, bi, opt, compared.len(), exporting)?;
     ctx.ai = Some(ai);
@@ -4602,8 +4636,21 @@ fn join(
         .map(|(_, part)| part)
         .collect::<Result<_>>()?;
     join_tail(
-        a, ai, b, bi, opt, compared, exporting, threads, &ctx, &seen, parts, None,
+        a, ai, b, bi, opt, compared, exporting, threads, &ctx, &seen, parts, None, beside,
     )
+}
+
+/// What a join's lists are made beside, for a stated budget's room: `held`
+/// bytes it neither made nor counts; whether the fused sweep's copies of
+/// report rows are held (`kept`), counted at the share of the budget they
+/// may take ([`KEPT_SHARE`]) whatever they took, which a heap limit also
+/// bounds; and whether a second join makes the same lists again after it
+/// (`again`: the forced fused join's check).
+#[derive(Clone, Copy, Default)]
+struct Beside {
+    held: u64,
+    kept: bool,
+    again: bool,
 }
 
 /// Everything after A's parts are joined: B's walk over the seen bitmap,
@@ -4623,6 +4670,7 @@ fn join_tail(
     seen: &[AtomicU64],
     mut parts: Vec<Part>,
     kept: Option<&KeptRows>,
+    beside: Beside,
 ) -> Result<PackedReport> {
     for part in &mut parts {
         part.refusal()?;
@@ -4790,11 +4838,19 @@ fn join_tail(
     };
     // Under a stated budget the lists' rows are counted as they are held,
     // beside what the run holds of the files ([`ReportRoom`]).
+    let picks = [&removed, &added, &changed]
+        .iter()
+        .map(|list| list.held.capacity() * size_of::<Pick>())
+        .sum::<usize>();
+    let own = (picks + size_of_val(seen)) as u64;
+    // A join the same lists are made again after counts them twice.
+    let times = if beside.again { 2 } else { 1 };
+    let held = beside.held.saturating_add(own * times);
     let room = ReportRoom::of(
         opt,
-        report_base([(a, ai), (b, bi)], opt, exporting),
-        0,
-        TURBO_ROWS_16,
+        report_base([(a, ai), (b, bi)], opt, exporting, held),
+        if beside.kept { 16 / KEPT_SHARE } else { 0 },
+        TURBO_ROWS_16 * times,
         [false, exporting, exporting],
     );
     let room = room.as_ref();
@@ -4920,31 +4976,63 @@ fn join_tail(
 }
 
 /// What the run holds besides the report's and export's lists once both
-/// files are read, for a stated budget's [`ReportRoom`]: counted from what was
-/// read, so it is the same on every machine. A text file's rows at their
-/// index entries ([`crate::memory::need::TEXT_ROW`]); a Parquet file's
-/// decoded fields and values as they are, and a row's key, hash and place;
-/// the program's own, and with an export its block of rows decoded and
-/// written. 0 without a stated budget.
-fn report_base(sides: [(&Side, &RowIndex); 2], opt: &Options, exporting: bool) -> u64 {
-    use crate::memory::need;
+/// files are read and joined, for a stated budget's [`ReportRoom`]: counted
+/// from what it holds, so it is the same on every machine. Each file's
+/// index and what it holds of the file (a Parquet file's fields and decoded
+/// values; nothing of a mapped text file), what the join keeps for the lists
+/// and anything else held beside them (`beside`), the program's own and
+/// what the allocator keeps of the reading ([`room::Base`]), and with
+/// an export its block of rows decoded and written. Nothing without a
+/// stated budget.
+fn report_base(
+    sides: [(&Side, &RowIndex); 2],
+    opt: &Options,
+    exporting: bool,
+    beside: u64,
+) -> room::Base {
     if crate::memory::stated(opt.memory).is_none() {
-        return 0;
+        return room::Base::default();
     }
-    let rows = |index: &RowIndex| u64::try_from(index.rows).unwrap_or(0);
-    let held = sides.iter().fold(need::FIXED, |sum, (side, index)| {
-        sum.saturating_add(match &side.rows {
-            Rows::Text { .. } => need::TEXT_ROW.saturating_mul(rows(index)),
-            Rows::Columnar { fields, .. } => need::PARQUET_ROW
-                .saturating_mul(rows(index))
-                .saturating_add((fields.len() * size_of::<Field>()) as u64)
-                .saturating_add(side.slab.data().len() as u64),
-        })
-    });
+    let (rows, held) = sides
+        .iter()
+        .fold((0u64, beside), |(rows, held), (side, index)| {
+            (
+                rows.saturating_add(u64::try_from(index.rows).unwrap_or(0)),
+                held.saturating_add(side.held())
+                    .saturating_add(index.held()),
+            )
+        });
+    let input = |(side, index): &(&Side, &RowIndex)| {
+        let (rows, columns) = (u64::try_from(index.rows).unwrap_or(0), side.width as u64);
+        let bytes = side.slab.data().len() as u64;
+        match side.rows {
+            Rows::Text { .. } => crate::memory::Input::Text {
+                rows,
+                columns,
+                bytes,
+            },
+            Rows::Columnar { .. } => crate::memory::Input::Parquet {
+                rows,
+                columns,
+                bytes,
+            },
+        }
+    };
+    let mut base = room::Base::of(rows, held).planned(
+        [input(&sides[0]), input(&sides[1])],
+        crate::Engine::Turbo,
+        opt,
+    );
+    // The fused join makes its picks and copies of rows as it sweeps, in
+    // the room the reading takes, rather than after it is given back: what
+    // the allocator kept counts beside the lists there, not under them.
+    if sides.iter().any(|(_, index)| index.track_later) {
+        base = base.and(base.retained);
+    }
     if exporting {
-        held.saturating_add(2 * EXPORT_BLOCK_BYTES as u64)
+        base.and(2 * EXPORT_BLOCK_BYTES as u64)
     } else {
-        held
+        base
     }
 }
 
@@ -5294,6 +5382,12 @@ struct FusedJoin<'x> {
     ai: RowIndex,
     ctx: JoinCtx<'x>,
     seen: Vec<AtomicU64>,
+}
+
+/// What the fused join's bitmap of B's matched rows holds, beside a join
+/// after it. Its index is the join's own A index, counted there.
+fn fused_held(seen: &[AtomicU64]) -> u64 {
+    size_of_val(seen) as u64
 }
 
 /// Sweeps A and joins each row as the sweep finds it, while its pages are hot.
@@ -5817,6 +5911,14 @@ fn compare_fused(
             &resolved.compared,
             exporting,
             total,
+            Beside {
+                held: fused_held(&fused.seen).saturating_add(
+                    ((fused.totals.changed.capacity() + fused.totals.removed.capacity())
+                        * size_of::<Pick>()) as u64,
+                ),
+                kept: fused.kept.is_some(),
+                again: false,
+            },
         )?;
         let same = fused.totals.matched == check.counts.matched
             && fused.totals.changed_total == check.counts.changed
@@ -5847,6 +5949,14 @@ fn compare_fused(
             &fused.seen,
             vec![fused.totals],
             fused.kept.as_ref(),
+            // The forced join's check makes the same lists again, beside
+            // these: counted here too, so the budget a refusal names holds
+            // both.
+            Beside {
+                kept: fused.kept.is_some(),
+                again: fused_forced(),
+                ..Beside::default()
+            },
         )?;
         if fused_forced() {
             // How the tests reach this path: the ordinary join must agree,
@@ -5860,6 +5970,11 @@ fn compare_fused(
                 &resolved.compared,
                 exporting,
                 total,
+                Beside {
+                    held: fused_held(&fused.seen).saturating_add(joined.held()),
+                    kept: fused.kept.is_some(),
+                    again: false,
+                },
             )?;
             if joined.counts != check.counts
                 || joined.columns != check.columns
@@ -6677,6 +6792,7 @@ pub(crate) fn compare_staged(
         &resolved.compared,
         opt.export_dir.is_some(),
         total,
+        Beside::default(),
     )?;
 
     phases.mark("join");

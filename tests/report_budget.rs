@@ -329,6 +329,75 @@ fn a_run_out_of_memory_leaves_no_export_or_report_behind() {
     assert!(stopped > 0);
 }
 
+/// A pair whose report holds a few rows: `rows` a side, one in a hundred
+/// changed in one cell.
+fn few_changed(name: &str, rows: usize) -> Pair {
+    let dir = std::env::temp_dir().join(format!(
+        "compara-report-budget-{name}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("a scratch directory");
+    for side in ["a", "b"] {
+        let mut text = String::from("id,v,w,x,y\n");
+        for i in 0..rows {
+            let w = if side == "b" && i % 100 == 0 {
+                "changed"
+            } else {
+                "same"
+            };
+            text.push_str(&format!("K-{i:06},{i},{w},north,{}\n", i * 7));
+        }
+        fs::write(dir.join(format!("{side}.csv")), text).expect("a fixture");
+    }
+    Pair { dir }
+}
+
+/// A run whose report's few rows fit its budget beside what the run holds
+/// answers, under every engine: what the run holds is counted from its
+/// index, stores and buffers, not from the planning figures, which are
+/// about twice what such a run holds. Before, each of these was refused,
+/// naming a budget about twice what the run took.
+#[test]
+fn a_report_that_fits_its_budget_answers() {
+    let pair = few_changed("fits", 20_000);
+    let report = pair.report();
+    for engine in ["turbo", "sortmerge", "native"] {
+        let (code, said) = pair.run(engine, &["--memory", "12M", "-o", &report]);
+        assert_eq!(code, 1, "{engine}: {said}");
+    }
+}
+
+/// The same runs under a heap limit at their budget: they answer, so the
+/// count does not leave out what they hold.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_report_that_fits_its_budget_answers_under_a_heap_limit_there() {
+    let pair = few_changed("fits-limit", 20_000);
+    let report = pair.report();
+    for engine in ["turbo", "sortmerge", "native"] {
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "ulimit -d 12288; exec {} compare {} {} -k id --threads 1 --engine {engine} \
+                 --memory 12M -o {report}",
+                env!("CARGO_BIN_EXE_compara"),
+                pair.side("a").display(),
+                pair.side("b").display(),
+            ))
+            .env("COMPARA_CONTAIN", "0")
+            .env_remove("COMPARA_MEMORY")
+            .output()
+            .expect("compara runs");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{engine}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 #[test]
 fn without_a_budget_nothing_is_weighed() {
     let pair = Pair::new("free");

@@ -72,6 +72,16 @@ const BOM: &[u8] = b"\xEF\xBB\xBF";
 const PAGE: usize = 4096;
 
 impl Slab {
+    /// The bytes this slab holds on the heap: an owned buffer's (decoded
+    /// Parquet, a spooled or decompressed input), none for a mapped file,
+    /// which the kernel pages in and out.
+    pub(super) fn held(&self) -> u64 {
+        match &self.bytes {
+            Bytes::Owned(v) => v.capacity() as u64,
+            _ => 0,
+        }
+    }
+
     /// The fuzzer's [`Slab::map`]: the bytes copied into an allocation of
     /// exactly their length. A mapping ends at a page boundary, so a scan that
     /// reads a few bytes past the file's end reads the zeroes left in its last
