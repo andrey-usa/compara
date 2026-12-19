@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- `--engine sortmerge` or `native` named where `turbo` fits (no memory
+  limit, or one at least twice what the pair is estimated to need) says on
+  standard error that every engine gives the same answer and the default is
+  the fastest; the answer and the exit code are unchanged. `--help`, the
+  README and docs/options.md now say to leave `--engine` out: `auto` moves
+  a pair to `sortmerge` by itself when `turbo`'s index does not fit the
+  memory limit or `turbo` cannot read the file.
 - A CSV cell or Parquet string that holds JSON text, compared with the
   nested value of a JSON file, is read once, its quotes undone, checked and
   compared as it is read, where it was copied and read four times; the same

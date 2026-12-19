@@ -160,3 +160,54 @@ fn every_engine_agrees_on_the_awkward_fixture() {
         }
     }
 }
+
+/// `compare` of the example pair under `ulimit -d KB` (none when `kb` is
+/// `None`) by `engine`, with no container limit taken: its standard error.
+fn stderr_of(engine: &str, kb: Option<u64>) -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let limit = kb.map_or(String::new(), |kb| format!("ulimit -d {kb}; "));
+    let out = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "ulimit -c 0; {limit}exec \"$0\" compare \"$1\" \"$2\" -k order_id,line_no --engine \"$3\""
+        ))
+        .arg(env!("CARGO_BIN_EXE_compara"))
+        .arg(dir.join("orders_2026-08.csv"))
+        .arg(dir.join("orders_2026-09.csv"))
+        .arg(engine)
+        .env("COMPARA_CONTAIN", "0")
+        .env_remove("COMPARA_MEMORY")
+        .output()
+        .expect("bash");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// Someone trying the engines against each other is told that the default
+/// gives the same answer faster: `sortmerge` or `native` named with no
+/// memory limit, or with one the pair fits many times over, says so; the
+/// default and `turbo` say nothing, and neither does `sortmerge` under a
+/// limit the pair does not clearly fit.
+#[cfg(unix)]
+#[test]
+fn naming_a_slower_engine_where_turbo_fits_says_so() {
+    let note = "leave --engine out here";
+    for engine in ["sortmerge", "native"] {
+        let said = stderr_of(engine, None);
+        assert!(
+            said.contains(note) && said.contains("no memory limit"),
+            "{engine}: {said}"
+        );
+        let said = stderr_of(engine, Some(4 << 20));
+        assert!(
+            said.contains(note) && said.contains("fits the limit"),
+            "{engine}: {said}"
+        );
+    }
+    for engine in ["auto", "turbo"] {
+        let said = stderr_of(engine, None);
+        assert!(!said.contains(note), "{engine}: {said}");
+    }
+    let said = stderr_of("sortmerge", Some(24 << 10));
+    assert!(!said.contains(note), "under 24 MB: {said}");
+}

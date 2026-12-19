@@ -17,7 +17,7 @@
 | `--export-dir` | full, uncapped changed/added/removed CSVs |
 | `--json` | write a JSON summary (counts and column stats; schema in `docs/contract.schema.json`) |
 | `--summary` | print the counts and refuse any flag that writes a file (the default without `-o`, `--json` or `--export-dir`) |
-| `--engine` | `auto` (default), `turbo`, `sortmerge` or `native`; `sortmerge` and `native` read CSV only |
+| `--engine` | leave it out: `auto` (default) runs `turbo`, the fastest, and every engine gives the same answer; `auto` moves a CSV pair to `sortmerge` by itself, and says so, when `turbo`'s index does not fit the memory limit or `turbo` cannot read the file (see [Engines](engines.md)); `sortmerge` and `native` read CSV only, and named with no memory limit set they say so on standard error |
 | `--no-compress` | plain JSON payload in the report, for pre-2023 browsers (with `-o`) |
 | `--fail-on-dups` | exit 3 when either file has duplicate keys |
 | `--exit-zero` | exit 0 when the tables differ: for a scheduled job whose output is the report (a Kubernetes Job, an Airflow task) |

@@ -31,6 +31,11 @@ Parquet a warehouse emits, a migration's source against its target.
 - Exit codes made for pipelines: `0` identical, `1` differences, `2` error,
   `3` duplicate keys (with `--fail-on-dups`).
 
+- **No engine to pick.** `--engine` is optional and best left out: every
+  engine gives the same answer, the default runs the fastest (`turbo`), and
+  it moves a pair to the disk-based `sortmerge` by itself when memory is
+  short ([engines](https://andrey-usa.github.io/compara/concepts/engines.html)).
+
 ## Install
 
 Prebuilt binaries for Linux (x86_64, aarch64), macOS (arm64, x86_64) and

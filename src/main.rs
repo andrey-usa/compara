@@ -70,10 +70,12 @@ compare options:
       --encoding ENC      UTF-8 (the default) is read as text; Latin-1 or a
                           Windows code page compares as bytes (right counts);
                           UTF-16 is refused
-      --engine E          auto (default) picks one: turbo, in memory and the
-                          fastest; sortmerge, which sorts on disk for files
-                          larger than memory; native, the simple baseline.
-                          sortmerge and native read CSV only
+      --engine E          Leave it out: auto (the default) runs turbo, the
+                          fastest, and every engine gives the same answer.
+                          auto moves a pair to sortmerge itself, and says so,
+                          when turbo's index does not fit the memory limit or
+                          turbo cannot read the file. sortmerge (sorts on
+                          disk) and native (the simple baseline) read CSV only
       --threads N         Threads to use (default: every core, or the
                           container's CPU quota)
       --memory SIZE       Memory to plan for, e.g. 8G (default: what the
@@ -569,6 +571,43 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
     let engine = opt
         .engine_name()
         .map_or(compara::Engine::Auto, compara::engine::resolve_engine);
+    // A disk-based or baseline engine named where `turbo` fits gains nothing
+    // over `auto`: the answer is the same and `turbo` is the fastest. Someone
+    // trying the engines against each other is told so once, on standard
+    // error: with no memory limit, or with one at least twice the
+    // conservative estimate of what the pair needs.
+    if matches!(engine, compara::Engine::SortMerge | compara::Engine::Native) {
+        let limit = match (
+            compara::memory::heap_limit(),
+            compara::memory::stated(opt.memory),
+        ) {
+            (Some(h), Some(m)) => Some(h.min(m)),
+            (h, m) => h.or(m),
+        };
+        let fits = match limit {
+            None => Some("no memory limit is set"),
+            Some(limit) => compara::memory::estimated_need(
+                [a_spec, b_spec],
+                compara::Engine::Turbo,
+                threads,
+                outputs,
+            )
+            .ok()
+            .filter(|need| need.saturating_mul(2) <= limit)
+            .map(|_| "this pair fits the limit set"),
+        };
+        if let Some(why) = fits {
+            let role = if engine == compara::Engine::Native {
+                "the simple baseline"
+            } else {
+                "only for a pair whose index does not fit the memory limit"
+            };
+            eprintln!(
+                "note: every engine gives the same answer, and the default (turbo) is the \
+                 fastest: leave --engine out here ({why}); {engine} is {role}"
+            );
+        }
+    }
     // With no heap limit every thread gets an arena whatever the need, so
     // the inputs are not looked at for it: a directory's estimate reads up to
     // 128 of its parts.

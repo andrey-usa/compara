@@ -27,6 +27,9 @@ engine gives the same answer. `auto` hands a CSV or TSV pair to
 Name `--engine sortmerge` yourself only to skip `turbo`'s attempt when you
 already know its indexes cannot fit the limit. `sortmerge` and `native`
 read CSV and TSV only; Parquet and JSON are read by `turbo` alone.
+Named with no memory limit set, or with one at least twice what the pair
+is estimated to need, `sortmerge` and `native` say so on standard error
+and answer all the same.
 
 All three read values as text, with no type inference, so `1.0` and `1` stay
 different unless a tolerance is set, and all three treat an empty field as
