@@ -1985,10 +1985,9 @@ pub(crate) fn compare_staged(
             let mate = lookup(&bi, &a_probes_b, row as usize, ai.hashes[at]);
             if mate < 0 {
                 out.total += 1;
+                // Without a report nothing shows the rows, so none is held.
                 if let Some(least) = &mut least {
                     least.offer(row, &mut key)?;
-                } else if out.held.len() <= cap {
-                    alloc::push_upto(&mut out.held, row, cap.saturating_add(1), REMOVED_LIST)?;
                 }
                 if exporting {
                     alloc::push(&mut out.all, row, "the removed rows")?;
@@ -2025,8 +2024,6 @@ pub(crate) fn compare_staged(
             out.total += 1;
             if let Some(least) = &mut least {
                 least.offer(row, &mut key)?;
-            } else if out.held.len() <= cap {
-                alloc::push_upto(&mut out.held, row, cap.saturating_add(1), ADDED_LIST)?;
             }
             if exporting {
                 alloc::push(&mut out.all, row, "the added rows")?;
@@ -2474,8 +2471,15 @@ pub(crate) fn compare_staged(
             // pairs than that, the pairs with the least keys: the report shows
             // the changed pairs with the least keys, and each of those where
             // this column differs is among this column's least.
-            let most = changed.min(cap.saturating_add(1));
-            let shown = if opt.row_lists && changed > most {
+            // Without a report, none: the counts come from the bits, and a
+            // pair that changes in every column held the first cap+1 cells of
+            // each, 41 MB for 50,000 pairs where the bits took 13.
+            let most = if opt.row_lists {
+                changed.min(cap.saturating_add(1))
+            } else {
+                0
+            };
+            let shown = if changed > most && most > 0 {
                 let mut least = Least::new(most, "the changed cells the report shows");
                 let mut key = pair_key;
                 each_set(&out.bits, |p| least.offer(p, &mut key))?;
@@ -2500,7 +2504,7 @@ pub(crate) fn compare_staged(
                     filled += 1;
                 }
                 let held = if shown.is_empty() {
-                    held_p.len() <= cap
+                    held_p.len() < most
                 } else {
                     next.next_if_eq(&p).is_some()
                 };

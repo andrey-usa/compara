@@ -144,6 +144,12 @@ All notable changes to this project are documented here. The format follows
   draw below. Without a limit the plan is as before; the id table and the
   bits take that pair's dictionary pages 17% fewer instructions under `auto`
   (691 to 572 million). The answers are unchanged.
+- Without a report (no `-o`), the columnar path held the first 50,001
+  changed cells of every compared column, and of the added and removed
+  rows, though nothing showed them: two 50,000-row Parquet files that differ
+  in every cell needed 43 MB under a heap limit at 4 threads and now need
+  17 MB; 200,000 rows against 50,000, 39 MB and now 21 MB. The answers are
+  unchanged.
 - A stated budget (`--memory`, `COMPARA_MEMORY`) raised `turbo`'s memory on
   text files instead of bounding it. A pair past half the budget was joined
   inside A's sweep, the plan for a pair past what the machine can cache,
