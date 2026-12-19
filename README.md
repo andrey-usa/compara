@@ -31,11 +31,6 @@ Parquet a warehouse emits, a migration's source against its target.
 - Exit codes made for pipelines: `0` identical, `1` differences, `2` error,
   `3` duplicate keys (with `--fail-on-dups`).
 
-- **No engine to pick.** `--engine` is optional and best left out: every
-  engine gives the same answer, the default runs the fastest (`turbo`), and
-  it moves a pair to the disk-based `sortmerge` by itself when memory is
-  short ([engines](https://andrey-usa.github.io/compara/concepts/engines.html)).
-
 ## Install
 
 Prebuilt binaries for Linux (x86_64, aarch64), macOS (arm64, x86_64) and
@@ -84,6 +79,8 @@ and every option of `compare`: [compare options](https://andrey-usa.github.io/co
 - **Read-only by default:** `compare` without `-o`, `--json` or
   `--export-dir` writes nothing; `--summary` makes that a promise and refuses
   any flag that would write.
+- **Engine:** leave `--engine` out. Every engine answers the same; the
+  default is fastest and spills to disk itself when memory is short.
 - **Docs as markdown:** [llms.txt](https://andrey-usa.github.io/compara/llms.txt) lists every page of the
   docs site, each one also served as `.md`.
 
