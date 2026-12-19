@@ -370,26 +370,62 @@ fn look(base: &[u8], s: parquet::Slice) -> Look<'_> {
 /// interned into one dense id space, which costs one hash per *distinct* value
 /// rather than one per row; after that, two cells are equal exactly when their
 /// ids are, and a column diff is a comparison of two `i32` arrays.
-#[derive(Default)]
-struct Ids {
-    table: HashMap<Vec<u8>, i32, BuildHasherDefault<FoldHasher>>,
+///
+/// A value as it is stored is looked up by the slice the dictionary already
+/// holds, which lives as long as the two columns do: copying each one into an
+/// allocation of its own was a `malloc` per distinct value, 80,000 of them for
+/// one column of the 200,000-row pair, and 2.6 MB of small blocks beside the
+/// table. Only a value `--trim` or `--ignore-case` rewrites is made here, so
+/// only that one is owned.
+struct Ids<'v> {
+    stored: HashMap<&'v [u8], i32, BuildHasherDefault<FoldHasher>>,
+    normalised: HashMap<Vec<u8>, i32, BuildHasherDefault<FoldHasher>>,
 }
 
-impl Ids {
-    /// Looked up before it is inserted: `entry` wants an owned key, so asking it
-    /// allocated a copy of every value, including the ones already interned.
-    ///
+impl<'v> Ids<'v> {
+    /// An id space for the dictionaries of `a` and `b`, with room for the
+    /// larger of the two taken up front. Every value of the larger one gets an
+    /// id, so the table reaches that size whatever the other holds, and
+    /// growing to it by doubling held the old table and the new one at once,
+    /// half again the final table, at the moment the most else was held.
+    fn for_dicts(a: &Col<'_>, b: &Col<'_>, opt: &Options) -> Result<Self> {
+        let mut ids = Ids {
+            stored: HashMap::default(),
+            normalised: HashMap::default(),
+        };
+        let most = a.c.dict.len().max(b.c.dict.len());
+        if needs_normalising(opt) {
+            alloc::map_room(&mut ids.normalised, most, "the interned dictionary values")?;
+        } else {
+            alloc::map_room(&mut ids.stored, most, "the interned dictionary values")?;
+        }
+        Ok(ids)
+    }
+
     /// The table grows with the distinct values, which on a key column is one
-    /// per row: its growth and each key's copy refuse rather than abort.
-    fn of(&mut self, v: &[u8]) -> Result<i32> {
-        if let Some(&id) = self.table.get(v) {
+    /// per row: its growth refuses rather than aborts.
+    fn of(&mut self, v: &'v [u8]) -> Result<i32> {
+        if let Some(&id) = self.stored.get(v) {
             return Ok(id);
         }
-        let next = self.table.len() as i32;
+        let next = self.stored.len() as i32;
+        alloc::map_room(&mut self.stored, 1, "the interned dictionary values")?;
+        self.stored.insert(v, next);
+        Ok(next)
+    }
+
+    /// [`Ids::of`] for a value made by normalising, which has nothing to
+    /// borrow from. Looked up before it is inserted, so a value already
+    /// interned is not copied.
+    fn of_normalised(&mut self, v: &[u8]) -> Result<i32> {
+        if let Some(&id) = self.normalised.get(v) {
+            return Ok(id);
+        }
+        let next = self.normalised.len() as i32;
         let mut key = alloc::sized(v.len(), "an interned dictionary value")?;
         key.extend_from_slice(v);
-        alloc::map_room(&mut self.table, 1, "the interned dictionary values")?;
-        self.table.insert(key, next);
+        alloc::map_room(&mut self.normalised, 1, "the interned dictionary values")?;
+        self.normalised.insert(key, next);
         Ok(next)
     }
 }
@@ -412,7 +448,7 @@ impl Hasher for FoldHasher {
 }
 
 /// Codes one column's dictionary into `ids`, with -1 for an absent value.
-fn code(col: &Col<'_>, ids: &mut Ids, opt: &Options) -> Result<Vec<i32>> {
+fn code<'v>(col: &'v Col<'_>, ids: &mut Ids<'v>, opt: &Options) -> Result<Vec<i32>> {
     let mut out = alloc::sized(col.c.dict.len(), "one id per dictionary entry")?;
     for k in 0..col.c.dict.len() {
         let cell = col.dict_at(k);
@@ -422,7 +458,7 @@ fn code(col: &Col<'_>, ids: &mut Ids, opt: &Options) -> Result<Vec<i32>> {
         }
         if needs_normalising(opt) {
             let v = value_of(cell, opt).unwrap_or_default();
-            out.push(ids.of(v.as_bytes())?);
+            out.push(ids.of_normalised(v.as_bytes())?);
         } else {
             out.push(ids.of(cell.bytes)?);
         }
@@ -1744,9 +1780,11 @@ pub(crate) fn compare_staged(
             continue;
         }
         *coded = true;
-        let mut ids = Ids::default();
-        let a_map_j = code(&a_keys.col[j], &mut ids, opt)?;
-        let b_map_j = code(&b_keys.col[j], &mut ids, opt)?;
+        let (a_map_j, b_map_j) = {
+            let (a, b) = (&a_keys.col[j], &b_keys.col[j]);
+            let mut ids = Ids::for_dicts(a, b, opt)?;
+            (code(a, &mut ids, opt)?, code(b, &mut ids, opt)?)
+        };
         let apply = |col: &Col<'_>, m: &[i32]| -> Result<Vec<i32>> {
             let mut out = alloc::sized(col.c.index.len(), "one key id per row")?;
             out.extend(
@@ -2127,9 +2165,10 @@ pub(crate) fn compare_staged(
                 },
             }
             let way = if a_col.c.dictionary && b_col.c.dictionary && opt.tolerance == 0.0 {
-                let mut ids = Ids::default();
+                let mut ids = Ids::for_dicts(&a_col, &b_col, opt)?;
                 let amap = code(&a_col, &mut ids, opt)?;
                 let bmap = code(&b_col, &mut ids, opt)?;
+                drop(ids);
                 Way::Coded { amap, bmap }
             } else if let (Some(aw), Some(bw), false) =
                 (&a_col.c.words, &b_col.c.words, needs_normalising(opt))
