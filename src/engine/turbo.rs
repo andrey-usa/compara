@@ -3231,9 +3231,20 @@ fn encode_key(
         &mut many
     };
     side.keys_at(at as u64, key_size, fields);
+    // `value_checked`'s answer without its copy, for a cell with nothing to
+    // decode or normalise; where every key cell is such, with one check for
+    // room for them all.
+    let plain = |f: Field| {
+        field::is_real(f) && !field::is_escaped(f) && {
+            let raw = side.slab.raw(f);
+            !raw.is_empty() && least::plain_ascii(raw)
+        }
+    };
+    if !needs_normalising(opt) && fields.iter().all(|&f| plain(f)) {
+        let cells = fields.iter().map(|&f| side.slab.raw(f));
+        return least::encode_plains(out, cells, PICK_KEYS);
+    }
     for &f in fields.iter() {
-        // `value_checked`'s answer without its copy, for a cell with nothing
-        // to decode or normalise.
         if field::is_real(f) && !field::is_escaped(f) && !needs_normalising(opt) {
             let raw = side.slab.raw(f);
             if !raw.is_empty() && least::plain_ascii(raw) {

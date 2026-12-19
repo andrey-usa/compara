@@ -56,9 +56,43 @@ pub fn encode_plain(out: &mut Vec<u8>, bytes: &[u8], what: &str) -> Result<()> {
 
 /// Whether `bytes` are ASCII with no zero byte: text [`encode_plain`] takes
 /// as it is, and that a cell's decoding leaves as it is.
+///
+/// Eight bytes at a time: a byte from 1 to 127 has its high bit clear both
+/// as it is and less one, and every other byte has it set in one of the two.
+/// A borrow out of a zero byte can set the bit of the byte above it too, but
+/// that word is already refused for the zero.
 #[inline]
 pub fn plain_ascii(bytes: &[u8]) -> bool {
-    bytes.iter().all(|&b| b.wrapping_sub(1) < 0x7f)
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let refused = |w: [u8; 8]| {
+        let w = u64::from_le_bytes(w);
+        (w.wrapping_sub(ONES) | w) & HIGH != 0
+    };
+    let n = bytes.len();
+    if n < 8 {
+        return bytes.iter().all(|&b| b.wrapping_sub(1) < 0x7f);
+    }
+    // Whole words, then the last eight bytes, which may go over some again.
+    let (words, _) = bytes.as_chunks::<8>();
+    !words.iter().any(|&w| refused(w)) && !refused(bytes[n - 8..].try_into().expect("eight bytes"))
+}
+
+/// [`encode_plain`] of each of `cells`, end to end, with one check for room.
+pub fn encode_plains<'a>(
+    out: &mut Vec<u8>,
+    cells: impl Iterator<Item = &'a [u8]> + Clone,
+    what: &str,
+) -> Result<()> {
+    let len: usize = cells.clone().map(|c| c.len() + 3).sum();
+    alloc::room(out, len, what)?;
+    for bytes in cells {
+        debug_assert!(!bytes.contains(&0));
+        out.push(1);
+        out.extend_from_slice(bytes);
+        out.extend_from_slice(&[0, 0]);
+    }
+    Ok(())
 }
 
 /// The most a list holds before it is trimmed.
@@ -290,6 +324,26 @@ mod tests {
                 got.windows(2).all(|w| place(&w[0]) < place(&w[1])),
                 "want {want}"
             );
+        }
+    }
+
+    #[test]
+    fn plain_ascii_takes_bytes_from_1_to_127_alone() {
+        let reference = |b: &[u8]| b.iter().all(|&c| (1..=127).contains(&c));
+        let mut cases: Vec<Vec<u8>> = vec![Vec::new()];
+        for len in 1..=20 {
+            for at in 0..len {
+                for bad in [0u8, 1, 127, 128, 255] {
+                    let mut v = vec![b'a'; len];
+                    v[at] = bad;
+                    cases.push(v);
+                }
+            }
+        }
+        // A zero byte below a 1: the borrow out of the zero must not hide it.
+        cases.push(b"abc\0\x01defgh".to_vec());
+        for c in &cases {
+            assert_eq!(plain_ascii(c), reference(c), "{c:?}");
         }
     }
 

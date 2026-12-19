@@ -1483,6 +1483,19 @@ fn encode_key(
     opt: &Options,
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    // Every key cell text with nothing to normalise or replace, and plain:
+    // its bytes, with one check for room for them all.
+    let mut few: [&[u8]; 8] = [&[]; 8];
+    if key_size <= few.len() && !needs_normalising(opt) {
+        let plain = s.col[..key_size].iter().zip(&mut few).all(|(col, bytes)| {
+            let cell = col.at(row);
+            *bytes = cell.bytes;
+            cell.kind.is_none() && !cell.null && least::plain_ascii(cell.bytes)
+        });
+        if plain && few[..key_size].iter().all(|b| !b.is_empty()) {
+            return least::encode_plains(out, few[..key_size].iter().copied(), PICK_KEYS);
+        }
+    }
     for col in &s.col[..key_size] {
         let cell = col.at(row);
         // Text with nothing to normalise or replace is its own bytes, as
