@@ -132,6 +132,16 @@ All notable changes to this project are documented here. The format follows
   columns are the row's first fields is read straight from the row, a key of
   plain text is encoded in one piece, and the keys are compared on the bytes
   after the start they all share. The rows shown are unchanged.
+- Under a memory budget small enough that every thread shares one malloc
+  arena, `turbo`'s report (`-o`) and export (`--export-dir`) no longer slow
+  down with more threads: a thread decodes the rows it copies into a buffer
+  it keeps, where each cell was a string of its own that the threads took
+  turns to allocate and free, and the changed-row export decodes each block
+  of rows on every thread, where a block the budget keeps small was decoded
+  on one. On a 200,000-row pair whose every row changed, at 4 threads, the
+  report's rows took 0.70 s and take 0.06 s, and the export's changed rows
+  took 1.05 s and take 0.38 s, in 38% fewer instructions (12.0 to 7.5
+  billion). The bytes written are unchanged.
 
 ### Fixed
 
