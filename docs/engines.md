@@ -116,7 +116,9 @@ costliest column is refused before anything is read, naming one that can.
 With a report, what its rows of changed, added and removed cells take is
 known only as the columns are compared: a report that would take the run past
 the budget is refused then, naming the budget it needs, rather than answered
-over it. A column the two files store as
+over it. A budget, like a heap limit, under twice what the run is estimated
+to need has every thread share one malloc arena and run on a smaller stack,
+so it counts half a megabyte a thread, where an arena each counts four. A column the two files store as
 different types, or with an encoding or page outside PLAIN, dictionary and v1
 pages (or LZO or Brotli compression), goes the row-by-row way instead, with
 the same answer.

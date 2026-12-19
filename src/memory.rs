@@ -796,9 +796,10 @@ static LEFT_DIRTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// How many bytes of the files a run writes [`write_behind`] leaves to the
 /// page cache rather than handing to the disk as they are written: half of
 /// what the heap limit holds past [`ROOM_FOR_ARENAS`] times the run's
-/// estimated need, where the run is that far from its limit
-/// ([`Arenas::PerThread`]), and none anywhere else -- near the limit, with no
-/// estimate, or before [`arenas_for`] chose.
+/// estimated need, where the heap limit is that far from the run's need
+/// (with an arena a thread, or one chosen for a budget stated under it), and
+/// none anywhere else -- near the limit, with no estimate, or before
+/// [`arenas_for`] chose.
 ///
 /// The estimate is above every peak measured, and the heap could pass twice
 /// it by the other half of that room with every byte left still dirty and
@@ -830,14 +831,27 @@ pub fn describe_write_behind() -> Option<String> {
     })
 }
 
-/// [`dirty_room`] for a run whose arenas are `arenas`.
+/// [`dirty_room`] for a run whose arenas are `arenas`: what its heap limit
+/// holds past [`ROOM_FOR_ARENAS`] times its need, halved. A budget stated
+/// under the heap limit does not lessen it: it bounds what the run holds,
+/// which only leaves the heap more room, and dirty pages are the
+/// container's, not the run's.
 pub fn dirty_room_for(arenas: Option<Arenas>) -> u64 {
-    match arenas {
-        Some(Arenas::PerThread { limit, need }) => {
-            limit.saturating_sub(need.saturating_mul(ROOM_FOR_ARENAS)) / 2
-        }
-        _ => 0,
-    }
+    let (heap, need) = match arenas {
+        Some(Arenas::PerThread {
+            heap: Some(heap),
+            need,
+            ..
+        })
+        | Some(Arenas::One {
+            heap: Some(heap),
+            need: Ok(need),
+            ..
+        }) => (heap, need),
+        _ => return 0,
+    };
+    need.checked_mul(ROOM_FOR_ARENAS)
+        .map_or(0, |room| heap.saturating_sub(room) / 2)
 }
 
 /// Counts `len` more bytes in `left` and says yes where that keeps it within
@@ -888,8 +902,17 @@ pub fn write_out(file: &std::fs::File) {
 /// Called before any thread is started. Without a limit, or with another C
 /// library, it does nothing.
 pub fn one_heap_under_limit() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     if heap_limit().is_some() {
+        one_arena();
+    }
+}
+
+/// Has the C library keep one heap for every thread ([`one_heap_under_limit`]),
+/// limit or none: what [`arenas_for`] does where it chose one. With another C
+/// library, nothing.
+fn one_arena() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
         const M_ARENA_MAX: std::ffi::c_int = -8;
         unsafe extern "C" {
             fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
@@ -905,19 +928,26 @@ pub fn one_heap_under_limit() {
 /// How [`arenas_for`] set the C library's arenas for this run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arenas {
-    /// No heap limit: the C library's own choice, an arena for each thread
-    /// that allocates.
+    /// No heap limit and no stated budget: the C library's own choice, an
+    /// arena for each thread that allocates.
     Unlimited,
-    /// A heap limit at least [`ROOM_FOR_ARENAS`] times the run's estimated
-    /// need: an arena for each thread, as without a limit, and threads
-    /// started without the look at the room a start makes near a limit
-    /// ([`crate::parallel`]).
-    PerThread { limit: u64, need: u64 },
-    /// One arena shared by every thread ([`one_heap_under_limit`]): under a heap
+    /// A limit at least [`ROOM_FOR_ARENAS`] times the run's estimated need:
+    /// an arena for each thread, as without a limit, and threads started
+    /// without the look at the room a start makes near a heap limit
+    /// ([`crate::parallel`]). `limit` is the heap limit or the stated budget,
+    /// the smaller where there are both; `heap` is the heap limit.
+    PerThread {
+        limit: u64,
+        heap: Option<u64>,
+        need: u64,
+    },
+    /// One arena shared by every thread ([`one_heap_under_limit`]): under a
     /// limit the run may come near, or whose distance from the run's need is
-    /// not known (the reason).
+    /// not known (the reason). `limit` and `heap` as for
+    /// [`Arenas::PerThread`].
     One {
         limit: u64,
+        heap: Option<u64>,
         need: std::result::Result<u64, &'static str>,
     },
 }
@@ -926,30 +956,58 @@ impl Arenas {
     /// One line saying which was chosen and why, for `COMPARA_PHASES`.
     pub fn describe(&self) -> String {
         let mb = |b: u64| (b + (1 << 20) - 1) >> 20;
+        // The limit that chose: the heap's, or a budget stated under it.
+        let bound = |limit: u64, heap: Option<u64>| {
+            if heap == Some(limit) {
+                format!("heap limit {} MB", limit >> 20)
+            } else {
+                format!("stated budget {} MB", mb(limit))
+            }
+        };
         match *self {
-            Arenas::Unlimited => "malloc arenas: one a thread (no heap limit)".to_string(),
-            Arenas::PerThread { limit, need } => format!(
-                "malloc arenas: one a thread (heap limit {} MB, at least {ROOM_FOR_ARENAS}x the \
-                 {} MB this run is estimated to need); threads start as without a limit",
-                limit >> 20,
-                mb(need)
-            ),
+            Arenas::Unlimited => {
+                "malloc arenas: one a thread (no heap limit, no stated budget)".to_string()
+            }
+            Arenas::PerThread { limit, heap, need } => {
+                let starts = if heap.is_some() {
+                    "; threads start as without a limit"
+                } else {
+                    ""
+                };
+                format!(
+                    "malloc arenas: one a thread ({}, at least {ROOM_FOR_ARENAS}x the {} MB this \
+                     run is estimated to need){starts}",
+                    bound(limit, heap),
+                    mb(need)
+                )
+            }
             Arenas::One {
                 limit,
+                heap,
                 need: Ok(need),
             } => format!(
-                "malloc arenas: one shared by every thread (heap limit {} MB, under \
-                 {ROOM_FOR_ARENAS}x the {} MB this run is estimated to need)",
-                limit >> 20,
+                "malloc arenas: one shared by every thread ({}, under {ROOM_FOR_ARENAS}x the {} MB \
+                 this run is estimated to need)",
+                bound(limit, heap),
                 mb(need)
             ),
             Arenas::One {
                 limit,
+                heap,
                 need: Err(why),
             } => format!(
-                "malloc arenas: one shared by every thread (heap limit {} MB; no estimate: {why})",
-                limit >> 20
+                "malloc arenas: one shared by every thread ({}; no estimate: {why})",
+                bound(limit, heap)
             ),
+        }
+    }
+
+    /// What each thread the run may start takes in its need: [`need::THREAD`]
+    /// with an arena each, [`need::THREAD_SHARED`] with one for all.
+    pub fn thread_need(self) -> u64 {
+        match self {
+            Arenas::One { .. } => need::THREAD_SHARED,
+            _ => need::THREAD,
         }
     }
 }
@@ -968,16 +1026,45 @@ impl Arenas {
 /// one arena on one arena.
 pub const ROOM_FOR_ARENAS: u64 = 2;
 
-/// Which arenas a run under `limit` gets, given its estimated `need` (or why
-/// there is none).
+/// Which arenas a run under the heap limit `limit` gets, given its estimated
+/// `need` (or why there is none).
 pub fn arenas(limit: Option<u64>, need: std::result::Result<u64, &'static str>) -> Arenas {
-    let Some(limit) = limit else {
-        return Arenas::Unlimited;
+    arenas_within(limit, None, need)
+}
+
+/// Which arenas a run gets under the heap limit `heap` and the budget
+/// someone `stated` ([`stated`]), given its estimated `need` (or why there
+/// is none): a stated budget is a limit to keep to, and is taken as a heap
+/// limit is, the smaller of the two where there are both.
+///
+/// Without a heap limit an arena each costs no refusal, only room: each
+/// arena keeps what its heap grew to, and the runtime's stacks are mapped
+/// whole. So the needs count a thread at [`need::THREAD`] there, where one
+/// arena and the smaller stacks it brings ([`crate::parallel`]) take
+/// [`need::THREAD_SHARED`]. At 16 threads that is 56 MB of a budget: the
+/// budget named for gen-data's 200,000-row Parquet pairs was 103-109 MB
+/// with an arena a thread, and is 47-53 MB under one, at which the run
+/// holds 37-38 MB.
+pub fn arenas_within(
+    heap: Option<u64>,
+    stated: Option<u64>,
+    need: std::result::Result<u64, &'static str>,
+) -> Arenas {
+    let limit = match (heap, stated) {
+        (Some(heap), Some(stated)) => heap.min(stated),
+        (heap, stated) => match heap.or(stated) {
+            Some(limit) => limit,
+            None => return Arenas::Unlimited,
+        },
     };
     let room = need.ok().and_then(|n| n.checked_mul(ROOM_FOR_ARENAS));
     match need {
-        Ok(n) if room.is_some_and(|room| limit >= room) => Arenas::PerThread { limit, need: n },
-        need => Arenas::One { limit, need },
+        Ok(n) if room.is_some_and(|room| limit >= room) => Arenas::PerThread {
+            limit,
+            heap,
+            need: n,
+        },
+        need => Arenas::One { limit, heap, need },
     }
 }
 
@@ -985,15 +1072,16 @@ pub fn arenas(limit: Option<u64>, need: std::result::Result<u64, &'static str>) 
 static ARENAS: std::sync::OnceLock<Arenas> = std::sync::OnceLock::new();
 
 /// Sets the C library's arenas for a run estimated to need `need`
-/// ([`estimated_need`]): an arena for each thread under a heap limit at least
-/// [`ROOM_FOR_ARENAS`] times the need, one shared by every thread under any other
-/// ([`one_heap_under_limit`]).
+/// ([`estimated_need`]) under its heap limit and the budget someone `stated`
+/// ([`arenas_within`]): an arena for each thread under a limit at least
+/// [`ROOM_FOR_ARENAS`] times the need, one shared by every thread under any
+/// other ([`one_heap_under_limit`]).
 ///
 /// glibc fixes how many arenas there may be when a thread first needs one, for
 /// the life of the process, so this is called before any thread is started;
 /// called with another already running, it keeps one arena, as a limit always
 /// did. Returns what it chose, which [`arenas_chosen`] also gives.
-pub fn arenas_for(need: std::result::Result<u64, &'static str>) -> Arenas {
+pub fn arenas_for(need: std::result::Result<u64, &'static str>, stated: Option<u64>) -> Arenas {
     let running = threads_running();
     let alone = running == Some(1);
     let need = match running {
@@ -1001,9 +1089,9 @@ pub fn arenas_for(need: std::result::Result<u64, &'static str>) -> Arenas {
         Some(_) => Err("other threads were already running"),
         None => Err("the threads running could not be counted"),
     };
-    let chosen = arenas(heap_limit(), need);
+    let chosen = arenas_within(heap_limit(), stated, need);
     if matches!(chosen, Arenas::One { .. }) {
-        one_heap_under_limit();
+        one_arena();
         MAIN_ARENA_ONLY.store(alone, std::sync::atomic::Ordering::Release);
     }
     let _ = ARENAS.set(chosen);
@@ -1013,6 +1101,13 @@ pub fn arenas_for(need: std::result::Result<u64, &'static str>) -> Arenas {
 /// What [`arenas_for`] chose, if it was called.
 pub fn arenas_chosen() -> Option<Arenas> {
     ARENAS.get().copied()
+}
+
+/// What each thread a run may start takes in its need, by the arenas
+/// [`arenas_for`] chose ([`Arenas::thread_need`]): [`need::THREAD`] before
+/// they were chosen, as with an arena each.
+pub fn thread_need() -> u64 {
+    arenas_chosen().map_or(need::THREAD, Arenas::thread_need)
 }
 
 /// How many threads this process has.
@@ -1113,6 +1208,10 @@ pub mod need {
     /// engine's thread takes less under a heap limit) and its arena's heap.
     /// Measured 2.64 MB.
     pub const THREAD: u64 = 4 << 20;
+    /// Each thread the run may start, with one arena shared by every thread
+    /// ([`super::Arenas::One`]): its stack, which is an engine's smaller one
+    /// there, and no heap of its own.
+    pub const THREAD_SHARED: u64 = 512 << 10;
     /// Each row of a text input: its entries in the index. Measured 24.7 B.
     pub const TEXT_ROW: u64 = 38;
     /// Each row of a Parquet input: its key, its hash and its place.
@@ -2421,9 +2520,18 @@ mod tests {
         // A need whose double overflows leaves no room.
         let huge = Arenas::PerThread {
             limit: u64::MAX,
+            heap: Some(u64::MAX),
             need: u64::MAX / 2 + 1,
         };
         assert_eq!(dirty_room_for(Some(huge)), 0);
+        // A budget stated under the heap limit chooses the arenas, not the
+        // room: that stays what the heap limit holds past the line, and there
+        // is none without a heap limit.
+        let within = |heap, stated| dirty_room_for(Some(arenas_within(heap, stated, Ok(need))));
+        assert_eq!(within(Some(12 << 30), Some(need)), at(12 << 30));
+        assert_eq!(within(Some(12 << 30), Some(4 * need)), at(12 << 30));
+        assert_eq!(within(Some(2 * need - 1), Some(need)), 0);
+        assert_eq!(within(None, Some(4 * need)), 0);
     }
 
     /// What is left dirty is counted until the room is spent; a write that
@@ -2482,6 +2590,7 @@ mod tests {
             arenas(Some(2 * need), Ok(need)),
             Arenas::PerThread {
                 limit: 2 * need,
+                heap: Some(2 * need),
                 need
             }
         );
@@ -2489,6 +2598,7 @@ mod tests {
             arenas(Some(2 * need - 1), Ok(need)),
             Arenas::One {
                 limit: 2 * need - 1,
+                heap: Some(2 * need - 1),
                 need: Ok(need)
             }
         );
@@ -2498,6 +2608,7 @@ mod tests {
             arenas(Some(u64::MAX), Err("why")),
             Arenas::One {
                 limit: u64::MAX,
+                heap: Some(u64::MAX),
                 need: Err("why")
             }
         );
@@ -2515,6 +2626,69 @@ mod tests {
             arenas(Some(1 << 29), Ok(need))
                 .describe()
                 .contains("every thread")
+        );
+    }
+
+    /// A stated budget takes the line as a heap limit does, the smaller of
+    /// the two choosing where there are both; and under one arena a thread
+    /// counts its smaller figure.
+    #[test]
+    fn a_stated_budget_takes_the_arenas_line_as_a_heap_limit_does() {
+        let need = 300 << 20;
+        let one = |limit, heap| Arenas::One {
+            limit,
+            heap,
+            need: Ok(need),
+        };
+        assert_eq!(arenas_within(None, None, Ok(need)), Arenas::Unlimited);
+        assert_eq!(
+            arenas_within(None, Some(2 * need), Ok(need)),
+            Arenas::PerThread {
+                limit: 2 * need,
+                heap: None,
+                need
+            }
+        );
+        assert_eq!(
+            arenas_within(None, Some(2 * need - 1), Ok(need)),
+            one(2 * need - 1, None)
+        );
+        // The smaller of the two chooses, whichever it is.
+        assert_eq!(
+            arenas_within(Some(12 << 30), Some(need), Ok(need)),
+            one(need, Some(12 << 30))
+        );
+        assert_eq!(
+            arenas_within(Some(need), Some(12 << 30), Ok(need)),
+            one(need, Some(need))
+        );
+        assert!(matches!(
+            arenas_within(Some(12 << 30), Some(4 * need), Ok(need)),
+            Arenas::PerThread { limit, .. } if limit == 4 * need
+        ));
+        assert!(matches!(
+            arenas_within(None, Some(1 << 40), Err("why")),
+            Arenas::One {
+                need: Err("why"),
+                ..
+            }
+        ));
+        assert_eq!(
+            arenas(Some(need), Ok(need)),
+            arenas_within(Some(need), None, Ok(need))
+        );
+        // What the line says names the limit that chose.
+        let said = arenas_within(Some(12 << 30), Some(need), Ok(need)).describe();
+        assert!(said.contains("every thread") && said.contains("stated budget 300 MB"));
+        let said = arenas_within(Some(need), Some(12 << 30), Ok(need)).describe();
+        assert!(said.contains("heap limit 300 MB"));
+        assert!(Arenas::Unlimited.describe().contains("no stated budget"));
+        // A thread's figure follows the arenas.
+        assert_eq!(one(need, None).thread_need(), need::THREAD_SHARED);
+        assert_eq!(Arenas::Unlimited.thread_need(), need::THREAD);
+        assert_eq!(
+            arenas_within(None, Some(2 * need), Ok(need)).thread_need(),
+            need::THREAD
         );
     }
 

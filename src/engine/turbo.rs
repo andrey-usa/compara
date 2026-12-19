@@ -6335,7 +6335,7 @@ fn plan_parquet(
         return Ok(plan);
     }
     let fixed = crate::memory::need::FIXED
-        .saturating_add(crate::memory::need::THREAD.saturating_mul(threads as u64));
+        .saturating_add(crate::memory::thread_need().saturating_mul(threads as u64));
     let at = |lanes: u64| {
         needs.iter().flatten().fold(fixed, |sum, (need, index)| {
             sum.saturating_add(need.held)

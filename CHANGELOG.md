@@ -153,7 +153,7 @@ All notable changes to this project are documented here. The format follows
   without one, and the budget a refusal named did not hold the run. The
   need is now weighed from the footers: the key columns (read in runs, and
   coded where both files keep a dictionary), the index and the pairs, the
-  threads (with a malloc arena each, as the other engines count them), and
+  threads (by the malloc arenas chosen, as the other engines count them), and
   each compared column in flight, the costliest first; the columns in
   flight under a budget are as many as it holds. What a report (`-o`)
   keeps of the changed, added and removed rows is weighed as the columns
@@ -168,6 +168,20 @@ All notable changes to this project are documented here. The format follows
   44-47 and 39-42 MB under a heap limit of the same size; they needed 26.
   A budget under a megabyte is said in kilobytes, where a 4 KB budget read
   as "the 0 MB budget".
+- A stated budget (`--memory`, `COMPARA_MEMORY`) with no heap limit left
+  each thread a malloc arena of its own and the runtime's 2 MB stack, so a
+  budget named for two Parquet files counted 4 MB a thread: 103-109 MB for
+  gen-data's 200,000-row pairs at 16 threads. A stated budget now chooses
+  the arenas as a heap limit (`ulimit -d`, or a container's) does, the
+  smaller of the two where there are both: under twice what the run is
+  estimated to need, every thread shares one arena and an engine's thread
+  runs on a 512 KB stack, and a thread counts half a megabyte. Those pairs
+  now name 41-47 MB at 1 and 4 threads and 48-53 MB at 16, answer at that
+  budget with 30-38 MB of VmData, and answer under a heap limit of its
+  size. `turbo` on the 200,000-row CSV pair at 16 threads under
+  `--memory 32M` holds 21-23 MB where it held 45-48. With no budget, or a
+  budget at least twice the estimate, nothing changes. The answers are
+  unchanged.
 - Without a report (no `-o`), the columnar path held the first 50,001
   changed cells of every compared column, and of the added and removed
   rows, though nothing showed them: two 50,000-row Parquet files that differ

@@ -103,7 +103,8 @@ pub enum Work {
 /// 2 MB stack a finished thread left in its cache (it takes one up to four
 /// times the size asked for): smaller, and the stack of the thread that
 /// opened B, which keeps the runtime's, would stay mapped beside them.
-/// Without a limit, threads keep the runtime's stack.
+/// Without a limit, threads keep the runtime's stack, unless a stated budget
+/// chose one arena ([`small_stacks_unlimited`]).
 ///
 /// What the smaller stack saves goes to the data, not to more threads:
 /// [`STACK_SHARE`] still counts each thread at the runtime's stack. Counted
@@ -122,6 +123,19 @@ fn stack_size(work: Work) -> u64 {
     } else {
         runtime_stack()
     }
+}
+
+/// Whether threads started without a heap limit take the stacks they take
+/// under one ([`builder`]): where a stated budget chose one arena for all
+/// threads ([`crate::memory::Arenas::One`]). The needs then count a thread
+/// at [`crate::memory::need::THREAD_SHARED`], its stack and no heap of its
+/// own, and a stack counts in what the process holds whether or not a thread
+/// touches it: sixteen of the runtime's took 32 MB where the smaller take 8.
+fn small_stacks_unlimited() -> bool {
+    matches!(
+        crate::memory::arenas_chosen(),
+        Some(crate::memory::Arenas::One { .. })
+    )
 }
 
 /// [`Builder::new`], with the stack for `work` under a heap limit.
@@ -559,7 +573,12 @@ where
         live: None,
     };
     if crate::memory::heap_limit().is_none() {
-        return Builder::new().spawn_scoped(scope, f).map(bare);
+        let builder = if small_stacks_unlimited() {
+            builder(work)
+        } else {
+            Builder::new()
+        };
+        return builder.spawn_scoped(scope, f).map(bare);
     }
     if far_from_limit() {
         return builder(work).spawn_scoped(scope, f).map(bare);

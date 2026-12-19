@@ -608,14 +608,15 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
             );
         }
     }
-    // With no heap limit every thread gets an arena whatever the need, so
-    // the inputs are not looked at for it: a directory's estimate reads up to
-    // 128 of its parts.
-    let need = match compara::memory::heap_limit() {
-        Some(_) => compara::memory::estimated_need([a_spec, b_spec], engine, threads, outputs),
-        None => Err("there is no heap limit"),
+    // With no heap limit and no stated budget every thread gets an arena
+    // whatever the need, so the inputs are not looked at for it: a
+    // directory's estimate reads up to 128 of its parts.
+    let stated = compara::memory::stated(opt.memory);
+    let need = match (compara::memory::heap_limit(), stated) {
+        (None, None) => Err("there is no heap limit and no stated budget"),
+        _ => compara::memory::estimated_need([a_spec, b_spec], engine, threads, outputs),
     };
-    let arenas = compara::memory::arenas_for(need);
+    let arenas = compara::memory::arenas_for(need, stated);
     if std::env::var_os("COMPARA_PHASES").is_some() {
         eprintln!("{}", arenas.describe());
         if let Some(line) = compara::memory::describe_write_behind() {

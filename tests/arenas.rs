@@ -13,6 +13,9 @@
 //! room a thread start makes near a limit ([`compara::parallel`]) is for a
 //! run that may come near it.
 //!
+//! A stated budget (`--memory`, `COMPARA_MEMORY`) takes the same line, the
+//! smaller of the two choosing where there are both.
+//!
 //! Linux with glibc only: elsewhere there are no arenas to choose.
 
 #![cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -344,4 +347,130 @@ fn a_gzip_input_keeps_one_arena_and_says_why() {
         said.ends_with("no estimate: a gzip input does not say what it expands to)"),
         "{said}"
     );
+}
+
+/// `compare A B --threads THREADS` with `args` added, under `ulimit -d KB`
+/// where `kb` is given and with no heap limit at all where it is not (nor
+/// the one a container would set): its exit code, the line saying which
+/// arenas it chose, and all it said on standard error.
+fn run_with(
+    kb: Option<u64>,
+    a: &str,
+    b: &str,
+    threads: usize,
+    args: &[&str],
+) -> (i32, Option<String>, String) {
+    let limit = kb.map_or(String::new(), |kb| format!("ulimit -d {kb}; "));
+    let script = format!(
+        "ulimit -c 0; {limit}exec \"$0\" compare \"$1\" \"$2\" --threads {threads} \"${{@:3}}\""
+    );
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(&script)
+        .arg(env!("CARGO_BIN_EXE_compara"))
+        .arg(a)
+        .arg(b)
+        .args(args)
+        .env("COMPARA_PHASES", "1")
+        .env("COMPARA_CONTAIN", "0")
+        .env_remove("COMPARA_MEMORY")
+        .stdin(Stdio::null())
+        .output()
+        .expect("bash");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with("malloc arenas:"))
+        .map(str::to_string);
+    (out.status.code().unwrap_or(-1), line, stderr)
+}
+
+/// A stated budget (`--memory`) takes the line a heap limit takes: an arena
+/// a thread from twice the run's estimated need, one shared by every thread
+/// a byte under it; and with both, the smaller of the two chooses. A budget
+/// is a limit to keep to, and an arena each keeps what its heap grew to.
+#[test]
+fn a_stated_budget_chooses_the_arenas_as_a_heap_limit_does() {
+    let f = Fixture::new("stated", 2000);
+    let (a, b) = (f.spec("a.csv"), f.spec("b.csv"));
+    let need = estimate(&a, &b).expect("an estimate for two local CSV files");
+    let line = need * compara::memory::ROOM_FOR_ARENAS;
+    let keys = ["-k", "account_id,txn_id", "--memory"];
+    let with = |kb: Option<u64>, budget: u64| {
+        let budget = budget.to_string();
+        let mut args = keys.to_vec();
+        args.push(&budget);
+        let (code, said, all) = run_with(kb, &a, &b, 1, &args);
+        assert_eq!(code, 1, "{all}");
+        said.unwrap_or_else(|| panic!("no arenas line in: {all}"))
+    };
+    let named = |budget: u64| format!("stated budget {} MB", mb(budget));
+
+    // At the line, by the budget alone: an arena a thread.
+    let said = with(None, line);
+    assert!(said.contains("one a thread ("), "{said}");
+    assert!(said.contains(&named(line)), "{said}");
+    assert!(
+        said.contains(&format!("the {} MB this run", mb(need))),
+        "{said}"
+    );
+    // A byte under it: one, as under a heap limit that size.
+    let said = with(None, line - 1);
+    assert!(said.contains("one shared by every thread ("), "{said}");
+    assert!(said.contains(&named(line - 1)), "{said}");
+    // A budget under a heap limit far from the need chooses.
+    let said = with(Some(line.div_ceil(1024) * 4), line - 1);
+    assert!(said.contains("one shared by every thread ("), "{said}");
+    assert!(said.contains(&named(line - 1)), "{said}");
+    // A heap limit under the budget chooses.
+    let said = with(Some(line / 1024 - 1), line * 4);
+    assert!(
+        said.contains("one shared by every thread (heap limit"),
+        "{said}"
+    );
+}
+
+/// Where a budget chooses one arena, a thread counts the smaller stack it
+/// then runs on and no heap of its own, so the budget the columnar path
+/// names for two Parquet files grows by half a megabyte a thread, not four;
+/// and the budget named answers, under a heap limit of its size too.
+#[test]
+fn a_budget_on_one_arena_names_half_a_megabyte_a_thread() {
+    let dir = Path::new("tests").join("fixtures").join("formats");
+    let (a, b) = (
+        dir.join("words_a.parquet").to_string_lossy().into_owned(),
+        dir.join("words_b.parquet").to_string_lossy().into_owned(),
+    );
+    let named = |threads: usize| {
+        let (code, said, all) = run_with(None, &a, &b, threads, &["-k", "id", "--memory", "4K"]);
+        assert_eq!(code, 2, "{all}");
+        assert!(
+            said.is_some_and(|l| l.contains("one shared by every thread")),
+            "{all}"
+        );
+        let mb: u64 = all
+            .split("`--memory ")
+            .nth(1)
+            .and_then(|rest| rest.split("M`").next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no budget named: {all}"));
+        mb
+    };
+    let (one, sixteen) = (named(1), named(16));
+    // Fifteen threads more at half a megabyte, rounded up: 8 MB, where an
+    // arena a thread counts 60.
+    assert!(
+        sixteen > one && sixteen - one <= 8,
+        "{one} MB at one thread, {sixteen} at sixteen"
+    );
+    let budget = format!("{sixteen}M");
+    let args = ["-k", "id", "--memory", budget.as_str()];
+    for kb in [None, Some(sixteen << 10)] {
+        let (code, said, all) = run_with(kb, &a, &b, 16, &args);
+        assert!(code == 0 || code == 1, "{kb:?}: {all}");
+        assert!(
+            said.is_some_and(|l| l.contains("one shared by every thread")),
+            "{all}"
+        );
+    }
 }

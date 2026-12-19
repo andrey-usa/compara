@@ -562,17 +562,11 @@ impl Need {
 /// threads, with a report and without, 120 runs. With what the report's
 /// cells take weighed as the columns go ([`ReportRoom`]), every run is
 /// covered at 1.15 times its limit or more; the gate's 200,000-row pairs at
-/// 1.26-1.47.
+/// 1.26-1.47. Each thread the run may start counts as it does for the other
+/// engines, by the arenas chosen ([`memory::thread_need`]).
 mod need {
     /// The program's own, whatever the files.
     pub const FIXED: u64 = 3 << 20;
-    /// Each thread the run may start, with one arena for all of them (under
-    /// a heap limit the run may come near): its stack, which is smaller
-    /// there. With an arena each, a thread counts as the other engines count
-    /// it ([`crate::memory::need::THREAD`]): the runtime's stack and its
-    /// arena's heap, which at 16 threads put gen-data's 200,000-row pair at
-    /// 85 MB of VmData under a 64 MB budget counted at this figure.
-    pub const THREAD: u64 = 512 << 10;
     /// Each row of either file: its index slot, first row, count and hash,
     /// and its hash before it is inserted.
     pub const ROW: u64 = 36;
@@ -669,14 +663,6 @@ fn cells_bytes(cells: &Cells) -> u64 {
     (cells.text.capacity() as u64).saturating_add((cells.ends.capacity() as u64).saturating_mul(8))
 }
 
-/// What each thread the run may start takes ([`need::THREAD`]).
-fn thread_cost() -> u64 {
-    match memory::arenas_chosen() {
-        Some(memory::Arenas::One { .. }) => need::THREAD,
-        _ => memory::need::THREAD,
-    }
-}
-
 /// [`Need`] for a comparison, from the footers: the key columns twice over
 /// (read in runs and joined, as a compared column is), their shared ids where
 /// both sides store a dictionary, with an id a row kept for the join.
@@ -702,7 +688,7 @@ fn need_of(s: &ColumnSizes<'_>, key: &[String], rows: (u64, u64), threads: usize
     costs.sort_unstable_by(|x, y| y.cmp(x));
     Ok(Need {
         held: need::FIXED
-            .saturating_add(thread_cost().saturating_mul(threads as u64))
+            .saturating_add(memory::thread_need().saturating_mul(threads as u64))
             .saturating_add(keys)
             .saturating_add(a_rows.saturating_add(b_rows).saturating_mul(need::ROW))
             .saturating_add(a_rows.min(b_rows).saturating_mul(need::PAIR)),
