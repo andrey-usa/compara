@@ -4914,6 +4914,30 @@ struct ExportSides<'x, FA, FB, FC> {
 /// the number of changed rows.
 const EXPORT_BLOCK: usize = 1 << 14;
 
+/// The rows a block of the changed-row export holds: [`EXPORT_BLOCK`], or
+/// under a stated budget as many as [`EXPORT_BLOCK_BYTES`] holds at
+/// [`EXPORT_CELL`] a cell of both sides, and no fewer than
+/// [`EXPORT_BLOCK_LEAST`]. A block of 16,384 rows of the 200,000-row pair's
+/// 20 columns took 50 MB, past a 32 MB budget alone. The block does not grow
+/// with the budget.
+fn export_block(opt: &Options, cells: usize) -> usize {
+    if crate::memory::stated(opt.memory).is_none() {
+        return EXPORT_BLOCK;
+    }
+    (EXPORT_BLOCK_BYTES / (cells.max(1) * 2 * EXPORT_CELL)).clamp(EXPORT_BLOCK_LEAST, EXPORT_BLOCK)
+}
+
+/// What a block of the changed-row export may hold under a stated budget.
+const EXPORT_BLOCK_BYTES: usize = 4 << 20;
+
+/// What a cell of a block of the changed-row export holds, decoded: its
+/// `Option<String>` and the allocator's words for its text. Measured 46 B a
+/// cell with gen-data's 20-column rows.
+const EXPORT_CELL: usize = 64;
+
+/// The fewest rows a block of the changed-row export holds under a budget.
+const EXPORT_BLOCK_LEAST: usize = 256;
+
 /// Writes `changed.csv` from the picks without holding the rows.
 ///
 /// The file is in key order, so the picks are ordered first from a compact
@@ -4943,7 +4967,8 @@ where
     const ABSENT_KEY: u32 = u32::MAX;
     let mut bytes: Vec<u8> = Vec::new();
     let mut spans: Vec<(usize, u32)> = alloc::sized(picks.len() * key_size, "the changed keys")?;
-    for block in picks.chunks(EXPORT_BLOCK) {
+    let rows_a_block = export_block(opt, key_size + nc);
+    for block in picks.chunks(rows_a_block) {
         let keys = map_rows(block, threads, "a changed row's key", |p| {
             key_values(sides.a, sides.ai, p.row, opt)
         })?;
@@ -4997,9 +5022,9 @@ where
     // aborted the export of the 200,000-row pair under a heap limit
     // ("memory allocation of 262144 bytes failed").
     let mut items: Vec<(usize, Pick)> =
-        alloc::sized(EXPORT_BLOCK.min(picks.len()), "a block of changed rows")?;
+        alloc::sized(rows_a_block.min(picks.len()), "a block of changed rows")?;
     let mut at = 0usize;
-    for block in order.chunks(EXPORT_BLOCK) {
+    for block in order.chunks(rows_a_block) {
         items.clear();
         items.extend(
             block

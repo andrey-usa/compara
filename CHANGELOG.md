@@ -130,6 +130,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Under a stated budget (`--memory`, `COMPARA_MEMORY`) `turbo` wrote an
+  export's changed rows (`--export-dir`) in blocks of 16,384 rows decoded
+  whole, 50 MB on a 200,000-row pair of 20 columns, past a 32 MB budget by
+  itself. Under a budget a block now holds about 4 MB. On that pair, every
+  cell changed, at `--memory 32M` and 4 threads: 141.7 MB before this and
+  the fix below, 33.0 MB now; its Parquet pair at 118M, 232.8 to 121.0 MB.
+  The export files are unchanged.
 - An export (`--export-dir`) without a report held the report's first
   50,001 changed rows, which nothing read, under `turbo` and `sortmerge`
   (and `sortmerge` decoded them into cells): on a 200,000-row pair whose
