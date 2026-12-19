@@ -2098,17 +2098,25 @@ impl Capped {
         self.end_diffs()
     }
 
-    /// A row given as its values, held whatever the cap and not counted: an
-    /// added or removed row's every cell, or a changed row's key.
-    pub(crate) fn hold_values(&mut self, cells: &[Val]) -> Result<()> {
-        let bytes = || row_bytes(cells.iter().flatten().map(String::len).sum(), cells.len());
+    /// A row given as its cells' text, held whatever the cap and not
+    /// counted: an added or removed row's every cell, or a changed row's key.
+    pub(crate) fn hold_text<'a>(
+        &mut self,
+        cells: impl Iterator<Item = Option<&'a str>> + Clone,
+    ) -> Result<()> {
+        let bytes = || {
+            let (text, n) = cells
+                .clone()
+                .fold((0, 0), |(text, n), c| (text + c.map_or(0, str::len), n + 1));
+            row_bytes(text, n)
+        };
         if !self.admit(bytes) {
             return Ok(());
         }
-        self.hold_cells(cells.iter().map(Option::as_deref))
+        self.hold_cells(cells)
     }
 
-    /// [`Capped::hold_values`] for a row given as its cells' text, read
+    /// A row given as its cells' text, unweighed, read
     /// twice: once for the room, once to copy.
     pub(crate) fn hold_cells<'a>(
         &mut self,
@@ -2123,27 +2131,33 @@ impl Capped {
         self.rows.push(cells)
     }
 
-    /// A changed row given as its key's values and its differing cells,
-    /// held whatever the cap and not counted.
-    pub(crate) fn hold_changed_values(&mut self, key: &[Val], cells: &[CellDiff]) -> Result<()> {
+    /// A changed row given as its key's text and, for each differing cell,
+    /// its compared column and its two sides' text, held whatever the cap and
+    /// not counted.
+    pub(crate) fn hold_changed_text<'a>(
+        &mut self,
+        key: impl Iterator<Item = Option<&'a str>> + Clone,
+        diffs: impl Iterator<Item = (usize, Option<&'a str>, Option<&'a str>)> + Clone,
+    ) -> Result<()> {
         let bytes = || {
-            let text = key.iter().flatten().map(String::len).sum::<usize>();
-            cells.iter().fold(row_bytes(text, key.len()) + 4, |sum, d| {
-                sum + diff_bytes(d.a.as_deref(), d.b.as_deref())
-            })
+            let (text, n) = key
+                .clone()
+                .fold((0, 0), |(text, n), c| (text + c.map_or(0, str::len), n + 1));
+            diffs
+                .clone()
+                .fold(row_bytes(text, n) + 4, |sum, (_, a, b)| {
+                    sum + diff_bytes(a, b)
+                })
         };
         if !self.admit(bytes) {
             return Ok(());
         }
-        let diffs = cells
-            .iter()
-            .map(|d| (d.column, d.a.as_deref(), d.b.as_deref()));
-        self.hold_changed_cells(key.iter().map(Option::as_deref), diffs)
+        self.hold_changed_cells(key, diffs)
     }
 
-    /// [`Capped::hold_changed_values`] for a row given as its key's text
-    /// and, for each differing cell, its compared column (counted from the
-    /// first after the key) and its two sides' text.
+    /// [`Capped::hold_changed_text`] unweighed: the key's cells and, for each
+    /// differing cell, its compared column (counted from the first after the
+    /// key) and its two sides' text.
     pub(crate) fn hold_changed_cells<'a>(
         &mut self,
         key: impl Iterator<Item = Option<&'a str>> + Clone,
@@ -2817,9 +2831,13 @@ mod tests {
                         Capped::changed(1000, key_size),
                     );
                     for &i in part {
-                        a.hold_values(&rows[i]).unwrap();
-                        c.hold_changed_values(&rows[i][..key_size], &diffs(i))
-                            .unwrap();
+                        a.hold_text(rows[i].iter().map(Option::as_deref)).unwrap();
+                        let d = diffs(i);
+                        c.hold_changed_text(
+                            rows[i][..key_size].iter().map(Option::as_deref),
+                            d.iter().map(|d| (d.column, d.a.as_deref(), d.b.as_deref())),
+                        )
+                        .unwrap();
                     }
                     added.append(&a).unwrap();
                     changed.append(&c).unwrap();

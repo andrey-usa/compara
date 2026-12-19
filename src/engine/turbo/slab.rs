@@ -2059,6 +2059,54 @@ pub(super) fn text_of_checked(slab: &Slab, f: Field, what: &str) -> crate::Resul
     Ok(as_written(bytes))
 }
 
+/// [`text_of_checked`]'s text appended to `out`, which a caller reuses row
+/// after row, rather than made a `String` of its own: a raw UTF-8 field is one
+/// copy into room `out` already has, and an escaped one is decoded through
+/// `scratch`, reused the same way. A row's cells were a `String` each, freed
+/// soon after, and that malloc and free a cell was what the threads waited on
+/// under one shared arena. The text is the same, byte for byte.
+pub(super) fn text_into_checked(
+    slab: &Slab,
+    f: Field,
+    what: &str,
+    out: &mut String,
+    scratch: &mut Vec<u8>,
+) -> crate::Result<()> {
+    if slab.mode(f) == Mode::Raw {
+        let raw = slab.raw(f);
+        return match std::str::from_utf8(raw) {
+            Ok(s) => push_checked(out, s, what),
+            Err(_) => push_checked(out, &as_written(raw.to_vec()), what),
+        };
+    }
+    scratch.clear();
+    crate::alloc::room(scratch, f_len_hint(f), what)?;
+    scratch.extend(slab.logical(f));
+    match std::str::from_utf8(scratch) {
+        Ok(s) => push_checked(out, s, what),
+        Err(_) => push_checked(out, &as_written(scratch.clone()), what),
+    }
+}
+
+/// `out.push_str(s)`, its growth refused rather than aborting when there is
+/// no room, naming `what`.
+pub(super) fn push_checked(out: &mut String, s: &str, what: &str) -> crate::Result<()> {
+    if out.capacity() - out.len() < s.len() {
+        let to = out
+            .len()
+            .saturating_add(s.len())
+            .max(out.capacity().saturating_mul(2));
+        if !crate::memory::beside_promises(to, || out.try_reserve(s.len()).is_ok()) {
+            return Err(crate::alloc::refuse(
+                what,
+                out.len().saturating_add(s.len()),
+            ));
+        }
+    }
+    out.push_str(s);
+    Ok(())
+}
+
 /// An upper bound on a field's decoded length: decoding only ever removes
 /// bytes (a doubled quote becomes one), so the raw length is enough.
 fn f_len_hint(f: Field) -> usize {

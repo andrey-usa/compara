@@ -46,7 +46,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use field::{ABSENT, Field, MAX_FIELD_LEN, TOO_LONG, count_byte, count_lines, next_of1};
-use slab::{Dialect, Slab, cell_text, display_text, same_bytes, text_of_checked};
+use slab::{
+    Dialect, Slab, cell_text, display_text, push_checked, same_bytes, text_into_checked,
+    text_of_checked,
+};
 pub(crate) use text::refuse_non_text;
 use text::{
     KeyBudget, LaterKeys, RowParser, Runs, csv_header, detect_delimiter, guard_span, in_order,
@@ -56,7 +59,7 @@ use text::{
 
 use crate::alloc;
 use crate::columns::{Resolved, Typed, compare_keys, differs, empty_to_null, normalise, resolve};
-use crate::contract::{Cell, CellDiff, Counts, EngineResult, Section, Val};
+use crate::contract::{Cell, Counts, EngineResult, Section, Val};
 use crate::engine::Stage;
 use crate::engine::room::{self, ReportRoom, TURBO_ROWS_16};
 use crate::engine::sortmerge::{ADDED, Capped as ReportList, PackedReport, REMOVED};
@@ -66,6 +69,7 @@ use crate::least::{self, Least};
 use crate::options::{Engine, Options};
 use crate::parallel;
 use crate::phases::Phases;
+use crate::rowstore::Packed;
 use crate::sections::{
     ExportDir, changed_headers, finish_export, packed_result, row_headers, write_rows,
 };
@@ -2521,68 +2525,6 @@ where
     Ok(out)
 }
 
-/// Maps `items` into an owned `Vec` across `threads` threads, in order.
-///
-/// The report's rows are the one place this engine turns cells into `String`s,
-/// and it does it up to two hundred thousand times — fifty thousand changed
-/// rows on both sides, plus the added and removed lists — over twenty columns
-/// each. Every row is independent of every other, so the only reason it was
-/// serial is that nobody had split it, and it is the whole of the gap between
-/// the Rust port's cores-busy ratio and the C++ port's.
-///
-/// Chunked rather than one thread per list: the four lists are very uneven —
-/// fifty thousand against ten — so dealing them out whole would leave two
-/// threads idle while the other two did all of it.
-fn map_rows<T, U, F>(items: &[T], threads: usize, what: &str, each: F) -> Result<Vec<U>>
-where
-    T: Sync,
-    U: Send,
-    F: Fn(&T) -> Result<U> + Sync,
-{
-    let parts = threads.clamp(1, items.len().div_ceil(1 << 12).max(1));
-    if parts <= 1 {
-        let mut out: Vec<U> = alloc::sized(items.len(), what)?;
-        for item in items {
-            out.push(each(item)?);
-        }
-        return Ok(out);
-    }
-    let chunk = items.len().div_ceil(parts);
-    let slices: Vec<&[T]> = items.chunks(chunk).collect();
-    let one = |p: usize| -> Result<Vec<U>> {
-        let mut part: Vec<U> = alloc::sized(slices[p].len(), what)?;
-        for item in slices[p] {
-            part.push(each(item)?);
-        }
-        Ok(part)
-    };
-    let mut out: Vec<U> = alloc::sized(items.len(), what)?;
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (1..slices.len())
-            .map(|p| parallel::spawn_at(scope, &one, p))
-            .collect();
-        let mut failed: Option<Error> = None;
-        match one(0) {
-            Ok(part) => out.extend(part),
-            Err(e) => failed = Some(e),
-        }
-        for handle in handles {
-            // A panicking worker would mean losing rows silently, which is worse
-            // than the panic: a short report that looks complete is the one
-            // outcome to avoid. A worker that ran out of room is different --
-            // it says so, and the first such refusal is the one reported.
-            match handle.join().expect("a report row worker") {
-                Ok(part) => out.extend(part),
-                Err(e) => failed = failed.or(Some(e)),
-            }
-        }
-        match failed {
-            Some(e) => Err(e),
-            None => Ok(out),
-        }
-    })
-}
-
 /// Parses and hashes every row of a mapped text file, in `threads` chunks.
 ///
 /// A CSV split has to land on a row boundary, and a newline inside a quoted
@@ -3723,23 +3665,10 @@ fn kept_room(opt: &Options) -> usize {
 /// ([`kept_room`]).
 const KEPT_SHARE: u64 = 8;
 
-/// Decodes one row's key and compared columns into the owned values the report
-/// holds. This is the only place a cell becomes a `String`, and it runs at most
-/// `--max-rows` times per section rather than once per row in the file.
-fn row_values(side: &Side, idx: &RowIndex, row: i32, opt: &Options) -> Result<Vec<Val>> {
-    let mut fields = alloc::filled(ABSENT, side.width, ROW_FIELDS)?;
-    idx.fields_of(side, row, &mut fields);
-    let mut out: Vec<Val> = alloc::sized(side.width, "a report row")?;
-    for f in &fields {
-        out.push(value_checked(&side.slab, *f, opt, "a report cell")?);
-    }
-    Ok(out)
-}
-
 /// Decodes just one row's key columns.
 ///
-/// [`row_values`] decodes the whole row, which is what the report's own rows
-/// need and between twice and ten times what the duplicate-key section needs:
+/// A report's own rows are decoded whole ([`RowText::push_side`]), which is
+/// what they need and between twice and ten times what the duplicate-key section needs:
 /// that section keeps the key and throws the compared columns away. The index
 /// already has a parser that stops at the key, and there is one of these per
 /// duplicated key rather than per kept row, so the columns it was decoding and
@@ -4826,16 +4755,6 @@ fn join_tail(
     } else {
         (NONE, NONE, NONE)
     };
-    // A row the sweep kept is decoded from its copy; anything else is read
-    // from the file, which past page cache means from disk.
-    let a_row = |row: i32| match kept.and_then(|k| k.values(a, true, row, opt)) {
-        Some(values) => Ok(values),
-        None => row_values(a, ai, row, opt),
-    };
-    let b_row = |row: i32| match kept.and_then(|k| k.values(b, false, row, opt)) {
-        Some(values) => Ok(values),
-        None => row_values(b, bi, row, opt),
-    };
     // Under a stated budget the lists' rows are counted as they are held,
     // beside what the run holds of the files ([`ReportRoom`]).
     let picks = [&removed, &added, &changed]
@@ -4864,13 +4783,21 @@ fn join_tail(
         keep_removed,
         threads,
         || ReportList::new(cap, exporting, REMOVED, a.width).within(room),
-        |p, list| list.hold_values(&a_row(p.row)?),
+        |p, list, text| {
+            text.clear();
+            text.push_side(a, ai, kept, true, p.row, opt)?;
+            list.hold_text(text.cells(0, a.width))
+        },
     )?;
     let mut added_rows = pack_rows(
         keep_added,
         threads,
         || ReportList::new(cap, exporting, ADDED, b.width).within(room),
-        |p, list| list.hold_values(&b_row(p.row)?),
+        |p, list, text| {
+            text.clear();
+            text.push_side(b, bi, kept, false, p.row, opt)?;
+            list.hold_text(text.cells(0, b.width))
+        },
     )?;
     // A changed row is shown as its key and the cells that differ, and only
     // an export wants the rest of it. So without one, a changed row decodes
@@ -4879,19 +4806,9 @@ fn join_tail(
     // and is never a cell. Decoding both whole rows first was two strings
     // per column per kept row -- two million at fifty thousand rows of
     // twenty columns -- nearly all of them thrown away again unread.
-    let changed_of = |p: &Pick| {
-        let build = |kept: Option<&KeptRows>| {
-            let (sa, fa) = row_fields(a, ai, kept, true, p.row)?;
-            let (sb, fb) = row_fields(b, bi, kept, false, p.mate)?;
-            changed_row(sa, &fa, sb, &fb, key_size, &ctx.typed, opt)
-        };
-        match kept {
-            // A copy that does not decode leaves the file to answer, as
-            // `KeptRows::values` does.
-            Some(_) => build(kept).or_else(|_| build(None)),
-            None => build(None),
-        }
-    };
+    //
+    // A row the sweep kept is decoded from its copy; anything else is read
+    // from the file, which past page cache means from disk ([`RowText`]).
     let mut changed_rows = if exporting {
         ReportList::changed(cap, key_size)
     } else {
@@ -4899,9 +4816,9 @@ fn join_tail(
             keep_changed,
             threads,
             || ReportList::changed(cap, key_size).within(room),
-            |p, list| {
-                let (keys, cells) = changed_of(p)?;
-                list.hold_changed_values(&keys, &cells)
+            |p, list, text| {
+                text.changed([(a, ai), (b, bi)], kept, p, key_size, &ctx.typed, opt)?;
+                list.hold_changed_text(text.cells(0, key_size), text.diffs(key_size))
             },
         )?
     };
@@ -4920,11 +4837,11 @@ fn join_tail(
         changed_rows = export_changed(
             keep_changed,
             ExportSides {
-                a_row: &a_row,
-                b_row: &b_row,
-                changed_of: &changed_of,
                 a,
                 ai,
+                b,
+                bi,
+                kept,
                 compared,
             },
             ctx,
@@ -5044,12 +4961,13 @@ fn pack_rows<T, N, F>(items: &[T], threads: usize, new: N, each: F) -> Result<Re
 where
     T: Sync,
     N: Fn() -> ReportList + Sync,
-    F: Fn(&T, &mut ReportList) -> Result<()> + Sync,
+    F: Fn(&T, &mut ReportList, &mut RowText) -> Result<()> + Sync,
 {
     let one = |slice: &[T]| -> Result<ReportList> {
         let mut list = new();
+        let mut text = RowText::default();
         for item in slice {
-            each(item, &mut list)?;
+            each(item, &mut list, &mut text)?;
         }
         Ok(list)
     };
@@ -5062,7 +4980,7 @@ where
     let lists = in_parallel(slices.len(), |p| one(slices[p]))?;
     let mut lists = lists.into_iter();
     let mut all = lists.next().unwrap_or_else(|| Ok(new()))?;
-    // The first refusal is the one reported, as `map_rows` reports it.
+    // The first refusal is the one reported.
     for list in lists {
         all.append(&list?)?;
     }
@@ -5070,14 +4988,13 @@ where
 }
 
 /// What the changed-row export reads its rows through.
-struct ExportSides<'x, FA, FB, FC> {
-    a_row: &'x FA,
-    b_row: &'x FB,
-    /// A changed row's key and differing cells, decided from its fields as
-    /// the join decided them ([`changed_row`]).
-    changed_of: &'x FC,
+struct ExportSides<'x> {
     a: &'x Side,
     ai: &'x RowIndex,
+    b: &'x Side,
+    bi: &'x RowIndex,
+    /// The sweep's copies of rows, read before the files where they decode.
+    kept: Option<&'x KeptRows>,
     compared: &'x [String],
 }
 
@@ -5090,7 +5007,7 @@ const EXPORT_BLOCK: usize = 1 << 14;
 /// under a stated budget as many as [`EXPORT_BLOCK_BYTES`] holds at
 /// [`EXPORT_CELL`] a cell of both sides, and no fewer than
 /// [`EXPORT_BLOCK_LEAST`]. A block of 16,384 rows of the 200,000-row pair's
-/// 20 columns took 50 MB, past a 32 MB budget alone. The block does not grow
+/// 20 columns took 50 MB as a `String` a cell, past a 32 MB budget alone. The block does not grow
 /// with the budget.
 fn export_block(opt: &Options, cells: usize) -> usize {
     if crate::memory::stated(opt.memory).is_none() {
@@ -5102,13 +5019,29 @@ fn export_block(opt: &Options, cells: usize) -> usize {
 /// What a block of the changed-row export may hold under a stated budget.
 const EXPORT_BLOCK_BYTES: usize = 4 << 20;
 
-/// What a cell of a block of the changed-row export holds, decoded: its
-/// `Option<String>` and the allocator's words for its text. Measured 46 B a
-/// cell with gen-data's 20-column rows.
-const EXPORT_CELL: usize = 64;
+/// What a cell of a block of the changed-row export is counted at, decoded:
+/// its text and the four bytes of its end, packed in its part's rows, which
+/// grow by doubling. About 12 B a cell with gen-data's 20-column rows (it was
+/// 46 B as an `Option<String>`); counted at 32 B, a block of them holds about
+/// what a block held as `String`s, so a run's peak does not rise, in four
+/// times the rows, enough to split over the threads.
+const EXPORT_CELL: usize = 32;
 
 /// The fewest rows a block of the changed-row export holds under a budget.
 const EXPORT_BLOCK_LEAST: usize = 256;
+
+/// The fewest rows a thread decodes of a block of the changed-row export: a
+/// block a budget keeps small is still decoded on every thread, where a split
+/// of 4,096 rows a thread left it on one.
+const EXPORT_PART_LEAST: usize = 512;
+
+/// The rows each thread decodes of a block of `rows` rows of the changed-row
+/// export: the block split evenly over the threads, no part under
+/// [`EXPORT_PART_LEAST`] unless the block is.
+fn export_part(rows: usize, threads: usize) -> usize {
+    let parts = threads.clamp(1, rows.div_ceil(EXPORT_PART_LEAST).max(1));
+    rows.div_ceil(parts).max(1)
+}
 
 /// Writes `changed.csv` from the picks without holding the rows.
 ///
@@ -5117,19 +5050,14 @@ const EXPORT_BLOCK_LEAST: usize = 256;
 /// per cell). Then each block of the order is decoded on all threads, written,
 /// and dropped. Returns the report's share of the rows: the first `max_rows + 1`
 /// in key order, packed, which is what the report keeps of an uncapped list.
-fn export_changed<FA, FB, FC>(
+fn export_changed(
     picks: &[Pick],
-    sides: ExportSides<FA, FB, FC>,
+    sides: ExportSides,
     ctx: &JoinCtx,
     opt: &Options,
     threads: usize,
     room: Option<&std::sync::Arc<ReportRoom>>,
-) -> Result<ReportList>
-where
-    FA: Fn(i32) -> Result<Vec<Val>> + Sync,
-    FB: Fn(i32) -> Result<Vec<Val>> + Sync,
-    FC: Fn(&Pick) -> Result<(Vec<Val>, Vec<CellDiff>)> + Sync,
-{
+) -> Result<ReportList> {
     let dir = ExportDir::of(opt)?;
     let both = changed_headers(&opt.key, sides.compared)?;
     let mut out = dir.file("changed.csv", &both)?;
@@ -5142,11 +5070,18 @@ where
     let mut spans: Vec<(usize, u32)> = alloc::sized(picks.len() * key_size, "the changed keys")?;
     let rows_a_block = export_block(opt, key_size + nc);
     for block in picks.chunks(rows_a_block) {
-        let keys = map_rows(block, threads, "a changed row's key", |p| {
-            key_values(sides.a, sides.ai, p.row, opt)
-        })?;
-        for key in keys {
-            for v in key {
+        let slices: Vec<&[Pick]> = block.chunks(export_part(block.len(), threads)).collect();
+        let keys = in_parallel(slices.len(), |p| -> Result<RowText> {
+            let mut text = RowText::default();
+            for pick in slices[p] {
+                text.push_key(sides.a, sides.ai, pick.row, key_size, opt)?;
+            }
+            Ok(text)
+        })?
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+        for key in &keys {
+            for v in key.cells(0, key.cells.len()) {
                 match v {
                     None => spans.push((0, ABSENT_KEY)),
                     Some(s) => {
@@ -5205,6 +5140,28 @@ where
     // ("memory allocation of 262144 bytes failed").
     let mut items: Vec<(usize, Pick)> =
         alloc::sized(rows_a_block.min(picks.len()), "a block of changed rows")?;
+    // An exported row is A's key, then each compared column's two sides.
+    let (a_width, record) = (sides.a.width, key_size + 2 * nc);
+    let part = |slice: &[(usize, Pick)]| -> Result<(Packed, ReportList)> {
+        let mut rows = Packed::new(record);
+        let mut shown = ReportList::changed(opt.max_rows, key_size).within(room);
+        let mut text = RowText::default();
+        for &(pos, p) in slice {
+            text.clear();
+            text.push_side(sides.a, sides.ai, sides.kept, true, p.row, opt)?;
+            text.push_side(sides.b, sides.bi, sides.kept, false, p.mate, opt)?;
+            let cells = (0..key_size).map(|i| text.cell(i)).chain(
+                (key_size..key_size + nc).flat_map(|i| [text.cell(i), text.cell(a_width + i)]),
+            );
+            rows.push_checked(cells, "an exported row")?;
+            if pos < report_rows {
+                let pair = [(sides.a, sides.ai), (sides.b, sides.bi)];
+                text.changed(pair, sides.kept, &p, key_size, &ctx.typed, opt)?;
+                shown.hold_changed_text(text.cells(0, key_size), text.diffs(key_size))?;
+            }
+        }
+        Ok((rows, shown))
+    };
     let mut at = 0usize;
     for block in order.chunks(rows_a_block) {
         items.clear();
@@ -5214,32 +5171,18 @@ where
                 .enumerate()
                 .map(|(i, &p)| (at + i, picks[p as usize])),
         );
-        let rows = map_rows(&items, threads, "a changed row", |&(pos, p)| {
-            let (ar, br) = ((sides.a_row)(p.row)?, (sides.b_row)(p.mate)?);
-            let shown = if pos < report_rows {
-                Some((sides.changed_of)(&p)?.1)
-            } else {
-                None
-            };
-            Ok((ar, br, shown))
-        })?;
-        let mut record: Vec<&str> = alloc::sized(key_size + 2 * nc, "an exported row")?;
-        for (ar, br, _) in &rows {
-            record.clear();
-            for v in &ar[..key_size] {
-                record.push(v.as_deref().unwrap_or(""));
+        let slices: Vec<&[(usize, Pick)]> =
+            items.chunks(export_part(items.len(), threads)).collect();
+        // Nothing of a block is written before all of it is decoded, and the
+        // first refusal in block order is the one reported.
+        let done = in_parallel(slices.len(), |p| part(slices[p]))?
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        for (rows, part_shown) in &done {
+            for r in 0..rows.len() {
+                out.write_record((0..record).map(|i| rows.cell(r, i).unwrap_or("")))?;
             }
-            for i in 0..nc {
-                record.push(ar[key_size + i].as_deref().unwrap_or(""));
-                record.push(br[key_size + i].as_deref().unwrap_or(""));
-            }
-            out.write_record(&record)?;
-        }
-        drop(record);
-        for (ar, _, shown) in &rows {
-            if let Some(cells) = shown {
-                shown_rows.hold_changed_values(&ar[..key_size], cells)?;
-            }
+            shown_rows.append(part_shown)?;
         }
         at += block.len();
     }
@@ -5473,24 +5416,6 @@ fn fused_join<'x>(
     })
 }
 
-/// Every part's kept rows, found by row id.
-/// Row `row` of `side`'s fields and the slab they point into: the sweep's
-/// copy where one was kept, the file otherwise.
-fn row_fields<'s>(
-    side: &'s Side,
-    idx: &RowIndex,
-    kept: Option<&'s KeptRows>,
-    is_a: bool,
-    row: i32,
-) -> Result<(&'s Slab, Vec<Field>)> {
-    if let Some(found) = kept.and_then(|k| k.fields(side, is_a, row)) {
-        return Ok(found);
-    }
-    let mut fields = alloc::filled(ABSENT, side.width, ROW_FIELDS)?;
-    idx.fields_of(side, row, &mut fields);
-    Ok((&side.slab, fields))
-}
-
 /// What a refused copy of a report row's fields says it was for: a field a
 /// column, kept for a moment per row the report shows.
 const ROW_FIELDS: &str = "a report row's fields";
@@ -5528,47 +5453,236 @@ fn cell_changed(kind: Typed, a: &Slab, x: Field, b: &Slab, y: Field, opt: &Optio
     differs(&va, &vb, opt)
 }
 
-/// A changed row's key values and its differing cells, decoded from the two
-/// rows' fields. A column whose two fields hold the same bytes is skipped
-/// undecoded: equal bytes are equal values under every option, so `differs`
-/// could only have said no. Every other column is asked as the join asked it
-/// ([`cell_changed`]), and decoded only where it differs.
-fn changed_row(
-    sa: &Slab,
-    fa: &[Field],
-    sb: &Slab,
-    fb: &[Field],
-    key_size: usize,
-    typed: &[Typed],
-    opt: &Options,
-) -> Result<(Vec<Val>, Vec<CellDiff>)> {
-    let mut keys: Vec<Val> = alloc::sized(key_size, "a changed row's key")?;
-    for f in &fa[..key_size] {
-        keys.push(value_checked(sa, *f, opt, "a changed row's key")?);
-    }
-    let mut cells: Vec<CellDiff> = Vec::new();
-    for (i, &kind) in typed.iter().enumerate() {
-        let (x, y) = (fa[key_size + i], fb[key_size + i]);
-        if field::is_real(x) && field::is_real(y) && same_bytes(sa, x, sb, y) {
-            continue;
-        }
-        if cell_changed(kind, sa, x, sb, y, opt) {
-            let xv = value_checked(sa, x, opt, "a changed cell")?;
-            let yv = value_checked(sb, y, opt, "a changed cell")?;
-            alloc::push(
-                &mut cells,
-                CellDiff {
-                    column: i,
-                    a: xv,
-                    b: yv,
-                },
-                "a changed cell",
-            )?;
-        }
-    }
-    Ok((keys, cells))
+/// One row's cells, decoded into buffers a thread keeps for every row it
+/// copies into a list or a file.
+///
+/// The cells were a `String` each, held for a moment and freed: on the
+/// 200,000-row pair whose every cell changed, the report's 50,001 changed rows
+/// were 1.6 million of them. One malloc arena is shared by every thread under
+/// a small stated budget ([`crate::memory::arenas_for`]), and its lock was
+/// what four threads spent that step waiting on: 0.35 s against 0.11 s with
+/// an arena each, 16,000 voluntary context switches against 130. Here a row
+/// costs no allocation once the buffers have grown to the widest row.
+#[derive(Default)]
+struct RowText {
+    /// The cells' text, end to end.
+    text: String,
+    /// Per cell, its span in `text`; `None` where it has no value.
+    cells: Vec<Option<(usize, usize)>>,
+    /// For a changed row, the compared column of each differing cell, whose
+    /// two sides follow the key in `cells`.
+    columns: Vec<usize>,
+    /// The fields of the row on each side.
+    fa: Vec<Field>,
+    fb: Vec<Field>,
+    /// An escaped field's bytes while they are decoded.
+    scratch: Vec<u8>,
 }
 
+impl RowText {
+    fn clear(&mut self) {
+        self.text.clear();
+        self.cells.clear();
+        self.columns.clear();
+    }
+
+    /// Where the cells and their text end, for [`RowText::back_to`].
+    fn mark(&self) -> (usize, usize) {
+        (self.cells.len(), self.text.len())
+    }
+
+    /// Drops what was appended since `mark`.
+    fn back_to(&mut self, (cells, text): (usize, usize)) {
+        self.cells.truncate(cells);
+        self.text.truncate(text);
+    }
+
+    /// Appends field `f` as the cell [`value_checked`] makes of it: the same
+    /// text, absent where it gives `None`, refused where it refuses.
+    fn push(&mut self, slab: &Slab, f: Field, opt: &Options, what: &str) -> Result<()> {
+        alloc::room(&mut self.cells, 1, what)?;
+        if f == ABSENT {
+            self.cells.push(None);
+            return Ok(());
+        }
+        let start = self.text.len();
+        text_into_checked(slab, f, what, &mut self.text, &mut self.scratch)?;
+        let s = &self.text[start..];
+        let (from, to) = if !opt.trim {
+            (start, self.text.len())
+        } else {
+            let lead = s.len() - s.trim_start().len();
+            (start + lead, start + lead + s.trim().len())
+        };
+        if from == to {
+            self.text.truncate(start);
+            self.cells.push(None);
+            return Ok(());
+        }
+        if opt.ignore_case {
+            // `to_lowercase` can change the text's length, so it is made
+            // apart and copied back over the cell's own.
+            let lower = self.text[from..to].to_lowercase();
+            self.text.truncate(start);
+            push_checked(&mut self.text, &lower, what)?;
+            self.cells.push(Some((start, self.text.len())));
+            return Ok(());
+        }
+        self.cells.push(Some((from, to)));
+        Ok(())
+    }
+
+    /// Appends row `row` of `side`'s key cells, as [`key_values`] decodes
+    /// them.
+    fn push_key(
+        &mut self,
+        side: &Side,
+        idx: &RowIndex,
+        row: i32,
+        key_size: usize,
+        opt: &Options,
+    ) -> Result<()> {
+        let mut fields = std::mem::take(&mut self.fa);
+        fields.clear();
+        let done = alloc::room(&mut fields, key_size, "a duplicated key").and_then(|()| {
+            fields.resize(key_size, ABSENT);
+            idx.keys_of(side, row, key_size, &mut fields);
+            self.push_row(&side.slab, &fields, opt, "a duplicated key")
+        });
+        self.fa = fields;
+        done
+    }
+
+    /// Appends the cells of every field in `fields`.
+    fn push_row(&mut self, slab: &Slab, fields: &[Field], opt: &Options, what: &str) -> Result<()> {
+        for &f in fields {
+            self.push(slab, f, opt, what)?;
+        }
+        Ok(())
+    }
+
+    /// Cell `i`'s text.
+    fn cell(&self, i: usize) -> Option<&str> {
+        self.cells[i].map(|(from, to)| &self.text[from..to])
+    }
+
+    /// Cells `from..to`'s text.
+    fn cells(&self, from: usize, to: usize) -> impl Iterator<Item = Option<&str>> + Clone {
+        (from..to).map(|i| self.cell(i))
+    }
+
+    /// A changed row's differing cells, held after its `key_size` key cells:
+    /// each one's compared column and its two sides.
+    fn diffs(
+        &self,
+        key_size: usize,
+    ) -> impl Iterator<Item = (usize, Option<&str>, Option<&str>)> + Clone {
+        self.columns.iter().enumerate().map(move |(j, &column)| {
+            let at = key_size + 2 * j;
+            (column, self.cell(at), self.cell(at + 1))
+        })
+    }
+
+    /// Appends row `row` of `side`'s cells, every column: from its sweep
+    /// copy where there is one and all of it decodes, and from the file
+    /// otherwise, which then gives the answer, refusal included.
+    fn push_side(
+        &mut self,
+        side: &Side,
+        idx: &RowIndex,
+        kept: Option<&KeptRows>,
+        is_a: bool,
+        row: i32,
+        opt: &Options,
+    ) -> Result<()> {
+        let at = self.mark();
+        let mut fields = std::mem::take(&mut self.fa);
+        let done = (|| {
+            if let Some(slab) = kept.and_then(|k| k.fields_into(side, is_a, row, &mut fields)) {
+                if self.push_row(slab, &fields, opt, "a report cell").is_ok() {
+                    return Ok(());
+                }
+                self.back_to(at);
+            }
+            fields.clear();
+            alloc::room(&mut fields, side.width, ROW_FIELDS)?;
+            fields.resize(side.width, ABSENT);
+            idx.fields_of(side, row, &mut fields);
+            self.push_row(&side.slab, &fields, opt, "a report cell")
+        })();
+        self.fa = fields;
+        done
+    }
+
+    /// The changed row of `a`'s row `pick.row` against `b`'s `pick.mate`: its
+    /// key's cells, then the two sides of each column that differs, their
+    /// columns in `columns`. A column whose two fields hold the same bytes is
+    /// skipped undecoded: equal bytes are equal values under every option, so
+    /// `differs` could only have said no. Every other column is asked as the
+    /// join asked it ([`cell_changed`]), and decoded only where it differs.
+    fn changed(
+        &mut self,
+        sides: [(&Side, &RowIndex); 2],
+        kept: Option<&KeptRows>,
+        pick: &Pick,
+        key_size: usize,
+        typed: &[Typed],
+        opt: &Options,
+    ) -> Result<()> {
+        let (mut fa, mut fb) = (std::mem::take(&mut self.fa), std::mem::take(&mut self.fb));
+        let mut build = |kept: Option<&KeptRows>| -> Result<()> {
+            self.clear();
+            let sa = fields_into(sides[0].0, sides[0].1, kept, true, pick.row, &mut fa)?;
+            let sb = fields_into(sides[1].0, sides[1].1, kept, false, pick.mate, &mut fb)?;
+            for &f in &fa[..key_size] {
+                self.push(sa, f, opt, "a changed row's key")?;
+            }
+            for (i, &kind) in typed.iter().enumerate() {
+                let (x, y) = (fa[key_size + i], fb[key_size + i]);
+                if field::is_real(x) && field::is_real(y) && same_bytes(sa, x, sb, y) {
+                    continue;
+                }
+                if cell_changed(kind, sa, x, sb, y, opt) {
+                    self.push(sa, x, opt, "a changed cell")?;
+                    self.push(sb, y, opt, "a changed cell")?;
+                    alloc::room(&mut self.columns, 1, "a changed cell")?;
+                    self.columns.push(i);
+                }
+            }
+            Ok(())
+        };
+        let done = match kept {
+            // A copy that does not decode leaves the file to answer.
+            Some(_) => build(kept).or_else(|_| build(None)),
+            None => build(None),
+        };
+        (self.fa, self.fb) = (fa, fb);
+        done
+    }
+}
+
+/// Row `row` of `side`'s fields, into `fields`, which a caller reuses row
+/// after row, and the slab they point into: the sweep's copy where one was
+/// kept, the file otherwise.
+fn fields_into<'s>(
+    side: &'s Side,
+    idx: &RowIndex,
+    kept: Option<&'s KeptRows>,
+    is_a: bool,
+    row: i32,
+    fields: &mut Vec<Field>,
+) -> Result<&'s Slab> {
+    if let Some(slab) = kept.and_then(|k| k.fields_into(side, is_a, row, fields)) {
+        return Ok(slab);
+    }
+    fields.clear();
+    alloc::room(fields, side.width, ROW_FIELDS)?;
+    fields.resize(side.width, ABSENT);
+    idx.fields_of(side, row, fields);
+    Ok(&side.slab)
+}
+
+/// Every part's kept rows, found by row id.
 struct KeptRows {
     a: Vec<Slab>,
     b: Vec<Slab>,
@@ -5624,8 +5738,16 @@ impl KeptRows {
         Some(out)
     }
 
-    /// Row `row` of `side`'s fields in its copy, and the copy they point into.
-    fn fields(&self, side: &Side, is_a: bool, row: i32) -> Option<(&Slab, Vec<Field>)> {
+    /// Row `row` of `side`'s fields in its copy, into `fields`, which a
+    /// caller reuses row after row, and the copy they point into. `None`
+    /// where no copy was kept, or without room for the fields.
+    fn fields_into(
+        &self,
+        side: &Side,
+        is_a: bool,
+        row: i32,
+        fields: &mut Vec<Field>,
+    ) -> Option<&Slab> {
         let (slabs, rows) = if is_a {
             (&self.a, &self.a_rows)
         } else {
@@ -5635,21 +5757,11 @@ impl KeptRows {
         let slab = &slabs[part];
         let parser = side.parser()?;
         let data = slab.data();
-        let mut fields = alloc::filled(ABSENT, side.width, ROW_FIELDS).ok()?;
-        parser.parse(data, at, data.len(), &mut fields);
-        Some((slab, fields))
-    }
-
-    /// Row `row` of `side`'s values, from its copy, as `row_values` would
-    /// decode them from the file. `None` when no copy was kept, or when it does
-    /// not decode -- the file then gives the answer, error included.
-    fn values(&self, side: &Side, is_a: bool, row: i32, opt: &Options) -> Option<Vec<Val>> {
-        let (slab, fields) = self.fields(side, is_a, row)?;
-        let mut out: Vec<Val> = alloc::sized(side.width, "a report row").ok()?;
-        for f in &fields {
-            out.push(value_checked(slab, *f, opt, "a report cell").ok()?);
-        }
-        Some(out)
+        fields.clear();
+        alloc::room(fields, side.width, ROW_FIELDS).ok()?;
+        fields.resize(side.width, ABSENT);
+        parser.parse(data, at, data.len(), fields);
+        Some(slab)
     }
 }
 
@@ -7485,6 +7597,64 @@ mod cell_changed_tests {
                     "{kind:?} {differ} {equal}"
                 );
             }
+        }
+    }
+
+    /// A cell decoded into a row's reused buffer is the value `value_checked`
+    /// makes of its field, absent where that is `None`: for raw, escaped and
+    /// nested JSON, quoted CSV, text that is not UTF-8, spaces, empty and
+    /// absent cells, under every option that changes a value. All the cells
+    /// go into one buffer, so a cell is also checked not to disturb the ones
+    /// before it.
+    #[test]
+    fn a_cell_in_a_row_buffer_is_its_value() {
+        let (js, jf) = json(&[
+            r#""\ud800""#,
+            r#""\\ud800""#,
+            r#""x\ud800""#,
+            r#""\u0041""#,
+            r#"" A b ""#,
+            r#""   ""#,
+            r#""""#,
+            r#""ÄÖ ß""#,
+            "1",
+            "[1, 2]",
+            r#"{"a": " B "}"#,
+        ]);
+        let (cs, cf) = csv(&[
+            (br#" ""Q"" "#, true),
+            (b" a ", false),
+            (b"   ", false),
+            (b"", false),
+            (b"\xed\xa0\x80", false),
+            (b"x\xff y", false),
+            (b"\xc3\x84Bc", false),
+            (b"plain", false),
+        ]);
+        let mut cells: Vec<(&Slab, Field)> = Vec::new();
+        cells.extend(jf.iter().map(|&f| (&js, f)));
+        cells.extend(cf.iter().map(|&f| (&cs, f)));
+        cells.push((&js, ABSENT));
+        cells.push((&cs, ABSENT));
+        for (trim, ignore_case, tolerance) in [
+            (false, false, 0.0),
+            (true, false, 0.0),
+            (false, true, 0.0),
+            (true, true, 0.0),
+            (false, false, 0.5),
+        ] {
+            let mut opt = Options::with_key(["id"]);
+            (opt.trim, opt.ignore_case, opt.tolerance) = (trim, ignore_case, tolerance);
+            let mut text = RowText::default();
+            let mut want = Vec::new();
+            for &(s, f) in &cells {
+                text.push(s, f, &opt, "a test cell").unwrap();
+                want.push(value_checked(s, f, &opt, "a test cell").unwrap());
+            }
+            let got: Vec<Option<&str>> = text.cells(0, cells.len()).collect();
+            let want: Vec<Option<&str>> = want.iter().map(Option::as_deref).collect();
+            assert_eq!(got, want, "trim {trim}, ignore case {ignore_case}");
+            assert!(got.iter().any(Option::is_none) && got.iter().any(Option::is_some));
         }
     }
 }
