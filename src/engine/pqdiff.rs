@@ -1489,6 +1489,19 @@ const MASK_WIDTH: usize = 64;
 ))]
 const MASK_WIDTH: usize = 32;
 
+/// Calls `f` with each set bit's position in `bits`, in order, until it
+/// fails.
+fn each_set(bits: &[u64], mut f: impl FnMut(usize) -> Result<()>) -> Result<()> {
+    for (i, &w) in bits.iter().enumerate() {
+        let mut w = w;
+        while w != 0 {
+            f(i * 64 + w.trailing_zeros() as usize)?;
+            w &= w - 1;
+        }
+    }
+    Ok(())
+}
+
 /// The mismatch mask, read a register at a time -- the same scanner the CSV
 /// path uses to find a delimiter, applied to finding a changed cell.
 ///
@@ -2293,62 +2306,66 @@ pub(crate) fn compare_staged(
                 }
             };
             // The pairs in `lo..hi`, a block at a time: where the column
-            // differs, in pair order.
-            let scan = |lo: usize, hi: usize| -> Result<Vec<usize>> {
-                let mut hits: Vec<usize> = Vec::new();
+            // differs, as bits in `bits`, whose first word is pair `lo`'s
+            // (`lo` is a multiple of 64). The pairs are written straight
+            // into the bits the report and the export read, rather than first
+            // listed: a list of every changed pair was eight bytes a pair, and
+            // twice that while it doubled, so a column that changed in every
+            // row held 3 MB more than its two sides for the 200,000-row pair.
+            let scan = |lo: usize, hi: usize, bits: &mut [u64]| {
                 let mut neq = vec![0u8; BLOCK];
                 let mut base = lo;
                 while base < hi {
                     let m = BLOCK.min(hi - base);
                     fill(base, &mut neq[..m]);
-                    alloc::room(&mut hits, m, "the changed cells in one column")?;
-                    scan_mask(&neq[..m], base, |p| hits.push(p));
+                    scan_mask(&neq[..m], base - lo, |p| bits[p >> 6] |= 1u64 << (p & 63));
                     base += m;
                 }
-                Ok(hits)
             };
             // The column's threads, which read its two sides, compare it too,
-            // each a run of whole blocks; the runs' hits are joined in order,
-            // so the result is the single pass's.
+            // each a run of whole blocks into its own words, so the result is
+            // the single pass's.
             let ways = if npairs >= 1 << 16 { per.max(1) } else { 1 };
-            let hits = if ways == 1 {
-                scan(0, npairs)?
+            if ways == 1 {
+                scan(0, npairs, &mut out.bits);
             } else {
+                // A run is whole blocks, and so whole words.
                 let step = npairs.div_ceil(ways).div_ceil(BLOCK) * BLOCK;
-                let part = |k: usize| scan((k * step).min(npairs), ((k + 1) * step).min(npairs));
-                let parts: Vec<Result<Vec<usize>>> = std::thread::scope(|scope| {
-                    let others: Vec<_> = (1..ways)
+                let runs: Vec<Mutex<&mut [u64]>> =
+                    out.bits.chunks_mut(step / 64).map(Mutex::new).collect();
+                let part = |k: usize| {
+                    if let Some(run) = runs.get(k) {
+                        let mut run = run.lock().unwrap_or_else(|e| e.into_inner());
+                        scan(
+                            (k * step).min(npairs),
+                            ((k + 1) * step).min(npairs),
+                            &mut run,
+                        );
+                    }
+                };
+                let finished = std::thread::scope(|scope| {
+                    let others: Vec<_> = (1..runs.len())
                         .map(|k| parallel::spawn_at(scope, &part, k))
                         .collect();
-                    let mut all = vec![part(0)];
-                    all.extend(
-                        others
-                            .into_iter()
-                            .map(|h| h.join().unwrap_or_else(|_| Err(panicked()))),
-                    );
-                    all
+                    part(0);
+                    others.into_iter().all(|h| h.join().is_ok())
                 });
-                let mut hits = Vec::new();
-                for p in parts {
-                    let p = p?;
-                    alloc::room(&mut hits, p.len(), "the changed cells in one column")?;
-                    hits.extend(p);
+                if !finished {
+                    return Err(panicked());
                 }
-                hits
-            };
+            }
+            let changed: usize = out.bits.iter().map(|w| w.count_ones() as usize).sum();
 
             // The report's changed cells, sized once: up to fifty thousand of
             // them, a few megabytes a column. Where the column differs in more
             // pairs than that, the pairs with the least keys: the report shows
             // the changed pairs with the least keys, and each of those where
             // this column differs is among this column's least.
-            let most = hits.len().min(cap.saturating_add(1));
-            let shown = if opt.row_lists && hits.len() > most {
+            let most = changed.min(cap.saturating_add(1));
+            let shown = if opt.row_lists && changed > most {
                 let mut least = Least::new(most, "the changed cells the report shows");
                 let mut key = pair_key;
-                for &p in &hits {
-                    least.offer(p, &mut key)?;
-                }
+                each_set(&out.bits, |p| least.offer(p, &mut key))?;
                 least.finish(&mut key)?
             } else {
                 Vec::new()
@@ -2357,28 +2374,32 @@ pub(crate) fn compare_staged(
             alloc::grow(&mut out.held, most, "the changed cells the report shows")?;
             out.held_a = Cells::with_room(most, CHANGED_CELL)?;
             out.held_b = Cells::with_room(most, CHANGED_CELL)?;
-            for p in hits {
+            out.changed = changed as i64;
+            let (mut blanked, mut filled) = (0i64, 0i64);
+            let (held_p, held_a, held_b) = (&mut out.held, &mut out.held_a, &mut out.held_b);
+            each_set(&out.bits, |p| {
                 let x = a_col.at(pa[p] as usize);
                 let y = b_col.at(pb[p] as usize);
-                out.changed += 1;
                 if absent(y, opt) {
-                    out.blanked += 1;
+                    blanked += 1;
                 }
                 if absent(x, opt) {
-                    out.filled += 1;
+                    filled += 1;
                 }
-                out.bits[p >> 6] |= 1u64 << (p & 63);
                 let held = if shown.is_empty() {
-                    out.held.len() <= cap
+                    held_p.len() <= cap
                 } else {
                     next.next_if_eq(&p).is_some()
                 };
                 if held {
-                    out.held_a.push(x, opt)?;
-                    out.held_b.push(y, opt)?;
-                    out.held.push(p);
+                    held_a.push(x, opt)?;
+                    held_b.push(y, opt)?;
+                    held_p.push(p);
                 }
-            }
+                Ok(())
+            })?;
+            out.blanked = blanked;
+            out.filled = filled;
 
             // The rows that reach the report as added or removed need every
             // column's value, and this is the only time this column is in
