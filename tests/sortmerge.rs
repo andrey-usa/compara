@@ -163,6 +163,8 @@ fn every_engine_agrees_on_the_awkward_fixture() {
 
 /// `compare` of the example pair under `ulimit -d KB` (none when `kb` is
 /// `None`) by `engine`, with no container limit taken: its standard error.
+/// Linux only, as `tests/out_of_memory.rs`: macOS refuses `ulimit -d`.
+#[cfg(target_os = "linux")]
 fn stderr_of(engine: &str, kb: Option<u64>) -> String {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
     let limit = kb.map_or(String::new(), |kb| format!("ulimit -d {kb}; "));
@@ -188,7 +190,7 @@ fn stderr_of(engine: &str, kb: Option<u64>) -> String {
 /// memory limit, or with one the pair fits many times over, says so; the
 /// default and `turbo` say nothing, and neither does `sortmerge` under a
 /// limit the pair does not clearly fit.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn naming_a_slower_engine_where_turbo_fits_says_so() {
     let note = "leave --engine out here";
