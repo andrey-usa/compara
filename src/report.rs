@@ -1730,19 +1730,62 @@ mod gzip_tests {
         }
     }
 
+    /// The arenas a child's C library gives its threads.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[derive(Clone, Copy)]
+    enum Arenas {
+        /// One for every thread from the child's start, as the binary has
+        /// under a limit: it sets that before its first thread starts. The
+        /// child is started with glibc's tunable for it, added to any the
+        /// test already runs with.
+        One,
+        /// glibc's own, an arena for each thread, until the child sets one
+        /// at its limit: by then its comparison's threads have made theirs,
+        /// and the threads started after are handed those. Harsher than the
+        /// binary, where nothing has made another arena before it sets one;
+        /// it is the state of threads in arenas of their own near a limit.
+        MadeBefore,
+    }
+
     /// Runs this test binary again for the test `name` alone, with `CHILD`
-    /// set to `value`; the child's exit status (`None`: it hung) and stderr.
+    /// set to `value`, in one arena; the child's exit status (`None`: it
+    /// hung) and stderr.
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     fn child(name: &str, value: &str) -> (Option<std::process::ExitStatus>, String) {
+        child_in(name, value, Arenas::One)
+    }
+
+    /// [`child`], with the child's arenas as `arenas` says.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn child_in(
+        name: &str,
+        value: &str,
+        arenas: Arenas,
+    ) -> (Option<std::process::ExitStatus>, String) {
         let exe = std::env::current_exe().expect("the test binary");
-        let mut child = std::process::Command::new(exe)
+        let mut command = std::process::Command::new(exe);
+        command
             .args([
                 "--exact",
                 &format!("report::gzip_tests::{name}"),
                 "--test-threads=1",
                 "--nocapture",
             ])
-            .env(no_room::CHILD, value)
+            .env(no_room::CHILD, value);
+        if let Arenas::One = arenas {
+            // Read once, as the child's C library starts.
+            const ONE: &str = "glibc.malloc.arena_max=1";
+            let tunables = match std::env::var_os("GLIBC_TUNABLES") {
+                Some(mut set) if !set.is_empty() => {
+                    set.push(":");
+                    set.push(ONE);
+                    set
+                }
+                _ => ONE.into(),
+            };
+            command.env("GLIBC_TUNABLES", tunables);
+        }
+        let mut child = command
             // With a backtrace asked for, the abort's report allocates at the
             // limit and deadlocks in the allocation error hook; the deadline is
             // for that.
@@ -1857,6 +1900,14 @@ mod gzip_tests {
     /// refusal can come once some of it is written; the file is moved onto
     /// the name only once the report is whole. Each limit runs in a child,
     /// as the gzip's do; some runs must be refused after bytes were written.
+    ///
+    /// Then the band where a gzip lane's compressor once found no room that
+    /// its check ([`room_for`]) had found: every kilobyte from 2,480 to 2,499
+    /// KB of headroom, twice, in children whose lanes have arenas of their
+    /// own, the state that check went wrong in. A child in the band aborted
+    /// about one time in thirty on an idle machine, and far less often on a
+    /// busy one, hence the many children: a limit is whole pages, so each of
+    /// the band's five is met eight times.
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     fn a_report_refused_part_way_leaves_the_file_there_as_it_was() {
@@ -1885,11 +1936,10 @@ mod gzip_tests {
             crate::gendata::Compression::None,
         )
         .expect("the generator");
-        let mut part_way = 0;
-        let mut answered = 0;
-        for room in (0..=12 << 10).step_by(256) {
+        // The child's stderr at `room` KB of headroom, its report checked.
+        let run = |room: usize, arenas: Arenas| {
             std::fs::write(dir.join("r.html"), BEFORE).expect("write");
-            let (status, stderr) = child(NAME, &(room << 10).to_string());
+            let (status, stderr) = child_in(NAME, &(room << 10).to_string(), arenas);
             assert!(
                 status.is_some_and(|s| s.success()),
                 "at {room} KB of headroom the child ended with {status:?} (None: it \
@@ -1897,14 +1947,12 @@ mod gzip_tests {
             );
             let page = std::fs::read(dir.join("r.html")).expect("r.html");
             if stderr.contains("answered") {
-                answered += 1;
                 assert!(page.starts_with(b"<!doctype html>"), "at {room} KB");
             } else {
                 assert!(
                     page == BEFORE,
                     "at {room} KB the file was changed: {stderr}"
                 );
-                part_way += usize::from(stderr.contains("refused writing"));
             }
             let mut names: Vec<String> = std::fs::read_dir(&dir)
                 .expect("dir")
@@ -1912,6 +1960,17 @@ mod gzip_tests {
                 .collect();
             names.sort();
             assert_eq!(names, ["a.csv", "b.csv", "r.html"], "at {room} KB");
+            stderr
+        };
+        let mut part_way = 0;
+        let mut answered = 0;
+        for room in (0..=12 << 10).step_by(256) {
+            let stderr = run(room, Arenas::One);
+            answered += usize::from(stderr.contains("answered"));
+            part_way += usize::from(stderr.contains("refused writing"));
+        }
+        for room in (2480..2500).chain(2480..2500) {
+            run(room, Arenas::MadeBefore);
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(answered > 0, "no run answered");
@@ -1992,6 +2051,9 @@ mod gzip_tests {
             };
             // SAFETY: a valid rlimit whose soft limit is at most the hard one.
             assert_eq!(unsafe { setrlimit(RLIMIT_DATA, &new) }, 0);
+            // The binary's own setting: in a child started in one arena it
+            // changes nothing; in one whose comparison's threads made arenas,
+            // the report's lanes are handed those.
             crate::memory::one_heap_under_limit();
             // Only the report's own path runs under the limit.
             let got = (|| {
@@ -2035,7 +2097,8 @@ mod gzip_tests {
             };
             // SAFETY: a valid rlimit whose soft limit is at most the hard one.
             assert_eq!(unsafe { setrlimit(RLIMIT_DATA, &new) }, 0);
-            // One arena for every thread, as the binary has under a limit.
+            // The binary's own setting under a limit. The child was started in
+            // one arena (`Arenas::One`), so it changes nothing here.
             crate::memory::one_heap_under_limit();
             let text = super::gzip_text_on(&raw, 4096, workers);
             // SAFETY: `was` is the rlimit getrlimit filled in above.
