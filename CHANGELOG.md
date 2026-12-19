@@ -130,6 +130,20 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Two Parquet files compared under a heap limit (`ulimit -d`, or a
+  container's) were refused or answered at random near the limit: the
+  columnar path read as many columns at once as it had threads, whatever the
+  limit, so the room a run needed was whichever columns the threads happened
+  to read together. gen-data's 200,000-row Parquet pair, every row changed,
+  with a report, was refused on some draws and answered on others from 48
+  to 52 MB at 4 threads and from 50 to 60 MB at 16. Under a heap limit the columns in flight are now
+  planned from the room it leaves, and a column's two dictionaries share one
+  id table that points at their values rather than copying each, sized once,
+  with a column's changed pairs kept as one bit each: that pair now answers
+  on every draw from 38 MB at 4 and at 16 threads, and is refused on every
+  draw below. Without a limit the plan is as before; the id table and the
+  bits take that pair's dictionary pages 17% fewer instructions under `auto`
+  (691 to 572 million). The answers are unchanged.
 - A stated budget (`--memory`, `COMPARA_MEMORY`) raised `turbo`'s memory on
   text files instead of bounding it. A pair past half the budget was joined
   inside A's sweep, the plan for a pair past what the machine can cache,

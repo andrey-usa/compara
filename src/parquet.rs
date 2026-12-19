@@ -1701,6 +1701,37 @@ pub(crate) fn read_meta(fm: &FileMeta) -> Meta {
     }
 }
 
+/// How many values the dictionary pages of byte-array column `which` hold,
+/// every row group together; 0 for a column stored without them, or one of
+/// another type, which is read as words whatever its pages. The footer does
+/// not say, so each chunk's first page header is read: a header and no more,
+/// from the mapping. A header that cannot be read counts as every value of
+/// its chunk, the most its dictionary could hold.
+pub(crate) fn dictionary_values(data: &[u8], fm: &FileMeta, which: usize, path: &str) -> u64 {
+    fm.groups
+        .iter()
+        .filter_map(|g| g.columns.get(which))
+        .map(|c| {
+            if c.ty != TYPE_BYTE_ARRAY {
+                return 0;
+            }
+            // Where `read_column` starts: some writers leave the offset of
+            // the dictionary page unset and write it first all the same.
+            let at = if c.dictionary_page_offset > 0 {
+                c.dictionary_page_offset
+            } else {
+                c.data_page_offset
+            };
+            let every = c.num_values.max(0) as u64;
+            match usize::try_from(at).map(|at| read_page_head(data, at, path)) {
+                Ok(Ok(h)) if h.ty == PAGE_DICTIONARY => (h.num_values.max(0) as u64).min(every),
+                Ok(Ok(_)) => 0,
+                _ => every,
+            }
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
 /// Reads one column across every row group. `which` indexes into [`Meta::names`];
 /// `fm` is the file's footer, parsed once by the caller.
 ///
@@ -3385,6 +3416,35 @@ mod tests {
         // smallest five.
         let want = if cfg!(miri) { 20 } else { 40 };
         assert!(split >= want, "only {split} columns were read in runs");
+    }
+
+    #[test]
+    fn the_dictionary_values_counted_are_the_ones_a_read_finds() {
+        let mut counted = 0;
+        for (name, data) in fixtures() {
+            let Ok(fm) = read_file_meta(&data, &name) else {
+                continue;
+            };
+            for which in 0..fm.names.len() {
+                let got = dictionary_values(&data, &fm, which, &name);
+                if fm
+                    .groups
+                    .iter()
+                    .any(|g| g.columns[which].ty != TYPE_BYTE_ARRAY)
+                {
+                    assert_eq!(got, 0, "{name} {}", fm.names[which]);
+                    continue;
+                }
+                let Ok(col) = read_column(&data, &fm, which, &name, 1) else {
+                    continue;
+                };
+                if col.dictionary {
+                    assert_eq!(got, col.dict.len() as u64, "{name} {}", fm.names[which]);
+                    counted += 1;
+                }
+            }
+        }
+        assert!(counted > 0, "no fixture has a dictionary column");
     }
 
     #[test]

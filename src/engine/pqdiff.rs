@@ -467,6 +467,87 @@ fn code<'v>(col: &'v Col<'_>, ids: &mut Ids<'v>, opt: &Options) -> Result<Vec<i3
 }
 
 // ---------------------------------------------------------------------------
+// What a compared column costs while it is in flight
+// ---------------------------------------------------------------------------
+
+/// One file's mapping, footer, column table and name.
+type FileParts<'f> = (&'f [u8], &'f parquet::FileMeta, &'f parquet::Meta, &'f str);
+
+/// What [`column_costs`] weighs.
+struct ColumnSizes<'f> {
+    compared: &'f [String],
+    a: FileParts<'f>,
+    b: FileParts<'f>,
+    /// How many of a column's changed pairs the report holds at most.
+    shown: u64,
+}
+
+/// The room each compared column takes while it is read and compared, beyond
+/// what the run already holds, from the footers alone.
+///
+/// - Its two sides, twice over: a side read in runs is joined at the end, and
+///   a page's dictionary indices are decoded beside the handles they become.
+/// - The id space its two dictionaries share, when both have one: a table
+///   sized for the larger dictionary, an id per entry of each, and each
+///   entry's handle.
+/// - The pairs the report shows: each pair's position, its two cells' ends
+///   and its key while the least keys are chosen.
+fn column_costs(s: &ColumnSizes<'_>) -> Result<Vec<u64>> {
+    let mut costs = alloc::sized(s.compared.len(), "the cost of each compared column")?;
+    for name in s.compared {
+        let side = |(data, fm, meta, path): FileParts<'_>| {
+            let at = meta.names.iter().position(|c| c == name).unwrap_or(0);
+            let held = meta.held.get(at).copied().unwrap_or(0);
+            (held, parquet::dictionary_values(data, fm, at, path))
+        };
+        let ((held_a, dict_a), (held_b, dict_b)) = (side(s.a), side(s.b));
+        let interned = if dict_a > 0 && dict_b > 0 {
+            id_table_bytes(dict_a.max(dict_b)).saturating_add((dict_a + dict_b).saturating_mul(12))
+        } else {
+            0
+        };
+        costs.push(
+            held_a
+                .saturating_add(held_b)
+                .saturating_mul(2)
+                .saturating_add(interned)
+                .saturating_add(s.shown.saturating_mul(32)),
+        );
+    }
+    Ok(costs)
+}
+
+/// About what [`Ids`] takes for `n` values: the hash table's buckets, a power
+/// of two at most seven eighths full, each an entry and a control byte.
+fn id_table_bytes(n: u64) -> u64 {
+    let buckets = n.saturating_mul(8).div_ceil(7).max(4).next_power_of_two();
+    buckets.saturating_mul(size_of::<(&[u8], i32)>() as u64 + 1)
+}
+
+/// How many columns may be in flight at once in `room`, the costs given:
+/// the costliest first, as many as half of `room` holds, and one at least.
+/// The other half is left to what the run keeps of each column once it is
+/// compared and to the report made from them.
+fn lanes_in_room(room: u64, costs: &[u64]) -> usize {
+    let mut sorted: Vec<u64> = Vec::new();
+    if sorted.try_reserve_exact(costs.len()).is_err() {
+        return 1;
+    }
+    sorted.extend_from_slice(costs);
+    sorted.sort_unstable_by(|x, y| y.cmp(x));
+    let budget = room / 2;
+    let mut taken = 0u64;
+    let fit = sorted
+        .iter()
+        .take_while(|&&c| {
+            taken = taken.saturating_add(c);
+            taken <= budget
+        })
+        .count();
+    fit.max(1)
+}
+
+// ---------------------------------------------------------------------------
 // Keys
 // ---------------------------------------------------------------------------
 
@@ -2050,6 +2131,38 @@ pub(crate) fn compare_staged(
     // fewer columns in flight than the budget allows, never more, and the
     // largest columns are taken first so that the last to finish is a small
     // one.
+    //
+    // Under a heap limit (`ulimit -d`, or the one a container sets) `lanes`
+    // is planned again here, from the room the limit leaves now. The budget
+    // above is what the machine has free, which a heap limit does not lower,
+    // so under one every thread took a column: which columns were then in
+    // flight together was the scheduler's choice, and so was the room the run
+    // needed. The 200,000-row Parquet pair that changes in every row was
+    // refused on some draws and answered on others from 48 to 60 MB, at 4
+    // threads and at 16. Here the
+    // costliest columns are counted as if they all overlap, and no more go at
+    // once than half the room holds, so the answer at a given limit no longer
+    // depends on the draw; one column always goes, as one did when the room
+    // was short of everything.
+    let lanes = match memory::headroom() {
+        Some(room) => {
+            let cap_rows = if opt.row_lists {
+                npairs.min(cap.saturating_add(1)) as u64
+            } else {
+                0
+            };
+            lanes.min(lanes_in_room(
+                room,
+                &column_costs(&ColumnSizes {
+                    compared: &resolved.compared,
+                    a: (&a_map, &a_fm, &a_meta, &a_name),
+                    b: (&b_map, &b_fm, &b_meta, &b_name),
+                    shown: cap_rows,
+                })?,
+            ))
+        }
+        None => lanes,
+    };
     let fit = lanes.clamp(1, nc.max(1));
     // On one thread, a column's two sides are read at once, by the same floor
     // as the key columns above. With two threads or more, two columns at a
@@ -2814,6 +2927,48 @@ pub(crate) fn compare_staged(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_costliest_columns_go_at_once_while_half_the_room_holds_them() {
+        // Taken costliest first, whatever order they are listed in.
+        assert_eq!(lanes_in_room(100, &[10, 40, 5, 20]), 1);
+        assert_eq!(lanes_in_room(120, &[10, 40, 5, 20]), 2);
+        assert_eq!(lanes_in_room(140, &[10, 40, 5, 20]), 3);
+        assert_eq!(lanes_in_room(1000, &[10, 40, 5, 20]), 4);
+        // One goes whatever the room: refusing is the allocation's to do.
+        assert_eq!(lanes_in_room(0, &[10, 40]), 1);
+        assert_eq!(lanes_in_room(10, &[]), 1);
+        assert_eq!(lanes_in_room(u64::MAX, &[u64::MAX, u64::MAX]), 1);
+    }
+
+    #[test]
+    fn the_id_table_estimate_covers_the_table_ids_reserves() {
+        for n in [
+            1usize,
+            7,
+            8,
+            100,
+            4_999,
+            52_841,
+            80_336,
+            114_688,
+            114_689,
+            1 << 20,
+        ] {
+            let mut m: HashMap<&[u8], i32, BuildHasherDefault<FoldHasher>> = HashMap::default();
+            m.try_reserve(n).unwrap();
+            // A table holds at most seven eighths of its buckets.
+            let buckets = (m.capacity() as u64 * 8).div_ceil(7);
+            let entry = size_of::<(&[u8], i32)>() as u64 + 1;
+            assert!(
+                id_table_bytes(n as u64) >= buckets * entry,
+                "{n}: {} < {} buckets",
+                id_table_bytes(n as u64),
+                buckets
+            );
+            assert!(id_table_bytes(n as u64) <= 4 * buckets * entry, "{n}");
+        }
+    }
 
     #[test]
     fn fold_word_is_fold_bytes_of_the_word() {

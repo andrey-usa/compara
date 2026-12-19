@@ -104,7 +104,12 @@ lists it. Added and removed rows are known from the join, so their cells are
 written out during that pass; which rows changed is known only after the last
 column, so an export reads the compared columns once more and writes out just
 those rows. It costs that second pass and the text it writes, rather than
-holding every column of both files at once. A column the two files store as
+holding every column of both files at once. How many columns are in flight
+at once is set by the budget (`--memory`, `COMPARA_MEMORY`, or what the
+machine has free) and, under a heap limit (a container's limit or
+`ulimit -d`), by the room that limit leaves once the key columns are joined:
+the costliest columns are counted as if they all overlap, so the room a run
+needs does not depend on which columns its threads happen to read together. A column the two files store as
 different types, or with an encoding or page outside PLAIN, dictionary and v1
 pages (or LZO or Brotli compression), goes the row-by-row way instead, with
 the same answer.
