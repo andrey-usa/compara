@@ -1,9 +1,10 @@
 //! The fused join: A's sweep joins each row while its pages are hot.
 //!
 //! Production takes this path once the input is past half the memory the
-//! machine has available, so most tests force it with `COMPARA_FUSED_JOIN=1`;
-//! `a_small_memory_budget_takes_the_fused_path` reaches it the way production
-//! does, through `--memory` and `COMPARA_MEMORY`. The env var is process-global and the tests run as
+//! machine has available, or for a large pair read from disk, so most tests
+//! force it with `COMPARA_FUSED_JOIN=1`; a few reach it the way production
+//! does, from a pair dropped from the page cache with the floor that plan asks
+//! from lowered (`COMPARA_COLD_FLOOR`). The env var is process-global and the tests run as
 //! parallel threads, so every test that touches it holds the mutex below while
 //! the var is set: a leaked `=1` would flip the path under the OOM tests, whose
 //! allocation expectations assume the ordinary sweep.
@@ -684,9 +685,9 @@ fn a_chunk_guessed_inside_a_quoted_field_hides_no_row_of_b() {
     // line as a row keyed 999999, which matches B's only row with that key.
     // The guess is found wrong and A swept again from counted starts, and
     // nothing the wrong sweep marked in B may outlive it: B's row is still
-    // added, in the count and in the report's rows, by the plan `--memory`
-    // takes and by the forced one, which also checks itself against the
-    // ordinary join. A stray quote makes the counted starts wrong as well,
+    // added, in the count and in the report's rows, by the plan a pair read
+    // from disk takes and by the forced one, which also checks itself against
+    // the ordinary join. A stray quote makes the counted starts wrong as well,
     // and the file is then swept whole, after a second undo.
     for (stray, threads) in [
         (false, "3"),
@@ -719,21 +720,27 @@ fn a_chunk_guessed_inside_a_quoted_field_hides_no_row_of_b() {
             counts(&out)
         );
         let ordinary = report_payload(&fx.path("report.html"));
-        let memory: Vec<&str> = args.iter().copied().chain(["--memory", "8M"]).collect();
-        for (how, args, env) in [
-            ("--memory 8M", &memory[..], &[("COMPARA_PHASES", "1")][..]),
+        for (how, cold, env) in [
+            ("read from disk", true, &[("COMPARA_PHASES", "1")][..]),
             (
                 "forced",
-                &args[..],
+                false,
                 &[("COMPARA_PHASES", "1"), ("COMPARA_FUSED_JOIN", "1")][..],
             ),
             (
-                "--memory 8M, indexed as read in 64 KB chunks",
-                &memory[..],
+                "read from disk, indexed as read in 64 KB chunks",
+                true,
                 &[("COMPARA_PHASES", "1"), ("COMPARA_STREAM_CHUNK", "65536")][..],
             ),
         ] {
-            let (fcode, fout, ferr) = run_with(&fx.0, args, env);
+            let (fcode, fout, ferr) = if cold {
+                let Some(env) = from_disk(&fx, env) else {
+                    continue;
+                };
+                run_with(&fx.0, &args, &env)
+            } else {
+                run_with(&fx.0, &args, env)
+            };
             assert_eq!(fcode, code, "{how}, --threads {threads}: {ferr}");
             assert!(
                 ferr.contains("fused join"),
@@ -874,9 +881,11 @@ fn the_parallel_insertion_builds_the_serial_index() {
 }
 
 #[test]
-fn a_small_memory_budget_takes_the_fused_path() {
-    // Unforced: the budget alone decides. A pair past half of it is joined
-    // inside A's sweep, one under it after both sweeps -- and the report is
+fn a_stated_memory_budget_does_not_choose_the_join() {
+    // Where page cache ends is the machine's to say: a budget far under the
+    // pair bounds what the process holds, and the join inside A's sweep holds
+    // more, so a pair the machine keeps in memory is joined after both sweeps
+    // under any budget, by flag or by the environment -- and the report is
     // the same either way, row for row.
     let fx = Fixture::with_early_repeats();
     let args = |memory: &'static str| {
@@ -899,36 +908,37 @@ fn a_small_memory_budget_takes_the_fused_path() {
     };
     let phases = [("COMPARA_PHASES", "1")];
 
-    let (code, out, err) = run_with(&fx.0, &args("64G"), &phases);
-    assert!(code == 0 || code == 1, "in-memory run failed: {err}");
+    let (code, out, err) = run_with(&fx.0, &args("64G")[..12], &phases);
+    assert!(code == 0 || code == 1, "unbudgeted run failed: {err}");
     assert!(
         !err.contains("fused join"),
-        "64G took the fused path:\n{err}"
+        "a pair in memory took the fused path:\n{err}"
     );
     let ordinary = report_payload(&fx.path("report.html"));
 
-    let (fcode, fout, ferr) = run_with(&fx.0, &args("64K"), &phases);
-    assert_eq!(fcode, code, "fused run failed: {ferr}");
-    assert!(
-        ferr.contains("fused join"),
-        "64K did not take the fused path:\n{ferr}"
-    );
-    assert_eq!(counts(&fout), counts(&out));
-    assert_eq!(report_payload(&fx.path("report.html")), ordinary);
+    for memory in ["64K", "64G"] {
+        let (bcode, bout, berr) = run_with(&fx.0, &args(memory), &phases);
+        assert_eq!(bcode, code, "--memory {memory} failed: {berr}");
+        assert!(
+            !berr.contains("fused join"),
+            "--memory {memory} took the fused path:\n{berr}"
+        );
+        assert_eq!(counts(&bout), counts(&out));
+        assert_eq!(report_payload(&fx.path("report.html")), ordinary);
+    }
 
-    // The environment says the same thing for a caller that cannot pass a flag.
-    let plain: Vec<&str> = args("1")[..12].to_vec();
     let (ecode, eout, eerr) = run_with(
         &fx.0,
-        &plain,
+        &args("1")[..12],
         &[("COMPARA_PHASES", "1"), ("COMPARA_MEMORY", "64K")],
     );
     assert_eq!(ecode, code, "COMPARA_MEMORY run failed: {eerr}");
     assert!(
-        eerr.contains("fused join"),
-        "COMPARA_MEMORY=64K did not take the fused path:\n{eerr}"
+        !eerr.contains("fused join"),
+        "COMPARA_MEMORY=64K took the fused path:\n{eerr}"
     );
     assert_eq!(counts(&eout), counts(&out));
+    assert_eq!(report_payload(&fx.path("report.html")), ordinary);
 }
 
 #[test]
@@ -1062,6 +1072,86 @@ fn evict(path: &Path) -> bool {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_pair_read_from_disk_copies_the_report_s_rows_within_the_heap_limit() {
+    // The fused sweep copies the rows the report may show as it joins them.
+    // Each 16 MB stretch of A it read set aside room for a whole section of
+    // them, about 40 MB for this pair, so under a heap limit (`ulimit -d`)
+    // the copies took the room A's index then needed, and a pair that
+    // answers at 16 MB in memory was refused at 34-44 MB from disk. The copies now take what they hold, an eighth of the limit at
+    // most, and the answer is the ordinary join's, row for row.
+    let fx = Fixture::rows(200_000);
+    let args = [
+        "compare",
+        "a.csv",
+        "b.csv",
+        "-k",
+        "account_id,txn_id",
+        "-i",
+        "updated_at",
+        "--threads",
+        "4",
+        "--no-compress",
+        "-o",
+        "report.html",
+    ];
+    let (code, out, err) = run_with(&fx.0, &args, &[]);
+    assert!(code == 0 || code == 1, "unlimited run failed: {err}");
+    let ordinary = report_payload(&fx.path("report.html"));
+    for limit_mb in [36, 40] {
+        let Some(env) = from_disk(&fx, &[("COMPARA_PHASES", "1")]) else {
+            eprintln!("the temp directory keeps its pages in memory: no pair on disk to compare");
+            return;
+        };
+        let script = format!(
+            "ulimit -d {}; exec {BIN} {}",
+            limit_mb * 1024,
+            args.join(" ")
+        );
+        let run = Command::new("bash")
+            .current_dir(&fx.0)
+            .arg("-c")
+            .arg(&script)
+            .env_remove("COMPARA_FUSED_JOIN")
+            .env_remove("COMPARA_MEMORY")
+            .env_remove("COMPARA_STREAM_CHUNK")
+            .envs(env.iter().copied())
+            .output()
+            .expect("bash");
+        let (lout, lerr) = (
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr),
+        );
+        assert_eq!(run.status.code(), Some(code), "at {limit_mb} MB: {lerr}");
+        assert!(
+            lerr.contains("fused join"),
+            "at {limit_mb} MB the pair on disk was not joined in its sweep:\n{lerr}"
+        );
+        assert_eq!(counts(&lout), counts(&out), "at {limit_mb} MB");
+        assert_eq!(
+            report_payload(&fx.path("report.html")),
+            ordinary,
+            "at {limit_mb} MB: the report's rows"
+        );
+    }
+}
+
+/// `env` with the floor the plan for a pair on disk asks the page cache
+/// from lowered, after dropping the pair's pages: the fused join, reached the
+/// way production reaches it for a large pair read from disk. `None` where
+/// the pages stay (a file system in memory) or cannot be asked about.
+fn from_disk<'e>(fx: &Fixture, env: &[(&'e str, &'e str)]) -> Option<Vec<(&'e str, &'e str)>> {
+    #[cfg(target_os = "linux")]
+    if evict(&fx.path("a.csv")) && evict(&fx.path("b.csv")) {
+        let mut env = env.to_vec();
+        env.push(("COMPARA_COLD_FLOOR", "0"));
+        return Some(env);
+    }
+    let _ = (fx, env);
+    None
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_pair_on_disk_takes_the_fused_path_and_one_in_memory_does_not() {
     // Unforced, with memory to spare: the pair (about 74 MB) is under any
     // size gate, so only where its pages are decides. It is under the floor
@@ -1160,23 +1250,19 @@ fn a_last_row_without_a_newline_is_reported_with_its_own_cells() {
     assert_eq!(code, 1, "ordinary run: {err}");
     let ordinary = report_payload(&fx.path("report.html"));
     assert!(ordinary.contains(r#"[0,"x","X"]"#), "{ordinary}");
-    let memory: Vec<&str> = args.iter().copied().chain(["--memory", "16"]).collect();
-    for (how, args, env) in [
-        ("--memory 16", &memory[..], &[("COMPARA_PHASES", "1")][..]),
-        (
-            "forced",
-            &args[..],
-            &[("COMPARA_PHASES", "1"), ("COMPARA_FUSED_JOIN", "1")][..],
-        ),
-    ] {
-        let (fcode, fout, ferr) = run_with(&fx.0, args, env);
-        assert_eq!(fcode, code, "{how}: {ferr}");
-        assert!(ferr.contains("fused join"), "{how}: not fused:\n{ferr}");
-        assert_eq!(counts(&fout), counts(&out), "{how}");
-        assert_eq!(
-            report_payload(&fx.path("report.html")),
-            ordinary,
-            "{how}: the report's rows"
-        );
-    }
+    // Forced, the run also joins after the sweep and fails unless the rows
+    // agree; the report must be the ordinary join's too.
+    let (fcode, fout, ferr) = run_with(
+        &fx.0,
+        &args,
+        &[("COMPARA_PHASES", "1"), ("COMPARA_FUSED_JOIN", "1")],
+    );
+    assert_eq!(fcode, code, "{ferr}");
+    assert!(ferr.contains("fused join"), "not fused:\n{ferr}");
+    assert_eq!(counts(&fout), counts(&out));
+    assert_eq!(
+        report_payload(&fx.path("report.html")),
+        ordinary,
+        "the report's rows"
+    );
 }

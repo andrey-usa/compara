@@ -123,6 +123,24 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A stated budget (`--memory`, `COMPARA_MEMORY`) raised `turbo`'s memory on
+  text files instead of bounding it. A pair past half the budget was joined
+  inside A's sweep, the plan for a pair past what the machine can cache,
+  and each 16 MB stretch of A that sweep read set aside room for a whole
+  report section of copied rows: gen-data's 200,000-row CSV pair at four
+  threads with a report held 147 MB under any budget from 16 MB to 128 MB,
+  against 22 MB with none, and under a heap limit (`ulimit -d`) with the
+  same `--memory` it was refused (or, under `auto`, handed to `sortmerge`)
+  at 20-40 MB where it answered at 16 MB without one. A stated budget no
+  longer chooses the join, which is the machine's page cache's to decide
+  (a pair on disk is still joined inside its sweep, as before), so that
+  pair now holds 21 MB under every budget, as with none. Where a pair is
+  joined inside its sweep (read from disk, or past what the machine can
+  cache), the sweep's copies of the report's rows take the room they need,
+  an eighth of a stated budget or heap limit at most and nothing past the
+  budget, instead of a section's worth for every stretch: gen-data's
+  8M-row CSV pair read from disk with a report held 0.72 GB where it held
+  3.97 GB, in the same time. The answers are unchanged.
 - The estimate of a zstd input whose content is shorter than a sample
   decompressed the whole file when skippable frames followed the content
   (the sample's 64 KiB of output was never filled, so the decoder streamed

@@ -11,7 +11,7 @@
 | `--delimiter` | override delimiter detection (CSV only): one character, or `'\t'` (or `tab`) for a tab; one that isn't in a file's header is noted |
 | `--encoding` | UTF-8 (the default) is read as text; Latin-1 or a Windows code page compares as bytes, with the right counts; UTF-16 and UTF-32 are refused with how to convert |
 | `--threads` | how wide the engines run; the default is every core |
-| `--memory` | memory to plan for (e.g. `8G`); decides when large text files are joined in one pass instead of two, and how many columns of two Parquet files are read at once (a Parquet pair that needs more than a stated budget is refused; `--engine turbo` decodes every compared column of a Parquet file, and is refused a budget that cannot hold them) |
+| `--memory` | memory to plan for (e.g. `8G`); decides how many columns of two Parquet files are read at once (a Parquet pair that needs more than a stated budget is refused; `--engine turbo` decodes every compared column of a Parquet file, and is refused a budget that cannot hold them) |
 | `--max-rows` | rows embedded per report section (default 50 000) |
 | `-o`, `--out` | write the HTML report here, or to standard output with `-o -`; there is no report without it |
 | `--export-dir` | full, uncapped changed/added/removed CSVs |

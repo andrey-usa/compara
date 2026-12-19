@@ -77,13 +77,12 @@ compare options:
       --threads N         Threads to use (default: every core, or the
                           container's CPU quota)
       --memory SIZE       Memory to plan for, e.g. 8G (default: what the
-                          machine or container has free); decides when large
-                          text files are joined in one pass instead of two,
-                          and how many columns of two Parquet files are read
-                          at once; Parquet that needs more than SIZE one
-                          column at a time is refused, and so is Parquet that
-                          --engine turbo, which decodes every compared column,
-                          cannot fit in SIZE
+                          machine or container has free); decides how many
+                          columns of two Parquet files are read at once;
+                          Parquet that needs more than SIZE one column at a
+                          time is refused, and so is Parquet that --engine
+                          turbo, which decodes every compared column, cannot
+                          fit in SIZE
       --export-dir DIR    Write full changed, added and removed CSVs here (a
                           directory, or a URL prefix such as s3://bucket/run/)
   -o, --out PATH          Write the HTML report here, a path or a URL, or

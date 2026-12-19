@@ -31,19 +31,28 @@ pub struct Memory {
 /// at, which was measured on hosts of that size; on 64 GB it is 30, and in a
 /// container limited to 2 GB it is 1.
 ///
-/// [`crate::Options::memory`] overrides the probe, and so does
-/// `COMPARA_MEMORY` (bytes, or with a K, M, G or T suffix). Where nothing can
-/// be read, 16 GB is assumed.
-pub fn streaming_threshold(budget: Option<u64>) -> u64 {
-    available(budget) / 2
+/// Where page cache ends is the machine's to say, so a stated budget
+/// ([`crate::Options::memory`], `COMPARA_MEMORY`) does not move the line: it
+/// bounds what the process holds, not what the kernel caches, and the join
+/// inside the sweep holds more than the one after it, never less: on the
+/// 200,000-row pair at four threads with a report, 27-37 MB against 21-22.
+/// Where nothing can be read, 16 GB is assumed.
+pub fn streaming_threshold() -> u64 {
+    machine_free() / 2
 }
 
 /// What a comparison may count on: the budget it was given, `COMPARA_MEMORY`,
 /// or what the machine has free without swapping, in that order; 16 GB where
 /// nothing can be read.
 pub fn available(budget: Option<u64>) -> u64 {
-    stated(budget)
-        .or_else(|| probe().map(|m| m.available.min(m.limit)))
+    stated(budget).unwrap_or_else(machine_free)
+}
+
+/// What the machine or its container has free without swapping, whatever
+/// budget was stated; 16 GB where nothing can be read.
+pub fn machine_free() -> u64 {
+    probe()
+        .map(|m| m.available.min(m.limit))
         .unwrap_or(16 << 30)
 }
 
@@ -2373,9 +2382,9 @@ mod tests {
     }
 
     #[test]
-    fn a_budget_halves() {
-        assert_eq!(streaming_threshold(Some(16 << 30)), 8 << 30);
-        assert_eq!(streaming_threshold(Some(4 << 30)), 2 << 30);
+    fn a_stated_budget_does_not_move_the_line() {
+        assert_eq!(streaming_threshold(), machine_free() / 2);
+        assert_eq!(available(Some(4 << 30)), 4 << 30);
     }
 
     #[test]

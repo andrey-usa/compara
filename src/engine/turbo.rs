@@ -2378,6 +2378,8 @@ struct RowSink<'a> {
     nc: usize,
     /// Whether each worker's part copies the rows the report may show.
     keep_rows: bool,
+    /// The room those copies may take, all the parts together.
+    kept_room: std::sync::Arc<KeptRoom>,
 }
 
 impl RowSink<'_> {
@@ -2405,6 +2407,7 @@ impl RowSink<'_> {
         let runs_len = self.ctx.runs.as_ref().map_or(0, Runs::len);
         let mut part = Part::blank(self.nc)?;
         part.kept.on = self.keep_rows;
+        part.kept.room = Some(std::sync::Arc::clone(&self.kept_room));
         Ok((part, RowScratch::new(self.ctx.width, runs_len)?))
     }
 
@@ -3510,24 +3513,24 @@ struct Kept {
     /// The last B row this part matched, and how many skipped rows it kept.
     last_mate: i32,
     skipped: usize,
+    /// The room the copies may take, shared with the sweep's other parts.
+    room: Option<std::sync::Arc<KeptRoom>>,
 }
 
 impl Kept {
-    /// Appends `bytes` to `arena` and records `row` at its start. On the first
-    /// copy the arena is sized for the pick cap at this row's length: grown a
-    /// doubling at a time, the arenas left the heap fragmented enough to slow
-    /// the insertion that follows the sweep by half (0.21s to 0.3-0.5s on 8M
-    /// rows, the copies alone at 70 MB).
+    /// Appends `bytes` to `arena` and records `row` at its start, where there
+    /// is room for it ([`Self::room`]); where there is not, the part copies
+    /// nothing more and its rows are read from the file.
     fn copy(
         on: &mut bool,
         arena: &mut Vec<u8>,
         rows: &mut Vec<(i32, usize)>,
         row: i32,
         bytes: &[u8],
-        cap: usize,
+        room: &KeptRoom,
     ) {
         if (arena.capacity() - arena.len() <= bytes.len() || rows.len() == rows.capacity())
-            && !Self::room(arena, rows, bytes.len(), cap)
+            && !Self::room(arena, rows, bytes.len(), room)
         {
             *on = false;
             return;
@@ -3542,47 +3545,118 @@ impl Kept {
     }
 
     /// Room for a copy of `len` bytes, its newline and its row: [`Self::copy`]'s
-    /// growth, out of its line. The arena is sized at up to 64 MB at once,
-    /// so it grows beside the room promised to other work
-    /// ([`crate::memory::beside_promises`]), as every checked allocation of
-    /// 64 KB or more does: a growth that can fail and took promised room
-    /// turns the promised growth, which cannot fail, into an abort. `false`
-    /// where there is no room, with the arena and the rows as they were.
+    /// growth, out of its line. `false` where there is none, with the arena
+    /// and the rows as they were.
+    ///
+    /// The copies only save reading a row back from its file, so they take
+    /// only room nothing else is counting on. Each growth comes out of what
+    /// [`kept_room`] leaves them, all parts together; under a stated budget,
+    /// only while what the process holds stays within it; and beside the room
+    /// promised to other work ([`crate::memory::beside_promises`]), as every
+    /// checked allocation of 64 KB or more is: a growth that took promised
+    /// room turns the promised growth, which cannot fail, into an abort.
+    ///
+    /// An arena starts at [`KEPT_FIRST`] and doubles, so a part holds about
+    /// what it copied. Sized for the whole pick cap up front, every part
+    /// holds that much whatever it copies: the three 16 MB chunks of a
+    /// 200,000-row pair took 120 MB of heap for 4.5 MB of rows. Doubling
+    /// costs no time that shows: on an 8M-row pair read from disk, the sweep
+    /// and insertion took 1.41-1.54 s against 1.50-1.65 s with each arena
+    /// sized up front, which held 3.97 GB at the run's peak against 0.72.
     #[cold]
     #[inline(never)]
-    fn room(arena: &mut Vec<u8>, rows: &mut Vec<(i32, usize)>, len: usize, cap: usize) -> bool {
-        use crate::memory::beside_promises;
+    fn room(
+        arena: &mut Vec<u8>,
+        rows: &mut Vec<(i32, usize)>,
+        len: usize,
+        room: &KeptRoom,
+    ) -> bool {
         let extra = len + 1;
-        if arena.capacity() == 0 {
-            const MOST: usize = 64 << 20;
-            let want = (len + 16)
-                .saturating_mul(cap.saturating_add(1))
-                .saturating_mul(2)
-                .min(MOST);
-            let _ = beside_promises(want, || arena.try_reserve_exact(want).is_ok());
+        let arena_to = (arena.capacity() - arena.len() < extra).then(|| {
+            let doubled = if arena.capacity() == 0 {
+                KEPT_FIRST
+            } else {
+                arena.capacity().saturating_mul(2)
+            };
+            arena.len().saturating_add(extra).max(doubled)
+        });
+        let row_size = size_of::<(i32, usize)>();
+        let rows_to =
+            (rows.len() == rows.capacity()).then(|| rows.capacity().saturating_mul(2).max(4));
+        let grow = arena_to
+            .map_or(0, |to| to - arena.capacity())
+            .saturating_add(
+                rows_to.map_or(0, |to| (to - rows.capacity()).saturating_mul(row_size)),
+            );
+        if !take_kept(&room.left, grow) {
+            return false;
         }
-        if arena.capacity() - arena.len() < extra {
-            let to = arena
-                .len()
-                .saturating_add(extra)
-                .max(arena.capacity().saturating_mul(2));
-            if !beside_promises(to, || arena.try_reserve(extra).is_ok()) {
-                return false;
-            }
-        }
-        if rows.len() == rows.capacity() {
-            let to = rows
-                .capacity()
-                .saturating_mul(2)
-                .max(4)
-                .saturating_mul(size_of::<(i32, usize)>());
-            if !beside_promises(to, || rows.try_reserve(1).is_ok()) {
-                return false;
-            }
-        }
-        true
+        let within = room.budget.is_none_or(|budget| {
+            crate::memory::data_in_use()
+                .is_none_or(|used| used.saturating_add(grow as u64) <= budget)
+        });
+        let (from_arena, from_rows) = (arena.capacity(), rows.capacity());
+        let made = within
+            && arena_to.is_none_or(|to| {
+                let more = to - arena.len();
+                crate::memory::beside_promises(to, || arena.try_reserve_exact(more).is_ok())
+            })
+            && rows_to.is_none_or(|to| {
+                let more = to - rows.len();
+                crate::memory::beside_promises(to.saturating_mul(row_size), || {
+                    rows.try_reserve_exact(more).is_ok()
+                })
+            });
+        // What was not made goes back; a growth that was made stays counted,
+        // held until the copies are dropped.
+        let held = (arena.capacity() - from_arena)
+            .saturating_add((rows.capacity() - from_rows).saturating_mul(row_size));
+        room.left
+            .fetch_add(grow.saturating_sub(held), Ordering::AcqRel);
+        made
     }
 }
+
+/// Takes `bytes` out of `left` and says yes where that much is left; leaves
+/// it as it was and says no where it is not.
+fn take_kept(left: &AtomicUsize, bytes: usize) -> bool {
+    // A loop rather than `fetch_update`, which is deprecated in the pinned
+    // compiler while its replacement is newer than the oldest supported one.
+    let mut was = left.load(Ordering::Acquire);
+    loop {
+        let Some(now) = was.checked_sub(bytes) else {
+            return false;
+        };
+        match left.compare_exchange_weak(was, now, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => was = actual,
+        }
+    }
+}
+
+/// The size a part's arena of copied rows starts at ([`Kept::room`]).
+const KEPT_FIRST: usize = 64 << 10;
+
+/// What the fused sweep's copies of report rows may take, all its parts
+/// together: an eighth of a stated budget or of a heap limit, the less of the
+/// two where there are both, and no bound with neither. A row not copied is
+/// read from its file, as the ordinary join reads every one.
+fn kept_room(opt: &Options) -> usize {
+    [
+        crate::memory::stated(opt.memory),
+        crate::memory::heap_limit(),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .map_or(usize::MAX, |bound| {
+        usize::try_from(bound / KEPT_SHARE).unwrap_or(usize::MAX)
+    })
+}
+
+/// The share of a budget or heap limit the fused sweep's copies may take
+/// ([`kept_room`]).
+const KEPT_SHARE: u64 = 8;
 
 /// Decodes one row's key and compared columns into the owned values the report
 /// holds. This is the only place a cell becomes a `String`, and it runs at most
@@ -3679,6 +3753,16 @@ struct JoinCtx<'a> {
     typed: Vec<Typed>,
     /// B's rows still to be matched, where B is released as it is read.
     releases: Releases,
+}
+
+/// The room the fused sweep's copies of report rows may take, all its parts
+/// together ([`Kept::room`]).
+struct KeptRoom {
+    /// What is left of [`kept_room`]'s share.
+    left: AtomicUsize,
+    /// A stated budget (`--memory`, `COMPARA_MEMORY`), which the copies keep
+    /// within.
+    budget: Option<u64>,
 }
 
 /// B's rows still to be matched, a count per block of the file, so that where
@@ -4244,19 +4328,21 @@ fn kept_most(cap: usize) -> usize {
 
 /// Copies A's row `row`, bytes `from..end`, into the part's kept rows.
 fn keep_a(ctx: &JoinCtx, out: &mut Part, row: i32, from: usize, end: usize) {
-    let kept = &mut out.kept;
-    if kept.a_rows.len() >= kept_most(ctx.cap) {
+    let Kept {
+        on,
+        a,
+        a_rows,
+        room,
+        ..
+    } = &mut out.kept;
+    let Some(room) = room.as_deref() else {
+        return;
+    };
+    if a_rows.len() >= kept_most(ctx.cap) {
         return;
     }
     let bytes = &ctx.a.slab.data()[from..end];
-    Kept::copy(
-        &mut kept.on,
-        &mut kept.a,
-        &mut kept.a_rows,
-        row,
-        bytes,
-        ctx.cap,
-    );
+    Kept::copy(on, a, a_rows, row, bytes, room);
 }
 
 /// Copies B's row `row` into the part's kept rows.
@@ -4266,18 +4352,20 @@ fn keep_b(ctx: &JoinCtx, out: &mut Part, row: i32) {
         ctx.bi.row_at.get(row as usize) as usize,
         row_end(ctx.bi, row, data.len()),
     );
-    let kept = &mut out.kept;
-    if kept.b_rows.len() >= kept_most(ctx.cap) {
+    let Kept {
+        on,
+        b,
+        b_rows,
+        room,
+        ..
+    } = &mut out.kept;
+    let Some(room) = room.as_deref() else {
+        return;
+    };
+    if b_rows.len() >= kept_most(ctx.cap) {
         return;
     }
-    Kept::copy(
-        &mut kept.on,
-        &mut kept.b,
-        &mut kept.b_rows,
-        row,
-        &data[from..end],
-        ctx.cap,
-    );
+    Kept::copy(on, b, b_rows, row, &data[from..end], room);
 }
 
 /// How far apart two consecutive mates may be for the rows between them to be
@@ -4955,7 +5043,9 @@ where
 /// Where page cache ends is the machine's to say: [`crate::memory`] reads it
 /// (the container's limit included) and draws the line at half of what is
 /// available. Below it the join after the sweep is the faster plan -- on a 4M
-/// pair in memory, 1.74s against 2.05s for the join inside the sweep.
+/// pair in memory, 1.74s against 2.05s for the join inside the sweep. A stated
+/// budget (`--memory`) does not move the line
+/// ([`crate::memory::streaming_threshold`]).
 ///
 /// Past memory every pass is a read from disk, and the join used to be the
 /// fourth: both sweeps, then both files again for the rows to compare -- at
@@ -4993,7 +5083,7 @@ fn fused_active(a_bytes: Option<u64>, b_bytes: Option<u64>, opt: &Options, threa
     }
     match (a_bytes, b_bytes) {
         (Some(a), Some(b)) => {
-            threads > 1 && a.saturating_add(b) > crate::memory::streaming_threshold(opt.memory)
+            threads > 1 && a.saturating_add(b) > crate::memory::streaming_threshold()
         }
         _ => false,
     }
@@ -5105,6 +5195,10 @@ fn fused_join<'x>(
         seen: &seen,
         nc,
         keep_rows: ctx.keep_picks,
+        kept_room: std::sync::Arc::new(KeptRoom {
+            left: AtomicUsize::new(kept_room(opt)),
+            budget: crate::memory::stated(opt.memory),
+        }),
     };
     let (ai, mut parts) =
         RowIndex::build_trailing(a, key_size, opt, threads, "A ", Some(&sink), None, None)?;
@@ -7250,17 +7344,25 @@ mod presize_tests {
 mod kept_tests {
     use super::*;
 
+    fn room(left: usize, budget: Option<u64>) -> KeptRoom {
+        KeptRoom {
+            left: AtomicUsize::new(left),
+            budget,
+        }
+    }
+
     /// A copy lands at the arena's end with its row, a row without a newline
-    /// gets one, the first copy sizes the arena for the pick cap, and a copy
+    /// gets one, the first copy starts the arena at [`KEPT_FIRST`], and a copy
     /// as long as the room the arena has left, its newline one byte past it,
     /// lands whole.
     #[test]
     fn a_copy_finds_room_whatever_the_arena_has_left() {
+        let all = room(usize::MAX, None);
         let (mut on, mut arena, mut rows) = (true, Vec::new(), Vec::new());
-        Kept::copy(&mut on, &mut arena, &mut rows, 3, b"a,1\n", 2);
+        Kept::copy(&mut on, &mut arena, &mut rows, 3, b"a,1\n", &all);
         assert!(on);
-        assert_eq!(arena.capacity(), (4 + 16) * 3 * 2);
-        Kept::copy(&mut on, &mut arena, &mut rows, 5, b"b,2", 2);
+        assert_eq!(arena.capacity(), KEPT_FIRST);
+        Kept::copy(&mut on, &mut arena, &mut rows, 5, b"b,2", &all);
         assert_eq!(
             (&arena[..], &rows[..]),
             (&b"a,1\nb,2\n"[..], &[(3, 0), (5, 4)][..])
@@ -7269,7 +7371,7 @@ mod kept_tests {
         // for the newline.
         let left = arena.capacity() - arena.len();
         let long = vec![b'x'; left];
-        Kept::copy(&mut on, &mut arena, &mut rows, 9, &long, 2);
+        Kept::copy(&mut on, &mut arena, &mut rows, 9, &long, &all);
         assert!(on);
         assert_eq!(rows.last(), Some(&(9, 8)));
         assert_eq!(arena.len(), 8 + left + 1);
@@ -7278,9 +7380,48 @@ mod kept_tests {
         let had = rows.capacity();
         while rows.len() <= had {
             let row = rows.len() as i32;
-            Kept::copy(&mut on, &mut arena, &mut rows, row, b"r\n", 2);
+            Kept::copy(&mut on, &mut arena, &mut rows, row, b"r\n", &all);
         }
         assert!(on && rows.len() == had + 1);
+    }
+
+    /// The copies take only what the share leaves, all parts together: a part
+    /// whose growth the share cannot cover stops copying with what it has,
+    /// and what it holds stays counted until it is dropped.
+    #[test]
+    fn the_copies_keep_to_their_share() {
+        let first = KEPT_FIRST + 4 * size_of::<(i32, usize)>();
+        let share = room(first + 100, None);
+        let (mut on, mut arena, mut rows) = (true, Vec::new(), Vec::new());
+        Kept::copy(&mut on, &mut arena, &mut rows, 1, b"a,1\n", &share);
+        assert!(on);
+        assert_eq!(share.left.load(Ordering::Relaxed), 100);
+        // A second part finds too little left for its own first arena.
+        let (mut on2, mut arena2, mut rows2) = (true, Vec::new(), Vec::new());
+        Kept::copy(&mut on2, &mut arena2, &mut rows2, 2, b"b,2\n", &share);
+        assert!(!on2 && arena2.capacity() == 0 && rows2.is_empty());
+        // The first fills its arena, then cannot double it.
+        let fill = vec![b'x'; arena.capacity() - arena.len() - 1];
+        Kept::copy(&mut on, &mut arena, &mut rows, 3, &fill, &share);
+        assert!(on);
+        Kept::copy(&mut on, &mut arena, &mut rows, 4, b"c,3\n", &share);
+        assert!(!on);
+        assert_eq!(rows, [(1, 0), (3, 4)]);
+        assert_eq!(arena.capacity(), KEPT_FIRST);
+        assert_eq!(share.left.load(Ordering::Relaxed), 100);
+    }
+
+    /// Under a stated budget the process is already past, nothing is copied.
+    #[test]
+    fn nothing_is_copied_past_a_stated_budget() {
+        if crate::memory::data_in_use().is_none() {
+            return;
+        }
+        let past = room(usize::MAX, Some(1));
+        let (mut on, mut arena, mut rows) = (true, Vec::new(), Vec::new());
+        Kept::copy(&mut on, &mut arena, &mut rows, 1, b"a,1\n", &past);
+        assert!(!on && arena.capacity() == 0 && rows.is_empty());
+        assert_eq!(past.left.load(Ordering::Relaxed), usize::MAX);
     }
 }
 
