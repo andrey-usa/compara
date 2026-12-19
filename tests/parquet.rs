@@ -1258,7 +1258,9 @@ fn a_codec_compara_does_not_read_is_named_with_what_to_do() {
                 turbo.trim_start_matches("reading the Parquet files: ")
             )
         );
-        assert!(auto.len() < 400, "{name}: {} bytes: {auto}", auto.len());
+        // The paths vary with the temp dir (long on macOS and Windows); weigh the rest.
+        let bare = auto.replace(&a.display().to_string(), "a.parquet");
+        assert!(bare.len() < 360, "{name}: {} bytes: {bare}", bare.len());
         // One such file against a text file is read by turbo alone.
         std::fs::write(dir.join("b.csv"), "id,v\n1,a\n2,y\n3,c\n").unwrap();
         let mixed = compare(&a, &dir.join("b.csv"), &mut opt(Engine::Auto))
