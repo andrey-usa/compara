@@ -167,6 +167,25 @@ All notable changes to this project are documented here. The format follows
   budget has the arenas chosen, so the refusal and the budget it names
   depend only on the inputs, the budget and `--threads`. The command line's
   decisions, and how many columns it decodes at once, are unchanged.
+- A stated budget for a Parquet file against a CSV or JSON file, under
+  `turbo` and `auto`, weighed only the Parquet file's decoded columns, so
+  a run whose key indexes, program and threads took it past the budget
+  answered anyway: gen-data's 200,000-row Parquet file against its CSV file
+  held 56-65 MB at `--memory 48M` to `64M`, and a 10,000-row Parquet file
+  against a 1M-row CSV file 30-38 MB at `--memory 8M`. Such a pair is now
+  refused before a page is read for what it holds for certain (the
+  Parquet file's decode as far as its pages say, a column of it in flight,
+  both key indexes, the program's own and the threads, the text file's
+  rows from a sample of it), naming a budget that answers (64M and 72M for
+  the 200,000-row pair at 1 and 16 threads, 33M for the 1M-row CSV file);
+  run, the decode keeps to what the rest leaves it, and the text file's
+  rows are counted before its index is made.
+- Under a stated budget that chooses one arena for every thread, what a
+  run held could still change from run to run with the order its threads
+  freed their blocks, as it did under a heap limit: the C library's
+  mapping size and heap top are now kept fixed there too. A Parquet file
+  of eight number columns against its CSV file at `--memory 48M` held
+  48.6-50.4 MB and holds 44.4 MB on every run.
 - A run that failed after writing some of its outputs left them at their
   names: an export file (`--export-dir`) written before a stated budget
   refused the run for its report's rows, before the report's rows ran out of
