@@ -157,6 +157,16 @@ All notable changes to this project are documented here. The format follows
   1 KB cells, all changed, report and export, 4 threads) needed 79.5 MB and
   was still refused in about one run in fifty up to 14 MB above that; it
   now answers from 67.8 MB, every run from 68 MB.
+- A stated budget (`--memory`, `COMPARA_MEMORY`) for a Parquet pair, under
+  `turbo` and on the columnar path, counted each thread by the malloc arenas
+  the process had chosen, which a library call (`compara::engine::compare`)
+  never chooses: the same files, budget and `--threads` were refused there
+  where the command line answered, and named a larger budget (gen-data's
+  200,000-row pairs at 16 threads: 108 MB where the command line named
+  52 MB, 180 MB where it named 124 MB). Each thread now counts as the
+  budget has the arenas chosen, so the refusal and the budget it names
+  depend only on the inputs, the budget and `--threads`. The command line's
+  decisions, and how many columns it decodes at once, are unchanged.
 - A run that failed after writing some of its outputs left them at their
   names: an export file (`--export-dir`) written before a stated budget
   refused the run for its report's rows, before the report's rows ran out of
@@ -235,7 +245,8 @@ All notable changes to this project are documented here. The format follows
   without one, and the budget a refusal named did not hold the run. The
   need is now weighed from the footers: the key columns (read in runs, and
   coded where both files keep a dictionary), the index and the pairs, the
-  threads (by the malloc arenas chosen, as the other engines count them), and
+  threads (as the budget has the malloc arenas chosen, as the other engines
+  count them), and
   each compared column in flight, the costliest first; the columns in
   flight under a budget are as many as it holds. What a report (`-o`)
   keeps of the changed, added and removed rows is weighed as the columns
