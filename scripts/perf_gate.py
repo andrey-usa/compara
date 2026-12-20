@@ -4,6 +4,8 @@
     perf_gate.py --head BIN [--base BIN] --small A B --large A B
                  [--json A B [--json-spaced A B]]
                  [--parquet A B] [--parquet-plain A B]
+                 [--report A B]... [--export A B]... [--export-memory SIZE]
+                 [--output-args ARGS]
                  [--engines sortmerge,turbo] [--counter auto|perf|cachegrind]
                  [--max-ratio 5.5] [--max-growth 0.05] [--max-spaced 1.1]
                  [--require] -- COMPARE OPTIONS (keys, ignores)
@@ -43,6 +45,22 @@ decoded once per distinct value, so a cost a reader adds per value shows on
 the plain pair at several times its share of the dictionary pair, and the
 CSV and NDJSON rows, read by other code, need not show it at all.
 
+The counts above write nothing: the report and the export are code of
+their own, run after the comparison, and cost more than it does. --report
+counts a pair with `-o FILE` (an HTML report at the default --max-rows) and
+--export with `--export-dir DIR`, each by turbo and by auto, and each held
+to the growth bound; give each once per format (a CSV pair and a Parquet
+pair, say). They are compared with --output-args in place of the compare
+options, so that an ignored column can be left out and every row of
+compara-gen-data's pair differs (its updated_at): every row then goes into
+the report, whose sections are cut at --max-rows on the large pair, and into
+the export. --export-memory SIZE also counts the first --export pair by
+turbo under `--memory SIZE --threads 4`: a stated budget small enough to
+share one allocator arena between the threads, where the export writes in
+smaller blocks. The threads are fixed so that the budget's plan is the same
+on every machine. Its count varies by a few tenths of a percent, as
+sortmerge's does.
+
 turbo's counts repeat to about 0.01% between runs (threads and the
 per-process hash keys included), so its bounds hold on a busy shared
 runner. sortmerge's counts vary by a few tenths of a percent: its batch
@@ -64,8 +82,11 @@ compiler, and a head and base from two compilers are named as such. Exits
 import argparse
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -86,6 +107,18 @@ def count(counter, binary, files, args, env):
     return json.loads(p.stdout.strip().splitlines()[-1])
 
 
+def count_output(counter, binary, files, args, env, output):
+    """count() of a compare that writes a report (`-o`) or an export, into a
+    directory of its own that is removed after."""
+    scratch = tempfile.mkdtemp(prefix="perf-gate-")
+    try:
+        where = ["-o", os.path.join(scratch, "report.html")] if output == "report" else \
+            ["--export-dir", os.path.join(scratch, "export")]
+        return count(counter, binary, files, [*args, *where], env)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--head", required=True, help="the compara binary under test")
@@ -99,6 +132,15 @@ def main():
                     help="a Parquet pair with dictionary pages, counted by turbo and by auto")
     ap.add_argument("--parquet-plain", nargs=2, metavar=("A", "B"),
                     help="the --parquet rows written with plain pages")
+    ap.add_argument("--report", nargs=2, action="append", default=[], metavar=("A", "B"),
+                    help="a pair counted with -o FILE by turbo and by auto; once per format")
+    ap.add_argument("--export", nargs=2, action="append", default=[], metavar=("A", "B"),
+                    help="a pair counted with --export-dir DIR by turbo and by auto; once per format")
+    ap.add_argument("--export-memory", metavar="SIZE",
+                    help="also count the first --export pair by turbo under --memory SIZE --threads 4")
+    ap.add_argument("--output-args", metavar="ARGS",
+                    help="the compare options of --report and --export, as one string "
+                         "(default: the compare options)")
     ap.add_argument("--engines", default="sortmerge,turbo")
     ap.add_argument("--counter", default="auto", choices=["auto", "perf", "cachegrind"])
     ap.add_argument("--max-ratio", type=float, default=5.5)
@@ -110,6 +152,8 @@ def main():
     a = ap.parse_args()
     if a.json_spaced and not a.json:
         ap.error("--json-spaced is held to the --json pair: give both")
+    if a.export_memory and not a.export:
+        ap.error("--export-memory counts the first --export pair: give one")
     head_env = dict(e.split("=", 1) for e in a.env)
 
     counter = a.counter
@@ -171,6 +215,28 @@ def main():
                                f"(bound +{a.max_growth:.0%})")
             parquet_rows.append(line)
 
+    output_rows = []
+    out_args = shlex.split(a.output_args) if a.output_args is not None else a.compare_args
+    cases = [(out, files, eng, []) for out, pairs in (("report", a.report), ("export", a.export))
+             for files in pairs for eng in ("turbo", "auto")]
+    if a.export_memory:
+        cases.append(("export", a.export[0], "turbo", ["--memory", a.export_memory, "--threads", "4"]))
+    for out, files, eng, more in cases:
+        extra = [*out_args, "--engine", eng, *more]
+        kind = out + (f" --memory {a.export_memory}" if more else "")
+        fmt = {".csv": "CSV", ".parquet": "Parquet", ".ndjson": "NDJSON"}.get(
+            os.path.splitext(files[0])[1].lower(), os.path.basename(files[0]))
+        h = count_output(counter, a.head, files, extra, head_env, out)["instructions"]
+        line = [kind, fmt, eng, f"{h:,}"]
+        if a.base:
+            b = count_output(counter, a.base, files, extra, {}, out)["instructions"]
+            g = h / b - 1
+            line += [f"{b:,}", f"{g:+.2%}"]
+            if g > a.max_growth:
+                bad.append(f"{kind}, {fmt}, {eng}: {g:+.2%} instructions against the base "
+                           f"(bound +{a.max_growth:.0%})")
+        output_rows.append(line)
+
     cols = ["engine", "small", "large", "ratio"]
     if a.base:
         cols += ["base small", "base large", "change small", "change large"]
@@ -203,6 +269,15 @@ def main():
         print("| " + " | ".join(cols) + " |")
         print("|" + "---|" * len(cols))
         for r in parquet_rows:
+            print("| " + " | ".join(r) + " |")
+        print()
+    if output_rows:
+        cols = ["Writing", "pair", "engine", "head"]
+        if a.base:
+            cols += ["base", "change"]
+        print("| " + " | ".join(cols) + " |")
+        print("|" + "---|" * len(cols))
+        for r in output_rows:
             print("| " + " | ".join(r) + " |")
         print()
     for b in bad:

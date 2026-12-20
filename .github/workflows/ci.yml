@@ -160,11 +160,14 @@ jobs:
   # valgrind (exact, so a busy runner can't move them) on fixed files at two
   # sizes, for each engine, and on 200k rows of NDJSON written compactly and
   # as Python's json.dumps spaces it, and on 200k rows of Parquet written
-  # with dictionary pages and with plain pages, by turbo and by auto. Fails
-  # on more than 5% over the base, on a cost that grows faster than the
-  # rows, or on spaced NDJSON costing over 1.1 times the compact
-  # (scripts/perf_gate.py). The base is the
-  # pull request's; on a push to next the latest release, so a slowdown
+  # with dictionary pages and with plain pages, by turbo and by auto; and
+  # what writing takes, by turbo and by auto: an -o report of the 200k CSV
+  # and Parquet pairs with every row changed (its sections cut at
+  # --max-rows), and an --export-dir of 50k-row CSV and Parquet pairs, the
+  # CSV once more under a small stated --memory. Fails on more than 5% over
+  # the base, on a cost that grows faster than the rows, or on spaced NDJSON
+  # costing over 1.1 times the compact (scripts/perf_gate.py). The base is
+  # the pull request's; on a push to next the latest release, so a slowdown
   # shows at the commit that brought it; on a dispatch the tag in perf_base.
   perf-gate:
     if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_name == 'next') || inputs.perf_base != ''
@@ -229,12 +232,18 @@ jobs:
           # Every value a byte array of its own: no column chunk keeps a dictionary.
           ./target/release/compara-gen-data --rows 200k --format parquet --dict-limit 1 \
             --out-dir gate --prefix 200kpp
+          # The export writes every changed row and costs about three times
+          # the report of the same pair, so it is counted on 50k rows.
+          ./target/release/compara-gen-data --rows 50k --format parquet --out-dir gate --prefix 50kpq
       - name: Gate
         run: |
           files=(--small gate/50k_a.csv gate/50k_b.csv --large gate/200k_a.csv gate/200k_b.csv
             --json gate/200k_a.ndjson gate/200k_b.ndjson --json-spaced gate/200ksp_a.ndjson gate/200ksp_b.ndjson
             --parquet gate/200kpq_a.parquet gate/200kpq_b.parquet
-            --parquet-plain gate/200kpp_a.parquet gate/200kpp_b.parquet)
+            --parquet-plain gate/200kpp_a.parquet gate/200kpp_b.parquet
+            --report gate/200k_a.csv gate/200k_b.csv --report gate/200kpq_a.parquet gate/200kpq_b.parquet
+            --export gate/50k_a.csv gate/50k_b.csv --export gate/50kpq_a.parquet gate/50kpq_b.parquet
+            --export-memory 24M --output-args "-k account_id,txn_id")
           python3 scripts/perf_gate.py --head gate/head --base gate/base \
             --counter cachegrind --require "${files[@]}" \
             -- -k account_id,txn_id -i updated_at | tee -a "$GITHUB_STEP_SUMMARY"

@@ -81,14 +81,21 @@ on 50k and 200k generated rows a side, with turbo on 200k rows of NDJSON
 written compactly (`--format ndjson`) and as Python's `json.dumps` writes
 them by default (each line loaded and dumped again: `, ` and `: `), and with
 turbo and auto on 200k rows of Parquet written with dictionary pages
-(`--format parquet`) and with plain pages (`--dict-limit 1`), at its head and
-at its base:
+(`--format parquet`) and with plain pages (`--dict-limit 1`), and what
+writing takes, by turbo and auto: an `-o` report of the 200k CSV and Parquet
+pairs and an `--export-dir` of 50k-row CSV and Parquet pairs (`--rows 50k
+--format parquet --prefix 50kpq`), with every row changed (no `-i`, so the
+report's sections are cut at `--max-rows`), the CSV export once more under
+`--memory 24M --threads 4`, at its head and at its base:
 
 ```sh
 python3 scripts/perf_gate.py --head target/release/compara --base /path/to/base/compara \
   --small 50k_a.csv 50k_b.csv --large 200k_a.csv 200k_b.csv \
   --json 200k_a.ndjson 200k_b.ndjson --json-spaced 200ksp_a.ndjson 200ksp_b.ndjson \
   --parquet 200kpq_a.parquet 200kpq_b.parquet --parquet-plain 200kpp_a.parquet 200kpp_b.parquet \
+  --report 200k_a.csv 200k_b.csv --report 200kpq_a.parquet 200kpq_b.parquet \
+  --export 50k_a.csv 50k_b.csv --export 50kpq_a.parquet 50kpq_b.parquet \
+  --export-memory 24M --output-args "-k account_id,txn_id" \
   -- -k account_id,txn_id -i updated_at
 ```
 
