@@ -859,13 +859,7 @@ fn rows_about(text: &[u8], delimiter: u8) -> u64 {
 
 /// [`rows_about`] from `count` windows of `size` bytes.
 fn rows_in_windows(text: &[u8], delimiter: u8, count: usize, size: usize) -> u64 {
-    let span = size * count;
-    let windows: Vec<(usize, usize)> = if text.len() <= span {
-        vec![(0, text.len())]
-    } else {
-        let step = (text.len() - size) / (count - 1);
-        (0..count).map(|i| (i * step, i * step + size)).collect()
-    };
+    let windows = windows_of(text.len(), count, size);
     let end = if windows
         .iter()
         .any(|&(lo, hi)| count_byte(text, lo, hi, b'\n') > 0)
@@ -894,6 +888,147 @@ fn rows_in_windows(text: &[u8], delimiter: u8, count: usize, size: usize) -> u64
         }
     }
     (rows as u128 * text.len() as u128 / read.max(1) as u128).min(u64::MAX as u128) as u64
+}
+
+/// `count` windows of `size` bytes spread evenly over `len` bytes, or the
+/// whole of them where that is less.
+fn windows_of(len: usize, count: usize, size: usize) -> Vec<(usize, usize)> {
+    if len <= size * count {
+        vec![(0, len)]
+    } else {
+        let step = (len - size) / (count - 1);
+        (0..count).map(|i| (i * step, i * step + size)).collect()
+    }
+}
+
+/// The bytes a row's `key` cells take in the text file `input`, on average
+/// over the rows that start in [`rows_in_windows`]'s windows of it, rounded
+/// up: what the changed-row export holds of a row's keys while it orders
+/// them ([`changed_keys_held`]), weighed before the file is read. Counted as
+/// the file has them, quotes and escapes included, which is no less than a
+/// key decoded. A CSV window's first row starts past the first line end its
+/// quotes settle ([`settled_after`]); a JSON window's at the first line that
+/// opens an object where the file's first one opens ([`json_row_indent`]).
+/// `None` for a Parquet file, and where no window gives a row (a JSON array
+/// laid out on one line).
+fn key_bytes_planned(
+    input: &Input,
+    key: &[String],
+    count: usize,
+    size: usize,
+) -> Result<Option<u64>> {
+    let Input::Text {
+        slab,
+        delimiter,
+        from,
+        header,
+        ..
+    } = input
+    else {
+        return Ok(None);
+    };
+    let data = slab.data();
+    let text = data.get(*from..).unwrap_or_default();
+    let json = slab.dialect() == Dialect::Json;
+    let indent = match (json, json_row_indent(data)) {
+        (true, None) => return Ok(None),
+        (_, indent) => indent.filter(|_| json),
+    };
+    let place = crate::columns::places(header, key)?;
+    let parser = if json {
+        let mut wanted = alloc::sized(key.len(), alloc::COLUMN_NAMES)?;
+        for (name, at) in key.iter().zip(&place) {
+            wanted.push(at.map(|_| alloc::name(name)).transpose()?);
+        }
+        RowParser::json(wanted, key.len(), json_framed(data))
+    } else {
+        RowParser::csv(*delimiter, place)?
+    };
+    let windows = windows_of(text.len(), count, size);
+    let end = if json
+        || windows
+            .iter()
+            .any(|&(lo, hi)| count_byte(text, lo, hi, b'\n') > 0)
+    {
+        b'\n'
+    } else {
+        b'\r'
+    };
+    let mut fields = alloc::filled(ABSENT, key.len(), "a row's key fields")?;
+    let (mut rows, mut bytes) = (0u64, 0u64);
+    for (lo, hi) in windows {
+        let first = if lo == 0 {
+            Some(0)
+        } else if let Some(indent) = indent {
+            json_row_after(text, lo, hi, indent)
+        } else {
+            settled_after(text, lo, hi, *delimiter)
+                .and_then(|at| row_start_after(text, at, hi, *delimiter, end))
+        };
+        let Some(mut at) = first else { continue };
+        while at < hi {
+            let next = parser
+                .parse(data, from + at, data.len(), &mut fields)
+                .saturating_sub(*from);
+            if next <= at {
+                break;
+            }
+            rows += 1;
+            for &f in fields.iter() {
+                bytes += match f {
+                    TOO_LONG => MAX_FIELD_LEN,
+                    f if field::is_real(f) => field::len_of(f) as u64,
+                    _ => 0,
+                };
+            }
+            at = next;
+        }
+    }
+    Ok((rows > 0).then(|| bytes.div_ceil(rows)))
+}
+
+/// Where the first row starting past `from` in `text[..hi]` starts: just
+/// past the first `end` outside quotes, `from` being outside a field.
+fn row_start_after(text: &[u8], from: usize, hi: usize, delimiter: u8, end: u8) -> Option<usize> {
+    let (mut inside, mut at) = (false, from);
+    while at < hi {
+        let c = text[at];
+        if inside {
+            if c == b'"' {
+                if text.get(at + 1) == Some(&b'"') {
+                    at += 1;
+                } else {
+                    inside = false;
+                }
+            }
+        } else if c == end {
+            return Some(at + 1);
+        } else if c == b'"'
+            && (at == 0 || text[at - 1] == delimiter || matches!(text[at - 1], b'\n' | b'\r'))
+        {
+            inside = true;
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Where the first line of `text[lo..hi]` that opens an object `indent`
+/// spaces in starts: a JSON row, as [`json_row_indent`] reads a file's rows.
+fn json_row_after(text: &[u8], lo: usize, hi: usize, indent: usize) -> Option<usize> {
+    let mut at = lo;
+    while at < hi {
+        let line = next_of1(text, at, hi, b'\n') + 1;
+        let open = line + indent;
+        if open < hi
+            && text[line..open].iter().all(|&b| b == b' ' || b == b'\t')
+            && text[open] == b'{'
+        {
+            return Some(line);
+        }
+        at = line;
+    }
+    None
 }
 
 /// Where in `text[lo..hi]`, `lo` past the file's start, the quote state is
@@ -5241,6 +5376,21 @@ fn key_order<'k>(
     Ok(KeyOrder { words, index })
 }
 
+/// What the changed-row export holds of `rows` rows' keys of `cells` cells
+/// each, `bytes` of key text between them, while it orders them and writes
+/// the file ([`export_changed`]): eight bytes a cell (where each ends) and
+/// eight a row (the order's words), with the text. Counted at sixteen a cell
+/// and four a row, which covers that at any number of key columns and is the
+/// count the budget's refusals were measured against. Weighed before the
+/// files are read too, for as many rows as the smaller file has
+/// ([`plan_text`]).
+fn changed_keys_held(rows: u64, cells: u64, bytes: u64) -> u64 {
+    rows.saturating_mul(cells)
+        .saturating_mul(16)
+        .saturating_add(bytes)
+        .saturating_add(rows.saturating_mul(4))
+}
+
 /// Writes `changed.csv` from the picks without holding the rows.
 ///
 /// The file is in key order, so the picks are ordered first from a compact
@@ -5298,17 +5448,12 @@ fn export_changed(
             }
         }
     }
-    // The keys and their order are held while the file is written: eight
-    // bytes a cell (`ends`) and eight a row (the order's words). Counted at
-    // sixteen a cell and four a row, which covers that at any number of key
-    // columns and is the count the budget's refusals were measured against.
     if let Some(room) = room {
-        room.hold(
-            (ends.len() as u64)
-                .saturating_mul(16)
-                .saturating_add(bytes.len() as u64)
-                .saturating_add((picks.len() as u64).saturating_mul(4)),
-        );
+        room.hold(changed_keys_held(
+            picks.len() as u64,
+            key_size as u64,
+            bytes.len() as u64,
+        ));
     }
     let key_at = |pick: usize, col: usize| {
         let at = pick * key_size + col;
@@ -6979,7 +7124,7 @@ fn plan_parquet(
     let flag = opt.memory.is_some();
     let human = crate::source::human;
     if parquet == 1 {
-        return plan_one_sided(inputs, needs, budget, flag, per_file, threads);
+        return plan_one_sided(inputs, needs, opt, budget, per_file, threads);
     }
     let held = |lanes: u64| {
         needs
@@ -6995,19 +7140,46 @@ fn plan_parquet(
     // run holds at its floor, not as this process chose them: a library call
     // never chooses them, and a heap limit also decides them, so the same
     // files, budget and threads plan and refuse the same everywhere.
+    let count = threads;
     let threads =
-        crate::memory::thread_need_for(budget, held(1), threads).saturating_mul(threads as u64);
+        crate::memory::thread_need_for(budget, held(1), count).saturating_mul(count as u64);
     let at = |lanes: u64| held(lanes).saturating_add(threads);
     let floor = at(1);
     if floor > budget {
+        // An export's changed rows' keys and the join's picks, which no
+        // count before the join gives but bounds ([`export_bound`]): the
+        // budget named holds them, so it answers; the decision does not.
+        // Joined, the decode's columns in flight are given back, and the
+        // export holds its blocks of rows ([`EXPORT_BLOCK_BYTES`]) beside
+        // what the allocator kept of the reading ([`room::RETAINED_ROW`]).
+        let (named, what) = match export_bound(inputs, opt)? {
+            Some((rows, bound)) => {
+                let joined = held(0)
+                    .saturating_add(2 * EXPORT_BLOCK_BYTES as u64)
+                    .saturating_add(room::RETAINED_ROW.saturating_mul(rows))
+                    .saturating_add(bound);
+                let at = |budget: u64| {
+                    joined.saturating_add(
+                        crate::memory::thread_need_for(budget, held(1), count)
+                            .saturating_mul(count as u64),
+                    )
+                };
+                let first = floor.max(at(budget));
+                (
+                    first.max(at(first)),
+                    ", and the export's changed rows' keys, as many as the smaller file has rows",
+                )
+            }
+            None => (floor, ""),
+        };
         return Err(Error::new(format!(
             "comparing these files with the turbo engine needs about {} MB here (every \
              compared column of both files decoded into memory, their key indexes, and one \
-             column of each at a time), more than the {} budget",
-            floor.div_ceil(1 << 20),
+             column of each at a time{what}), more than the {} budget",
+            named.div_ceil(1 << 20),
             human(budget)
         ))
-        .with_hint(budget_hint(floor, flag)));
+        .with_hint(budget_hint(named, flag)));
     }
     let lanes = match at(2) - floor {
         0 => per_file as u64,
@@ -7030,17 +7202,72 @@ fn plan_parquet(
     Ok(plan)
 }
 
+/// What an export holds once its pair is joined, beside what the plans
+/// before the reading weigh, bounded from counts: every changed row's keys
+/// while it orders them ([`changed_keys_held`]), at most as many rows as the
+/// smaller file has, their text as A's: a Parquet file's share of its key
+/// columns' decoded bound ([`parquet::Reader::need`]), a text file's as a
+/// sample of its rows has it ([`key_bytes_planned`]); and the join's picks,
+/// one a row it lists, a changed row's one for its two, with a bit a row of B
+/// ([`Pick`]). Answered with both files' rows as planned; `None` without an
+/// export, or where a text file's rows cannot be planned.
+fn export_bound(inputs: [&Input; 2], opt: &Options) -> Result<Option<(u64, u64)>> {
+    if opt.export_dir.is_none() {
+        return Ok(None);
+    }
+    let key_size = opt.key.len() as u64;
+    let mut rows = [0u64; 2];
+    for (at, input) in inputs.into_iter().enumerate() {
+        rows[at] = match input {
+            Input::Parquet { reader, .. } => reader.rows() as u64,
+            Input::Text { .. } => match text_rows_planned(input, BUDGET_WINDOWS, BUDGET_WINDOW) {
+                Some(rows) => rows,
+                None => return Ok(None),
+            },
+        };
+    }
+    let changed = rows[0].min(rows[1]);
+    let text = match inputs[0] {
+        Input::Parquet { reader, header } => {
+            let keys = crate::columns::places(header, &opt.key)?;
+            let decoded = reader.need(&keys).held.saturating_sub(
+                rows[0]
+                    .saturating_mul(key_size)
+                    .saturating_mul(size_of::<Field>() as u64),
+            );
+            u64::try_from(u128::from(decoded) * u128::from(changed) / u128::from(rows[0].max(1)))
+                .unwrap_or(u64::MAX)
+        }
+        input @ Input::Text { slab, .. } => {
+            let a_row = match key_bytes_planned(input, &opt.key, BUDGET_WINDOWS, BUDGET_WINDOW)? {
+                Some(bytes) => bytes,
+                // No row read: a row's keys are at most the row.
+                None => (slab.data().len() as u64).div_ceil(rows[0].max(1)),
+            };
+            changed.saturating_mul(a_row)
+        }
+    };
+    let picks = (rows[0] + rows[1] - changed).saturating_mul(size_of::<Pick>() as u64);
+    Ok(Some((
+        rows[0] + rows[1],
+        changed_keys_held(changed, key_size, text)
+            .saturating_add(picks)
+            .saturating_add(rows[1].div_ceil(64) * 8),
+    )))
+}
+
 /// [`plan_parquet`] for a Parquet file against a text one (`needs` holds the
 /// Parquet file's decode and key index on its side, and nothing on the text
 /// file's).
 fn plan_one_sided(
     inputs: [&Input; 2],
     needs: [Option<(parquet::Need, u64)>; 2],
+    opt: &Options,
     budget: u64,
-    flag: bool,
     per_file: usize,
     threads: usize,
 ) -> Result<Plan> {
+    let flag = opt.memory.is_some();
     let Some((need, index)) = needs.iter().flatten().next().copied() else {
         return Err(Error::new(
             "a one-sided Parquet plan without its Parquet file",
@@ -7069,15 +7296,39 @@ fn plan_one_sided(
     };
     // As for two Parquet files: each thread as the budget has the arenas
     // chosen for what the run holds at its floor.
+    let count = threads;
     let threads =
-        crate::memory::thread_need_for(budget, certain(1), threads).saturating_mul(threads as u64);
+        crate::memory::thread_need_for(budget, certain(1), count).saturating_mul(count as u64);
     let floor = certain(1).saturating_add(threads);
     let named = bound(1).saturating_add(threads);
     if floor > budget {
+        // As for two Parquet files: an export's changed rows' keys and the
+        // join's picks ([`export_bound`]), beside what the run holds joined.
+        let (named, what) = match export_bound(inputs, opt)? {
+            Some((rows, bound)) => {
+                let joined = beside
+                    .saturating_add(need.held)
+                    .saturating_add(2 * EXPORT_BLOCK_BYTES as u64)
+                    .saturating_add(room::RETAINED_ROW.saturating_mul(rows))
+                    .saturating_add(bound);
+                let at = |budget: u64| {
+                    joined.saturating_add(
+                        crate::memory::thread_need_for(budget, certain(1), count)
+                            .saturating_mul(count as u64),
+                    )
+                };
+                let first = named.max(at(budget));
+                (
+                    first.max(at(first)),
+                    ", and the export's changed rows' keys, as many as the smaller file has rows",
+                )
+            }
+            None => (named, ""),
+        };
         return Err(Error::new(format!(
             "comparing these files with the turbo engine needs about {} MB here (the Parquet \
              file's compared columns decoded into memory, one column at a time, and both files' \
-             key indexes), more than the {} budget",
+             key indexes{what}), more than the {} budget",
             named.div_ceil(1 << 20),
             crate::source::human(budget)
         ))
@@ -7175,12 +7426,14 @@ fn plan_text(
     let sweep = SWEEP_THREAD.saturating_mul(threads).min(indexes / 4);
     let held = indexes.saturating_add(read).saturating_add(sweep);
     let mut base = room::Base::of(rows, held).planned(sides, crate::Engine::Turbo, opt);
-    let what = if opt.row_lists || opt.export_dir.is_some() {
-        if opt.export_dir.is_some() {
-            base = base.and(2 * EXPORT_BLOCK_BYTES as u64);
-        }
+    let what = if opt.export_dir.is_some() {
+        base = base.and(2 * EXPORT_BLOCK_BYTES as u64);
+        "both files' key indexes, the program and its threads, and the export's changed \
+         rows' keys, as many as the smaller file has rows, before the other rows the report \
+         or export holds"
+    } else if opt.row_lists {
         "both files' key indexes, and the program and its threads, before the rows the \
-         report or export holds"
+         report holds"
     } else {
         base.retained = 0;
         "both files' key indexes, and the program and its threads"
@@ -7193,11 +7446,20 @@ fn plan_text(
     let fused = fused
         && (fused_forced()
             || room::ReportRoom::floor_need(opt, fused_base, others, kept) <= budget);
-    let need = if fused {
-        room::ReportRoom::floor(opt, fused_base, others, kept, what)?
+    let (base, kept) = if fused { (fused_base, kept) } else { (base, 0) };
+    // An export holds its changed rows' keys and the join's picks
+    // ([`export_bound`]), which no count before the join gives but bounds.
+    // The refusal's named budget holds that, so it answers; the decision
+    // does not count it, so a pair with few changed rows is not refused
+    // for keys it never holds.
+    let export = if opt.export_dir.is_some()
+        && room::ReportRoom::floor_need(opt, base, others, kept) > budget
+    {
+        export_bound(inputs, opt)?.map_or(0, |(_, bound)| bound)
     } else {
-        room::ReportRoom::floor(opt, base, others, 0, what)?
+        0
     };
+    let need = room::ReportRoom::floor(opt, base, others, kept, what, export)?;
     // Each index may take what was planned for it and half of what the
     // budget has left.
     let spare = budget.saturating_sub(need) / 2;

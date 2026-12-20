@@ -326,16 +326,22 @@ impl ReportRoom {
     /// report's writer holds or the room the allocator kept, the larger
     /// ([`ReportRoom::check`] counts the same, with the rows the lists hold,
     /// which are not known yet). The refusal names the least budget that
-    /// holds that, as [`ReportRoom::check`] names one, and `what` says what
-    /// it holds. Every figure is a count, so the same inputs, budget and
-    /// `--threads` answer or are refused the same everywhere. Answers what
-    /// the run was weighed to need, 0 without a stated budget.
+    /// holds that and `beside` more, held at its own size beside the lists
+    /// ([`ReportRoom::hold`]): what the run may hold once its inputs are
+    /// joined, bounded from counts, so that the budget named answers
+    /// rather than being refused again by [`ReportRoom::check`]. `beside`
+    /// does not decide the refusal, a bound a run may hold far less than.
+    /// `what` says what the named budget holds. Every figure is a count, so
+    /// the same inputs, budget and `--threads` answer or are refused the
+    /// same everywhere. Answers what the run was weighed to need, 0 without
+    /// a stated budget.
     pub(crate) fn floor(
         opt: &Options,
         base: Base,
         threads: u64,
         keep_16: u64,
         what: &str,
+        beside: u64,
     ) -> Result<u64> {
         let Some(room) = ReportRoom::before(opt, base, threads, keep_16) else {
             return Ok(0);
@@ -350,7 +356,7 @@ impl ReportRoom {
         if need <= room.budget {
             return Ok(need);
         }
-        let least = room.least(0, 0);
+        let least = room.least(0, beside);
         let hint = if room.flag {
             format!(": give `--memory {least}M` or more")
         } else {
