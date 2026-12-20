@@ -1927,11 +1927,13 @@ fn compressed_parts_and_spooled_inputs_are_copied_at_the_heap_limit_rather_than_
         ),
         ("gzip parts", [&plain_gz[0], &plain_gz[1]], &[], &out_flag),
         ("zstd parts", [&plain_zst[0], &plain_zst[1]], &[], &out_flag),
-        // A budget of 1 MB sends the expanded input to a temporary file.
+        // A budget of 32 MB sends the expanded input to a temporary file past
+        // its quarter, 8 MB of each side's 9 MB, and holds the pair's key
+        // indexes and threads, so it is not refused before the files are read.
         (
             "gzip expanded to disk",
             [&a_gz, &b_gz],
-            &[("COMPARA_MEMORY", "1M")],
+            &[("COMPARA_MEMORY", "32M")],
             &out_flag,
         ),
         ("gzip on standard input", [stdin, &b_gz], &[], &stdin_flag),

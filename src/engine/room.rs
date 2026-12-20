@@ -270,6 +270,81 @@ impl ReportRoom {
         }
     }
 
+    /// The room for weighing, before its inputs are read, a run whose
+    /// `base` holds what it does and `threads` threads ([`ReportRoom::floor`]);
+    /// `None` without a stated budget.
+    fn before(opt: &Options, base: Base, threads: u64, keep_16: u64) -> Option<ReportRoom> {
+        let budget = crate::memory::stated(opt.memory)?;
+        Some(ReportRoom {
+            budget,
+            flag: opt.memory.is_some(),
+            base: base.held,
+            retained: base.retained,
+            plan: base.plan,
+            threads,
+            keep_16: keep_16.min(8),
+            rows_16: 0,
+            shown: opt.row_lists.then_some(opt.max_rows as u64),
+            every: [false; 3],
+            total: AtomicU64::new(0),
+            fixed: AtomicU64::new(0),
+            bytes: Default::default(),
+            rows: Default::default(),
+            most: Default::default(),
+        })
+    }
+
+    /// What [`ReportRoom::floor`] weighs a run to need under the stated
+    /// budget, 0 without one.
+    pub(crate) fn floor_need(opt: &Options, base: Base, threads: u64, keep_16: u64) -> u64 {
+        ReportRoom::before(opt, base, threads, keep_16).map_or(0, |room| room.need(0, 0))
+    }
+
+    /// Refuses, before its inputs are read, a run whose `base` alone needs
+    /// more than a stated budget: what it holds, `threads` threads as the
+    /// budget has the arenas chosen ([`Base::plan`]), `keep_16` sixteenths of
+    /// the budget its engine sizes buffers by, and, with a report, what the
+    /// report's writer holds or the room the allocator kept, the larger
+    /// ([`ReportRoom::check`] counts the same, with the rows the lists hold,
+    /// which are not known yet). The refusal names the least budget that
+    /// holds that, as [`ReportRoom::check`] names one, and `what` says what
+    /// it holds. Every figure is a count, so the same inputs, budget and
+    /// `--threads` answer or are refused the same everywhere. Answers what
+    /// the run was weighed to need, 0 without a stated budget.
+    pub(crate) fn floor(
+        opt: &Options,
+        base: Base,
+        threads: u64,
+        keep_16: u64,
+        what: &str,
+    ) -> Result<u64> {
+        let Some(room) = ReportRoom::before(opt, base, threads, keep_16) else {
+            return Ok(0);
+        };
+        let need = room.need(0, 0);
+        if std::env::var_os("COMPARA_PHASES").is_some() {
+            eprintln!(
+                "budget floor: held {} retained {} plan {} need {need} budget {}",
+                base.held, base.retained, base.plan, room.budget
+            );
+        }
+        if need <= room.budget {
+            return Ok(need);
+        }
+        let least = room.least(0, 0);
+        let hint = if room.flag {
+            format!(": give `--memory {least}M` or more")
+        } else {
+            format!(": give `COMPARA_MEMORY={least}M` or more")
+        };
+        Err(Error::input(format!(
+            "comparing these files with the turbo engine needs about {least} MB here ({what}), \
+             more than the {} budget",
+            crate::source::human(room.budget)
+        ))
+        .with_hint(hint))
+    }
+
     /// Counts a row of `bytes` for list `slot`, and says whether the lists
     /// may still hold it: whether every row counted so far fits.
     pub(crate) fn count(&self, slot: usize, bytes: usize) -> bool {

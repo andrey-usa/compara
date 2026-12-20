@@ -837,6 +837,14 @@ fn fits_counted(
 const LINE_WINDOWS: usize = 32;
 const LINE_WINDOW: usize = 64 << 10;
 
+/// The windows a stated budget weighs two text files by before they are
+/// read ([`plan_text`]), and their size: 128 KB a file, a sixteenth of
+/// [`rows_about`]'s, so the weighing costs a percent of a 50,000-row pair's
+/// compare where reading 2 MB a file cost a fifth. gen-data's 10,000- to
+/// 1M-row files were estimated within 0.4% of their rows.
+const BUDGET_WINDOWS: usize = 16;
+const BUDGET_WINDOW: usize = 8 << 10;
+
 /// About how many rows the CSV `text` has, from `LINE_WINDOWS` windows spread
 /// evenly across it (the whole of a small file): a few megabytes read, however
 /// large the file. A row ends in `\n`, or in `\r` where a file has no `\n` at
@@ -846,14 +854,17 @@ const LINE_WINDOW: usize = 64 << 10;
 /// are counted from there, and a window whose quotes never settle it is
 /// passed over.
 fn rows_about(text: &[u8], delimiter: u8) -> u64 {
-    let span = LINE_WINDOW * LINE_WINDOWS;
+    rows_in_windows(text, delimiter, LINE_WINDOWS, LINE_WINDOW)
+}
+
+/// [`rows_about`] from `count` windows of `size` bytes.
+fn rows_in_windows(text: &[u8], delimiter: u8, count: usize, size: usize) -> u64 {
+    let span = size * count;
     let windows: Vec<(usize, usize)> = if text.len() <= span {
         vec![(0, text.len())]
     } else {
-        let step = (text.len() - LINE_WINDOW) / (LINE_WINDOWS - 1);
-        (0..LINE_WINDOWS)
-            .map(|i| (i * step, i * step + LINE_WINDOW))
-            .collect()
+        let step = (text.len() - size) / (count - 1);
+        (0..count).map(|i| (i * step, i * step + size)).collect()
     };
     let end = if windows
         .iter()
@@ -865,6 +876,13 @@ fn rows_about(text: &[u8], delimiter: u8) -> u64 {
     };
     let (mut rows, mut read) = (0u64, 0u64);
     for (lo, hi) in windows {
+        // A window without a quote is outside a field throughout: each line
+        // end is a row's, counted a word at a time rather than a byte.
+        if !text[lo..hi].contains(&b'"') {
+            rows += count_byte(text, lo, hi, end) as u64;
+            read += (hi - lo) as u64;
+            continue;
+        }
         let from = if lo == 0 {
             Some(0)
         } else {
@@ -6674,7 +6692,7 @@ impl TextRoom {
             return Ok(());
         }
         let human = crate::source::human;
-        Err(Error::new(format!(
+        Err(Error::input(format!(
             "{path}: the key index of its {} rows needs {}, more than the {} of the {} budget \
              planned for it (its rows were estimated from a sample of the file)",
             grouped(rows as u64),
@@ -6702,10 +6720,11 @@ fn budget_hint(bytes: u64, flag: bool) -> String {
 
 /// The rows a text file's key index is planned for, before the file is read:
 /// a JSON file's objects, counted when its keys were read, and a CSV file's
-/// rows estimated from windows of it ([`rows_about`]) and a sixteenth more,
-/// for an estimate a little short. The rows are counted once swept, before
+/// rows estimated from `windows` windows of `size` bytes of it
+/// ([`rows_in_windows`]) and a sixteenth more, for an estimate a little
+/// short. The rows are counted once swept, before
 /// the index is made ([`TextRoom::check`]).
-fn text_rows_planned(input: &Input) -> Option<u64> {
+fn text_rows_planned(input: &Input, windows: usize, size: usize) -> Option<u64> {
     match input {
         Input::Text {
             slab,
@@ -6716,7 +6735,8 @@ fn text_rows_planned(input: &Input) -> Option<u64> {
         } => Some(if slab.dialect() == Dialect::Json {
             *objects as u64
         } else {
-            let rows = rows_about(slab.data().get(*from..).unwrap_or_default(), *delimiter);
+            let text = slab.data().get(*from..).unwrap_or_default();
+            let rows = rows_in_windows(text, *delimiter, windows, size);
             rows.saturating_add(rows / 16)
         }),
         Input::Parquet { .. } => None,
@@ -6850,7 +6870,7 @@ fn plan_one_sided(
         let Input::Text { slab, .. } = input else {
             return None;
         };
-        let rows = text_rows_planned(input)?;
+        let rows = text_rows_planned(input, LINE_WINDOWS, LINE_WINDOW)?;
         Some(index_bytes(rows, Offsets::width(slab.data().len() as u64)))
     });
     let text = texts.iter().flatten().sum::<u64>();
@@ -6907,6 +6927,120 @@ fn plan_one_sided(
     })
 }
 
+/// Weighs two text files against the budget someone stated (`--memory`,
+/// `COMPARA_MEMORY`) before they are read, and refuses a pair it cannot
+/// hold, naming the budget that does ([`room::ReportRoom::floor`]); answers
+/// what each file's key index may hold, checked once its rows are counted,
+/// and whether the pair is joined inside A's sweep (`fused`, as asked).
+///
+/// Mapped, a text file costs the run its key index: an offset, a hash and
+/// its check, a first row and a count a row, and the table
+/// ([`index_bytes`]), for the rows a sample of it gives
+/// ([`text_rows_planned`]); a compressed or spooled file also the bytes it
+/// was read into. Besides, the run holds the program's own ([`room::Base`],
+/// whose measure has the main thread and the second file's reader in it),
+/// each other thread as the budget has the arenas chosen for it, and the
+/// sweep's lists beside the indexes ([`SWEEP_THREAD`]). With a report or an
+/// export, its lists start in the room the allocator kept of the reading
+/// ([`room::Base::retained`]), and an export's block of rows comes on top.
+///
+/// The fused join holds more: what the reading took and gave back while it
+/// makes its picks, and its copies of report rows a share of the budget
+/// ([`KEPT_SHARE`]). It is chosen for the page cache or the memory the
+/// machine has free, which a stated budget does not count, so a pair the
+/// budget holds only on the ordinary join is joined there, and a refusal
+/// weighs the ordinary join alone: the same files, budget and threads are
+/// answered or refused the same whatever the machine holds.
+/// `COMPARA_FUSED_JOIN` asks for the fused join whatever it holds, and is
+/// weighed as that.
+///
+/// On the ordinary join each file's rows are counted once swept, before its
+/// index takes its memory ([`TextRoom::check`]), so a sample that gave too
+/// few is refused there rather than held past the budget.
+fn plan_text(
+    inputs: [&Input; 2],
+    opt: &Options,
+    fused: bool,
+) -> Result<([Option<TextRoom>; 2], bool)> {
+    let Some(budget) = crate::memory::stated(opt.memory) else {
+        return Ok(([None, None], fused));
+    };
+    let mut planned = [None, None];
+    let mut sides = [crate::memory::Input::Text {
+        rows: 0,
+        columns: 0,
+        bytes: 0,
+    }; 2];
+    let (mut rows, mut indexes, mut read) = (0u64, 0u64, 0u64);
+    for (at, input) in inputs.into_iter().enumerate() {
+        let Input::Text { slab, header, .. } = input else {
+            return Ok(([None, None], fused));
+        };
+        let Some(side_rows) = text_rows_planned(input, BUDGET_WINDOWS, BUDGET_WINDOW) else {
+            return Ok(([None, None], fused));
+        };
+        let bytes = slab.data().len() as u64;
+        let index = index_bytes(side_rows, Offsets::width(bytes));
+        rows = rows.saturating_add(side_rows);
+        indexes = indexes.saturating_add(index);
+        read = read.saturating_add(slab.held());
+        planned[at] = Some(index);
+        sides[at] = crate::memory::Input::Text {
+            rows: side_rows,
+            columns: header.len() as u64,
+            bytes,
+        };
+    }
+    let threads = opt.thread_budget() as u64;
+    let sweep = SWEEP_THREAD.saturating_mul(threads).min(indexes / 4);
+    let held = indexes.saturating_add(read).saturating_add(sweep);
+    let mut base = room::Base::of(rows, held).planned(sides, crate::Engine::Turbo, opt);
+    let what = if opt.row_lists || opt.export_dir.is_some() {
+        if opt.export_dir.is_some() {
+            base = base.and(2 * EXPORT_BLOCK_BYTES as u64);
+        }
+        "both files' key indexes, and the program and its threads, before the rows the \
+         report or export holds"
+    } else {
+        base.retained = 0;
+        "both files' key indexes, and the program and its threads"
+    };
+    let others = threads.saturating_sub(2);
+    // The fused join's own: what it holds of the reading, and with a report
+    // its copies of rows.
+    let fused_base = base.and(room::RETAINED_ROW.saturating_mul(rows));
+    let kept = if opt.row_lists { 16 / KEPT_SHARE } else { 0 };
+    let fused = fused
+        && (fused_forced()
+            || room::ReportRoom::floor_need(opt, fused_base, others, kept) <= budget);
+    let need = if fused {
+        room::ReportRoom::floor(opt, fused_base, others, kept, what)?
+    } else {
+        room::ReportRoom::floor(opt, base, others, 0, what)?
+    };
+    // Each index may take what was planned for it and half of what the
+    // budget has left.
+    let spare = budget.saturating_sub(need) / 2;
+    let flag = opt.memory.is_some();
+    let texts = planned.map(|p| {
+        p.map(|index| TextRoom {
+            most: index.saturating_add(spare),
+            budget,
+            flag,
+        })
+    });
+    Ok((texts, fused))
+}
+
+/// What the text sweep holds a thread past the key indexes and the thread's
+/// stack, at most a quarter of the indexes: the chunks' lists of offsets,
+/// hashes and checks, which grow by doubling, and what the one arena they
+/// share keeps of them once copied into the index. Measured up to 0.12 MB
+/// a thread past the indexes with gen-data's 200,000-row CSV pair at 16 and
+/// 32 threads, 0.07 MB with its 1M-row pair at 32, under 0.02 MB with its
+/// 50,000-row pair.
+const SWEEP_THREAD: u64 = 128 << 10;
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -6950,8 +7084,15 @@ pub(crate) fn compare_staged(
     // join reads the two at once, half each.
     let past_memory = fused_active(a_input.text_bytes(), b_input.text_bytes(), opt, total);
     let fused = past_memory || on_disk(&a_input, &b_input, opt, total);
+    // Two text files are weighed against a stated budget here, which may
+    // keep them on the ordinary join ([`plan_text`]).
+    let (texts, fused) = plan_text([&a_input, &b_input], opt, fused)?;
+    let past_memory = past_memory && fused;
     let per_file = if fused { total } else { (total / 2).max(1) };
-    let plan = plan_parquet([&a_input, &b_input], &wanted, opt, per_file, total)?;
+    let mut plan = plan_parquet([&a_input, &b_input], &wanted, opt, per_file, total)?;
+    if texts.iter().any(Option::is_some) {
+        plan.texts = texts;
+    }
     if fused {
         // Only forced: the size gate never picks it for Parquet. A's rows are
         // joined by the text sweep, which a Parquet file does not have, so the
@@ -7363,6 +7504,35 @@ mod fit_tests {
         assert!(big.len() > LINE_WINDOW * LINE_WINDOWS);
         let est = rows_about(&big, b',');
         assert!(est.abs_diff(200_000) < 200, "{est}");
+    }
+
+    /// A window without a quote counts its line ends a word at a time: the
+    /// count is the byte-by-byte one, and the estimate from the windows the
+    /// budget reads is as near as [`rows_about`]'s.
+    #[test]
+    fn a_window_without_a_quote_counts_what_the_byte_loop_counts() {
+        for (rows, width) in [(10, 3), (1000, 37), (50_000, 41)] {
+            for end in *b"\n\r" {
+                let text = text(rows, width, end);
+                for (count, size) in [(LINE_WINDOWS, LINE_WINDOW), (BUDGET_WINDOWS, BUDGET_WINDOW)]
+                {
+                    let step = text.len().saturating_sub(size) / (count - 1);
+                    for i in 0..count {
+                        let (lo, hi) = (i * step, (i * step + size).min(text.len()));
+                        assert_eq!(
+                            count_byte(&text, lo, hi, end),
+                            row_ends(&text, lo, hi, b',', end),
+                            "{rows} rows, window {i}"
+                        );
+                    }
+                    let est = rows_in_windows(&text, b',', count, size);
+                    assert!(
+                        est.abs_diff(rows as u64) <= rows as u64 / 100,
+                        "{rows}: {est}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
