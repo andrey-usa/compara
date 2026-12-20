@@ -688,6 +688,24 @@ All notable changes to this project are documented here. The format follows
   both buffers, and each new hold replaces the last in one weighing, so a
   header that fits is read as before and one that does not is refused
   (exit 2).
+- With an export (`--export-dir`), a stated budget's refusal before the
+  files are read (`--memory`, `COMPARA_MEMORY`) named a `--memory` that the
+  export then refused again: it left out the changed rows' keys the export
+  holds while it puts them in key order, and the join's picks of them. On
+  gen-data's 200,000-row pairs whose every row changed, `turbo` at 16
+  threads named 36M for CSV and was refused again naming 46M; two Parquet
+  files named 124M, then 128M; a Parquet file against a CSV file 72M, then
+  87M. The refusal now names a budget that holds as many changed rows' keys
+  as the smaller file has rows, as long as a sample of the first file's
+  rows has them (a Parquet file's from its footer), and that budget answers:
+  50M, 134M and 89M there, for CSV, JSON and Parquet under `turbo`, and
+  under `auto` but for two Parquet files, at 1 to 32 threads. Which runs
+  answer and which are refused is unchanged. Where few rows changed, the
+  budget named is more than the run needs, by up to 15 MB on that pair. A
+  report's rows (`-o`), an export's added and removed rows, and the changed
+  rows `auto` exports from two Parquet files are known only once the files
+  are joined, so a run with many of them is still refused once more,
+  naming the budget that holds them.
 
 ## [0.9.1] - 2026-12-03
 
