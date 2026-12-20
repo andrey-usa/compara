@@ -36,6 +36,10 @@ required-features = ["bench"]
 name = "one_heap"
 harness = false
 
+[[test]]
+name = "budget_heap"
+harness = false
+
 [features]
 default = ["cloud"]
 # The benchmark harness: `cargo run --release --features bench --bin compara-bench`.

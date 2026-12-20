@@ -903,16 +903,17 @@ pub fn write_out(file: &std::fs::File) {
 /// library, it does nothing.
 pub fn one_heap_under_limit() {
     if heap_limit().is_some() {
-        one_arena();
+        one_arena(true);
     }
 }
 
 /// Has the C library keep one heap for every thread ([`one_heap_under_limit`]),
-/// limit or none: what [`arenas_for`] does where it chose one. Under a heap
-/// limit, also keeps the size from which a block is a mapping of its own and
-/// the free room the heap's top keeps where they are set ([`MAPPED_FROM`],
-/// [`TOP_KEPT`]). With another C library, nothing.
-fn one_arena() {
+/// limit or none: what [`arenas_for`] does where it chose one. With `kept`
+/// (under a heap limit or a stated budget), also keeps the size from which a
+/// block is a mapping of its own and the free room the heap's top keeps where
+/// they are set ([`MAPPED_FROM`], [`TOP_KEPT`]). With another C library,
+/// nothing.
+fn one_arena(kept: bool) {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         const M_ARENA_MAX: std::ffi::c_int = -8;
@@ -926,7 +927,7 @@ fn one_arena() {
         unsafe {
             mallopt(M_ARENA_MAX, 1);
         }
-        if heap_limit().is_some() {
+        if kept {
             // SAFETY: as above; these set the size from which a block is
             // mapped on its own and the free room the heap's top keeps, and
             // stop the allocator moving either.
@@ -938,8 +939,9 @@ fn one_arena() {
     }
 }
 
-/// Under a heap limit, the size from which a block is a mapping of its own,
-/// kept there: glibc's starting value, set explicitly so it stays.
+/// Under a heap limit, or a stated budget with one arena chosen, the size from
+/// which a block is a mapping of its own, kept there: glibc's starting value,
+/// set explicitly so it stays.
 ///
 /// Left to itself, glibc raises it to the size of each mapped block freed, up
 /// to 32 MB, so whether a later block of a few megabytes gets a mapping of its
@@ -953,11 +955,21 @@ fn one_arena() {
 /// 1,070 runs from 80.5 to 94 MB (7 of 60 at 86 MB); with the size kept, it
 /// answers from 67.8 MB, and answered in all of 1,130 runs from 68.75 to 94
 /// MB.
+///
+/// Under a stated budget (`--memory`) with one arena chosen it is kept too,
+/// for the same reason: there what a run holds is to stay under the budget
+/// on every run. A 200,000-row Parquet file of eight number columns against
+/// its CSV file at `--memory 48M` held 48.6 to 50.4 MB in 12 runs, and 44.4
+/// MB in each with the size kept; gen-data's 200,000-row Parquet file
+/// against its CSV file at `--memory 64M` held 56 to 59 MB in 119 of 120
+/// runs and 62 MB in one (66.5 MB in another), and 54 to 55 MB in all of
+/// 150 with it kept.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const MAPPED_FROM: std::ffi::c_int = 128 << 10;
 
-/// Under a heap limit, the free room the shared heap's top keeps before it
-/// is given back, kept there with [`MAPPED_FROM`]. glibc raises it with the
+/// Under a heap limit, or a stated budget with one arena chosen, the free
+/// room the shared heap's top keeps before it is given back, kept there with
+/// [`MAPPED_FROM`]. glibc raises it with the
 /// mapping size, to twice that; kept at its starting 128 KB, the heap's top
 /// was given back and taken again over 500 times in a run of the pair above
 /// at 120 MB (33 times before), and the run took 8% longer. At 1 MB it is
@@ -1131,7 +1143,10 @@ pub fn arenas_for(need: std::result::Result<u64, &'static str>, stated: Option<u
     };
     let chosen = arenas_within(heap_limit(), stated, need);
     if matches!(chosen, Arenas::One { .. }) {
-        one_arena();
+        // A stated budget is held as a heap limit is: what a run holds,
+        // freed blocks the heap keeps included, must not turn on the order
+        // its threads freed them.
+        one_arena(heap_limit().is_some() || stated.is_some());
         MAIN_ARENA_ONLY.store(alone, std::sync::atomic::Ordering::Release);
     }
     let _ = ARENAS.set(chosen);
