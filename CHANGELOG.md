@@ -706,6 +706,24 @@ All notable changes to this project are documented here. The format follows
   rows `auto` exports from two Parquet files are known only once the files
   are joined, so a run with many of them is still refused once more,
   naming the budget that holds them.
+- `auto` on two Parquet files with an export (`--export-dir`) under a stated
+  budget (`--memory`, `COMPARA_MEMORY`) held more than the budget at 32
+  threads: the export's files are encoded in blocks on every thread, and a
+  wave of 8,192-row blocks, one a thread, was every block of gen-data's
+  200,000-row pair whose every row changed, 65 MB that the budget did not
+  count. At the `--memory 215M` its refusal named, the run held 220.6 MB,
+  and under a heap limit of 215 MB (`ulimit -d`) it was refused. Blocks are
+  now written in order as they are done, while the threads encode the next
+  ones, with at most 16 blocks and 8 MB of text in flight however many
+  threads there are, counted where the compared columns kept for the export,
+  gone by then, do not already hold it: the run holds 170 MB there and
+  answers under that heap limit. The same files are written, at 4 threads in
+  about four fifths of the time the write took. And at 16 threads, a budget
+  past the run's floor such as `--memory 240M` named `--memory 152M`, which
+  was refused again naming 263M: the budget named was weighed with the run's
+  own choice of keeping the compared columns, not with the one a run under
+  it makes. It now names 263M, which answers. Which runs answer and which
+  are refused is unchanged.
 
 ## [0.9.1] - 2026-12-03
 
