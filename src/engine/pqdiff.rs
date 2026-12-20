@@ -602,8 +602,12 @@ fn budget_hint(bytes: u64, opt: &Options) -> String {
 /// ([`Need::report`]); an export's added and removed cells count the same.
 /// The export's changed cells are gathered once every column is compared, so
 /// each column counts their bytes as it finds its changed pairs, at
-/// [`EXPORT_HELD_16`]. Everything weighed is a count, so the same files,
-/// budget and `--threads` answer or are refused the same on every machine,
+/// [`EXPORT_HELD_16`]. The files are written once those are gathered, and
+/// the stash, where there was one, is gone by then: the write's blocks in
+/// flight count in its place, the larger of the two, at [`EXPORT_IN_FLIGHT`]
+/// or the cells' bytes where those are fewer. Everything weighed is a count,
+/// so the same files, budget and `--threads` answer or are refused the same
+/// on every machine,
 /// on every run and in a library call. Once the run's count passes the
 /// budget a column keeps no cells, and the refusal made once every column is
 /// counted ([`ReportRoom::check`]) names the least budget that holds them.
@@ -615,6 +619,9 @@ struct ReportRoom {
     /// The export's columns kept from the first pass, of `bytes`, under a
     /// budget of `from` or more.
     stash: Option<Stash>,
+    /// The most text the export's write holds: [`EXPORT_IN_FLIGHT`] with an
+    /// export, none without.
+    in_flight: u64,
     /// The cells the columns keep for the report and an export's added and
     /// removed rows, and the export's changed cells to come.
     cells: std::sync::atomic::AtomicU64,
@@ -624,11 +631,30 @@ struct ReportRoom {
 }
 
 /// The compared columns the export keeps from the first pass: `bytes` of
-/// them, under a budget of `from` or more.
+/// them, where the budget leaves room for them past the run's floor
+/// ([`Stash::from`]).
 #[derive(Clone, Copy)]
 struct Stash {
     bytes: u64,
-    from: u64,
+    /// The floor without its threads: what the run holds with one column in
+    /// flight ([`Need::at`]).
+    floor: u64,
+}
+
+impl Stash {
+    /// The least budget that keeps the columns, as a run under it decides:
+    /// the floor with `threads` counted as that budget has the arenas chosen
+    /// ([`need_of`]), and the columns with a quarter over. Weighed at the
+    /// budget a refusal names, not at the run's own, so the budget named is
+    /// counted as a run under it counts itself: a budget the threads were
+    /// counted an arena each under left the columns out of a smaller one
+    /// that keeps them, and that one was refused again.
+    fn from(&self, budget: u64, threads: usize) -> u64 {
+        let each = memory::thread_need_for(budget, self.floor, threads);
+        self.floor
+            .saturating_add(each.saturating_mul(threads as u64))
+            .saturating_add(self.bytes + self.bytes / 4)
+    }
 }
 
 /// What a byte of the cells a column keeps for the report counts, in
@@ -663,12 +689,15 @@ impl ReportRoom {
         let threads = memory::thread_need_for(budget, self.base, self.threads)
             .saturating_mul(self.threads as u64);
         let stash = match self.stash {
-            Some(s) if budget >= s.from => s.bytes,
+            Some(s) if budget >= s.from(budget, self.threads) => s.bytes,
             _ => 0,
         };
+        // The write comes after the gather has emptied the stash, so the
+        // stash's room holds the blocks in flight, and more blocks take more.
+        let in_flight = self.in_flight.min(cells.saturating_add(changed));
         self.base
             .saturating_add(threads)
-            .saturating_add(stash)
+            .saturating_add(stash.max(in_flight))
             .saturating_add(memory_sixteenths(cells, REPORT_HELD_16))
             .saturating_add(memory_sixteenths(changed, EXPORT_HELD_16))
     }
@@ -1631,6 +1660,48 @@ fn key_order(keys: &[Cells], n: usize, what: &str) -> Result<Vec<u32>> {
 /// hundred thousand changed rows of five million that second pass took twice
 /// as long as the first; reordering a column's few megabytes of written-out
 /// text while they are still in cache costs a fraction of it.
+/// The most rows an export block holds.
+const EXPORT_ROWS: usize = 8192;
+
+/// The most export blocks encoded and not yet written at once, however many
+/// threads: past this many lanes the file's write, not its encoding, is what
+/// they wait on.
+const EXPORT_WINDOW: usize = 16;
+
+/// The blocks of an export file in flight ([`Listed::write`]): which are
+/// taken and written, and those encoded, a slot each in the window.
+struct Turns {
+    /// The first row of the next block to take, and how many are taken.
+    next: usize,
+    taken: usize,
+    /// How many are written.
+    written: usize,
+    /// The encoded blocks not yet written, block `b` in slot `b % window`.
+    done: Vec<Option<Result<Vec<u8>>>>,
+    /// The write ended or failed: no more blocks are taken.
+    stop: bool,
+}
+
+struct Window {
+    at: Mutex<Turns>,
+    moved: std::sync::Condvar,
+}
+
+impl Window {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Turns> {
+        self.at.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait<'a>(&self, at: std::sync::MutexGuard<'a, Turns>) -> std::sync::MutexGuard<'a, Turns> {
+        self.moved.wait(at).unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The most text, as sized before it is encoded, of an export file's blocks
+/// encoded and not yet written ([`Listed::write`]), and what the write is
+/// counted at under a stated budget ([`ReportRoom`]).
+const EXPORT_IN_FLIGHT: usize = 8 << 20;
+
 struct Listed {
     /// Rows of one side, or for the changed file the matched pairs, in the
     /// order they were found.
@@ -1705,8 +1776,14 @@ impl Listed {
     /// thirty-eight fields that was a serial eighty milliseconds, as long as
     /// the second column pass. So rows are encoded in blocks on every lane, by
     /// the same writer with the same settings the header went through, and
-    /// the blocks are written in order a wave at a time, which bounds what is
-    /// held to one block per lane.
+    /// the blocks are written in order as they are done, at most
+    /// [`EXPORT_WINDOW`] in flight and [`EXPORT_IN_FLIGHT`] of text as they
+    /// are sized: a block is cut at [`EXPORT_ROWS`] rows or at its share of
+    /// that, whichever comes first, and at one row at least. Written a wave
+    /// of 8,192-row blocks a lane at a time, 32 lanes held the whole of the
+    /// 200,000-row pair's changed file at once, 65 MB that no budget counted;
+    /// in flight, the file is written while the lanes encode the blocks after
+    /// it, at 4 threads in about four fifths of the time.
     fn write(
         &self,
         dir: &ExportDir,
@@ -1715,7 +1792,6 @@ impl Listed {
         cols: &[&Cells],
         threads: usize,
     ) -> Result<()> {
-        const ROWS: usize = 8192;
         let path = &dir.path(name);
         let mut w = dir.file(name, header)?;
         w.flush()?;
@@ -1728,12 +1804,12 @@ impl Listed {
         // ("memory allocation of 4194304 bytes failed"). It is asked for
         // up front, as the block's cell bytes and a separator a field, and
         // only quoting grows it from there, checked.
-        let encode = |block: usize| -> Result<Vec<u8>> {
-            let lo = block * ROWS;
-            let hi = (lo + ROWS).min(self.order.len());
+        let sized = |lo: usize, hi: usize| -> usize {
             let fields = self.keys.iter().chain(cols.iter().copied());
-            let bytes = fields.map(|c| c.span(lo, hi)).sum::<usize>() + (hi - lo) * header.len();
-            let mut text: Vec<u8> = alloc::sized(bytes, EXPORT_BLOCK)?;
+            fields.map(|c| c.span(lo, hi)).sum::<usize>() + (hi - lo) * header.len()
+        };
+        let encode = |(lo, hi): (usize, usize)| -> Result<Vec<u8>> {
+            let mut text: Vec<u8> = alloc::sized(sized(lo, hi), EXPORT_BLOCK)?;
             let mut sink = Checked::new(&mut text, EXPORT_BLOCK);
             let mut enc = csv::Writer::from_writer(&mut sink);
             let mut record: Vec<&[u8]> = Vec::with_capacity(header.len());
@@ -1755,28 +1831,110 @@ impl Listed {
             flushed.map_err(|e| Error::new(format!("cannot write {}: {e}", path.display())))?;
             Ok(text)
         };
-        let blocks = self.order.len().div_ceil(ROWS);
-        let wave = threads.max(1);
-        let mut first = 0;
-        while first < blocks {
-            let last = (first + wave).min(blocks);
-            let encoded: Vec<Result<Vec<u8>>> = std::thread::scope(|scope| {
-                let rest: Vec<_> = (first + 1..last)
-                    .map(|b| parallel::spawn_at(scope, &encode, b))
-                    .collect();
-                let mut all = vec![encode(first)];
-                all.extend(
-                    rest.into_iter()
-                        .map(|h| h.join().unwrap_or_else(|_| Err(panicked()))),
-                );
-                all
-            });
-            for block in encoded {
-                file.write_all(&block?)
-                    .map_err(|e| Error::new(format!("cannot write {}: {e}", path.display())))?;
+        let rows = self.order.len();
+        let window = threads.clamp(1, EXPORT_WINDOW);
+        let share = (EXPORT_IN_FLIGHT / window).max(1);
+        // The rows of the block from `lo`: up to `EXPORT_ROWS`, fewer where
+        // they size past a block's share of the window, which the sizes found
+        // by halving say, as they only grow with the rows.
+        let block_end = |lo: usize| -> usize {
+            let mut hi = (lo + EXPORT_ROWS).min(rows);
+            if sized(lo, hi) > share {
+                let (mut fits, mut over) = (lo + 1, hi);
+                while over - fits > 1 {
+                    let mid = fits + (over - fits) / 2;
+                    if sized(lo, mid) <= share {
+                        fits = mid;
+                    } else {
+                        over = mid;
+                    }
+                }
+                hi = fits;
             }
-            first = last;
-        }
+            hi
+        };
+        // The blocks are taken in order, by the lanes and by this thread when
+        // the next block to write is not yet taken; none is taken more than
+        // `window` past the last one written, so what is held is that many
+        // blocks, encoded or being encoded, and this thread writes each as
+        // soon as it is there while the lanes encode those after it.
+        let line = Window {
+            at: Mutex::new(Turns {
+                next: 0,
+                taken: 0,
+                written: 0,
+                done: (0..window).map(|_| None).collect(),
+                stop: false,
+            }),
+            moved: std::sync::Condvar::new(),
+        };
+        // The next block, if the window has room for it: its number and rows.
+        let take = |at: &mut Turns| -> Option<(usize, usize, usize)> {
+            if at.stop || at.next >= rows || at.taken >= at.written + window {
+                return None;
+            }
+            let (lo, hi) = (at.next, block_end(at.next));
+            at.next = hi;
+            at.taken += 1;
+            Some((at.taken - 1, lo, hi))
+        };
+        let encoded = |lo: usize, hi: usize| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode((lo, hi))))
+                .unwrap_or_else(|_| Err(panicked()))
+        };
+        let lane = || loop {
+            let mut at = line.lock();
+            let (b, lo, hi) = loop {
+                if at.stop || at.next >= rows {
+                    return;
+                }
+                if let Some(next) = take(&mut at) {
+                    break next;
+                }
+                at = line.wait(at);
+            };
+            drop(at);
+            let text = encoded(lo, hi);
+            let mut at = line.lock();
+            at.done[b % window] = Some(text);
+            drop(at);
+            line.moved.notify_all();
+        };
+        std::thread::scope(|scope| -> Result<()> {
+            let lanes = if rows > 0 { window.min(threads) - 1 } else { 0 };
+            let _lanes: Vec<_> = (0..lanes)
+                .filter_map(|_| parallel::spawn_scoped(scope, lane).ok())
+                .collect();
+            let wrote = (|| -> Result<()> {
+                for b in 0.. {
+                    let mut at = line.lock();
+                    let text = loop {
+                        if let Some(text) = at.done[b % window].take() {
+                            drop(at);
+                            break text;
+                        }
+                        if b == at.taken {
+                            let Some((_, lo, hi)) = take(&mut at) else {
+                                return Ok(());
+                            };
+                            drop(at);
+                            break encoded(lo, hi);
+                        }
+                        at = line.wait(at);
+                    };
+                    file.write_all(&text?)
+                        .map_err(|e| Error::new(format!("cannot write {}: {e}", path.display())))?;
+                    line.lock().written = b + 1;
+                    line.moved.notify_all();
+                }
+                Ok(())
+            })();
+            // The lanes stop at the next block they would take, the write
+            // having ended or failed.
+            line.lock().stop = true;
+            line.moved.notify_all();
+            wrote
+        })?;
         file.commit()
     }
 }
@@ -2539,8 +2697,13 @@ pub(crate) fn compare_staged(
         threads,
         stash: exporting.then_some(Stash {
             bytes: stash_bytes,
-            from: floor.saturating_add(stash_bytes + stash_bytes / 4),
+            floor: floor.saturating_sub(need.threads),
         }),
+        in_flight: if exporting {
+            EXPORT_IN_FLIGHT as u64
+        } else {
+            0
+        },
         cells: std::sync::atomic::AtomicU64::new(0),
         changed: std::sync::atomic::AtomicU64::new(0),
         what: match (opt.row_lists, exporting) {
@@ -3322,6 +3485,7 @@ mod tests {
             base: 10 << 20,
             threads: 1,
             stash: None,
+            in_flight: 0,
             cells: std::sync::atomic::AtomicU64::new(0),
             changed: std::sync::atomic::AtomicU64::new(0),
             what: "the report's rows",
@@ -3351,6 +3515,38 @@ mod tests {
             other.add(cells, 0);
         }
         assert_eq!(other.check(&opt).unwrap_err().to_string(), said);
+    }
+
+    #[test]
+    fn an_export_s_write_counts_its_blocks_beside_the_cells_unless_the_stash_held_more() {
+        let budget = 1u64 << 30;
+        let room = |stash: u64| ReportRoom {
+            budget: Some(budget),
+            base: 10 << 20,
+            threads: 1,
+            stash: Some(Stash {
+                bytes: stash,
+                floor: 10 << 20,
+            }),
+            in_flight: EXPORT_IN_FLIGHT as u64,
+            cells: std::sync::atomic::AtomicU64::new(0),
+            changed: std::sync::atomic::AtomicU64::new(0),
+            what: "the export's rows",
+        };
+        let more = |room: &ReportRoom, changed: u64| {
+            room.need_at(budget, 0, changed) - room.need_at(budget, 0, 0)
+        };
+        // No stash: blocks as large as the cells they are written from, and no
+        // more than are in flight at once.
+        let none = room(0);
+        assert_eq!(more(&none, 1 << 20), (20 << 20) / 16 + (1 << 20));
+        assert_eq!(more(&none, 64 << 20), (80 << 20) + EXPORT_IN_FLIGHT as u64);
+        // A stash the budget keeps is gone by the write, and its room holds
+        // the blocks in flight.
+        let kept = room(32 << 20);
+        assert_eq!(more(&kept, 64 << 20), 80 << 20);
+        // Under a budget too small to keep it, the stash counts nothing.
+        assert_eq!(kept.need_at(40 << 20, 0, 0), none.need_at(40 << 20, 0, 0));
     }
 
     #[test]
