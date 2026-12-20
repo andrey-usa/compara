@@ -3457,6 +3457,18 @@ mod tests {
                 continue;
             };
             for which in 0..fm.names.len() {
+                // zstd decodes in C, which Miri cannot call; every other
+                // codec's pages reach the same reads, so under Miri the
+                // columns a zstd chunk holds are left to the ordinary runs.
+                if cfg!(miri)
+                    && fm.groups.iter().any(|g| {
+                        g.columns
+                            .get(which)
+                            .is_some_and(|c| codec_of(c.codec, &name).ok() == Some(Codec::Zstd))
+                    })
+                {
+                    continue;
+                }
                 let got = dictionary_values(&data, &fm, which, &name);
                 if fm
                     .groups
