@@ -1870,6 +1870,10 @@ mod tests {
     /// values can be longer than its pages, which `project`'s room stops; and
     /// its certain part never over it, prefix-shared or not.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "the fixtures are read through a file-backed memory map, which Miri does not support"
+    )]
     fn the_need_is_never_under_what_a_decode_holds() {
         let mut files = Vec::new();
         let mut dirs = vec![std::path::PathBuf::from(concat!(
