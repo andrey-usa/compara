@@ -10,17 +10,25 @@
 //! refusal named was weighed with the run's own choice of keeping the
 //! compared columns for the export, not the named budget's: at 16 threads
 //! `--memory 240M` named one that was refused once more.
+//!
+//! The threads were counted an arena each from twice what the run holds,
+//! where the command line keeps one shared up to twice its estimate of the
+//! run: at 16 threads, budgets from 195 to 258 MB were refused, naming 263
+//! MB, though the run held 162 MB with one arena.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use compara::gendata::{Compression, Format, generate_as};
 
-/// A directory of its own, with gen-data's 200,000-row Parquet files of
-/// seeds 7 (A) and 8 (B): every cell of every matched row changed, 200 rows
-/// added and 200 removed.
-fn pair() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("compara-export-threads-{}", std::process::id()));
+/// A directory of its own, named for `test`, with gen-data's 200,000-row
+/// Parquet files of seeds 7 (A) and 8 (B): every cell of every matched row
+/// changed, 200 rows added and 200 removed.
+fn pair(test: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "compara-export-threads-{test}-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a temp directory");
     // gen-data writes a pair a seed; A is seed 7's first file, B seed 8's
@@ -74,7 +82,7 @@ fn named_memory(said: &str) -> Option<String> {
 
 #[test]
 fn a_parquet_export_names_a_budget_that_answers_at_any_threads() {
-    let dir = pair();
+    let dir = pair("named");
     for threads in ["32", "16", "4", "1"] {
         // From a budget that holds nothing, and from one past the run's floor
         // that leaves out what the export's rows take where the threads are
@@ -140,6 +148,35 @@ fn a_parquet_export_names_a_budget_that_answers_at_any_threads() {
                 );
             }
         }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The library call's answer under the same options as [`run`].
+fn library(dir: &Path, threads: usize, memory: &str) -> compara::Result<compara::CompareResult> {
+    let mut opt = compara::options::Options::with_key(["account_id", "txn_id"]);
+    opt.engine = "auto".to_string();
+    opt.threads = Some(threads);
+    opt.memory = compara::memory::parse_size(memory);
+    opt.row_lists = false;
+    opt.export_dir = Some(dir.join("out").to_string_lossy().into_owned());
+    compara::engine::compare(&dir.join("a.parquet"), &dir.join("b.parquet"), &mut opt)
+}
+
+#[test]
+fn a_budget_under_which_the_arenas_are_shared_counts_its_threads_so() {
+    let dir = pair("shared");
+    // At 16 threads the command line keeps one arena for every thread under
+    // twice its estimate of the run, about 1 GB; the run holds about 162 MB.
+    for memory in ["215M", "240M", "258M"] {
+        let (code, said) = run(&dir, "16", memory);
+        assert_eq!(code, 1, "16 threads at --memory {memory}: {said}");
+        let answered = library(&dir, 16, memory);
+        assert!(
+            answered.is_ok(),
+            "16 threads at --memory {memory}, a library call: {:?}",
+            answered.err()
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

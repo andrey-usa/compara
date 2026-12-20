@@ -280,6 +280,23 @@ impl Reader {
         self.rows
     }
 
+    /// The file as [`crate::memory::estimated_need`] has it from its footer:
+    /// its rows, its columns, and what every column's pages expand to.
+    pub(super) fn figures(&self) -> crate::memory::Input {
+        let expanded = self
+            .row_groups
+            .iter()
+            .flat_map(|g| &g.chunks)
+            .fold(0u64, |sum, c| {
+                sum.saturating_add(c.total_uncompressed_size.max(0) as u64)
+            });
+        crate::memory::Input::Parquet {
+            rows: self.rows as u64,
+            columns: self.columns.len() as u64,
+            bytes: expanded,
+        }
+    }
+
     /// What the column holds, for comparing it with another file's text: its
     /// typed values are rendered in one canonical spelling (see the module
     /// notes), so only their value can be compared.

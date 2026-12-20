@@ -7136,13 +7136,14 @@ fn plan_parquet(
                     .saturating_add(need.per_column.saturating_mul(lanes))
             })
     };
-    // Each thread counts as the budget has the arenas chosen for what the
-    // run holds at its floor, not as this process chose them: a library call
-    // never chooses them, and a heap limit also decides them, so the same
-    // files, budget and threads plan and refuse the same everywhere.
+    // Each thread counts as the budget has the arenas chosen from the run's
+    // planning estimate, as the command line chooses them, not as this
+    // process chose them: a library call never chooses them, and a heap limit
+    // also decides them, so the same files, budget and threads plan and
+    // refuse the same everywhere.
     let count = threads;
-    let threads =
-        crate::memory::thread_need_for(budget, held(1), count).saturating_mul(count as u64);
+    let planned = planned(inputs, opt);
+    let threads = crate::memory::thread_need_planned(budget, planned).saturating_mul(count as u64);
     let at = |lanes: u64| held(lanes).saturating_add(threads);
     let floor = at(1);
     if floor > budget {
@@ -7160,7 +7161,7 @@ fn plan_parquet(
                     .saturating_add(bound);
                 let at = |budget: u64| {
                     joined.saturating_add(
-                        crate::memory::thread_need_for(budget, held(1), count)
+                        crate::memory::thread_need_planned(budget, planned)
                             .saturating_mul(count as u64),
                     )
                 };
@@ -7200,6 +7201,21 @@ fn plan_parquet(
         })
     });
     Ok(plan)
+}
+
+/// The planning estimate of a run on `inputs` ([`crate::memory::planned`]),
+/// each as [`crate::memory::estimated_need`] has it from the file: a Parquet
+/// file from its footer, a text file from its first and last bytes.
+fn planned(inputs: [&Input; 2], opt: &Options) -> u64 {
+    let input = |input: &Input| match input {
+        Input::Parquet { reader, .. } => reader.figures(),
+        Input::Text { slab, .. } => crate::memory::text_input(slab.data()),
+    };
+    crate::memory::planned(
+        [input(inputs[0]), input(inputs[1])],
+        crate::Engine::Turbo,
+        opt,
+    )
 }
 
 /// What an export holds once its pair is joined, beside what the plans
@@ -7295,10 +7311,10 @@ fn plan_one_sided(
             .saturating_add(need.per_column.saturating_mul(lanes))
     };
     // As for two Parquet files: each thread as the budget has the arenas
-    // chosen for what the run holds at its floor.
+    // chosen from the run's planning estimate.
     let count = threads;
-    let threads =
-        crate::memory::thread_need_for(budget, certain(1), count).saturating_mul(count as u64);
+    let plan = planned(inputs, opt);
+    let threads = crate::memory::thread_need_planned(budget, plan).saturating_mul(count as u64);
     let floor = certain(1).saturating_add(threads);
     let named = bound(1).saturating_add(threads);
     if floor > budget {
@@ -7313,7 +7329,7 @@ fn plan_one_sided(
                     .saturating_add(bound);
                 let at = |budget: u64| {
                     joined.saturating_add(
-                        crate::memory::thread_need_for(budget, certain(1), count)
+                        crate::memory::thread_need_planned(budget, plan)
                             .saturating_mul(count as u64),
                     )
                 };
@@ -8813,6 +8829,44 @@ mod check_tests {
             folds > both,
             "{folds} fold collisions, {both} with the byte too"
         );
+    }
+
+    /// The planning estimate the budget weighs to count the threads is the
+    /// command line's estimate of the same files, on as many threads: so a
+    /// budget gives each thread an arena where the command line chose them
+    /// so, for two Parquet files, two text files and one of each.
+    #[test]
+    fn the_plan_is_the_command_line_s_estimate_of_the_same_files() {
+        use crate::gendata::{Compression, Format, generate_as};
+        let dir = std::env::temp_dir().join(format!("compara-plan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pa, pb) = (dir.join("a.parquet"), dir.join("b.parquet"));
+        let (ca, cb) = (dir.join("a.csv"), dir.join("b.csv"));
+        generate_as(20_000, &pa, &pb, 7, Format::Parquet, Compression::None).unwrap();
+        generate_as(20_000, &ca, &cb, 7, Format::Csv, Compression::None).unwrap();
+        for (a, b) in [(&pa, &pb), (&ca, &cb), (&pa, &cb), (&ca, &pb)] {
+            for (threads, report, export) in [(1, false, false), (4, true, false), (16, true, true)]
+            {
+                let mut opt = Options::with_key(["account_id", "txn_id"]);
+                opt.threads = Some(threads);
+                opt.row_lists = report;
+                opt.export_dir = export.then(|| dir.join("out").to_string_lossy().into_owned());
+                let (x, y) = (Input::open(a, &opt).unwrap(), Input::open(b, &opt).unwrap());
+                let outputs = crate::memory::Outputs {
+                    report_rows: report.then_some(opt.max_rows as u64),
+                    export,
+                };
+                let cli = crate::memory::estimated_need(
+                    [&a.to_string_lossy(), &b.to_string_lossy()],
+                    crate::Engine::Auto,
+                    threads,
+                    outputs,
+                );
+                let case = format!("{} {} at {threads}", a.display(), b.display());
+                assert_eq!(Ok(planned([&x, &y], &opt)), cli, "{case}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The join's probe: a candidate whose fold matches but whose check byte

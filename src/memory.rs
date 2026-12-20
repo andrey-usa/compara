@@ -1167,15 +1167,50 @@ pub fn thread_need() -> u64 {
     arenas_chosen().map_or(need::THREAD, Arenas::thread_need)
 }
 
-/// What each of `threads` threads counts in a need weighed against the
-/// budget someone `stated`, where the run needs `held` besides its threads:
-/// as [`arenas_within`] chooses with no heap limit, from the budget and the
-/// need alone. A refusal weighed on it is the same on every machine and in a
-/// library call, where [`thread_need`] follows the arenas this process chose,
-/// which a heap limit also decides and a library call never sets.
-pub fn thread_need_for(stated: u64, held: u64, threads: usize) -> u64 {
-    let need = held.saturating_add(need::THREAD.saturating_mul(threads as u64));
-    arenas_within(None, Some(stated), Ok(need)).thread_need()
+/// What each thread counts in a need weighed against the budget someone
+/// `stated`, for a run whose planning estimate is `plan` ([`planned`]): as
+/// [`arenas_within`] chooses from that estimate with no heap limit, which is
+/// how the command line chooses the arenas before either input is read
+/// ([`arenas_for`] of [`estimated_need`]). Counts alone decide it, so a
+/// refusal weighed on it is the same on every machine and in a library call,
+/// where [`thread_need`] follows the arenas this process chose, which a heap
+/// limit also decides and a library call never sets.
+///
+/// Weighed on what the engine holds instead, the count gave each thread an
+/// arena from twice that, where the command line kept one shared up to twice
+/// its larger estimate: gen-data's 200,000-row Parquet pair with an export at
+/// 16 threads was refused from 195 to 258 MB, naming 263 MB, where it held
+/// 162 MB with one arena. The command line also counts the machine's cores
+/// where they are more than `--threads` (the report's gzip lanes): its
+/// estimate is then larger, so a budget counted here as an arena a thread may
+/// run on one shared, counted at more than it holds.
+pub fn thread_need_planned(stated: u64, plan: u64) -> u64 {
+    arenas_within(None, Some(stated), Ok(plan)).thread_need()
+}
+
+/// The planning estimate of a run of `engine` on `inputs` as they were read
+/// ([`need_of`]), on the threads `opt` gives (`--threads`, not the machine's
+/// cores), with the outputs it asks for: what [`thread_need_planned`] weighs.
+pub fn planned(inputs: [Input; 2], engine: Engine, opt: &crate::options::Options) -> u64 {
+    let outputs = Outputs {
+        report_rows: opt.row_lists.then_some(opt.max_rows as u64),
+        export: opt.export_dir.is_some(),
+    };
+    need_of(inputs, engine, opt.thread_budget(), outputs)
+}
+
+/// [`Input::Text`] of a text file's `data`, as [`estimated_need`] has it from
+/// the file: its rows as its first and last [`SAMPLE`] bytes predict them,
+/// the columns of its first line, its bytes.
+pub fn text_input(data: &[u8]) -> Input {
+    let head = &data[..data.len().min(SAMPLE)];
+    let from = data.len().saturating_sub(SAMPLE).max(SAMPLE);
+    let tail = data.get(from..).unwrap_or_default();
+    Input::Text {
+        rows: text_rows(data.len() as u64, head, tail),
+        columns: text_columns(head),
+        bytes: data.len() as u64,
+    }
 }
 
 /// How many threads this process has.

@@ -565,8 +565,8 @@ impl Need {
 /// cells take weighed as the columns go ([`ReportRoom`]), every run is
 /// covered at 1.15 times its limit or more; the gate's 200,000-row pairs at
 /// 1.26-1.47. Each thread the run may start counts as it does for the other
-/// engines: under a stated budget as that budget has the arenas chosen
-/// ([`memory::thread_need_for`]).
+/// engines: under a stated budget as that budget has the arenas chosen from
+/// the run's planning estimate ([`memory::thread_need_planned`]).
 mod need {
     /// The program's own, whatever the files.
     pub const FIXED: u64 = 3 << 20;
@@ -616,6 +616,9 @@ struct ReportRoom {
     /// [`Need::held`] without its threads, and [`Need::report`].
     base: u64,
     threads: usize,
+    /// The run's planning estimate, which chooses the arenas a budget gives
+    /// ([`memory::thread_need_planned`]).
+    plan: u64,
     /// The export's columns kept from the first pass, of `bytes`, under a
     /// budget of `from` or more.
     stash: Option<Stash>,
@@ -644,13 +647,14 @@ struct Stash {
 impl Stash {
     /// The least budget that keeps the columns, as a run under it decides:
     /// the floor with `threads` counted as that budget has the arenas chosen
-    /// ([`need_of`]), and the columns with a quarter over. Weighed at the
-    /// budget a refusal names, not at the run's own, so the budget named is
-    /// counted as a run under it counts itself: a budget the threads were
-    /// counted an arena each under left the columns out of a smaller one
-    /// that keeps them, and that one was refused again.
-    fn from(&self, budget: u64, threads: usize) -> u64 {
-        let each = memory::thread_need_for(budget, self.floor, threads);
+    /// from the planning estimate `plan` ([`need_of`]), and the columns with
+    /// a quarter over. Weighed at the budget a refusal names, not at the
+    /// run's own, so the budget named is counted as a run under it counts
+    /// itself: a budget the threads were counted an arena each under left the
+    /// columns out of a smaller one that keeps them, and that one was refused
+    /// again.
+    fn from(&self, budget: u64, threads: usize, plan: u64) -> u64 {
+        let each = memory::thread_need_planned(budget, plan);
         self.floor
             .saturating_add(each.saturating_mul(threads as u64))
             .saturating_add(self.bytes + self.bytes / 4)
@@ -686,10 +690,10 @@ fn gathered_bytes(c: Look<'_>) -> u64 {
 impl ReportRoom {
     /// What the run needs under `budget` with `cells` and `changed` counted.
     fn need_at(&self, budget: u64, cells: u64, changed: u64) -> u64 {
-        let threads = memory::thread_need_for(budget, self.base, self.threads)
-            .saturating_mul(self.threads as u64);
+        let threads =
+            memory::thread_need_planned(budget, self.plan).saturating_mul(self.threads as u64);
         let stash = match self.stash {
-            Some(s) if budget >= s.from(budget, self.threads) => s.bytes,
+            Some(s) if budget >= s.from(budget, self.threads, self.plan) => s.bytes,
             _ => 0,
         };
         // The write comes after the gather has emptied the stash, so the
@@ -766,22 +770,34 @@ fn cells_bytes(cells: &Cells) -> u64 {
     (cells.text.capacity() as u64).saturating_add((cells.ends.capacity() as u64).saturating_mul(8))
 }
 
+/// A file as [`memory::estimated_need`] has it from its footer: its rows, its
+/// columns, and what every column's pages expand to.
+fn figures(meta: &parquet::Meta) -> memory::Input {
+    memory::Input::Parquet {
+        rows: meta.rows.max(0) as u64,
+        columns: meta.names.len() as u64,
+        bytes: meta.expanded.iter().fold(0u64, |a, &e| a.saturating_add(e)),
+    }
+}
+
 /// [`Need`] for a comparison, from the footers: the key columns twice over
 /// (read in runs and joined, as a compared column is), their shared ids where
 /// both sides store a dictionary, with an id a row kept for the join.
 ///
 /// Under a budget someone `stated`, each thread counts as that budget has the
-/// arenas chosen for what the run holds with one column in flight
-/// ([`memory::thread_need_for`]), not as this process chose them, which a
-/// library call never does and a heap limit also decides: so the same files,
-/// budget and threads are refused, and named a budget, the same everywhere.
-/// With none, as the arenas chosen ([`memory::thread_need`]).
+/// arenas chosen from the run's planning estimate `plan`
+/// ([`memory::thread_need_planned`]), as the command line chooses them, not
+/// as this process chose them, which a library call never does and a heap
+/// limit also decides: so the same files, budget and threads are refused, and
+/// named a budget, the same everywhere. With none, as the arenas chosen
+/// ([`memory::thread_need`]).
 fn need_of(
     s: &ColumnSizes<'_>,
     key: &[String],
     rows: (u64, u64),
     threads: usize,
     stated: Option<u64>,
+    plan: u64,
 ) -> Result<Need> {
     let (a_rows, b_rows) = rows;
     let side = |(data, fm, meta, path): FileParts<'_>, name: &str| {
@@ -812,7 +828,7 @@ fn need_of(
         costs,
     };
     let each = match stated {
-        Some(budget) => memory::thread_need_for(budget, need.at(1), threads),
+        Some(budget) => memory::thread_need_planned(budget, plan),
         None => memory::thread_need(),
     };
     need.threads = each.saturating_mul(threads as u64);
@@ -2171,6 +2187,14 @@ pub(crate) fn compare_staged(
     } else {
         0
     };
+    // The planning estimate the command line weighs to choose the arenas,
+    // from the same footers: a budget gives each thread an arena where it
+    // chose them so.
+    let plan = memory::planned(
+        [figures(&a_meta), figures(&b_meta)],
+        crate::Engine::Auto,
+        opt,
+    );
     let need = need_of(
         &ColumnSizes {
             compared: &resolved.compared,
@@ -2182,6 +2206,7 @@ pub(crate) fn compare_staged(
         (a_rows, b_rows),
         threads,
         memory::stated(opt.memory),
+        plan,
     )?;
     // The refusal names the least budget that passes, from the same figure,
     // so it says what to do. It does not offer `--engine turbo`, which holds
@@ -2686,8 +2711,9 @@ pub(crate) fn compare_staged(
         Ok((a_col, b_col))
     };
 
-    // Each thread is counted as the budget alone has the arenas chosen, so
-    // the count is the same on every machine and in a library call.
+    // Each thread is counted as the budget has the arenas chosen from the
+    // planning estimate, so the count is the same on every machine and in a
+    // library call.
     let report_room = ReportRoom {
         budget: stated.filter(|_| opt.row_lists || exporting),
         base: need
@@ -2695,6 +2721,7 @@ pub(crate) fn compare_staged(
             .saturating_sub(need.threads)
             .saturating_add(need.report),
         threads,
+        plan,
         stash: exporting.then_some(Stash {
             bytes: stash_bytes,
             floor: floor.saturating_sub(need.threads),
@@ -3476,6 +3503,53 @@ mod tests {
         assert_eq!(need.lanes_in(1000, 0), 1);
     }
 
+    /// The figures a run plans its arenas on are the command line's of the
+    /// same file.
+    #[test]
+    fn a_footer_s_figures_are_the_command_line_s() {
+        use crate::gendata::{Compression, Format, generate_as};
+        let dir = std::env::temp_dir().join(format!("compara-figures-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.parquet"), dir.join("b.parquet"));
+        generate_as(20_000, &a, &b, 7, Format::Parquet, Compression::Zstd).unwrap();
+        for path in [&a, &b] {
+            let data = std::fs::read(path).unwrap();
+            let fm = parquet::read_file_meta(&data, "a file").unwrap();
+            let ours = figures(&parquet::read_meta(&fm));
+            assert_eq!(Ok(ours), memory::input(&path.to_string_lossy()));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Each thread counts an arena of its own only under a budget at least
+    /// twice the planning estimate, where the command line gives it one;
+    /// under any smaller budget, one shared, however far the budget is past
+    /// what the run holds.
+    #[test]
+    fn threads_count_an_arena_each_only_where_the_plan_gives_them_one() {
+        let plan = 538 << 20;
+        let room = ReportRoom {
+            budget: Some(240 << 20),
+            base: 150 << 20,
+            threads: 16,
+            plan,
+            stash: None,
+            in_flight: 0,
+            cells: std::sync::atomic::AtomicU64::new(0),
+            changed: std::sync::atomic::AtomicU64::new(0),
+            what: "the export's rows",
+        };
+        let threads = |budget: u64| room.need_at(budget, 0, 0) - (150 << 20);
+        for budget in [0, 200 << 20, 240 << 20, 2 * plan - 1] {
+            assert_eq!(
+                threads(budget),
+                16 * memory::need::THREAD_SHARED,
+                "{budget}"
+            );
+        }
+        assert_eq!(threads(2 * plan), 16 * memory::need::THREAD);
+    }
+
     #[test]
     fn a_report_past_a_stated_budget_is_refused_naming_one_that_holds_it() {
         let mut opt = Options::with_key(["id"]);
@@ -3484,6 +3558,9 @@ mod tests {
             budget,
             base: 10 << 20,
             threads: 1,
+            // Planned at 14 MB, so a budget of 28 MB or more gives the thread
+            // an arena of its own.
+            plan: 14 << 20,
             stash: None,
             in_flight: 0,
             cells: std::sync::atomic::AtomicU64::new(0),
@@ -3524,6 +3601,7 @@ mod tests {
             budget: Some(budget),
             base: 10 << 20,
             threads: 1,
+            plan: 14 << 20,
             stash: Some(Stash {
                 bytes: stash,
                 floor: 10 << 20,

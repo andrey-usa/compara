@@ -130,21 +130,17 @@ impl Base {
         }
     }
 
-    /// The base with its planning estimate: [`crate::memory::need_of`] of
-    /// `inputs` as read, by `engine` on the run's threads, with the outputs
-    /// `opt` asks for.
+    /// The base with its planning estimate ([`crate::memory::planned`]) of
+    /// `inputs` as read, by `engine`, with the threads and outputs `opt`
+    /// asks for.
     pub(crate) fn planned(
         self,
         inputs: [crate::memory::Input; 2],
         engine: crate::Engine,
         opt: &Options,
     ) -> Base {
-        let outputs = crate::memory::Outputs {
-            report_rows: opt.row_lists.then_some(opt.max_rows as u64),
-            export: opt.export_dir.is_some(),
-        };
         Base {
-            plan: crate::memory::need_of(inputs, engine, opt.thread_budget(), outputs),
+            plan: crate::memory::planned(inputs, engine, opt),
             ..self
         }
     }
@@ -222,8 +218,7 @@ impl ReportRoom {
     /// room the allocator kept and the share of the budget its engine keeps:
     /// `base` and its threads.
     fn fixed_at(&self, budget: u64) -> u64 {
-        let per_thread =
-            crate::memory::arenas_within(None, Some(budget), Ok(self.plan)).thread_need();
+        let per_thread = crate::memory::thread_need_planned(budget, self.plan);
         self.base
             .saturating_add(per_thread.saturating_mul(self.threads))
     }
