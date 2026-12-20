@@ -33,6 +33,9 @@ pub(crate) struct ReportRoom {
     /// The room the allocator kept of the reading, which the lists fill
     /// first ([`Base::retained`]).
     retained: u64,
+    /// The most the join held at once besides `base`, before the lists are
+    /// made ([`Base::join`]).
+    join: u64,
     /// The planning estimate the arenas are chosen on ([`Base::plan`]).
     plan: u64,
     /// The threads the run may start, each counted as the budget has the
@@ -103,6 +106,11 @@ pub(crate) struct Base {
     /// back ([`RETAINED_ROW`] a row). The lists are made in it before they
     /// need more, so it counts beside them as the larger of the two.
     pub retained: u64,
+    /// The most the join held at once, before the lists are made and beside
+    /// `held`: its parts' and chunks' picks, and their keys while they chose
+    /// among them, counted from what they held. It is held where the lists
+    /// are held later, so it counts beside them as the larger.
+    pub join: u64,
     /// The planning estimate of the run ([`crate::memory::need_of`]) from
     /// the inputs as read, which the budget weighs to choose the arenas, as
     /// the command line chooses them before the inputs are read: each thread
@@ -117,6 +125,7 @@ impl Base {
         Base {
             held: PROGRAM.saturating_add(held),
             retained: RETAINED_ROW.saturating_mul(rows),
+            join: 0,
             plan: 0,
         }
     }
@@ -136,6 +145,14 @@ impl Base {
         };
         Base {
             plan: crate::memory::need_of(inputs, engine, opt.thread_budget(), outputs),
+            ..self
+        }
+    }
+
+    /// The base whose join held at most `bytes` besides it ([`Base::join`]).
+    pub(crate) fn joined(self, bytes: u64) -> Base {
+        Base {
+            join: bytes,
             ..self
         }
     }
@@ -186,6 +203,7 @@ impl ReportRoom {
             flag: opt.memory.is_some(),
             base: base.held,
             retained: base.retained,
+            join: base.join,
             plan: base.plan,
             threads: opt.thread_budget() as u64,
             keep_16: keep_16.min(8),
@@ -213,7 +231,7 @@ impl ReportRoom {
     /// What the run needs besides its lists under the budget `budget`.
     fn without(&self, budget: u64) -> u64 {
         self.fixed_at(budget)
-            .saturating_add(self.retained)
+            .saturating_add(self.retained.max(self.join))
             .saturating_add(budget / 16 * self.keep_16)
     }
 
@@ -232,7 +250,7 @@ impl ReportRoom {
         // peak of a Parquet export when they were counted in it.
         let lists = writer.saturating_add(counted);
         self.fixed_at(budget)
-            .saturating_add(lists.max(self.retained))
+            .saturating_add(lists.max(self.retained).max(self.join))
             .saturating_add(fixed)
     }
 
@@ -280,6 +298,7 @@ impl ReportRoom {
             flag: opt.memory.is_some(),
             base: base.held,
             retained: base.retained,
+            join: base.join,
             plan: base.plan,
             threads,
             keep_16: keep_16.min(8),
@@ -375,8 +394,9 @@ impl ReportRoom {
         let need = self.need(lists, fixed);
         if std::env::var_os("COMPARA_PHASES").is_some() {
             eprintln!(
-                "report room: without {} counted {lists} fixed {fixed} rows {:?} need {need} budget {}",
+                "report room: without {} join {} counted {lists} fixed {fixed} rows {:?} need {need} budget {}",
                 self.without(self.budget),
+                self.join,
                 load(&self.rows),
                 self.budget
             );

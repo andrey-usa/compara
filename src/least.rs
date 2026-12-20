@@ -12,8 +12,61 @@
 //! another breaks a tie in the other's favour, as a row's place does in the
 //! sorts.
 
+use std::sync::{Condvar, Mutex, PoisonError};
+
 use crate::alloc;
 use crate::error::Result;
+
+/// How many lists, of those kept on several threads at once, may hold their
+/// keys at the same moment: each holds them only while it chooses among them
+/// ([`Least::gated`]), and waits its turn for that. What the lists hold
+/// together is then the most that many of them took, whichever they were,
+/// rather than what as many as there are threads took, at moments that turn
+/// on the threads.
+pub struct Gate {
+    width: usize,
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl Gate {
+    /// A gate that lets `n` lists, at least one, choose at once.
+    pub fn new(n: usize) -> Gate {
+        Gate {
+            width: n.max(1),
+            free: Mutex::new(n.max(1)),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// How many lists may choose at once.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Waits for a list's turn to choose, given back when the answer goes.
+    pub fn enter(&self) -> Turn<'_> {
+        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        while *free == 0 {
+            free = self
+                .freed
+                .wait(free)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *free -= 1;
+        Turn(self)
+    }
+}
+
+/// A list's turn to choose ([`Gate::enter`]).
+pub struct Turn<'g>(&'g Gate);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        *self.0.free.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.0.freed.notify_one();
+    }
+}
 
 /// Appends one key cell to `out`, encoded so that two keys' encodings, each
 /// a run of cells, compare byte by byte as the report orders keys: cell by
@@ -112,6 +165,12 @@ impl Keys {
         self.ends.len()
     }
 
+    /// The bytes the keys take where they are held: their room, not only
+    /// what is in it.
+    pub fn held(&self) -> u64 {
+        (self.bytes.capacity() + self.ends.capacity() * size_of::<usize>()) as u64
+    }
+
     pub fn get(&self, i: usize) -> &[u8] {
         let from = if i == 0 { 0 } else { self.ends[i - 1] };
         &self.bytes[from..self.ends[i]]
@@ -150,6 +209,23 @@ impl Keys {
         self.bytes.truncate(to);
         self.ends.truncate(order.len());
     }
+}
+
+/// What [`least_of`] takes beside the keys, choosing among `n` of them: a
+/// word and a place an item, a mark each to put them back in order, and the
+/// bound, which is a key.
+pub fn choosing(n: usize, keys: &Keys) -> u64 {
+    let longest = keys
+        .ends
+        .iter()
+        .scan(0, |from, &end| {
+            let len = end - *from;
+            *from = end;
+            Some(len)
+        })
+        .max()
+        .unwrap_or(0);
+    (n * (size_of::<u64>() + size_of::<u32>() + size_of::<bool>()) + longest) as u64
 }
 
 /// Which `want` of the items whose keys `keys` holds have the least keys, in
@@ -242,8 +318,8 @@ pub fn compact<T: Copy>(items: &mut Vec<T>, order: &[u32]) {
 /// A list that keeps the `want` items with the least keys of all it is
 /// offered, holding no more than [`held_most`] at a time. An item's key is
 /// encoded once: none is until the list first fills, and from then on each
-/// item held keeps its key beside it.
-pub struct Least<T> {
+/// item held keeps its key beside it, unless the list is [`Least::gated`].
+pub struct Least<'g, T> {
     want: usize,
     items: Vec<T>,
     /// The keys of `items`, once the list has been trimmed; empty before.
@@ -253,10 +329,14 @@ pub struct Least<T> {
     bound: Option<Vec<u8>>,
     /// The key of the item being offered, reused.
     key: Vec<u8>,
+    /// The most the keys took at once, choosing included ([`Least::most`]).
+    most: u64,
+    /// Where the list waits its turn to choose, holding its keys only then.
+    gate: Option<&'g Gate>,
     what: &'static str,
 }
 
-impl<T: Copy> Least<T> {
+impl<'g, T: Copy> Least<'g, T> {
     pub fn new(want: usize, what: &'static str) -> Self {
         Least {
             want: want.max(1),
@@ -264,8 +344,27 @@ impl<T: Copy> Least<T> {
             keys: Keys::default(),
             bound: None,
             key: Vec::new(),
+            most: 0,
+            gate: None,
             what,
         }
+    }
+
+    /// A list kept beside others on other threads, holding its keys only
+    /// while it chooses among them, when `gate` gives it its turn: each
+    /// choice encodes its items' keys again, rather than every item held
+    /// keeping its own. Without a gate, [`Least::new`].
+    pub fn gated(want: usize, what: &'static str, gate: Option<&'g Gate>) -> Self {
+        Least {
+            gate,
+            ..Least::new(want, what)
+        }
+    }
+
+    /// The most bytes the list's keys took at once, while it chose among them
+    /// included: a count of what it held, the same on every run.
+    pub fn most(&self) -> u64 {
+        self.most.max(self.keys.held())
     }
 
     /// Offers `item`, whose encoded key `key` appends to a buffer.
@@ -281,7 +380,9 @@ impl<T: Copy> Least<T> {
             if self.key >= *bound {
                 return Ok(());
             }
-            self.keys.push(&self.key, self.what)?;
+            if self.gate.is_none() {
+                self.keys.push(&self.key, self.what)?;
+            }
         }
         alloc::push_upto(&mut self.items, item, most, self.what)?;
         if self.items.len() >= most {
@@ -294,28 +395,43 @@ impl<T: Copy> Least<T> {
         if self.items.len() <= self.want {
             return Ok(());
         }
-        if self.keys.len() < self.items.len() {
-            debug_assert_eq!(self.keys.len(), 0);
+        let _turn = self.gate.map(Gate::enter);
+        // Every item's keys or none: an encoding refused room part way is
+        // started again.
+        if self.keys.len() != self.items.len() {
+            self.keys = Keys::default();
             for item in &self.items {
                 self.keys.push_with(self.what, |out| key(item, out))?;
             }
         }
+        self.most = self
+            .most
+            .max(self.keys.held() + choosing(self.items.len(), &self.keys));
         if let Some((order, bound)) = least_of(&self.keys, self.want, self.what)? {
             compact(&mut self.items, &order);
             self.keys.compact(&order);
             self.bound = Some(bound);
+        }
+        if self.gate.is_some() {
+            self.keys = Keys::default();
         }
         Ok(())
     }
 
     /// The `want` least items offered (all of them where there were no more),
     /// in the order they were offered.
-    pub fn finish(
+    pub fn finish(self, key: &mut impl FnMut(&T, &mut Vec<u8>) -> Result<()>) -> Result<Vec<T>> {
+        self.finish_counted(key).map(|(items, _)| items)
+    }
+
+    /// [`Least::finish`], and the most its keys took ([`Least::most`]).
+    pub fn finish_counted(
         mut self,
         key: &mut impl FnMut(&T, &mut Vec<u8>) -> Result<()>,
-    ) -> Result<Vec<T>> {
+    ) -> Result<(Vec<T>, u64)> {
         self.trim(key)?;
-        Ok(self.items)
+        let most = self.most();
+        Ok((self.items, most))
     }
 }
 
@@ -376,6 +492,54 @@ mod tests {
                 "want {want}"
             );
         }
+    }
+
+    #[test]
+    fn a_gated_list_keeps_what_an_ungated_one_does_holding_no_keys_between_choices() {
+        let keys: Vec<u32> = (0..500u32).map(|i| (i * 7919) % 500).collect();
+        let gate = Gate::new(1);
+        for want in [1, 2, 7, 64, 249, 250, 499, 500, 600] {
+            let mut key = |k: &u32, out: &mut Vec<u8>| {
+                encode_cell(out, Some(format!("{k:05}").as_bytes()), "test")
+            };
+            let mut plain = Least::new(want, "test");
+            let mut gated = Least::gated(want, "test", Some(&gate));
+            for &k in &keys {
+                plain.offer(k, &mut key).unwrap();
+                gated.offer(k, &mut key).unwrap();
+                assert_eq!(gated.keys.len(), 0, "want {want}");
+            }
+            // Each choice counted at what it held: its keys while it chose.
+            let chose = keys.len() >= held_most(want);
+            assert_eq!(gated.most() > 0, chose, "want {want}");
+            assert_eq!(
+                plain.finish(&mut key).unwrap(),
+                gated.finish(&mut key).unwrap(),
+                "want {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_gate_lets_no_more_lists_choose_at_once_than_its_width() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let gate = Gate::new(3);
+        let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..20 {
+                        let _turn = gate.enter();
+                        let at = now.fetch_add(1, Ordering::SeqCst) + 1;
+                        most.fetch_max(at, Ordering::SeqCst);
+                        std::thread::yield_now();
+                        now.fetch_sub(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert!(most.load(Ordering::SeqCst) <= gate.width());
+        assert_eq!(now.load(Ordering::SeqCst), 0);
     }
 
     #[test]

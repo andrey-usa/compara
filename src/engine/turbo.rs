@@ -65,7 +65,7 @@ use crate::engine::room::{self, ReportRoom, TURBO_ROWS_16};
 use crate::engine::sortmerge::{ADDED, Capped as ReportList, PackedReport, REMOVED};
 use crate::error::{Error, Result};
 use crate::keyhash;
-use crate::least::{self, Least};
+use crate::least::{self, Gate, Least};
 use crate::options::{Engine, Options};
 use crate::parallel;
 use crate::phases::Phases;
@@ -3107,6 +3107,8 @@ struct Capped {
     keep: bool,
     /// What a refusal to grow the list names.
     what: &'static str,
+    /// The most the keys it chose its picks by took at once ([`Least::most`]).
+    keys_most: u64,
 }
 
 impl Capped {
@@ -3118,6 +3120,7 @@ impl Capped {
             total: 0,
             keep,
             what,
+            keys_most: 0,
         }
     }
 
@@ -3163,7 +3166,7 @@ impl Capped {
                 }
                 out.total += total;
             }
-            out.held = least.finish(&mut key)?;
+            (out.held, out.keys_most) = least.finish_counted(&mut key)?;
             return Ok(out);
         }
         let most = if keep {
@@ -3179,6 +3182,23 @@ impl Capped {
         }
         Ok(out)
     }
+}
+
+/// How many of the join's parts and chunks may choose their least keys at
+/// once under a stated budget ([`JoinCtx::gate`]), each holding every pick's
+/// key while it does. The budget counts that many parts' most
+/// ([`room::Base::join`]). On the 1M-row pair, every row changed, at 16
+/// threads and `--max-rows` 20,000 (each part 62,500 rows, its keys 3.2 MB
+/// while it chose): one at a time 59.8-60.1 MB at the peak, four 64.3-67.9,
+/// sixteen (no gate) 76-92, turning on which parts chose together.
+const CHOOSING_AT_ONCE: usize = 4;
+
+/// The most `at_once` of `each` take together: what that many parts hold
+/// at the same moment, whichever parts they are.
+fn most_at_once(each: impl Iterator<Item = u64>, at_once: usize) -> u64 {
+    let mut each: Vec<u64> = each.collect();
+    each.sort_unstable_by(|x, y| y.cmp(x));
+    each.iter().take(at_once.max(1)).sum()
 }
 
 /// The most picks a list holds: one past the cap, or every one.
@@ -3288,6 +3308,21 @@ struct PickKeys {
     bound: Option<Vec<u8>>,
     /// The key of the row being offered, reused.
     key: Vec<u8>,
+    /// The most the keys took at once, choosing included ([`PickKeys::most`]).
+    most: u64,
+}
+
+impl PickKeys {
+    /// The bytes the keys and where their rows are take: their room.
+    fn held(&self) -> u64 {
+        self.keys.held() + (self.at.capacity() * size_of::<usize>()) as u64
+    }
+
+    /// The most bytes the keys took at once, while the list chose among
+    /// them included: a count of what the part held, the same on every run.
+    fn most(&self) -> u64 {
+        self.most.max(self.held())
+    }
 }
 
 /// Where in A the `i`-th pick of a part's list is: found through A's index,
@@ -3345,7 +3380,7 @@ fn keep_pick_key(
     what: &'static str,
 ) -> bool {
     let kept = (|| {
-        if keys.bound.is_some() {
+        if keys.bound.is_some() && ctx.gate.is_none() {
             keys.keys.push(&keys.key, what)?;
         }
         if ctx.ai.is_none() {
@@ -3419,8 +3454,11 @@ fn trim_picks(
     if list.len() <= want {
         return Ok(());
     }
-    if keys.keys.len() < list.len() {
-        debug_assert_eq!(keys.keys.len(), 0);
+    let _turn = ctx.gate.as_deref().map(Gate::enter);
+    // The keys are every pick's or none: encoding them may have stopped part
+    // way, refused room, and a later choice starts them again.
+    if keys.keys.len() != list.len() {
+        keys.keys = least::Keys::default();
         for (i, &pick) in list.iter().enumerate() {
             let at = pick_at(ctx, &keys.at, i, pick);
             keys.keys.push_with(what, |out| {
@@ -3428,6 +3466,9 @@ fn trim_picks(
             })?;
         }
     }
+    keys.most = keys
+        .most
+        .max(keys.held() + least::choosing(list.len(), &keys.keys));
     if let Some((order, bound)) = least::least_of(&keys.keys, want, what)? {
         least::compact(list, &order);
         keys.keys.compact(&order);
@@ -3436,21 +3477,32 @@ fn trim_picks(
         }
         keys.bound = Some(bound);
     }
+    if ctx.gate.is_some() {
+        keys.keys = least::Keys::default();
+    }
     Ok(())
 }
 
-/// Trims a joined part's lists to their `cap + 1` least keys and lets go of
-/// where their rows are: what is merged of a part is its lists, and a part
-/// held up to twice that.
+/// Trims a joined part's lists to their `cap + 1` least keys where their
+/// keys are at hand, and lets go of the keys, noting the most they took
+/// ([`Part::keys_most`]). A list whose keys are not at hand -- it never
+/// filled, or a stated budget has its keys held only while it chooses
+/// ([`JoinCtx::gate`]) -- is left as the join left it, up to twice what it
+/// keeps: the merge keeps the `cap + 1` least keys of every part's together
+/// ([`Capped::merged`]), the same rows. Encoding every pick's key here to
+/// trim it held them all at once in each part, at moments that turned on the
+/// other threads: at 16 threads the sixteen parts of a 1M-row pair, every
+/// row changed, did so together in some runs and apart in others, and the
+/// run's peak moved by 16 MB.
 fn settle_picks(ctx: &JoinCtx, part: &mut Part) -> Result<()> {
-    if ctx.exporting {
-        return Ok(());
-    }
     for (list, keys, what) in [
         (&mut part.changed, &mut part.changed_keys, CHANGED_PICKS),
         (&mut part.removed, &mut part.removed_keys, REMOVED_PICKS),
     ] {
-        trim_picks(ctx, list, keys, what)?;
+        if !ctx.exporting && keys.keys.len() == list.len() {
+            trim_picks(ctx, list, keys, what)?;
+        }
+        part.keys_most += keys.most();
         *keys = PickKeys::default();
     }
     Ok(())
@@ -3500,6 +3552,9 @@ struct Part {
     /// What keeps `changed` and `removed` to their least keys.
     changed_keys: PickKeys,
     removed_keys: PickKeys,
+    /// The most both lists' keys took at once while the part was joined
+    /// ([`settle_picks`]).
+    keys_most: u64,
     changed_total: i64,
     removed_total: i64,
     /// The rows the report may show, copied while the fused sweep has them in
@@ -3765,6 +3820,12 @@ struct JoinCtx<'a> {
     typed: Vec<Typed>,
     /// B's rows still to be matched, where B is released as it is read.
     releases: Releases,
+    /// Under a stated budget, where a part's list waits its turn to choose its
+    /// least keys, holding them only then ([`Least::gated`]); `None` without
+    /// one, each list keeping its picks' keys once it has chosen. Boxed: held
+    /// here, its lock reordered the fields the join's inner loop reads, and
+    /// the loop took 1% more instructions on a 200,000-row pair's report.
+    gate: Option<Box<Gate>>,
 }
 
 /// The room the fused sweep's copies of report rows may take, all its parts
@@ -3924,6 +3985,7 @@ impl Part {
             removed: Vec::new(),
             changed_keys: PickKeys::default(),
             removed_keys: PickKeys::default(),
+            keys_most: 0,
             changed_total: 0,
             removed_total: 0,
             kept: Kept {
@@ -4498,6 +4560,7 @@ fn join_setup<'a>(
         json_span_proof,
         typed,
         releases,
+        gate: crate::memory::stated(opt.memory).map(|_| Box::new(Gate::new(CHOOSING_AT_ONCE))),
     };
     Ok((ctx, seen))
 }
@@ -4633,6 +4696,22 @@ fn join_tail(
 
     let b_keys = bi.first_row.len();
     let b_ways = if seen.is_empty() { 0 } else { ways_for(b_keys) };
+    // What A's parts hold until they are merged: their lists, and while each
+    // was joined, its keys. Which parts held their keys at the same moment
+    // turns on the threads, so the keys count as the most that as many parts
+    // as may hold them at once took together: as many as the gate lets
+    // choose under a stated budget, if there are as many threads, and as
+    // many as there are threads without one.
+    let picks_of = |list: &Vec<Pick>| (list.capacity() * size_of::<Pick>()) as u64;
+    let a_picks: u64 = parts
+        .iter()
+        .map(|p| picks_of(&p.changed) + picks_of(&p.removed))
+        .sum();
+    let at_once = ctx
+        .gate
+        .as_deref()
+        .map_or(threads, |gate| gate.width().min(threads));
+    let a_held_keys = most_at_once(parts.iter().map(|p| p.keys_most), at_once);
 
     // A pick's key, A's row's or B's, for the lists that keep the least keys.
     let a_key = |p: &Pick, out: &mut Vec<u8>| {
@@ -4656,8 +4735,8 @@ fn join_tail(
     let b_range = |p: usize| -> Result<Capped> {
         let mut added = Capped::new(cap, exporting, keep_picks, ADDED_PICKS);
         // A report's list keeps the least keys; an export's, every row.
-        let mut least =
-            (keep_picks && !exporting).then(|| Least::new(cap.saturating_add(1), ADDED_PICKS));
+        let mut least = (keep_picks && !exporting)
+            .then(|| Least::gated(cap.saturating_add(1), ADDED_PICKS, ctx.gate.as_deref()));
         let mut key = b_key;
         let lo = b_keys * p / b_ways;
         let hi = b_keys * (p + 1) / b_ways;
@@ -4676,7 +4755,7 @@ fn join_tail(
             }
         }
         if let Some(least) = least {
-            added.held = least.finish(&mut key)?;
+            (added.held, added.keys_most) = least.finish_counted(&mut key)?;
         }
         Ok(added)
     };
@@ -4701,6 +4780,8 @@ fn join_tail(
         .into_iter()
         .map(|(_, chunk)| chunk)
         .collect::<Result<Vec<Capped>>>()?;
+    let b_picks: u64 = chunks.iter().map(|c| picks_of(&c.held)).sum();
+    let b_held_keys = most_at_once(chunks.iter().map(|c| c.keys_most), at_once);
 
     let mut added = Capped::merged(
         cap,
@@ -4738,6 +4819,29 @@ fn join_tail(
             .map(|p| (p.removed.as_slice(), p.removed_total)),
         a_key,
     )?;
+    // The most the join held at once besides B's bitmap, in its rounds: A's
+    // parts; B's chunks beside them; and each merge, one at a time, beside
+    // what was merged before it.
+    let joined = {
+        let merged = |list: &Capped| picks_of(&list.held);
+        [
+            a_picks + a_held_keys,
+            a_picks + b_picks + b_held_keys,
+            a_picks + b_picks + merged(&added) + added.keys_most,
+            a_picks + merged(&added) + merged(&changed) + changed.keys_most,
+            a_picks + merged(&added) + merged(&changed) + merged(&removed) + removed.keys_most,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0)
+    };
+    if std::env::var_os("COMPARA_PHASES").is_some() {
+        eprintln!(
+            "join held: {joined} (A picks {a_picks} keys {a_held_keys}, \
+             B picks {b_picks} keys {b_held_keys}, merges {} {} {})",
+            added.keys_most, changed.keys_most, removed.keys_most
+        );
+    }
     let mut matched = 0i64;
     let mut changed_per = alloc::filled(0i64, nc, TALLIES)?;
     let mut blanked_per = alloc::filled(0i64, nc, TALLIES)?;
@@ -4785,7 +4889,8 @@ fn join_tail(
     let held = beside.held.saturating_add(own * times);
     let room = ReportRoom::of(
         opt,
-        report_base([(a, ai), (b, bi)], opt, exporting, held),
+        report_base([(a, ai), (b, bi)], opt, exporting, held)
+            .joined(joined.saturating_sub(picks as u64)),
         if beside.kept { 16 / KEPT_SHARE } else { 0 },
         TURBO_ROWS_16 * times,
         [false, exporting, exporting],
@@ -5416,6 +5521,16 @@ fn fused_join<'x>(
         totals.add(&swept.part);
     }
     totals.sub(&neg);
+    // What the sweep's parts' keys took while they chose, as many at once as
+    // the join's parts' ([`join_tail`]): the join after the sweep counts it.
+    totals.keys_most = most_at_once(
+        parts
+            .iter()
+            .map(|s| s.part.changed_keys.most() + s.part.removed_keys.most()),
+        ctx.gate
+            .as_deref()
+            .map_or(threads, |gate| gate.width().min(threads)),
+    );
     if ctx.keep_picks {
         totals.changed = fused_picks(&ctx, &ai, &seen, &parts, PickList::Changed)?;
         totals.removed = fused_picks(&ctx, &ai, &seen, &parts, PickList::Removed)?;
