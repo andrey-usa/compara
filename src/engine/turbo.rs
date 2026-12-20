@@ -42,6 +42,7 @@ mod text;
 mod thrift;
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -69,9 +70,8 @@ use crate::least::{self, Gate, Least};
 use crate::options::{Engine, Options};
 use crate::parallel;
 use crate::phases::Phases;
-use crate::rowstore::Packed;
 use crate::sections::{
-    ExportDir, changed_headers, finish_export, packed_result, row_headers, write_rows,
+    ExportDir, changed_headers, csv_record, packed_result, row_headers, write_rows,
 };
 
 /// Below this there is nothing to divide: finding the chunk boundaries would
@@ -5143,11 +5143,11 @@ fn export_block(opt: &Options, cells: usize) -> usize {
 const EXPORT_BLOCK_BYTES: usize = 4 << 20;
 
 /// What a cell of a block of the changed-row export is counted at, decoded:
-/// its text and the four bytes of its end, packed in its part's rows, which
-/// grow by doubling. About 12 B a cell with gen-data's 20-column rows (it was
-/// 46 B as an `Option<String>`); counted at 32 B, a block of them holds about
-/// what a block held as `String`s, so a run's peak does not rise, in four
-/// times the rows, enough to split over the threads.
+/// its text as the file has it, a comma and any quotes, in its part's bytes,
+/// which grow by doubling. About 9 B a cell with gen-data's 20-column rows
+/// (46 B as an `Option<String>`, 12 B packed with the four bytes of its
+/// end); counted at 32 B, a block of them holds less than a block held as
+/// `String`s, in four times the rows, enough to split over the threads.
 const EXPORT_CELL: usize = 32;
 
 /// The fewest rows a block of the changed-row export holds under a budget.
@@ -5166,12 +5166,87 @@ fn export_part(rows: usize, threads: usize) -> usize {
     rows.div_ceil(parts).max(1)
 }
 
+/// The key order of the changed-row export: per row, a word with its index
+/// in the low `index` bits and above them the first key's leading bytes.
+struct KeyOrder {
+    words: Vec<u64>,
+    /// The mask of a word's index bits.
+    index: u64,
+}
+
+/// Orders `rows` rows by their keys, `key_at(row, column)`, an absent key
+/// last, rows with equal keys in row order: `compare_keys`' order.
+///
+/// Each row's word carries the eight bytes of its first key that follow
+/// what every first key starts with (gen-data's `ACC-00`), as much of them
+/// as the index leaves room for, big-endian, so a comparison of two words
+/// orders most rows as their keys would, in one instruction; only rows whose
+/// words tie compare their keys. The words are monotone in the key -- a key
+/// that sorts before another never has the greater word -- so the order is
+/// the one the keys alone give. The sort of 200,000 rows by their keys
+/// compared in full was 0.41G instructions, on one thread.
+fn key_order<'k>(
+    rows: usize,
+    key_size: usize,
+    key_at: impl Fn(usize, usize) -> Option<&'k [u8]>,
+) -> Result<KeyOrder> {
+    let bits = (u64::BITS - (rows as u64).saturating_sub(1).leading_zeros()).max(1);
+    let index = (1u64 << bits) - 1;
+    // What every present first key starts with: its bytes tell no two apart.
+    let mut firsts = (0..rows).filter_map(|r| key_at(r, 0));
+    let shared = firsts.next().map_or(0, |first| {
+        firsts.fold(first.len(), |n, k| {
+            n.min(first.iter().zip(k).take_while(|(x, y)| x == y).count())
+        })
+    });
+    let lead = |row: usize| match key_at(row, 0) {
+        // Past every present key's word, and tied with the greatest, which
+        // the keys then order.
+        None => u64::MAX,
+        Some(k) => {
+            let mut w = [0u8; 8];
+            let tail = &k[shared..];
+            let n = tail.len().min(8);
+            w[..n].copy_from_slice(&tail[..n]);
+            u64::from_be_bytes(w)
+        }
+    };
+    let mut words: Vec<u64> = alloc::sized(rows, "the changed-row order")?;
+    words.extend((0..rows).map(|r| (lead(r) & !index) | r as u64));
+    let keys = |p: usize, q: usize| {
+        for col in 0..key_size {
+            let ord = match (key_at(p, col), key_at(q, col)) {
+                (None, None) => continue,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(x), Some(y)) => x.cmp(y),
+            };
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        p.cmp(&q)
+    };
+    // The words as integers first, then each run of words with the same
+    // leading bytes by the keys: the runs are short (four rows at most on
+    // gen-data's 200,000), so few keys are read. Both in place, without
+    // `sort_by`'s unchecked scratch copy of every word (see
+    // `alloc::stable_order`); the index makes every word distinct.
+    words.sort_unstable();
+    for run in words.chunk_by_mut(|x, y| (x ^ y) & !index == 0) {
+        if run.len() > 1 {
+            run.sort_unstable_by(|&x, &y| keys((x & index) as usize, (y & index) as usize));
+        }
+    }
+    Ok(KeyOrder { words, index })
+}
+
 /// Writes `changed.csv` from the picks without holding the rows.
 ///
 /// The file is in key order, so the picks are ordered first from a compact
 /// copy of their keys (the bytes of every key in one buffer, not a `String`
-/// per cell). Then each block of the order is decoded on all threads, written,
-/// and dropped. Returns the report's share of the rows: the first `max_rows + 1`
+/// per cell; [`key_order`]). Then each block of the order is decoded and
+/// formatted on all threads, written in order, and dropped. Returns the report's share of the rows: the first `max_rows + 1`
 /// in key order, packed, which is what the report keeps of an uncapped list.
 fn export_changed(
     picks: &[Pick],
@@ -5183,14 +5258,21 @@ fn export_changed(
 ) -> Result<ReportList> {
     let dir = ExportDir::of(opt)?;
     let both = changed_headers(&opt.key, sides.compared)?;
-    let mut out = dir.file("changed.csv", &both)?;
+    let path = dir.path("changed.csv");
+    // The header through the writer every export file is opened with; the
+    // rows go to the file as bytes the threads formatted (`csv_record`).
+    let mut out = dir
+        .file("changed.csv", &both)?
+        .into_inner()
+        .map_err(|e| Error::new(format!("cannot write {}: {e}", path.display())))?;
     let (key_size, nc) = (ctx.key_size, ctx.nc);
 
-    // The keys, in pick order: one buffer, and a (start, length) per key
-    // column. An absent key sorts last, as `compare_keys` has it.
-    const ABSENT_KEY: u32 = u32::MAX;
+    // The keys, in pick order: one buffer, and per key column where the
+    // cell ends in it, the top bit set where the cell is absent (it holds no
+    // bytes then). An absent key sorts last, as `compare_keys` has it.
+    const ABSENT_KEY: u64 = 1 << 63;
     let mut bytes: Vec<u8> = Vec::new();
-    let mut spans: Vec<(usize, u32)> = alloc::sized(picks.len() * key_size, "the changed keys")?;
+    let mut ends: Vec<u64> = alloc::sized(picks.len() * key_size, "the changed keys")?;
     let rows_a_block = export_block(opt, key_size + nc);
     for block in picks.chunks(rows_a_block) {
         let slices: Vec<&[Pick]> = block.chunks(export_part(block.len(), threads)).collect();
@@ -5206,48 +5288,36 @@ fn export_changed(
         for key in &keys {
             for v in key.cells(0, key.cells.len()) {
                 match v {
-                    None => spans.push((0, ABSENT_KEY)),
+                    None => ends.push(bytes.len() as u64 | ABSENT_KEY),
                     Some(s) => {
                         alloc::room(&mut bytes, s.len(), "the changed keys")?;
-                        spans.push((bytes.len(), s.len() as u32));
                         bytes.extend_from_slice(s.as_bytes());
+                        ends.push(bytes.len() as u64);
                     }
                 }
             }
         }
     }
-    // The keys and their order are held while the file is written.
+    // The keys and their order are held while the file is written: eight
+    // bytes a cell (`ends`) and eight a row (the order's words). Counted at
+    // sixteen a cell and four a row, which covers that at any number of key
+    // columns and is the count the budget's refusals were measured against.
     if let Some(room) = room {
         room.hold(
-            (spans.len() as u64)
+            (ends.len() as u64)
                 .saturating_mul(16)
                 .saturating_add(bytes.len() as u64)
                 .saturating_add((picks.len() as u64).saturating_mul(4)),
         );
     }
     let key_at = |pick: usize, col: usize| {
-        let (start, len) = spans[pick * key_size + col];
-        (len != ABSENT_KEY).then(|| &bytes[start..start + len as usize])
+        let at = pick * key_size + col;
+        let end = ends[at];
+        let start = at.checked_sub(1).map_or(0, |b| ends[b] & !ABSENT_KEY);
+        (end & ABSENT_KEY == 0).then(|| &bytes[start as usize..end as usize])
     };
-    // Rows with equal keys stay in file order: the index is the last key, so
-    // the sort is done in place, without `sort_by`'s unchecked scratch copy
-    // of every row's index (see `alloc::stable_order`).
-    let mut order: Vec<u32> = alloc::sized(picks.len(), "the changed-row order")?;
-    order.extend(0..picks.len() as u32);
-    order.sort_unstable_by(|&p, &q| {
-        for col in 0..key_size {
-            let ord = match (key_at(p as usize, col), key_at(q as usize, col)) {
-                (None, None) => continue,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (Some(x), Some(y)) => x.cmp(y),
-            };
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
-            }
-        }
-        p.cmp(&q)
-    });
+    let order = key_order(picks.len(), key_size, key_at)?;
+    let pick_of = |word: u64| picks[(word & order.index) as usize];
 
     // The report's share of the rows, and none without a report: an export
     // alone held fifty thousand changed rows nothing read.
@@ -5264,9 +5334,11 @@ fn export_changed(
     let mut items: Vec<(usize, Pick)> =
         alloc::sized(rows_a_block.min(picks.len()), "a block of changed rows")?;
     // An exported row is A's key, then each compared column's two sides.
-    let (a_width, record) = (sides.a.width, key_size + 2 * nc);
-    let part = |slice: &[(usize, Pick)]| -> Result<(Packed, ReportList)> {
-        let mut rows = Packed::new(record);
+    let a_width = sides.a.width;
+    // Each thread formats its rows as the file's own bytes, so what is left
+    // in order is their copy to the file.
+    let part = |slice: &[(usize, Pick)]| -> Result<(Vec<u8>, ReportList)> {
+        let mut rows = Vec::new();
         let mut shown = ReportList::changed(opt.max_rows, key_size).within(room);
         let mut text = RowText::default();
         for &(pos, p) in slice {
@@ -5276,7 +5348,7 @@ fn export_changed(
             let cells = (0..key_size).map(|i| text.cell(i)).chain(
                 (key_size..key_size + nc).flat_map(|i| [text.cell(i), text.cell(a_width + i)]),
             );
-            rows.push_checked(cells, "an exported row")?;
+            csv_record(&mut rows, cells, "an exported row")?;
             if pos < report_rows {
                 let pair = [(sides.a, sides.ai), (sides.b, sides.bi)];
                 text.changed(pair, sides.kept, &p, key_size, &ctx.typed, opt)?;
@@ -5286,14 +5358,9 @@ fn export_changed(
         Ok((rows, shown))
     };
     let mut at = 0usize;
-    for block in order.chunks(rows_a_block) {
+    for block in order.words.chunks(rows_a_block) {
         items.clear();
-        items.extend(
-            block
-                .iter()
-                .enumerate()
-                .map(|(i, &p)| (at + i, picks[p as usize])),
-        );
+        items.extend(block.iter().enumerate().map(|(i, &w)| (at + i, pick_of(w))));
         let slices: Vec<&[(usize, Pick)]> =
             items.chunks(export_part(items.len(), threads)).collect();
         // Nothing of a block is written before all of it is decoded, and the
@@ -5302,14 +5369,12 @@ fn export_changed(
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
         for (rows, part_shown) in &done {
-            for r in 0..rows.len() {
-                out.write_record((0..record).map(|i| rows.cell(r, i).unwrap_or("")))?;
-            }
+            out.write_all(rows).map_err(|e| Error::new(e.to_string()))?;
             shown_rows.append(part_shown)?;
         }
         at += block.len();
     }
-    finish_export(out, &dir.path("changed.csv"))?;
+    out.commit()?;
     Ok(shown_rows)
 }
 
@@ -7885,6 +7950,92 @@ mod surrogate_tests {
                     if want {
                         assert_eq!(hash(x), hash(y), "{what}: equal, hashed apart");
                     }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod key_order_tests {
+    use super::key_order;
+
+    /// The order the export wrote before its words: every key compared in
+    /// full, an absent cell last, equal keys in row order.
+    fn by_keys(keys: &[Vec<Option<Vec<u8>>>]) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_by(|&p, &q| {
+            for (x, y) in keys[p].iter().zip(&keys[q]) {
+                let ord = match (x, y) {
+                    (None, None) => continue,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (Some(x), Some(y)) => x.cmp(y),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            p.cmp(&q)
+        });
+        order
+    }
+
+    fn by_words(keys: &[Vec<Option<Vec<u8>>>], width: usize) -> Vec<usize> {
+        let at = |r: usize, c: usize| keys[r][c].as_deref();
+        let order = key_order(keys.len(), width, at).expect("room");
+        order
+            .words
+            .iter()
+            .map(|w| (w & order.index) as usize)
+            .collect()
+    }
+
+    #[test]
+    fn the_words_order_rows_as_their_keys_do() {
+        // Keys that share long starts, end in zero bytes, run past the
+        // word, repeat, are empty or absent, in one and two columns, at
+        // row counts that leave the index one bit and many.
+        let alphabet: &[&[u8]] = &[
+            b"",
+            b"\0",
+            b"a",
+            b"ab",
+            b"ACC-0000",
+            b"\xff",
+            b"z",
+            b"\xff\xff",
+        ];
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for rows in [0, 1, 2, 3, 5, 64, 1000, 5000] {
+            for width in [1, 2] {
+                for shared in [&b""[..], b"ACC-00", b"same start, longer than a word: "] {
+                    let keys: Vec<Vec<Option<Vec<u8>>>> = (0..rows)
+                        .map(|_| {
+                            (0..width)
+                                .map(|_| {
+                                    (next(9) > 0).then(|| {
+                                        let mut k = shared.to_vec();
+                                        for _ in 0..next(4) {
+                                            k.extend_from_slice(alphabet[next(alphabet.len())]);
+                                        }
+                                        k
+                                    })
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    assert_eq!(
+                        by_words(&keys, width),
+                        by_keys(&keys),
+                        "{rows} rows, {width} columns, {shared:?}"
+                    );
                 }
             }
         }

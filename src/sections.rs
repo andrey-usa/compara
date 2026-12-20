@@ -191,6 +191,72 @@ pub fn finish_export(w: csv::Writer<Output>, path: &Path) -> Result<()> {
         .commit()
 }
 
+/// Appends one record of an export file to `out`, byte for byte as the
+/// writer [`export_file`] makes writes it: fields joined by commas, a field
+/// holding a comma, a quote, a carriage return or a line feed quoted with its
+/// quotes doubled, a record of one empty field written `""`, a line feed at
+/// the end. `None` is written empty.
+///
+/// A thread formats its rows of the export into a buffer of its own with
+/// this, so only the copy of the bytes to the file is left in order; the
+/// writer's own loop, a field at a time, was the export's longest step on
+/// one thread. Grown with a check, it refuses where a row does not fit.
+pub(crate) fn csv_record<'a>(
+    out: &mut Vec<u8>,
+    fields: impl Iterator<Item = Option<&'a str>>,
+    what: &str,
+) -> Result<()> {
+    let start = out.len();
+    for (i, field) in fields.enumerate() {
+        let bytes = field.unwrap_or("").as_bytes();
+        // A comma, the field, and its quotes; every byte a quote at worst.
+        crate::alloc::room(out, 2 * bytes.len() + 3, what)?;
+        if i > 0 {
+            out.push(b',');
+        }
+        if !needs_quotes(bytes) {
+            out.extend_from_slice(bytes);
+            continue;
+        }
+        out.push(b'"');
+        let mut rest = bytes;
+        while let Some(q) = rest.iter().position(|&b| b == b'"') {
+            out.extend_from_slice(&rest[..=q]);
+            out.push(b'"');
+            rest = &rest[q + 1..];
+        }
+        out.extend_from_slice(rest);
+        out.push(b'"');
+    }
+    crate::alloc::room(out, 3, what)?;
+    if out.len() == start {
+        out.extend_from_slice(b"\"\"");
+    }
+    out.push(b'\n');
+    Ok(())
+}
+
+/// Whether a field of an export file is quoted: it holds a comma, a quote,
+/// a carriage return or a line feed. Eight bytes at a time, each tested for
+/// all four at once: a zero byte of the word xor a byte's broadcast is a
+/// match, and `(x - ONES) & !x & HIGH` is non-zero exactly when `x` has one.
+#[inline]
+fn needs_quotes(bytes: &[u8]) -> bool {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let zero = |x: u64| x.wrapping_sub(ONES) & !x & HIGH;
+    let [comma, quote, cr, lf] = (*b",\"\r\n").map(|b| ONES * u64::from(b));
+    let special = |w: [u8; 8]| {
+        let w = u64::from_le_bytes(w);
+        zero(w ^ comma) | zero(w ^ quote) | zero(w ^ cr) | zero(w ^ lf) != 0
+    };
+    let (words, tail) = bytes.as_chunks::<8>();
+    words.iter().any(|&w| special(w))
+        || tail
+            .iter()
+            .any(|b| matches!(b, b',' | b'"' | b'\r' | b'\n'))
+}
+
 fn export(dir: &ExportDir, joined: &Joined, opt: &Options, compared: &[String]) -> Result<()> {
     let (cols, both) = export_headers(opt, compared)?;
     write_rows(dir, "added.csv", &cols, joined.added.iter(), |row, i| {
@@ -245,4 +311,78 @@ pub(crate) fn write_rows<'a, R: Copy>(
         w.write_record(&record)?;
     }
     finish_export(w, &dir.path(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::csv_record;
+
+    /// What the csv crate's writer, the one every export file is opened
+    /// with, makes of one record.
+    fn by_writer(fields: &[Option<&str>]) -> Vec<u8> {
+        let mut w = csv::Writer::from_writer(Vec::new());
+        w.write_record(fields.iter().map(|f| f.unwrap_or("")))
+            .expect("a record");
+        w.into_inner().expect("flushed")
+    }
+
+    fn by_record(fields: &[Option<&str>]) -> Vec<u8> {
+        let mut out = b"before".to_vec();
+        csv_record(&mut out, fields.iter().copied(), "a test row").expect("a record");
+        out.split_off(6)
+    }
+
+    #[test]
+    fn a_record_is_written_as_the_export_writer_writes_it() {
+        let fixed: &[&[Option<&str>]] = &[
+            &[Some("")],
+            &[None],
+            &[None, None],
+            &[Some(""), None, Some("")],
+            &[Some("\"")],
+            &[
+                Some("a,b"),
+                Some("x\"y\"z"),
+                Some("line\nbreak"),
+                Some("cr\rhere"),
+            ],
+            &[
+                Some("twelve bytes"),
+                Some("exactly 8"),
+                Some("sixteen bytes ok"),
+            ],
+            &[Some(
+                "long field with no special byte at all, then a comma at the end,",
+            )],
+            &[Some("\"\"\"\""), Some("élan, naïve"), Some(" spaced ")],
+        ];
+        for fields in fixed {
+            assert_eq!(by_record(fields), by_writer(fields), "{fields:?}");
+        }
+        // Fields drawn from bytes that are each special to the writer, and
+        // from plain ones, at every length past a word or two.
+        let alphabet = ["a", ",", "\"", "\r", "\n", " ", "é", "#", "\t", "-"];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..5000 {
+            let width = 1 + next(5);
+            let texts: Vec<String> = (0..width)
+                .map(|_| {
+                    (0..next(24))
+                        .map(|_| alphabet[next(alphabet.len())])
+                        .collect()
+                })
+                .collect();
+            let fields: Vec<Option<&str>> = texts
+                .iter()
+                .map(|t| (next(6) > 0).then_some(t.as_str()))
+                .collect();
+            assert_eq!(by_record(&fields), by_writer(&fields), "{fields:?}");
+        }
+    }
 }
