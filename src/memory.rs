@@ -914,6 +914,8 @@ pub fn one_heap_under_limit() {
 /// they are set ([`MAPPED_FROM`], [`TOP_KEPT`]). With another C library,
 /// nothing.
 fn one_arena(kept: bool) {
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let _ = kept;
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         const M_ARENA_MAX: std::ffi::c_int = -8;
