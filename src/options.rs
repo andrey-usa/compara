@@ -120,6 +120,12 @@ pub struct Options {
     /// and a pair that needs more than a budget set here even one column at a
     /// time is refused; `turbo`, which decodes every compared column of a
     /// Parquet file, is refused a budget set here that cannot hold them.
+    /// What is refused, and the budget a refusal names, depend only on the
+    /// inputs, the budget and [`Options::threads`]: each thread counts as the
+    /// command line sets the process up under that budget, one malloc arena
+    /// for every thread below twice the run's need and an engine's smaller
+    /// stack. A process that gives its threads an arena each and the
+    /// runtime's stacks, as one that never chose may, can hold more.
     #[serde(skip)]
     pub memory: Option<u64>,
 

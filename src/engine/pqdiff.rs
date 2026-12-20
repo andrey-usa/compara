@@ -521,9 +521,11 @@ fn column_costs(s: &ColumnSizes<'_>) -> Result<Vec<u64>> {
 /// and each compared column's cost while it is ([`column_costs`]), from the
 /// footers, before anything is read.
 struct Need {
-    /// The key columns, their ids and index, the matched pairs, and the
-    /// program's own.
+    /// The key columns, their ids and index, the matched pairs, the
+    /// program's own and the threads.
     held: u64,
+    /// What the threads take of `held`.
+    threads: u64,
     /// The report's rows, made once every column is compared and the columns
     /// in flight are gone.
     report: u64,
@@ -563,7 +565,8 @@ impl Need {
 /// cells take weighed as the columns go ([`ReportRoom`]), every run is
 /// covered at 1.15 times its limit or more; the gate's 200,000-row pairs at
 /// 1.26-1.47. Each thread the run may start counts as it does for the other
-/// engines, by the arenas chosen ([`memory::thread_need`]).
+/// engines: under a stated budget as that budget has the arenas chosen
+/// ([`memory::thread_need_for`]).
 mod need {
     /// The program's own, whatever the files.
     pub const FIXED: u64 = 3 << 20;
@@ -737,7 +740,20 @@ fn cells_bytes(cells: &Cells) -> u64 {
 /// [`Need`] for a comparison, from the footers: the key columns twice over
 /// (read in runs and joined, as a compared column is), their shared ids where
 /// both sides store a dictionary, with an id a row kept for the join.
-fn need_of(s: &ColumnSizes<'_>, key: &[String], rows: (u64, u64), threads: usize) -> Result<Need> {
+///
+/// Under a budget someone `stated`, each thread counts as that budget has the
+/// arenas chosen for what the run holds with one column in flight
+/// ([`memory::thread_need_for`]), not as this process chose them, which a
+/// library call never does and a heap limit also decides: so the same files,
+/// budget and threads are refused, and named a budget, the same everywhere.
+/// With none, as the arenas chosen ([`memory::thread_need`]).
+fn need_of(
+    s: &ColumnSizes<'_>,
+    key: &[String],
+    rows: (u64, u64),
+    threads: usize,
+    stated: Option<u64>,
+) -> Result<Need> {
     let (a_rows, b_rows) = rows;
     let side = |(data, fm, meta, path): FileParts<'_>, name: &str| {
         let at = meta.names.iter().position(|c| c == name).unwrap_or(0);
@@ -757,15 +773,22 @@ fn need_of(s: &ColumnSizes<'_>, key: &[String], rows: (u64, u64), threads: usize
     }
     let mut costs = column_costs(s)?;
     costs.sort_unstable_by(|x, y| y.cmp(x));
-    Ok(Need {
+    let mut need = Need {
         held: need::FIXED
-            .saturating_add(memory::thread_need().saturating_mul(threads as u64))
             .saturating_add(keys)
             .saturating_add(a_rows.saturating_add(b_rows).saturating_mul(need::ROW))
             .saturating_add(a_rows.min(b_rows).saturating_mul(need::PAIR)),
+        threads: 0,
         report: s.shown.saturating_mul(need::SHOWN_ROW),
         costs,
-    })
+    };
+    let each = match stated {
+        Some(budget) => memory::thread_need_for(budget, need.at(1), threads),
+        None => memory::thread_need(),
+    };
+    need.threads = each.saturating_mul(threads as u64);
+    need.held = need.held.saturating_add(need.threads);
+    Ok(need)
 }
 
 /// About what [`Ids`] takes for `n` values: the hash table's buckets, a power
@@ -2000,6 +2023,7 @@ pub(crate) fn compare_staged(
         &opt.key,
         (a_rows, b_rows),
         threads,
+        memory::stated(opt.memory),
     )?;
     // The refusal names the least budget that passes, from the same figure,
     // so it says what to do. It does not offer `--engine turbo`, which holds
@@ -2506,12 +2530,11 @@ pub(crate) fn compare_staged(
 
     // Each thread is counted as the budget alone has the arenas chosen, so
     // the count is the same on every machine and in a library call.
-    let threads_held = memory::thread_need().saturating_mul(threads as u64);
     let report_room = ReportRoom {
         budget: stated.filter(|_| opt.row_lists || exporting),
         base: need
             .held
-            .saturating_sub(threads_held)
+            .saturating_sub(need.threads)
             .saturating_add(need.report),
         threads,
         stash: exporting.then_some(Stash {
@@ -3265,6 +3288,7 @@ mod tests {
     fn the_need_counts_the_costliest_columns_in_flight_or_the_report() {
         let need = Need {
             held: 100,
+            threads: 0,
             report: 30,
             costs: vec![40, 20, 10, 5],
         };
@@ -3276,6 +3300,7 @@ mod tests {
         assert_eq!(need.at(0), 140);
         let report = Need {
             held: 100,
+            threads: 0,
             report: 70,
             costs: vec![40, 20],
         };

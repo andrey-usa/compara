@@ -6692,15 +6692,23 @@ fn plan_parquet(
     if parquet == 0 {
         return Ok(plan);
     }
-    let fixed = crate::memory::need::FIXED
-        .saturating_add(crate::memory::thread_need().saturating_mul(threads as u64));
-    let at = |lanes: u64| {
-        needs.iter().flatten().fold(fixed, |sum, (need, index)| {
-            sum.saturating_add(need.held)
-                .saturating_add(*index)
-                .saturating_add(need.per_column.saturating_mul(lanes))
-        })
+    let held = |lanes: u64| {
+        needs
+            .iter()
+            .flatten()
+            .fold(crate::memory::need::FIXED, |sum, (need, index)| {
+                sum.saturating_add(need.held)
+                    .saturating_add(*index)
+                    .saturating_add(need.per_column.saturating_mul(lanes))
+            })
     };
+    // Each thread counts as the budget has the arenas chosen for what the
+    // run holds at its floor, not as this process chose them: a library call
+    // never chooses them, and a heap limit also decides them, so the same
+    // files, budget and threads plan and refuse the same everywhere.
+    let threads =
+        crate::memory::thread_need_for(budget, held(1), threads).saturating_mul(threads as u64);
+    let at = |lanes: u64| held(lanes).saturating_add(threads);
     let floor = at(1);
     let flag = opt.memory.is_some();
     let human = crate::source::human;

@@ -1288,3 +1288,103 @@ fn a_codec_compara_does_not_read_is_named_with_what_to_do() {
     assert_eq!((r.meta.engine.as_str(), r.counts.changed), ("parquet", 1));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The `--memory` value after "give `--memory " in a refusal.
+fn named_memory(said: &str) -> Option<&str> {
+    let at = said.find("`--memory ")? + "`--memory ".len();
+    said[at..].split('`').next()
+}
+
+/// A stated budget refuses a Parquet pair, and names the budget that does,
+/// the same from the command line and from a library call, under turbo and
+/// on the columnar path: each thread counts as the budget has the arenas
+/// chosen, not as this process chose them, which a library call never does.
+/// Sixteen threads, where the two counts were 56 MB apart.
+#[test]
+fn a_budget_decides_a_parquet_pair_the_same_from_the_command_line_and_a_library_call() {
+    use compara::gendata::{Compression, Format, generate_as};
+
+    let dir = std::env::temp_dir().join(format!(
+        "compara-pq-budget-{}-{}",
+        std::process::id(),
+        fixture_id()
+    ));
+    std::fs::create_dir_all(&dir).expect("a temp directory");
+    let (a, b) = (dir.join("a.parquet"), dir.join("b.parquet"));
+    generate_as(20_000, &a, &b, 7, Format::Parquet, Compression::None).expect("the pair");
+    let cli = |engine: &str, memory: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_compara"))
+            .arg("compare")
+            .arg(&a)
+            .arg(&b)
+            .args(["-k", "account_id,txn_id", "--threads", "16"])
+            .args(["--engine", engine, "--memory", memory])
+            .env("COMPARA_CONTAIN", "0")
+            .env_remove("COMPARA_MEMORY")
+            .output()
+            .expect("compara runs");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let library = |engine: &str, memory: &str| {
+        let mut opt = Options::with_key(["account_id", "txn_id"]);
+        opt.engine = engine.to_string();
+        opt.threads = Some(16);
+        opt.memory = compara::memory::parse_size(memory);
+        // No report, as the command line without -o.
+        opt.row_lists = false;
+        compare(&a, &b, &mut opt)
+    };
+    for engine in ["turbo", "auto"] {
+        let (code, said) = cli(engine, "1M");
+        assert_eq!(code, 2, "{engine}: {said}");
+        let line = said.lines().find(|l| l.starts_with("error:")).unwrap();
+        let Err(err) = library(engine, "1M") else {
+            panic!("{engine}: a library call answered under 1M");
+        };
+        assert_eq!(format!("error: {err}"), line, "{engine}");
+        let memory = named_memory(line).unwrap_or_else(|| panic!("{engine}: {line}"));
+        let (code, again) = cli(engine, memory);
+        assert_eq!(code, 1, "{engine} at the named --memory {memory}: {again}");
+        if let Err(err) = library(engine, memory) {
+            panic!("{engine}: a library call at the named --memory {memory}: {err}");
+        }
+        // A heap limit, far or near, and the C library's own arena setting
+        // do not change it either.
+        #[cfg(target_os = "linux")]
+        {
+            let mb: u64 = memory.trim_end_matches('M').parse().expect("a named size");
+            for (limit_kb, arenas) in [(4u64 << 20, "1"), (mb * 1024 * 3 / 2, "8")] {
+                let at = |memory: &str| {
+                    let out = Command::new("sh")
+                        .arg("-c")
+                        .arg(format!(
+                            "ulimit -d {limit_kb}; exec \"$0\" compare \"$1\" \"$2\" -k \
+                             account_id,txn_id --threads 16 --engine {engine} --memory {memory}"
+                        ))
+                        .arg(env!("CARGO_BIN_EXE_compara"))
+                        .arg(&a)
+                        .arg(&b)
+                        .env("COMPARA_CONTAIN", "0")
+                        .env("MALLOC_ARENA_MAX", arenas)
+                        .env_remove("COMPARA_MEMORY")
+                        .output()
+                        .expect("compara runs");
+                    (
+                        out.status.code().unwrap_or(-1),
+                        String::from_utf8_lossy(&out.stderr).into_owned(),
+                    )
+                };
+                let (code, limited) = at("1M");
+                assert_eq!(code, 2, "{engine} under {limit_kb} KB: {limited}");
+                let under = limited.lines().find(|l| l.starts_with("error:"));
+                assert_eq!(under, Some(line), "{engine} under {limit_kb} KB");
+                let (code, again) = at(memory);
+                assert_eq!(code, 1, "{engine} at {memory} under {limit_kb} KB: {again}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
