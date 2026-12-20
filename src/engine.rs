@@ -78,6 +78,11 @@ fn compare_inner(
         resolve_engine(requested)
     };
     let start = Instant::now();
+    // Under a stated budget this call's threads take an engine's smaller
+    // stack, as the command line's do under one arena: what is weighed
+    // against the budget counts each thread from the budget alone, whether
+    // or not this process chose its arenas.
+    let _budgeted = crate::parallel::Budgeted::enter(crate::memory::stated(opt.memory).is_some());
     // The label comes back from `run` rather than being reconstructed here: a
     // Parquet pair no longer always takes the columnar path, so which reader
     // actually ran is known only where the choice was made. Saying `parquet`

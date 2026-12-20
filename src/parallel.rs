@@ -103,8 +103,8 @@ pub enum Work {
 /// 2 MB stack a finished thread left in its cache (it takes one up to four
 /// times the size asked for): smaller, and the stack of the thread that
 /// opened B, which keeps the runtime's, would stay mapped beside them.
-/// Without a limit, threads keep the runtime's stack, unless a stated budget
-/// chose one arena ([`small_stacks_unlimited`]).
+/// Without a limit, threads keep the runtime's stack, unless they work for a
+/// call under a stated budget ([`small_stacks_unlimited`]).
 ///
 /// What the smaller stack saves goes to the data, not to more threads:
 /// [`STACK_SHARE`] still counts each thread at the runtime's stack. Counted
@@ -126,16 +126,62 @@ fn stack_size(work: Work) -> u64 {
 }
 
 /// Whether threads started without a heap limit take the stacks they take
-/// under one ([`builder`]): where a stated budget chose one arena for all
-/// threads ([`crate::memory::Arenas::One`]). The needs then count a thread
-/// at [`crate::memory::need::THREAD_SHARED`], its stack and no heap of its
-/// own, and a stack counts in what the process holds whether or not a thread
-/// touches it: sixteen of the runtime's took 32 MB where the smaller take 8.
+/// under one ([`builder`]): where they work for a call under a stated budget
+/// ([`Budgeted`]), or a stated budget chose one arena for all threads
+/// ([`crate::memory::Arenas::One`]). A stack counts in what the process
+/// holds whether or not a thread touches it: sixteen of the runtime's took
+/// 32 MB where the smaller take 8.
+///
+/// It goes by the budget and not by the arenas alone because a library call
+/// chooses none: nothing there calls [`crate::memory::arenas_for`], and its
+/// decisions count each thread as the command line's do, from the budget and
+/// the run's planning estimate ([`crate::memory::thread_need_planned`]), at
+/// [`crate::memory::need::THREAD_SHARED`] below twice that estimate. With the runtime's stacks, a library compare of
+/// gen-data's 200,000-row plain Parquet pair under `auto` at 16 threads held
+/// 84 MB at the 47 MB the command line names.
 fn small_stacks_unlimited() -> bool {
-    matches!(
-        crate::memory::arenas_chosen(),
-        Some(crate::memory::Arenas::One { .. })
-    )
+    BUDGETED.try_with(std::cell::Cell::get).unwrap_or(false)
+        || matches!(
+            crate::memory::arenas_chosen(),
+            Some(crate::memory::Arenas::One { .. })
+        )
+}
+
+thread_local! {
+    /// Whether this thread works for a call under a stated budget: set by
+    /// [`Budgeted`] on the thread that makes the call, and carried to every
+    /// thread started from it here ([`carried`]).
+    static BUDGETED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the calling thread as working for a call under a stated budget, or
+/// not, until dropped: the threads it starts here then take the stack an
+/// engine's thread takes under a heap limit ([`small_stacks_unlimited`]).
+/// Only the threads of this call: another call in the same process, without
+/// a budget, keeps the runtime's stacks, and the host's own threads and its
+/// allocator's settings are not touched.
+pub(crate) struct Budgeted(bool);
+
+impl Budgeted {
+    /// For a call whose budget someone `stated` ([`crate::memory::stated`]).
+    pub(crate) fn enter(stated: bool) -> Self {
+        Budgeted(BUDGETED.replace(stated))
+    }
+}
+
+impl Drop for Budgeted {
+    fn drop(&mut self) {
+        BUDGETED.set(self.0);
+    }
+}
+
+/// `f`, to run on a new thread with this thread's [`BUDGETED`].
+fn carried<T, F: FnOnce() -> T + Send>(f: F) -> impl FnOnce() -> T + Send {
+    let budgeted = BUDGETED.try_with(std::cell::Cell::get).unwrap_or(false);
+    move || {
+        BUDGETED.set(budgeted);
+        f()
+    }
 }
 
 /// [`Builder::new`], with the stack for `work` under a heap limit.
@@ -572,6 +618,7 @@ where
         inner: Some(handle),
         live: None,
     };
+    let f = carried(f);
     if crate::memory::heap_limit().is_none() {
         let builder = if small_stacks_unlimited() {
             builder(work)

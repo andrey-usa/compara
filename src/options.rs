@@ -125,8 +125,12 @@ pub struct Options {
     /// inputs, the budget and [`Options::threads`]: each thread counts as the
     /// command line sets the process up under that budget, one malloc arena
     /// for every thread below twice the run's need and an engine's smaller
-    /// stack. A process that gives its threads an arena each and the
-    /// runtime's stacks, as one that never chose may, can hold more.
+    /// stack. The comparison's own threads take that smaller stack under a
+    /// budget set here in any process; the arenas stay the process's. One
+    /// whose threads get an arena each, as glibc gives them unless the
+    /// process says otherwise (`MALLOC_ARENA_MAX=1` does), can hold more:
+    /// gen-data's 200,000-row Parquet pairs under `auto` at 16 threads, up
+    /// to 1.5 times the budget the command line names.
     #[serde(skip)]
     pub memory: Option<u64>,
 

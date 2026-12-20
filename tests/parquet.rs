@@ -1389,6 +1389,125 @@ fn a_budget_decides_a_parquet_pair_the_same_from_the_command_line_and_a_library_
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A library compare under a stated budget holds that budget at the value
+/// the command line names, at 16 threads: its threads take the command
+/// line's smaller stack, as decided from the budget, where nothing in a
+/// library process chooses the C library's arenas. With the runtime's 2 MB
+/// stacks the 20,000-row pair here held 45 MB at the 28 MB turbo's refusal
+/// names; it holds 22 MB. The call runs in a process of its own, this test
+/// run again alone, whose data size (what `ulimit -d` bounds) is read while
+/// it runs; Linux only, where that size is in /proc.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_library_compare_holds_the_budget_the_command_line_names() {
+    use compara::gendata::{Compression, Format, generate_as};
+    const CALL: &str = "COMPARA_TEST_LIBRARY_CALL";
+    const NAME: &str = "a_library_compare_holds_the_budget_the_command_line_names";
+
+    let vmdata_kb = || -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmData:"))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+            .unwrap_or(0)
+    };
+    if let Ok(call) = std::env::var(CALL) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let [a, b, engine, memory] = call.split('\t').collect::<Vec<_>>()[..] else {
+            panic!("{CALL}: {call}");
+        };
+        let (peak, done) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let sampler = {
+            let (peak, done) = (Arc::clone(&peak), Arc::clone(&done));
+            std::thread::Builder::new()
+                .stack_size(64 << 10)
+                .spawn(move || {
+                    while !done.load(Ordering::Acquire) {
+                        peak.fetch_max(vmdata_kb(), Ordering::AcqRel);
+                        std::thread::sleep(std::time::Duration::from_micros(100));
+                    }
+                })
+                .expect("a sampling thread")
+        };
+        let mut opt = Options::with_key(["account_id", "txn_id"]);
+        opt.engine = engine.to_string();
+        opt.threads = Some(16);
+        opt.memory = compara::memory::parse_size(memory);
+        opt.row_lists = false;
+        let answered = compare(Path::new(a), Path::new(b), &mut opt).map(|_| ());
+        peak.fetch_max(vmdata_kb(), Ordering::AcqRel);
+        done.store(true, Ordering::Release);
+        sampler.join().expect("the sampling thread");
+        println!(
+            "library call: answered={} vmdata_peak_kb={}",
+            answered.is_ok(),
+            peak.load(Ordering::Acquire)
+        );
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "compara-pq-library-peak-{}-{}",
+        std::process::id(),
+        fixture_id()
+    ));
+    std::fs::create_dir_all(&dir).expect("a temp directory");
+    let (a, b) = (dir.join("a.parquet"), dir.join("b.parquet"));
+    generate_as(20_000, &a, &b, 7, Format::Parquet, Compression::None).expect("the pair");
+    for engine in ["turbo", "auto"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_compara"))
+            .arg("compare")
+            .arg(&a)
+            .arg(&b)
+            .args(["-k", "account_id,txn_id", "--threads", "16"])
+            .args(["--engine", engine, "--memory", "1M"])
+            .env("COMPARA_CONTAIN", "0")
+            .env_remove("COMPARA_MEMORY")
+            .output()
+            .expect("compara runs");
+        let said = String::from_utf8_lossy(&out.stderr);
+        let memory = named_memory(&said).unwrap_or_else(|| panic!("{engine}: {said}"));
+        let budget = compara::memory::parse_size(memory).expect("a named size");
+        let call = [a.to_str().unwrap(), b.to_str().unwrap(), engine, memory].join("\t");
+        // The C library's and the runtime's own settings left as a host
+        // process has them, unset.
+        let out = Command::new(std::env::current_exe().expect("this test"))
+            .args([NAME, "--exact", "--nocapture", "--test-threads", "1"])
+            .env(CALL, call)
+            .env("COMPARA_CONTAIN", "0")
+            .env_remove("COMPARA_MEMORY")
+            .env_remove("RUST_MIN_STACK")
+            .env_remove("MALLOC_ARENA_MAX")
+            .env_remove("GLIBC_TUNABLES")
+            .output()
+            .expect("the library call runs");
+        let printed = String::from_utf8_lossy(&out.stdout);
+        let line = printed
+            .lines()
+            .find_map(|l| Some(l.split_once("library call: ")?.1))
+            .unwrap_or_else(|| panic!("{engine}: {printed}"));
+        assert!(
+            line.contains("answered=true"),
+            "{engine} at {memory}: {line}"
+        );
+        let peak_kb: u64 = line
+            .rsplit("vmdata_peak_kb=")
+            .next()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or_else(|| panic!("{engine}: {line}"));
+        assert!(
+            peak_kb << 10 <= budget,
+            "{engine}: a library call at the named --memory {memory} held {peak_kb} KB"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A stated budget for a Parquet file against a text one is held or refused,
 /// as for two Parquet files: the run holds the text file's key index (17
 /// bytes a row at the least, before its table) and the program's own beside
