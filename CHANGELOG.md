@@ -186,6 +186,26 @@ All notable changes to this project are documented here. The format follows
   mapping size and heap top are now kept fixed there too. A Parquet file
   of eight number columns against its CSV file at `--memory 48M` held
   48.6-50.4 MB and holds 44.4 MB on every run.
+- A stated budget for two CSV or JSON files, under `turbo` and `auto`,
+  weighed nothing before the files were read, so a budget below what the
+  key indexes, the program and the threads take was answered anyway:
+  gen-data's 200,000-row CSV pair held 20-23 MB at 16 threads under
+  `--memory 3M` to `16M`, a 1,000-row pair 10 MB there, and the 1M-row
+  pair 52-59 MB at 1 to 16 threads under `--memory 3M` to `48M`. Such a
+  pair is now refused before it is read, from counts alone (each file's key
+  index for the rows a sample of it gives, the program's own, the threads
+  as the budget has the arenas chosen, the sweep's lists, and with a report
+  or export the room its rows start in), naming a budget that answers: 16M
+  and 24M for the 200,000-row pair at 1 and 16 threads, 55M to 64M for the
+  1M-row pair. Joined after both are indexed, each file's rows are counted
+  once swept, before its index is made, so a sample that gave too few is
+  refused there. A pair that a cold page cache or little free memory
+  would join inside the first file's sweep, which holds more, is joined
+  after both are indexed where the budget holds only that, so whether it is
+  refused before it is read does not turn on what the machine holds. `auto`
+  refuses such a pair as `turbo` does; it still moves a CSV pair to
+  `sortmerge` under a heap limit (`ulimit -d`, a container's) that
+  `turbo`'s indexes do not fit.
 - A run that failed after writing some of its outputs left them at their
   names: an export file (`--export-dir`) written before a stated budget
   refused the run for its report's rows, before the report's rows ran out of
