@@ -206,6 +206,26 @@ All notable changes to this project are documented here. The format follows
   refuses such a pair as `turbo` does; it still moves a CSV pair to
   `sortmerge` under a heap limit (`ulimit -d`, a container's) that
   `turbo`'s indexes do not fit.
+- With a report (`-o`) and many threads, `turbo` (and `auto` on CSV or
+  JSON) could hold more than a stated budget it had answered, by a different
+  amount on each run: each part of the join, choosing the rows with the
+  least keys a capped section shows, held every key it chose among at once,
+  and how many parts did so at the same moment turned on the threads, which
+  the budget did not count. gen-data's 1M-row pair, every row changed, at
+  `--memory 80M` and 16 threads held 75-98 MB (over the budget in 14 of 20
+  runs), and at `--max-rows 20000` 80-99 MB (20 of 20). Under a budget the
+  parts now hold their keys only while they choose, four at a time, and the
+  budget counts what four of them held, from what they held; the merge,
+  which chooses among every part's rows anyway, no longer has each part
+  encode all its keys first. The same runs hold 66.5-67.1 MB and 64-68 MB,
+  and a pair whose join's keys outweigh its report's rows is refused naming
+  a budget that holds them. Without a budget the parts no longer encode
+  every key to trim their lists before the merge: 5-6% fewer
+  instructions on that pair at the default `--max-rows`.
+- Under a heap limit, a part of `turbo`'s join whose room for its keys ran
+  out part way through could start choosing again with the keys it had
+  plus all of them, and stop on an internal error (exit 101) instead of the
+  out-of-memory refusal. The keys are now started again from none.
 - A run that failed after writing some of its outputs left them at their
   names: an export file (`--export-dir`) written before a stated budget
   refused the run for its report's rows, before the report's rows ran out of
