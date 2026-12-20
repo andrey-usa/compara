@@ -1388,3 +1388,100 @@ fn a_budget_decides_a_parquet_pair_the_same_from_the_command_line_and_a_library_
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A stated budget for a Parquet file against a text one is held or refused,
+/// as for two Parquet files: the run holds the text file's key index (17
+/// bytes a row at the least, before its table) and the program's own beside
+/// the Parquet file's decoded columns, and a budget under that is refused, by
+/// counts, the same on every machine, with a budget that answers. A
+/// 2,000-row Parquet file against a 100,000-row CSV file (index at least
+/// 1.7 MB) under 1 MB answered, the Parquet file's own decode being all that
+/// was weighed. Either side first, `turbo` and `auto`, 1 and 16 threads; on
+/// Linux the named budget also answers as a heap limit (`ulimit -d`).
+#[test]
+fn a_parquet_file_against_a_text_one_is_held_to_a_stated_budget_or_refused() {
+    use compara::gendata::{Compression, Format, generate_as};
+
+    let dir = std::env::temp_dir().join(format!(
+        "compara-pq-text-budget-{}-{}",
+        std::process::id(),
+        fixture_id()
+    ));
+    std::fs::create_dir_all(&dir).expect("a temp directory");
+    let (pq, unused_pq) = (dir.join("a.parquet"), dir.join("b.parquet"));
+    let (unused_csv, csv) = (dir.join("a.csv"), dir.join("b.csv"));
+    generate_as(
+        2_000,
+        &pq,
+        &unused_pq,
+        7,
+        Format::Parquet,
+        Compression::None,
+    )
+    .expect("Parquet");
+    generate_as(
+        100_000,
+        &unused_csv,
+        &csv,
+        7,
+        Format::Csv,
+        Compression::None,
+    )
+    .expect("CSV");
+    let run = |first: &Path, second: &Path, engine: &str, threads: &str, memory: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_compara"))
+            .arg("compare")
+            .arg(first)
+            .arg(second)
+            .args(["-k", "account_id,txn_id", "--threads", threads])
+            .args(["--engine", engine, "--memory", memory])
+            .env("COMPARA_CONTAIN", "0")
+            .env_remove("COMPARA_MEMORY")
+            .output()
+            .expect("compara runs");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    for (first, second) in [(&pq, &csv), (&csv, &pq)] {
+        for engine in ["turbo", "auto"] {
+            for threads in ["1", "16"] {
+                let case = format!("{engine}, {threads} threads, {}", first.display());
+                let (code, said) = run(first, second, engine, threads, "1M");
+                assert_eq!(code, 2, "{case}: answered under 1M: {said}");
+                let line = said.lines().find(|l| l.starts_with("error:")).unwrap();
+                assert!(line.contains("key indexes"), "{case}: {line}");
+                let memory = named_memory(line).unwrap_or_else(|| panic!("{case}: {line}"));
+                let (code, again) = run(first, second, engine, threads, memory);
+                assert_eq!(code, 1, "{case} at the named --memory {memory}: {again}");
+                #[cfg(target_os = "linux")]
+                {
+                    let mb: u64 = memory.trim_end_matches('M').parse().expect("a named size");
+                    let out = Command::new("sh")
+                        .arg("-c")
+                        .arg(format!(
+                            "ulimit -d {}; exec \"$0\" compare \"$1\" \"$2\" -k \
+                             account_id,txn_id --threads {threads} --engine {engine} \
+                             --memory {memory}",
+                            mb * 1024
+                        ))
+                        .arg(env!("CARGO_BIN_EXE_compara"))
+                        .arg(first)
+                        .arg(second)
+                        .env("COMPARA_CONTAIN", "0")
+                        .env_remove("COMPARA_MEMORY")
+                        .output()
+                        .expect("compara runs");
+                    assert_eq!(
+                        out.status.code(),
+                        Some(1),
+                        "{case} at {memory} under a heap limit of as much: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

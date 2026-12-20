@@ -318,7 +318,7 @@ impl Reader {
         let fields = rows
             .saturating_mul(leaves.len() as u64)
             .saturating_mul(FIELD_BYTES);
-        let (mut arena, mut widest, mut exact) = (0u64, 0u64, 0u64);
+        let (mut arena, mut widest, mut exact, mut widest_known) = (0u64, 0u64, 0u64, 0u64);
         for &leaf in leaves.iter().flatten() {
             let info = &self.columns[leaf];
             let (column, known) = self
@@ -331,15 +331,19 @@ impl Reader {
             arena = arena.saturating_add(column);
             widest = widest.max(column);
             exact = exact.saturating_add(known);
+            widest_known = widest_known.max(known);
         }
+        // A column in flight has a field a row of its own, and its arena,
+        // which doubles as it fills, at up to twice what it ends with.
+        let in_flight = |widest: u64| {
+            rows.saturating_mul(FIELD_BYTES)
+                .saturating_add(widest.saturating_mul(2))
+        };
         Need {
             held: fields.saturating_add(arena),
             least: fields.saturating_add(exact),
-            // A column in flight has a field a row of its own, and its arena,
-            // which doubles as it fills, at up to twice what it ends with.
-            per_column: rows
-                .saturating_mul(FIELD_BYTES)
-                .saturating_add(widest.saturating_mul(2)),
+            per_column: in_flight(widest),
+            least_per_column: in_flight(widest_known),
         }
     }
 
@@ -471,6 +475,9 @@ pub(super) struct Need {
     pub(super) least: u64,
     /// On top of `held` for each column decoded at once.
     pub(super) per_column: u64,
+    /// `per_column` for the widest column's text known for certain, as
+    /// `least` counts it: never more than `per_column`.
+    pub(super) least_per_column: u64,
 }
 
 /// A field word.
@@ -1900,6 +1907,11 @@ mod tests {
                 "{}: {need:?}, {held} held",
                 path.display()
             );
+            assert!(
+                need.least_per_column <= need.per_column,
+                "{}: {need:?}",
+                path.display()
+            );
             exact += usize::from(need.least == held && !arena.is_empty());
             let shared = reader
                 .row_groups
@@ -1918,6 +1930,7 @@ mod tests {
             let room = super::super::Room {
                 most: need.held,
                 budget: need.held + (1 << 20),
+                least: 0,
                 flag: true,
             };
             match reader.project(&wanted, 1, usize::MAX, Some(&room)) {

@@ -615,15 +615,21 @@ fn turbo_keeps_a_parquet_pair_to_a_stated_memory_budget() {
     }
 }
 
-/// A Parquet file against a text one is refused a stated budget only for
-/// what its decode holds for certain, which names the least budget that
-/// passes; the text side and the engine's own needs are not weighed then,
-/// though it is far under what two Parquet files of the same table are
-/// refused (their whole weighing). The report's rows are counted once both
-/// files are read, beside what the run holds of them: under that budget they
-/// are refused, naming one that holds them, which answers as no budget does.
+/// A Parquet file against a text one is refused a stated budget for what the
+/// whole run holds for certain -- the decode as far as its pages say, both
+/// key indexes, the program's own and its threads -- naming a budget that
+/// holds it. The report's rows are counted once both files are read, beside
+/// what the run holds of them: where that budget does not hold them too they
+/// are refused, naming one that does, which answers as no budget does.
 #[test]
-fn turbo_refuses_a_parquet_and_text_pair_only_what_its_parquet_side_holds() {
+fn turbo_refuses_a_parquet_and_text_pair_what_the_whole_run_holds() {
+    let budget = |said: &str| -> u64 {
+        said.split("`--memory ")
+            .nth(1)
+            .and_then(|s| s.split('M').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no budget named: {said}"))
+    };
     for (a, b) in [
         ("a_dict_snappy.parquet", "b.csv"),
         ("a.csv", "b_dict_snappy.parquet"),
@@ -638,24 +644,18 @@ fn turbo_refuses_a_parquet_and_text_pair_only_what_its_parquet_side_holds() {
         let said = compare(&a, &b, &mut tight)
             .expect_err("a 4 KB budget is refused")
             .to_string();
-        assert!(
-            said.contains("with the turbo engine needs at least"),
-            "{said}"
-        );
-        assert!(said.contains("give `--memory 1M` or more"), "{said}");
+        assert!(said.contains("with the turbo engine needs about"), "{said}");
+        assert!(said.contains("both files' key indexes"), "{said}");
+        // The program's own alone is 4 MB.
+        let floor = budget(&said);
+        assert!(floor > 4, "{said}");
         let mut named = opt.clone();
-        named.memory = Some(1 << 20);
-        let said = compare(&a, &b, &mut named)
-            .expect_err("the report's rows are past 1 MB")
-            .to_string();
-        assert!(said.contains("the report's rows need"), "{said}");
-        let least: u64 = said
-            .split("`--memory ")
-            .nth(1)
-            .and_then(|s| s.split('M').next())
-            .and_then(|n| n.parse().ok())
-            .unwrap_or_else(|| panic!("{said}"));
-        named.memory = Some(least << 20);
+        named.memory = Some(floor << 20);
+        if let Err(e) = compare(&a, &b, &mut named.clone()) {
+            let said = e.to_string();
+            assert!(said.contains("the report's rows need"), "{said}");
+            named.memory = Some(budget(&said) << 20);
+        }
         let got = run(&a, &b, &mut named);
         assert_eq!(got.meta.engine, "turbo");
         assert_eq!(whole(&got), want, "{} {}", a.display(), b.display());

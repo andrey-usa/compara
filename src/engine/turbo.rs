@@ -6596,6 +6596,9 @@ struct Plan {
     lanes: usize,
     /// Per file, A then B: what its decode may hold, under a stated budget.
     rooms: [Option<Room>; 2],
+    /// Per file, A then B: what a text file's key index may hold, under a
+    /// stated budget, beside a Parquet file ([`TextRoom`]).
+    texts: [Option<TextRoom>; 2],
 }
 
 /// What one Parquet file's decode was planned to hold under a stated budget,
@@ -6603,6 +6606,11 @@ struct Plan {
 pub(super) struct Room {
     most: u64,
     budget: u64,
+    /// Beside a text file, the least budget a refusal names: what the run
+    /// was weighed to need with this decode at its bound, where that is more
+    /// than the budget plus what the decode took past its room, as when it is
+    /// stopped with columns still to come. 0 for two Parquet files.
+    least: u64,
     /// The budget came from `--memory`, not `COMPARA_MEMORY`.
     flag: bool,
 }
@@ -6613,13 +6621,25 @@ impl Room {
         if holding <= self.most {
             return Ok(());
         }
-        let least = self.budget.saturating_add(holding - self.most);
+        let least = self
+            .budget
+            .saturating_add(holding - self.most)
+            .max(self.least);
         let human = crate::source::human;
         let said = if self.most >= self.budget {
             // The whole budget was this decode's: it alone is past it.
             format!(
                 "{path}: its decoded columns took {}, more than the {} budget",
                 human(holding),
+                human(self.budget)
+            )
+        } else if self.least > 0 {
+            // Beside a text file: the decode had what the rest left it.
+            format!(
+                "{path}: its decoded columns took {}, more than the {} of the {} budget left \
+                 beside both files' key indexes",
+                human(holding),
+                human(self.most),
                 human(self.budget)
             )
         } else {
@@ -6635,6 +6655,40 @@ impl Room {
     }
 }
 
+/// What a text file's key index was planned to hold beside a Parquet file
+/// under a stated budget: its rows are estimated from a sample before it is
+/// read ([`text_rows_planned`]), and counted once its sweep has found them,
+/// before the index takes its memory ([`TextRoom::check`]).
+struct TextRoom {
+    most: u64,
+    budget: u64,
+    flag: bool,
+}
+
+impl TextRoom {
+    /// Refuses a text file of `rows` rows whose key index needs more than
+    /// was planned for it.
+    fn check(&self, path: &str, rows: usize, width: u8) -> Result<()> {
+        let need = index_bytes(rows as u64, width);
+        if need <= self.most {
+            return Ok(());
+        }
+        let human = crate::source::human;
+        Err(Error::new(format!(
+            "{path}: the key index of its {} rows needs {}, more than the {} of the {} budget \
+             planned for it (its rows were estimated from a sample of the file)",
+            grouped(rows as u64),
+            human(need),
+            human(self.most),
+            human(self.budget)
+        ))
+        .with_hint(budget_hint(
+            self.budget.saturating_add(need - self.most),
+            self.flag,
+        )))
+    }
+}
+
 /// ": give `--memory NM` or more", or `COMPARA_MEMORY=NM` where the budget came
 /// from there, for `bytes`, rounded up to a megabyte.
 fn budget_hint(bytes: u64, flag: bool) -> String {
@@ -6643,6 +6697,29 @@ fn budget_hint(bytes: u64, flag: bool) -> String {
         format!(": give `--memory {least}M` or more")
     } else {
         format!(": give `COMPARA_MEMORY={least}M` or more")
+    }
+}
+
+/// The rows a text file's key index is planned for, before the file is read:
+/// a JSON file's objects, counted when its keys were read, and a CSV file's
+/// rows estimated from windows of it ([`rows_about`]) and a sixteenth more,
+/// for an estimate a little short. The rows are counted once swept, before
+/// the index is made ([`TextRoom::check`]).
+fn text_rows_planned(input: &Input) -> Option<u64> {
+    match input {
+        Input::Text {
+            slab,
+            delimiter,
+            from,
+            objects,
+            ..
+        } => Some(if slab.dialect() == Dialect::Json {
+            *objects as u64
+        } else {
+            let rows = rows_about(slab.data().get(*from..).unwrap_or_default(), *delimiter);
+            rows.saturating_add(rows / 16)
+        }),
+        Input::Parquet { .. } => None,
     }
 }
 
@@ -6659,11 +6736,17 @@ fn budget_hint(bytes: u64, flag: bool) -> String {
 /// a file decodes at once, down to one. With no budget stated, or no Parquet
 /// file, nothing is weighed and every file decodes on `per_file` threads.
 ///
-/// A Parquet file against a text one has no other path, and the text side's
-/// part is not weighed here, so such a pair is refused only for what the
-/// Parquet file's decode holds for certain ([`parquet::Need::least`]), and
-/// stopped only once that decode, as it goes, holds more than the whole
-/// budget: never a run that would have kept to it.
+/// A Parquet file against a text one has no other path, so such a pair is
+/// refused only for what it holds for certain: the program's own
+/// ([`room::PROGRAM`], as measured, which a pair of a thousand rows a side
+/// peaks just under), the Parquet file's decode as far as its pages say
+/// exactly ([`parquet::Need::least`], with a column of it in flight), both
+/// key indexes -- the text file's for the rows a sample of it gives
+/// ([`text_rows_planned`]) -- and the threads. A refusal names the budget
+/// the decode's bound needs ([`parquet::Need::held`]), which a typed column
+/// can need, so that budget answers. Run, the decode may hold what the rest
+/// leaves, checked as it goes ([`Room`]), and the text file's index what was
+/// planned for it, checked once its rows are counted ([`TextRoom`]).
 fn plan_parquet(
     inputs: [&Input; 2],
     wanted: &[&String],
@@ -6674,6 +6757,7 @@ fn plan_parquet(
     let mut plan = Plan {
         lanes: per_file,
         rooms: [None, None],
+        texts: [None, None],
     };
     let Some(budget) = crate::memory::stated(opt.memory) else {
         return Ok(plan);
@@ -6691,6 +6775,11 @@ fn plan_parquet(
     let parquet = needs.iter().flatten().count() as u64;
     if parquet == 0 {
         return Ok(plan);
+    }
+    let flag = opt.memory.is_some();
+    let human = crate::source::human;
+    if parquet == 1 {
+        return plan_one_sided(inputs, needs, budget, flag, per_file, threads);
     }
     let held = |lanes: u64| {
         needs
@@ -6710,24 +6799,7 @@ fn plan_parquet(
         crate::memory::thread_need_for(budget, held(1), threads).saturating_mul(threads as u64);
     let at = |lanes: u64| held(lanes).saturating_add(threads);
     let floor = at(1);
-    let flag = opt.memory.is_some();
-    let human = crate::source::human;
-    if parquet == 1 {
-        let least = needs
-            .iter()
-            .flatten()
-            .map(|(need, _)| need.least)
-            .sum::<u64>();
-        if least > budget {
-            return Err(Error::new(format!(
-                "comparing these files with the turbo engine needs at least {} here (the \
-                 Parquet file's compared columns decoded into memory), more than the {} budget",
-                human(least),
-                human(budget)
-            ))
-            .with_hint(budget_hint(least, flag)));
-        }
-    } else if floor > budget {
+    if floor > budget {
         return Err(Error::new(format!(
             "comparing these files with the turbo engine needs about {} MB here (every \
              compared column of both files decoded into memory, their key indexes, and one \
@@ -6737,29 +6809,102 @@ fn plan_parquet(
         ))
         .with_hint(budget_hint(floor, flag)));
     }
-    let lanes = match (budget.checked_sub(floor), at(2) - floor) {
-        // A one-sided pair under its weighed floor: a column at a time.
-        (None, _) => 1,
-        (Some(_), 0) => per_file as u64,
-        (Some(spare), per) => 1 + spare / per,
+    let lanes = match at(2) - floor {
+        0 => per_file as u64,
+        per => 1 + (budget - floor) / per,
     }
     .clamp(1, per_file.max(1) as u64);
     let spare = budget.saturating_sub(at(lanes)) / parquet;
     plan.lanes = lanes as usize;
     plan.rooms = needs.map(|n| {
         n.map(|(need, _)| Room {
-            most: if parquet == 1 {
-                budget
-            } else {
-                need.held
-                    .saturating_add(need.per_column.saturating_mul(lanes))
-                    .saturating_add(spare)
-            },
+            most: need
+                .held
+                .saturating_add(need.per_column.saturating_mul(lanes))
+                .saturating_add(spare),
             budget,
+            least: 0,
             flag,
         })
     });
     Ok(plan)
+}
+
+/// [`plan_parquet`] for a Parquet file against a text one (`needs` holds the
+/// Parquet file's decode and key index on its side, and nothing on the text
+/// file's).
+fn plan_one_sided(
+    inputs: [&Input; 2],
+    needs: [Option<(parquet::Need, u64)>; 2],
+    budget: u64,
+    flag: bool,
+    per_file: usize,
+    threads: usize,
+) -> Result<Plan> {
+    let Some((need, index)) = needs.iter().flatten().next().copied() else {
+        return Err(Error::new(
+            "a one-sided Parquet plan without its Parquet file",
+        ));
+    };
+    let texts = inputs.map(|input| {
+        let Input::Text { slab, .. } = input else {
+            return None;
+        };
+        let rows = text_rows_planned(input)?;
+        Some(index_bytes(rows, Offsets::width(slab.data().len() as u64)))
+    });
+    let text = texts.iter().flatten().sum::<u64>();
+    // What the run holds beside the Parquet file's decoded values: the
+    // program's own, both key indexes.
+    let beside = room::PROGRAM.saturating_add(index).saturating_add(text);
+    let certain = |lanes: u64| {
+        beside
+            .saturating_add(need.least)
+            .saturating_add(need.least_per_column.saturating_mul(lanes))
+    };
+    let bound = |lanes: u64| {
+        beside
+            .saturating_add(need.held)
+            .saturating_add(need.per_column.saturating_mul(lanes))
+    };
+    // As for two Parquet files: each thread as the budget has the arenas
+    // chosen for what the run holds at its floor.
+    let threads =
+        crate::memory::thread_need_for(budget, certain(1), threads).saturating_mul(threads as u64);
+    let floor = certain(1).saturating_add(threads);
+    let named = bound(1).saturating_add(threads);
+    if floor > budget {
+        return Err(Error::new(format!(
+            "comparing these files with the turbo engine needs about {} MB here (the Parquet \
+             file's compared columns decoded into memory, one column at a time, and both files' \
+             key indexes), more than the {} budget",
+            named.div_ceil(1 << 20),
+            crate::source::human(budget)
+        ))
+        .with_hint(budget_hint(named, flag)));
+    }
+    let lanes = match (budget.checked_sub(named), need.per_column) {
+        // Under the decode's bound: a column at a time.
+        (None, _) => 1,
+        (Some(_), 0) => per_file as u64,
+        (Some(spare), per) => 1 + spare / per,
+    }
+    .clamp(1, per_file.max(1) as u64);
+    // The decode may hold what the rest leaves; the text file's index what
+    // was planned for it.
+    let most = budget.saturating_sub(beside.saturating_add(threads));
+    Ok(Plan {
+        lanes: lanes as usize,
+        rooms: needs.map(|n| {
+            n.map(|_| Room {
+                most,
+                budget,
+                least: bound(lanes).saturating_add(threads),
+                flag,
+            })
+        }),
+        texts: texts.map(|t| t.map(|most| TextRoom { most, budget, flag })),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -6849,27 +6994,46 @@ pub(crate) fn compare_staged(
     );
     let fits = fits_counted(crate::memory::heap_limit(), &first, width);
     let json_text = a_input.is_json() != b_input.is_json();
-    let prepare =
-        |input: Input, tag: &'static str, room: Option<&Room>| -> Result<(Side, RowIndex)> {
-            let mut side = input.project(&wanted, key_size, plan.lanes, room)?;
-            side.slab.set_json_text(json_text);
-            let fits = fits
-                .as_ref()
-                .map(|f| f as &(dyn Fn(usize) -> Result<()> + Sync));
-            let (index, _) =
-                RowIndex::build(&side, key_size, opt, per_file, tag, None, None, fits)?;
-            Ok((side, index))
+    let prepare = |input: Input,
+                   tag: &'static str,
+                   side_at: usize,
+                   path: &Path|
+     -> Result<(Side, RowIndex)> {
+        let mut side =
+            input.project(&wanted, key_size, plan.lanes, plan.rooms[side_at].as_ref())?;
+        side.slab.set_json_text(json_text);
+        let heap = fits
+            .as_ref()
+            .map(|f| f as &(dyn Fn(usize) -> Result<()> + Sync));
+        // Beside a Parquet file under a stated budget, a text file's rows are
+        // counted against what was planned for its index before it is made.
+        let text = plan.texts[side_at].as_ref();
+        let width = Offsets::width(side.slab.data().len() as u64);
+        let path = path.display().to_string();
+        let planned = |rows: usize| -> Result<()> {
+            if let Some(heap) = heap {
+                heap(rows)?;
+            }
+            text.map_or(Ok(()), |room| room.check(&path, rows, width))
         };
+        let fits = if text.is_some() {
+            Some(&planned as &(dyn Fn(usize) -> Result<()> + Sync))
+        } else {
+            heap
+        };
+        let (index, _) = RowIndex::build(&side, key_size, opt, per_file, tag, None, None, fits)?;
+        Ok((side, index))
+    };
     let b_held = parallel::Once::new(b_input);
     let read_b = || -> Result<(Side, RowIndex)> {
         let input = b_held
             .take()
             .ok_or_else(|| Error::new("the B side was read twice"))?;
-        prepare(input, "B ", plan.rooms[1].as_ref())
+        prepare(input, "B ", 1, b_path)
     };
     let (from_a, from_b) = std::thread::scope(|scope| {
         let worker = parallel::spawn(scope, &read_b);
-        let mine = prepare(a_input, "A ", plan.rooms[0].as_ref());
+        let mine = prepare(a_input, "A ", 0, a_path);
         let theirs = worker
             .join()
             .unwrap_or_else(|_| Err(Error::new("a file reader panicked")));
