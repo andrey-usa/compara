@@ -142,6 +142,14 @@ All notable changes to this project are documented here. The format follows
   report's rows took 0.70 s and take 0.06 s, and the export's changed rows
   took 1.05 s and take 0.38 s, in 38% fewer instructions (12.0 to 7.5
   billion). The bytes written are unchanged.
+- `turbo`'s changed-row export (`--export-dir`) formats its rows as the
+  file's bytes on every thread, where one thread wrote them a field at a
+  time, and puts them in key order by a word a row that holds the first
+  key's leading bytes, comparing keys in full only where two words tie. On
+  a 200,000-row pair whose every row changed, CSV or Parquet, the export
+  takes 24% fewer instructions at any thread count (7.42 to 5.62 billion,
+  CSV at 4 threads), and at 4 threads its changed rows took 0.38 s and take
+  0.23 s. The bytes written are unchanged.
 
 ### Fixed
 
