@@ -3116,3 +3116,60 @@ fn a_value_of_a_megabyte_is_compared_or_refused_by_every_engine_at_a_few_megabyt
         failed.join("\n")
     );
 }
+
+/// Under `auto`, a pair `turbo` runs out on is handed to `sortmerge`, and
+/// whether that answers under a heap limit does not depend on which thread
+/// freed what first. It did: the C library maps a block on its own only from
+/// the size of the largest mapped block freed so far, so after `turbo` freed
+/// its lists, `sortmerge`'s growing buffers of a few megabytes were stretches
+/// of the shared heap or mappings of their own as the threads' frees fell.
+/// This pair (4,000 rows of four 1 KB cells, every row changed, a report and
+/// an export, 4 threads) needed 79.5 MB, and was still refused in about one
+/// run in fifty up to 14 MB above that (7 of 60 at 86 MB); with the size
+/// kept, it answers from 67.8 MB. 76 MB is 8 MB above that, and below where
+/// any run answered before.
+#[test]
+fn a_pair_handed_to_sortmerge_answers_every_run_with_room_to_spare() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-edge-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    for (side, fill) in [("a", 'a'), ("b", 'b')] {
+        let mut text = String::from("id,v,w,x,y\n");
+        for i in 0..4_000 {
+            let cell = format!("{i}{}", fill.to_string().repeat(1_000));
+            text.push_str(&format!("K-{i:05},{cell},{cell},{cell},{cell}\n"));
+        }
+        fs::write(dir.join(format!("{side}.csv")), text).expect("write");
+    }
+    let mut failed = Vec::new();
+    for round in 0..6 {
+        let out = dir.join(format!("out{round}"));
+        fs::create_dir_all(&out).expect("output dir");
+        let script = format!(
+            "ulimit -d {}; exec {} compare {} {} -k id --engine auto --threads 4 -o {} --export-dir {}",
+            76 * 1024,
+            env!("CARGO_BIN_EXE_compara"),
+            dir.join("a.csv").display(),
+            dir.join("b.csv").display(),
+            out.join("r.html").display(),
+            out.join("x").display(),
+        );
+        let run = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .env("COMPARA_CONTAIN", "0")
+            .output()
+            .expect("bash");
+        let err = String::from_utf8_lossy(&run.stderr);
+        let handed = err.contains("comparing with the sortmerge engine");
+        if run.status.code() != Some(1) || !handed {
+            failed.push(format!(
+                "round {round}: exit {:?}, handed to sortmerge: {handed}: {}",
+                run.status.code(),
+                err.lines().find(|l| l.starts_with("error")).unwrap_or("")
+            ));
+        }
+        let _ = fs::remove_dir_all(&out);
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

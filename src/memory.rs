@@ -908,12 +908,16 @@ pub fn one_heap_under_limit() {
 }
 
 /// Has the C library keep one heap for every thread ([`one_heap_under_limit`]),
-/// limit or none: what [`arenas_for`] does where it chose one. With another C
-/// library, nothing.
+/// limit or none: what [`arenas_for`] does where it chose one. Under a heap
+/// limit, also keeps the size from which a block is a mapping of its own and
+/// the free room the heap's top keeps where they are set ([`MAPPED_FROM`],
+/// [`TOP_KEPT`]). With another C library, nothing.
 fn one_arena() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         const M_ARENA_MAX: std::ffi::c_int = -8;
+        const M_TRIM_THRESHOLD: std::ffi::c_int = -1;
+        const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
         unsafe extern "C" {
             fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
         }
@@ -922,8 +926,44 @@ fn one_arena() {
         unsafe {
             mallopt(M_ARENA_MAX, 1);
         }
+        if heap_limit().is_some() {
+            // SAFETY: as above; these set the size from which a block is
+            // mapped on its own and the free room the heap's top keeps, and
+            // stop the allocator moving either.
+            unsafe {
+                mallopt(M_MMAP_THRESHOLD, MAPPED_FROM);
+                mallopt(M_TRIM_THRESHOLD, TOP_KEPT);
+            }
+        }
     }
 }
+
+/// Under a heap limit, the size from which a block is a mapping of its own,
+/// kept there: glibc's starting value, set explicitly so it stays.
+///
+/// Left to itself, glibc raises it to the size of each mapped block freed, up
+/// to 32 MB, so whether a later block of a few megabytes gets a mapping of its
+/// own or a stretch of the shared heap depends on which thread freed what
+/// first. A mapping goes back to the system when it is freed, and grows in
+/// place; a stretch of the heap is counted by the limit until the heap's top
+/// can come down past it, and grows by a copy beside itself when the next
+/// block is in the way. Under `auto`, `sortmerge` after a refused `turbo`
+/// (4,000 rows of four 1 KB cells, every row changed, report and export, 4
+/// threads) needed a `ulimit -d` of 79.5 MB, and was still refused in 24 of
+/// 1,070 runs from 80.5 to 94 MB (7 of 60 at 86 MB); with the size kept, it
+/// answers from 67.8 MB, and answered in all of 1,130 runs from 68.75 to 94
+/// MB.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const MAPPED_FROM: std::ffi::c_int = 128 << 10;
+
+/// Under a heap limit, the free room the shared heap's top keeps before it
+/// is given back, kept there with [`MAPPED_FROM`]. glibc raises it with the
+/// mapping size, to twice that; kept at its starting 128 KB, the heap's top
+/// was given back and taken again over 500 times in a run of the pair above
+/// at 120 MB (33 times before), and the run took 8% longer. At 1 MB it is
+/// about 20, as fast as before, and the pair needs no more heap.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const TOP_KEPT: std::ffi::c_int = 1 << 20;
 
 /// How [`arenas_for`] set the C library's arenas for this run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

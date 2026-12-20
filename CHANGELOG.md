@@ -145,6 +145,18 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Under a heap limit (`ulimit -d`, or a container's) near what a run needs,
+  whether it answered or ran out of memory could change from run to run on
+  the same files: the C library decided whether a buffer of a few megabytes
+  was a mapping of its own or a stretch of the shared heap from the blocks
+  freed before it, in whatever order the threads freed them, and a stretch
+  of the heap went on counting against the limit after it was freed. Under
+  a heap limit the size from which a block is mapped on its own now stays
+  at the C library's 128 KB, and the free room the heap keeps at its top at
+  1 MB. A pair `auto` hands from `turbo` to `sortmerge` (4,000 rows of four
+  1 KB cells, all changed, report and export, 4 threads) needed 79.5 MB and
+  was still refused in about one run in fifty up to 14 MB above that; it
+  now answers from 67.8 MB, every run from 68 MB.
 - A run that failed after writing some of its outputs left them at their
   names: an export file (`--export-dir`) written before a stated budget
   refused the run for its report's rows, before the report's rows ran out of
