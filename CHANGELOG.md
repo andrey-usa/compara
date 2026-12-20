@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `auto` and `turbo` on Parquet files under a stated budget (`--memory`,
+  `COMPARA_MEMORY`) counted each thread an arena of its own from a budget
+  twice what the run holds, where the command line keeps one arena for every
+  thread up to twice its estimate of the run, which is larger. Runs at many
+  threads were refused for arenas they did not have, and a refusal could name
+  a budget lower than the one it refused. Threads are now counted as the
+  budget has the arenas chosen from the same estimate, made from the files'
+  footers and `--threads`, as the command line makes it, so the same files,
+  budget and threads are refused or answered the same on every machine and in
+  a library call, and a refusal names a budget that answers. No run that
+  answered before is refused, and no run holds more than its budget.
+
 ## [0.10.0] - 2026-12-21
 
 ### Changed
