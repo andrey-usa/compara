@@ -74,7 +74,8 @@ fn retried(size: usize, mut attempt: impl FnMut() -> *mut u8) -> *mut u8 {
 // SAFETY: every call is forwarded to `System` with the caller's arguments, and
 // the advice afterwards neither moves nor frees the block, nor does noting a
 // large block's address ([`crate::memory::grew`]), which allocates nothing
-// and touches only this thread's own slots. A failed call is
+// and touches only this thread's own slots, nor counting a reallocation
+// under way ([`crate::memory::moving`]), two atomic counters. A failed call is
 // made again with the same arguments, after a reserve chunk is freed.
 unsafe impl GlobalAlloc for HugePages {
     #[inline]
@@ -107,10 +108,14 @@ unsafe impl GlobalAlloc for HugePages {
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: forwarded as given; a failed realloc leaves `ptr` as it was,
-        // so it is valid for the next attempt.
-        let p = retried(new_size, || unsafe {
-            System.realloc(ptr, layout, new_size)
+        let p = retried(new_size, || {
+            // A block that may be a mapping of its own may be moved by the
+            // kernel and counted twice for a moment: no reading of what is in
+            // use is taken meanwhile ([`crate::memory::data_in_use`]).
+            let _moving = crate::memory::moving(layout.size());
+            // SAFETY: forwarded as given; a failed realloc leaves `ptr` as it
+            // was, so it is valid for the next attempt.
+            unsafe { System.realloc(ptr, layout, new_size) }
         });
         // A block that grew past the line, or moved to a fresh mapping, has
         // not been advised yet.

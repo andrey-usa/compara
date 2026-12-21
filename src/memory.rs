@@ -177,8 +177,145 @@ pub fn open_files_limit() -> Option<u64> {
 /// What [`heap_limit`] is measured against: this process's private writable
 /// mappings -- heap, buffers, thread stacks -- in bytes, as the kernel counts
 /// them (`VmData`). `None` where that cannot be read.
+///
+/// Read while none of this process's large blocks is being reallocated, and
+/// none starts until it is read ([`moving`]): a block the C library maps on
+/// its own grows with `mremap`, and where the kernel moves it, it counts the
+/// new mapping before it unmaps the old one (Linux 6.18, `move_vma`), while
+/// `/proc` reads the count with no lock. A reading in that moment holds the
+/// block twice, a state the limit never checks (it checks the growth alone),
+/// and a check that took it refused room the process had: a promise of 4 MB
+/// under a limit 8 MB above a 32 MB block another thread moved over and over
+/// was refused in about one check in 27 (`tests/moves.rs`). The C library's
+/// own reallocations do not pass through here and are not waited for.
+///
+/// A reallocation already under way is waited for up to [`MOVE_WAIT`]; past
+/// it the count is read as it is, as it was before.
 pub fn data_in_use() -> Option<u64> {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !MOVES_COUNTED {
+        return rlimit::data_in_use();
+    }
+    // Announced before looking for reallocations under way, and a
+    // reallocation counts itself before looking for readings (SeqCst, both
+    // sides): of a reading and a reallocation that start at once, at least
+    // one sees the other. A reallocation that sees a reading waits for it;
+    // one this reading sees under way is waited for here.
+    READING.fetch_add(1, SeqCst);
+    let _read = Read;
+    wait_while(&MOVING);
     rlimit::data_in_use()
+}
+
+/// How long a reading waits for the reallocations under way to end, and a
+/// reallocation for the readings under way ([`data_in_use`], [`moving`]).
+/// Either is a system call or a copy, microseconds; this is for a thread the
+/// scheduler stopped inside one on a busy machine.
+const MOVE_WAIT: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Whether reallocations and readings wait for each other: only where the
+/// kernel's count can be read ([`rlimit::data_in_use`]).
+const MOVES_COUNTED: bool = cfg!(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    not(miri)
+));
+
+/// Readings of [`data_in_use`] under way.
+static READING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Reallocations of [`MOVED_FROM`] or more under way ([`moving`]).
+static MOVING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A reading under way, counted in [`READING`] until dropped.
+struct Read;
+
+impl Drop for Read {
+    fn drop(&mut self) {
+        // Release, after the kernel's count was read: a reallocation that
+        // sees the reading gone starts after it.
+        READING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Waits until `count` is 0, or [`MOVE_WAIT`] is up: spins a little, as what
+/// is waited for takes microseconds, then gives up its turns.
+fn wait_while(count: &std::sync::atomic::AtomicUsize) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut since = None;
+    let mut turns = 0u32;
+    while count.load(SeqCst) != 0 {
+        let since = *since.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed() >= MOVE_WAIT {
+            return;
+        }
+        if turns < 64 {
+            turns += 1;
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// The size from which a block reallocated may be a mapping of its own,
+/// grown or shrunk with `mremap` ([`data_in_use`]): glibc's lowest mapping
+/// threshold ([`GROWN_FROM`]), where a heap limit or a stated budget holds
+/// it.
+pub const MOVED_FROM: usize = GROWN_FROM;
+
+/// A reallocation under way, counted in [`MOVING`] until dropped
+/// ([`moving`]).
+#[must_use]
+pub struct Moving(bool);
+
+impl Drop for Moving {
+    #[inline]
+    fn drop(&mut self) {
+        if self.0 {
+            // Release, after the C library returned: a reading that sees it
+            // gone sees what the kernel counts once the move is done.
+            MOVING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// Called by the global allocator ([`crate::hugepages`]) around a
+/// reallocation of a block of `size` bytes: while the block is
+/// [`MOVED_FROM`] or more, waits for any reading of [`data_in_use`] under
+/// way, and counts the reallocation as under way until the [`Moving`] given
+/// back is dropped, so that no reading is taken while the kernel may count
+/// the block twice. A smaller block passes with nothing counted.
+///
+/// A reading that does not end within [`MOVE_WAIT`] is not waited for
+/// longer.
+#[inline]
+pub fn moving(size: usize) -> Moving {
+    if !MOVES_COUNTED || size < MOVED_FROM {
+        return Moving(false);
+    }
+    moving_large()
+}
+
+#[cold]
+#[inline(never)]
+fn moving_large() -> Moving {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut since = None;
+    loop {
+        MOVING.fetch_add(1, SeqCst);
+        // Acquire: what the C library does next comes after this look.
+        if READING.load(SeqCst) == 0 {
+            return Moving(true);
+        }
+        let since = *since.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed() >= MOVE_WAIT {
+            return Moving(true);
+        }
+        // Back off, so the reading's wait for this one ends, and wait for it.
+        MOVING.fetch_sub(1, SeqCst);
+        wait_while(&READING);
+    }
 }
 
 /// Heap promised under [`heap_limit`] to work under way that may not have
@@ -3804,5 +3941,30 @@ mod tests {
         );
         // This process has a heap, and reading it needs none.
         assert!(data_in_use().is_some_and(|b| b > 0));
+    }
+
+    /// A reading waits for a large reallocation under way, and for no
+    /// longer than [`MOVE_WAIT`]: a thread stopped inside one, or one that
+    /// never ends, costs a reading 5 ms, not a hang. A small one is not
+    /// counted, and is not waited for.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64", not(miri)))]
+    #[test]
+    fn a_reading_waits_for_a_reallocation_a_bounded_time() {
+        let small = moving(MOVED_FROM - 1);
+        assert_eq!(MOVING.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(small);
+        let large = moving(MOVED_FROM);
+        let since = std::time::Instant::now();
+        assert!(data_in_use().is_some());
+        let waited = since.elapsed();
+        drop(large);
+        assert!(
+            waited >= MOVE_WAIT,
+            "read during a reallocation after {waited:?}"
+        );
+        assert!(
+            waited < std::time::Duration::from_secs(5),
+            "waited {waited:?}"
+        );
     }
 }
