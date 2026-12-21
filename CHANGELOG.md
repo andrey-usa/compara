@@ -31,6 +31,10 @@ All notable changes to this project are documented here. The format follows
   gives each thread; `MALLOC_ARENA_MAX=1` in the process keeps it to one, as
   the command line does. Which runs answer or are refused, the budgets
   named, and the answers are unchanged.
+- A Delta table whose commit file holds a line that is not JSON was
+  reported "at line 1" whatever line of the commit it was on: the error now
+  names the commit file, its line and the column in it, and says to compare
+  an export of the table.
 
 ### Security
 
