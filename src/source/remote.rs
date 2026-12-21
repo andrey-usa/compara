@@ -2889,15 +2889,13 @@ fn content_range(value: &str) -> Option<(Range<u64>, Option<u64>)> {
 /// The error a request ends with after `attempt` retries: no longer worth
 /// another try.
 fn gave_up(e: FetchError, attempt: u32) -> FetchError {
+    let tries = match attempt {
+        0 => "1 try".to_string(),
+        n => format!("{} tries", n + 1),
+    };
     match e {
-        FetchError::Transient(m) => FetchError::Other(m),
-        FetchError::Stalled { answered } => {
-            let tries = match attempt {
-                0 => "1 try".to_string(),
-                n => format!("{} tries", n + 1),
-            };
-            FetchError::Other(stalled(answered, &tries))
-        }
+        FetchError::Transient(m) => FetchError::Other(format!("{m} ({tries}); try again later")),
+        FetchError::Stalled { answered } => FetchError::Other(stalled(answered, &tries)),
         e => e,
     }
 }
@@ -3913,6 +3911,17 @@ mod tests {
             }
         });
         format!("http://127.0.0.1:{port}/a.csv")
+    }
+
+    /// A request given up says how often it was tried and what to do.
+    #[test]
+    fn a_request_given_up_says_its_tries() {
+        let said = |e, attempt| gave_up(e, attempt).into_error("u").to_string();
+        assert_eq!(
+            said(FetchError::Transient("HTTP 503".into()), 3),
+            "u: HTTP 503 (4 tries); try again later"
+        );
+        assert!(said(FetchError::Stalled { answered: true }, 0).contains("(1 try); try again"));
     }
 
     /// A server that takes no ranges and sends `body` bytes, their length

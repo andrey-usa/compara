@@ -37,7 +37,9 @@ All notable changes to this project are documented here. The format follows
   an export of the table.
 - A file downloaded whole, from a server that takes no ranges, failed the
   run at once when its connection dropped part-way. It is now asked for
-  again, up to three times, as a part of a ranged download is.
+  again, up to three times, as a part of a ranged download is. A request
+  given up after its tries now says how many there were and to try again
+  later.
 
 ### Security
 
