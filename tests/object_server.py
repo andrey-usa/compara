@@ -50,6 +50,14 @@ after N GETs of it with 403, as a signed URL does once it expires.
 looks for in what the client prints. --fault http-403 and http-500 answer
 the picked ranged GETs (PUTs with --fault-puts) with that status.
 
+--timing keeps, in memory, a line for when a GET or HEAD of an object is
+read (`arrive`, with the fault it was picked for), one for when a stall
+starts (`stalled`) and one with each line of --log (`done`), each with the
+time in ms since the epoch and the client's port; GET /__timing sends them,
+as JSON lines. It is what a test that fails on time prints, to tell a client
+that asked late from a server that answered late; kept off the disk, so as
+not to slow the answers it times.
+
 Prints `LISTENING <url>` once it is ready.
 """
 import argparse
@@ -93,11 +101,14 @@ def main() -> None:
     ap.add_argument("--expire-after", type=int, default=0,
                     help="refuse each signed=K URL with 403 after N GETs of it")
     ap.add_argument("--secret", help="add &sig=SECRET to each redirect's signed URL")
+    ap.add_argument("--timing", action="store_true",
+                    help="keep each request's times, for GET /__timing")
     args = ap.parse_args()
     lock = threading.Lock()
     # Requests read and not yet logged: GET /__settled waits for none.
     settled = threading.Condition(lock)
     busy = [0]
+    times = []
     gets = [0]
     ranged = [0]
     puts = [0]
@@ -144,7 +155,7 @@ def main() -> None:
 
         def parse_request(self):
             ok = super().parse_request()
-            if ok and self.path != "/__settled":
+            if ok and self.path not in ("/__settled", "/__timing"):
                 with settled:
                     busy[0] += 1
                 self.counted = True
@@ -152,6 +163,7 @@ def main() -> None:
 
         def handle_one_request(self):
             self.counted = False
+            self.fault = None
             try:
                 super().handle_one_request()
             finally:
@@ -160,7 +172,15 @@ def main() -> None:
                         busy[0] -= 1
                         settled.notify_all()
 
+        def timing(self, event, asked):
+            if args.timing:
+                t = {"t": round(time.time() * 1000), "event": event,
+                     "port": self.client_address[1], "range": asked, "fault": self.fault}
+                with lock:
+                    times.append(t)
+
         def record(self, asked, sent):
+            self.timing("done", asked)
             if args.log:
                 with lock, open(args.log, "a") as f:
                     f.write(json.dumps({"method": self.command, "path": self.path,
@@ -254,6 +274,8 @@ def main() -> None:
                     i = ranged[0]
                     ranged[0] += 1
                     fault = args.fault if picked(i) else None
+            self.fault = fault
+            self.timing("arrive", asked)
             version = 2 if args.overwrite_after and n > args.overwrite_after else 1
             data = newer_version(full) if version == 2 else None
             size = len(data) if data is not None else st.st_size
@@ -338,6 +360,7 @@ def main() -> None:
                 pass
             elif fault == "stall":
                 self.wfile.flush()
+                self.timing("stalled", asked)
                 time.sleep(3600)
                 return self.close_now()
             elif fault == "drop":
@@ -483,6 +506,10 @@ def main() -> None:
                 self.send_response(200 if done else 503)
                 self.send_header("Content-Length", "0")
                 return self.end_headers()
+            if self.path == "/__timing":
+                with lock:
+                    body = "".join(json.dumps(t) + "\n" for t in times).encode()
+                return self.reply(200, body, "application/x-ndjson")
             self.serve(head=False)
 
         def do_HEAD(self):

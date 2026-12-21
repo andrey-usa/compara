@@ -83,6 +83,35 @@ impl Server {
         );
     }
 
+    /// What a server started with --timing had, and when, in ms after
+    /// `since` (ms since the epoch): a line a request.
+    fn timing(&self, since: u128) -> String {
+        let host = self.url.strip_prefix("http://").unwrap();
+        let mut s = std::net::TcpStream::connect(host).unwrap();
+        write!(
+            s,
+            "GET /__timing HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        let body = answer.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+        body.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .map(|v| {
+                format!(
+                    "{:+} {} {} {} port {}",
+                    v["t"].as_i64().unwrap_or(0) - since as i64,
+                    v["event"].as_str().unwrap_or(""),
+                    v["range"].as_str().unwrap_or("-"),
+                    v["fault"].as_str().unwrap_or("-"),
+                    v["port"]
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// Each request's Range header (or what the log says in its place) and
     /// the bytes sent for it, from the server's log.
     fn requests(&self) -> Vec<(String, u64)> {
@@ -110,6 +139,13 @@ impl Server {
             .map(|v| v["sent"].as_u64().unwrap_or(0))
             .sum()
     }
+}
+
+fn unix_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
 }
 
 struct Dir(PathBuf);
@@ -1351,37 +1387,61 @@ fn a_stalled_server_is_asked_again_and_a_slow_one_waited_for() {
 
     // A over the URL, B local: after A's end, its first sixteen parts, all
     // in flight together, each stalled once. Silent for the timeout and the
-    // pause before the next try, inside the budget (3 s here, for room).
-    for s3 in [false, true] {
-        let Some(server) = Server::start(
-            &f.0,
-            &[
-                "--fault",
-                "stall",
-                "--fault-at",
-                "1",
-                "--fault-every",
-                "1",
-                "--fault-max",
-                "16",
-            ],
-        ) else {
-            return;
-        };
-        let u = &server.url;
-        let mut env = if s3 { s3_env(u) } else { Vec::new() };
-        env.push(("COMPARA_READ_TIMEOUT", "3".into()));
-        env.push(("COMPARA_FETCH_PART", "65536".into()));
-        let a = if s3 {
-            "s3://bkt/t_a.csv".to_string()
-        } else {
-            format!("{u}/bkt/t_a.csv")
-        };
-        let got = compare_urls(&a, &local("t_b.csv"), &borrowed(&env));
+    // pause before the next try, inside the budget of twice the timeout: the
+    // next try has the timeout, less that pause, to answer. 6 s here, room for
+    // a slow runner: at 3 s a Windows runner once ran past it. HTTP and S3 at
+    // once, so the wait is paid once; a failure says when the server had
+    // each request, to tell a client that asked late from a server that
+    // answered late.
+    let b = local("t_b.csv");
+    let runs = std::thread::scope(|scope| {
+        let runs: Vec<_> = [false, true]
+            .into_iter()
+            .map(|s3| {
+                let (f, b) = (&f, &b);
+                scope.spawn(move || {
+                    let server = Server::start(
+                        &f.0,
+                        &[
+                            "--fault",
+                            "stall",
+                            "--fault-at",
+                            "1",
+                            "--fault-every",
+                            "1",
+                            "--fault-max",
+                            "16",
+                            "--timing",
+                        ],
+                    )?;
+                    let u = &server.url;
+                    let mut env = if s3 { s3_env(u) } else { Vec::new() };
+                    env.push(("COMPARA_READ_TIMEOUT", "6".into()));
+                    env.push(("COMPARA_FETCH_PART", "65536".into()));
+                    let a = if s3 {
+                        "s3://bkt/t_a.csv".to_string()
+                    } else {
+                        format!("{u}/bkt/t_a.csv")
+                    };
+                    let asked = unix_ms();
+                    let got = compare_urls(&a, b, &borrowed(&env));
+                    let times = server.timing(asked);
+                    Some((s3, got, times))
+                })
+            })
+            .collect();
+        runs.into_iter()
+            .map(|r| r.join().unwrap())
+            .collect::<Option<Vec<_>>>()
+    });
+    let Some(runs) = runs else {
+        return;
+    };
+    for (s3, got, times) in runs {
         assert_eq!(
             (want.0, &want.2, &want.3),
             (got.0, &got.2, &got.3),
-            "every request stalled once, s3 {s3}: {}",
+            "every request stalled once, s3 {s3}: {}\nthe server's times, in ms after compara started:\n{times}",
             got.1
         );
     }
