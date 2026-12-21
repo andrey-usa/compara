@@ -32,6 +32,15 @@ All notable changes to this project are documented here. The format follows
   the command line does. Which runs answer or are refused, the budgets
   named, and the answers are unchanged.
 
+### Security
+
+- The container image's base images (the Rust compiler image, the
+  distroless base and the Dockerfile syntax frontend) are named by digest
+  as well as tag, so an image build takes the images that were reviewed;
+  Dependabot moves the digests in pull requests, and a test fails on an
+  image named by tag alone. `docker build` no longer takes a
+  `RUST_VERSION` build argument: the compiler is the oldest supported Rust.
+
 ## [0.10.0] - 2026-12-21
 
 ### Changed

@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 #
 # compara in a container: one binary on a distroless base, running as a
 # non-root user, with nothing else in the image to patch.
@@ -24,10 +24,18 @@
 #                                          <dir>/<arch>/compara, as the release
 #                                          workflow does, so the image holds the
 #                                          binary the tarballs hold.
+#
+# Every image the build pulls, the syntax frontend above included, is named by
+# its tag and the digest of that tag's multi-arch index, so a build takes the
+# image that was reviewed rather than whatever the tag points to that day.
+# Dependabot (its docker ecosystem) moves the FROM digests in pull requests;
+# it does not read the syntax line, which moves by hand. The tag is written
+# out, not built from an ARG, because Dependabot skips a FROM it cannot
+# resolve and a digest would override the ARG anyway. The compiler is the
+# oldest supported Rust, rust-version in Cargo.toml. tests/pins.rs fails on
+# an image without a digest.
 
-ARG RUST_VERSION=1.90
-
-FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-bookworm AS build
+FROM --platform=$BUILDPLATFORM rust:1.90-bookworm@sha256:3914072ca0c3b8aad871db9169a651ccfce30cf58303e5d6f2db16d1d8a7e58f AS build
 ARG TARGETARCH
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -52,7 +60,7 @@ RUN set -eu; \
     cargo build --release --locked --bin compara --target "$target"; \
     cp "target/$target/release/compara" /compara
 
-FROM gcr.io/distroless/cc-debian12:nonroot AS base
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS base
 LABEL org.opencontainers.image.title="compara" \
       org.opencontainers.image.description="Compare two tables (CSV, NDJSON, Parquet; local, s3://, gs://, az://, https://) on a composite key" \
       org.opencontainers.image.source="https://github.com/andrey-usa/compara" \

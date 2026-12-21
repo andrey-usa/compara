@@ -26,3 +26,19 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+  # The Dockerfile's base images, named by tag and digest: a new digest of
+  # the same tag (a rebuilt distroless or rust image) comes in a pull request.
+  # The rust tag stays at rust-version in Cargo.toml (tests/pins.rs holds it
+  # there), so only its digest moves.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      docker:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: rust
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+    cooldown:
+      default-days: 7
