@@ -8,6 +8,9 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 compara = { path = ".." }
+# compressed_compare's own compressors: the versions compara reads with.
+flate2 = "1.1.10"
+zstd = "0.14"
 [[bin]]
 name = "text_compare"
 path = "fuzz_targets/text_compare.rs"
@@ -21,6 +24,16 @@ doc = false
 [[bin]]
 name = "delta_log"
 path = "fuzz_targets/delta_log.rs"
+test = false
+doc = false
+[[bin]]
+name = "profiles"
+path = "fuzz_targets/profiles.rs"
+test = false
+doc = false
+[[bin]]
+name = "compressed_compare"
+path = "fuzz_targets/compressed_compare.rs"
 test = false
 doc = false
 [workspace]

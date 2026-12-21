@@ -185,7 +185,7 @@ pub fn compression(head: &[u8]) -> Option<&'static str> {
 /// switched off (`COMPARA_MAX_EXPANSION=0`).
 pub fn expansion_bound(stored: u64) -> Option<u64> {
     let ratio = max_expansion();
-    (ratio > 0).then(|| EXPANSION_FLOOR.max(stored.saturating_mul(ratio + 1)))
+    (ratio > 0).then(|| expansion_floor().max(stored.saturating_mul(ratio + 1)))
 }
 
 /// Whether the local input `spec` (a path, a directory or a glob) is, or would
@@ -560,7 +560,7 @@ impl Source {
         let input = Buffered::new(
             open_input(&self.path)
                 .map_err(|e| Error::new(format!("cannot read {}: {e}", self.spec)))?,
-            1 << 20,
+            EXPANSION_CHUNK,
             &format!("the buffer {} is read through", self.spec),
         )?;
         let budget = crate::memory::in_memory_budget();
@@ -581,10 +581,10 @@ impl Source {
             "gzip" => Box::new(flate2::bufread::MultiGzDecoder::new(input)),
             _ => Box::new(zstd::stream::read::Decoder::with_buffer(input).map_err(bad)?),
         };
-        let ratio = max_expansion();
+        let (ratio, floor) = (max_expansion(), expansion_floor());
         let mut buf = crate::alloc::filled(
             0u8,
-            1 << 20,
+            EXPANSION_CHUNK,
             &format!("the buffer {} is decompressed into", self.spec),
         )?;
         let mut written = 0u64;
@@ -602,7 +602,7 @@ impl Source {
             }
             out.write_all(&buf[..k]).map_err(bad)?;
             written += k as u64;
-            if ratio > 0 && written > EXPANSION_FLOOR && written / read.get().max(1) > ratio {
+            if ratio > 0 && written > floor && written / read.get().max(1) > ratio {
                 return Err(Error::new(format!(
                     "{} expands to more than {ratio} times its size ({} from {} so far): a \
                      decompression bomb? COMPARA_MAX_EXPANSION=<times> (0: no limit) lets it",
@@ -740,12 +740,30 @@ mod memfd {
 /// 0 for no limit), so a small file of one repeated value still opens.
 const MAX_EXPANSION: u64 = 1000;
 const EXPANSION_FLOOR: u64 = 1 << 30;
+/// What a compressed input is read and expanded through at a time. Less in a
+/// fuzz build, where a file seldom fills a megabyte and clearing two of them
+/// for each, a byte at a time under the sanitizer, was most of a run.
+const EXPANSION_CHUNK: usize = if cfg!(fuzzing) { 16 << 10 } else { 1 << 20 };
 
 fn max_expansion() -> u64 {
     std::env::var("COMPARA_MAX_EXPANSION")
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(MAX_EXPANSION)
+}
+
+/// [`EXPANSION_FLOOR`], for a compressed input. A fuzz build may lower it: an
+/// input the fuzzer makes, 64 KB at most, seldom expands to a gigabyte, and
+/// the refusal past it would go untried.
+fn expansion_floor() -> u64 {
+    #[cfg(fuzzing)]
+    if let Some(floor) = std::env::var("COMPARA_FUZZ_EXPANSION_FLOOR")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return floor;
+    }
+    EXPANSION_FLOOR
 }
 
 /// The refusal for a Parquet page that claims more than its bytes can hold

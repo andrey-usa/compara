@@ -39,6 +39,10 @@ jobs:
             seeds: parquet
           - target: delta_log
             seeds: none
+          - target: profiles
+            seeds: toml
+          - target: compressed_compare
+            seeds: compressed
     env:
       TARGET: ${{ matrix.target }}
       SEEDS: ${{ matrix.seeds }}
@@ -77,6 +81,23 @@ jobs:
           mkdir -p "corpus/$TARGET" artifacts
           case "$SEEDS" in
             text) cp ../tests/fixtures/formats/*.csv ../tests/fixtures/formats/*.tsv ../tests/fixtures/formats/*.ndjson "corpus/$TARGET/" 2>/dev/null || true ;;
+            toml) cp ../compara.example.toml "corpus/$TARGET/" ;;
+            compressed)
+              # A first byte that says how the rest is compressed (Shape in
+              # the target), then A, 0xFF, B; or, raw, a compressed file.
+              # Twenty rows a side: a whole fixture takes ten times as long.
+              f=../tests/fixtures/formats
+              for x in csv tsv ndjson; do
+                for how in 000-gzip 001-zstd 004-gzip-members 005-zstd-frames; do
+                  { printf "\\${how%%-*}"; head -n 20 "$f/a.$x"; printf '\377'; head -n 20 "$f/b.$x"; } \
+                    > "corpus/$TARGET/${how#*-}-$x"
+                done
+              done
+              { printf '\002'; gzip -c "$f/typed.csv"; } > "corpus/$TARGET/gzip-raw"
+              { printf '\003'; zstd -q -c "$f/typed.csv"; } > "corpus/$TARGET/zstd-raw"
+              # Repeated 1024 times, past the bound.
+              { printf '\050'; cat "$f/typed.csv"; } > "corpus/$TARGET/gzip-bomb"
+              { printf '\051'; cat "$f/typed.csv"; } > "corpus/$TARGET/zstd-bomb" ;;
             parquet) cp ../tests/fixtures/formats/*.parquet ../tests/fixtures/hostile/*.parquet "corpus/$TARGET/" 2>/dev/null || true ;;
           esac
           echo "corpus: $(ls "corpus/$TARGET" | wc -l) inputs"

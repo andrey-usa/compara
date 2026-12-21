@@ -194,7 +194,9 @@ name = "compara-fuzz"
 version = "0.0.0"
 dependencies = [
  "compara",
+ "flate2",
  "libfuzzer-sys",
+ "zstd",
 ]
 
 [[package]]
