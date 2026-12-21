@@ -384,6 +384,13 @@ impl ReportRoom {
         self.fixed.fetch_add(bytes, AtomicOrdering::Relaxed);
     }
 
+    /// Whether what was counted so far already takes the run past the budget,
+    /// so that [`ReportRoom::check`] refuses it whatever is counted next.
+    pub(crate) fn over(&self) -> bool {
+        let [lists, fixed] = [&self.total, &self.fixed].map(|n| n.load(AtomicOrdering::Relaxed));
+        self.need(lists, fixed) > self.budget
+    }
+
     /// Refuses the run if what its lists counted takes it past the budget:
     /// called once they are filled, before anything is made of them. Every
     /// figure in the refusal is a count, so it reads the same on every run.

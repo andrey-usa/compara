@@ -31,6 +31,16 @@ All notable changes to this project are documented here. The format follows
   gives each thread; `MALLOC_ARENA_MAX=1` in the process keeps it to one, as
   the command line does. Which runs answer or are refused, the budgets
   named, and the answers are unchanged.
+- `turbo` (and `auto` where it runs it) with `--export-dir` under a stated
+  budget could hold several times the budget when the rows are long: the
+  changed rows are written in blocks, and a block took as many rows whatever
+  their length, so a pair of 20 cells of 500 bytes a row held 68 MB under
+  `--memory 14M`, and rows of 4 MB held 2.9 GB. A block now takes rows by
+  their text, a row longer than a block is counted at what it holds, and a
+  run whose export passes the budget is refused before its rows are
+  formatted, leaving no `changed.csv`. The block counts for 4 MB in the
+  budget where it counted for 8 MB, so an export also answers from a budget
+  4 MB lower.
 - A Delta table whose commit file holds a line that is not JSON was
   reported "at line 1" whatever line of the commit it was on: the error now
   names the commit file, its line and the column in it, and says to compare

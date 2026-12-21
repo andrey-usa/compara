@@ -136,3 +136,99 @@ fn an_export_s_first_refusal_names_a_budget_that_answers() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An export of rows far longer than gen-data's holds no more than the budget
+/// stated: a block of changed rows is cut by their text, and a row longer than
+/// a block is counted. Cut by its number of cells, a block of these rows took
+/// 60 MB under a 14 MB budget.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_export_of_long_rows_holds_the_budget_it_answers_under() {
+    use std::io::Write as _;
+
+    let dir = std::env::temp_dir().join(format!("compara-export-long-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a temp directory");
+    let write = |name: &str, rows: usize, cells: usize, length: usize, last: char| {
+        let path = dir.join(name);
+        let file = std::fs::File::create(&path).expect("a fixture");
+        let mut out = std::io::BufWriter::new(file);
+        write!(out, "account_id,txn_id").expect("written");
+        for c in 0..cells {
+            write!(out, ",c{c}").expect("written");
+        }
+        for r in 0..rows {
+            write!(out, "\n{r},{r}").expect("written");
+            for _ in 0..cells {
+                write!(out, ",{}{last}", "k".repeat(length)).expect("written");
+            }
+        }
+        writeln!(out).expect("written");
+        out.into_inner().expect("flushed");
+        path
+    };
+    let out = dir.join("out");
+    // Rows of 10 KB, and rows of 3 MB, each past a block.
+    for (case, rows, cells, length) in [("long", 3_000, 20, 500), ("longest", 8, 3, 1_000_000)] {
+        let a = write(&format!("{case}_a.csv"), rows, cells, length, 'a');
+        let b = write(&format!("{case}_b.csv"), rows, cells, length, 'b');
+        let (code, said) = run(&a, &b, &out, &["--engine", "turbo"]);
+        assert_eq!(code, 1, "{case}: {said}");
+        let want = std::fs::read(out.join("changed.csv")).expect("the export");
+        for threads in ["1", "4"] {
+            let case = format!("{case} rows, {threads} threads");
+            // From a budget too small, the one each refusal names, until one
+            // answers: a row past a block is known only once it is read.
+            let mut memory = "5M".to_string();
+            let args = |memory: &str| {
+                [
+                    "--engine",
+                    "turbo",
+                    "--threads",
+                    threads,
+                    "--memory",
+                    memory,
+                ]
+                .map(String::from)
+            };
+            for _ in 0..4 {
+                let args = args(&memory);
+                let (code, said) = run(&a, &b, &out, &args.each_ref().map(String::as_str));
+                if code == 1 {
+                    break;
+                }
+                assert_eq!(code, 2, "{case}: {said}");
+                assert!(!out.join("changed.csv").exists(), "{case}: {said}");
+                memory = named_memory(&said)
+                    .unwrap_or_else(|| panic!("{case}: {said}"))
+                    .to_string();
+            }
+            let mb: u64 = memory.trim_end_matches('M').parse().expect("a named size");
+            let _ = std::fs::remove_dir_all(&out);
+            let ran = Command::new("sh")
+                .arg("-c")
+                .arg(format!("ulimit -d {}; exec \"$0\" \"$@\"", mb * 1024))
+                .arg(env!("CARGO_BIN_EXE_compara"))
+                .arg("compare")
+                .args([&a, &b])
+                .args(["-k", "account_id,txn_id", "--export-dir"])
+                .arg(&out)
+                .args(args(&memory))
+                .env("COMPARA_CONTAIN", "0")
+                .env_remove("COMPARA_MEMORY")
+                .output()
+                .expect("compara runs");
+            assert_eq!(
+                ran.status.code(),
+                Some(1),
+                "{case} at {memory} under a heap limit of as much: {}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            assert!(
+                std::fs::read(out.join("changed.csv")).expect("the export") == want,
+                "{case} at {memory}: another export than with no budget"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
