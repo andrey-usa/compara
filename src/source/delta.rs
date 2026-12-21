@@ -202,12 +202,12 @@ pub(crate) fn replay(
     }
     for name in &plan.commits {
         let bytes = read(name)?;
-        for line in bytes.split(|&b| b == b'\n') {
+        for (at, line) in bytes.split(|&b| b == b'\n').enumerate() {
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let action: serde_json::Value = serde_json::from_slice(line)
-                .map_err(|e| Error::new(format!("{spec}: {name} is not a Delta commit: {e}")))?;
+            let action: serde_json::Value =
+                serde_json::from_slice(line).map_err(|e| not_a_commit(spec, name, at + 1, &e))?;
             if let Some(add) = action.get("add") {
                 if add.get("deletionVector").is_some_and(|d| !d.is_null()) {
                     return Err(refuse_dv());
@@ -244,6 +244,22 @@ pub(crate) fn replay(
         )));
     }
     Ok(files.into_iter().collect())
+}
+
+/// A commit line that is not JSON, placed in its file: each line is parsed on
+/// its own, so serde_json's position is always on its line 1, and only its
+/// column holds (none when serde_json gives no position).
+fn not_a_commit(spec: &str, name: &str, line: usize, e: &serde_json::Error) -> Error {
+    let said = e.to_string();
+    let place = format!(" at line {} column {}", e.line(), e.column());
+    let at = match said.strip_suffix(&place) {
+        Some(what) => format!("{what} at line {line} column {}", e.column()),
+        None => format!("{said} at line {line}"),
+    };
+    Error::new(format!(
+        "{spec}: {name} is not a Delta commit: {at}; \
+         the table's log cannot be read here: compare an export of the table"
+    ))
 }
 
 /// A file's path in the log -- relative and percent-encoded -- as a path

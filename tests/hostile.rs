@@ -613,3 +613,41 @@ fn a_delta_checkpoint_nested_past_any_writer_is_refused_on_either_side() {
         }
     }
 }
+
+#[test]
+fn a_delta_commit_that_is_not_json_is_placed_by_its_line() {
+    // Each line of a commit is parsed alone, so serde_json's own position
+    // said "line 1" whichever line it was.
+    let csv = Scratch::new("one-mate.csv", b"id,v\n1,2\n");
+    let head = concat!(
+        "{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}\n",
+        "{\"metaData\":{\"id\":\"x\",\"configuration\":{}}}\n",
+        "{\"add\":{\"path\":\"part-0.parquet\",\"size\":1}}\n",
+    );
+    let deep = format!("{{\"add\":{}\n", "[".repeat(100_000));
+    for (case, commit, line) in [
+        ("deep", format!("{head}{deep}"), 4),
+        ("cut", format!("{head}\n{{\"add\":{{\"path\":\"p\n"), 5),
+    ] {
+        let table = ScratchDir(std::env::temp_dir().join(format!(
+            "compara-hostile-{}-delta-line-{case}",
+            std::process::id()
+        )));
+        let log = table.0.join("_delta_log");
+        std::fs::create_dir_all(&log).expect("make the log");
+        std::fs::write(log.join("00000000000000000000.json"), commit).expect("write the commit");
+        let err = refused(
+            &[Path::new("compare"), &table.0, &csv.0],
+            &["-k", "id"],
+            Duration::from_secs(20),
+        );
+        assert!(
+            err.contains("00000000000000000000.json is not a Delta commit: ")
+                && err.contains(&format!(" at line {line} column "))
+                && err.contains(
+                    "; the table's log cannot be read here: compare an export of the table"
+                ),
+            "{case}: {err}"
+        );
+    }
+}
