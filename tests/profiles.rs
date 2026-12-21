@@ -1,6 +1,9 @@
 //! compara.toml profiles, which the other implementations read too.
 
+use std::collections::HashMap;
 use std::fs;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use compara::options::Options;
 use compara::profiles;
@@ -86,6 +89,51 @@ trim = true
 
     let err = profiles::parse("[profiles.x]\nkey = [\n \"id\",\n").unwrap_err();
     assert!(err.to_string().contains("never closed"), "{err}");
+}
+
+/// What `parse` makes of `text`, or a panic after a minute. The files below
+/// are a few megabytes: read once, milliseconds; a part of them read again on
+/// every line, minutes. No machine is slow enough to mix them up.
+fn parsed_in_time(text: String) -> compara::Result<HashMap<String, profiles::Profile>> {
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || send.send(profiles::parse(&text)));
+    receive
+        .recv_timeout(Duration::from_secs(60))
+        .expect("still reading the profiles after a minute")
+}
+
+/// The list so far was read again on every line for the bracket that closes
+/// it: 256 KB of lines took 46 seconds.
+#[test]
+fn a_list_over_many_lines_is_read_once() {
+    let lines = "\n".repeat(1_000_000);
+    let err = parsed_in_time(format!("[profiles.x]\nkey = [{lines}")).unwrap_err();
+    assert!(err.to_string().contains("never closed"), "{err}");
+
+    let found = parsed_in_time(format!("[profiles.x]\nkey = [{lines}'id']\n")).expect("parse");
+    assert_eq!(found["x"].key, Some(vec!["id".into()]));
+}
+
+/// A string left open at the end of a line is still open on the next one: a
+/// bracket in it closes nothing.
+#[test]
+fn a_bracket_in_a_string_over_two_lines_does_not_close_the_list() {
+    for (list, item) in [
+        ("[\"a\n], \\\"\n] b\"]", "a ], \" ] b"),
+        ("['a\n], \\\n] b']", "a ], \\ ] b"),
+    ] {
+        let found = profiles::parse(&format!("[profiles.x]\nkey = {list}\n")).expect(list);
+        assert_eq!(found["x"].key, Some(vec![item.into()]), "{list}");
+    }
+}
+
+/// The profile's name was copied for every line under it.
+#[test]
+fn a_long_profile_name_is_not_read_again_for_every_key() {
+    let name = "n".repeat(2_000_000);
+    let keys = "key=a\n".repeat(400_000);
+    let found = parsed_in_time(format!("[profiles.{name}]\n{keys}")).expect("parse");
+    assert_eq!(found[&name].key, Some(vec!["a".into()]));
 }
 
 /// A key a profile does not have is a misspelt one, and used to change

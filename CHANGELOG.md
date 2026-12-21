@@ -91,6 +91,12 @@ All notable changes to this project are documented here. The format follows
   `TMPDIR` and the variable). A `COMPARA_MAX_DOWNLOAD` that is not a size is
   an error. A full `TMPDIR` is said as that, with what to set, where it was
   the system's bare "No space left on device".
+- A `compara.toml` list written over very many lines, or a very long profile
+  name with many keys under it, was read again from its start on every line:
+  256 KB of blank lines inside a list took 46 seconds, a megabyte more than
+  five minutes. `--profile NAME` reads the `compara.toml` of the working
+  directory, so a checked-out repository could hang the run. Both are now
+  read once; what a file means is unchanged.
 
 ## [0.10.0] - 2026-12-21
 

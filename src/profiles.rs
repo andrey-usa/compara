@@ -153,7 +153,9 @@ const KEYS: [&str; 11] = [
 /// belong to something else and are passed over.
 pub fn parse(text: &str) -> Result<HashMap<String, Profile>> {
     let mut out: HashMap<String, Profile> = HashMap::new();
-    let mut current: Option<String> = None;
+    // The table the lines are in, held rather than looked up by its name for
+    // every key: that read a long name again on every line.
+    let mut current: Option<(String, &mut Profile)> = None;
     let mut lines = text.lines().enumerate();
     while let Some((n, raw_line)) = lines.next() {
         let at = |e: Error| e.context(format!("line {}: ", n + 1));
@@ -167,15 +169,17 @@ pub fn parse(text: &str) -> Result<HashMap<String, Profile>> {
                 .ok_or_else(|| at(Error::new(format!("a table name is never closed: {line}"))))?
                 .trim();
             current = match name.strip_prefix("profiles.") {
-                Some(profile) => Some(text_of(profile.trim()).map_err(at)?),
+                Some(profile) => {
+                    let name = text_of(profile.trim()).map_err(at)?;
+                    Some((name.clone(), out.entry(name).or_default()))
+                }
                 None => None,
             };
-            if let Some(name) = &current {
-                out.entry(name.clone()).or_default();
-            }
             continue;
         }
-        let Some(name) = &current else { continue };
+        let Some((name, profile)) = &mut current else {
+            continue;
+        };
         let Some((key, value)) = line.split_once('=') else {
             return Err(at(Error::new(format!(
                 "expected `key = value` in profile {name}, got: {line}"
@@ -184,9 +188,13 @@ pub fn parse(text: &str) -> Result<HashMap<String, Profile>> {
         // An array may be written over several lines, one name to a line,
         // as formatters write it: read as one value. Taken a line at a
         // time, `key = [` was an empty key and the lines under it were
-        // dropped.
+        // dropped. Each line is looked at once for the closing bracket: from
+        // the list's start every time, a megabyte of lines took minutes.
         let mut value = value.trim().to_string();
-        while value.starts_with('[') && !array_closed(&value) {
+        let mut list = ListScan::default();
+        let mut seen = 0;
+        while value.starts_with('[') && !list.closes_in(&value[seen..]) {
+            seen = value.len();
             let Some((_, more)) = lines.next() else {
                 return Err(at(Error::new(format!(
                     "the list for `{}` is never closed with a `]`",
@@ -196,7 +204,6 @@ pub fn parse(text: &str) -> Result<HashMap<String, Profile>> {
             value.push(' ');
             value.push_str(strip_comment(more).trim());
         }
-        let profile = out.entry(name.clone()).or_default();
         assign(profile, name, key.trim(), &value).map_err(at)?;
     }
     Ok(out)
@@ -269,23 +276,31 @@ fn strip_comment(value: &str) -> &str {
     value
 }
 
-/// Whether the list that opens `value` has met its closing bracket, outside
-/// any string.
-fn array_closed(value: &str) -> bool {
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for c in value.chars() {
-        match quote {
-            Some('"') if escaped => escaped = false,
-            Some('"') if c == '\\' => escaped = true,
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if c == '"' || c == '\'' => quote = Some(c),
-            None if c == ']' => return true,
-            None => {}
+/// Where a list read a piece at a time stands: the string it is inside, and
+/// whether the last character there was a backslash.
+#[derive(Default)]
+struct ListScan {
+    quote: Option<char>,
+    escaped: bool,
+}
+
+impl ListScan {
+    /// Whether `more`, the next piece of the list, has the bracket that
+    /// closes it, outside any string.
+    fn closes_in(&mut self, more: &str) -> bool {
+        for c in more.chars() {
+            match self.quote {
+                Some('"') if self.escaped => self.escaped = false,
+                Some('"') if c == '\\' => self.escaped = true,
+                Some(q) if c == q => self.quote = None,
+                Some(_) => {}
+                None if c == '"' || c == '\'' => self.quote = Some(c),
+                None if c == ']' => return true,
+                None => {}
+            }
         }
+        false
     }
-    false
 }
 
 /// One value as text: a `"basic"` string with its escapes read, a
