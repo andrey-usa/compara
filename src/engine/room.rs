@@ -80,7 +80,7 @@ pub(crate) const CELLS_ROWS_16: u64 = 88;
 
 /// What a run holds past its report's lists while the report is written:
 /// measured 0.3 MB with lists of a few rows.
-const REPORT_WRITER: u64 = 1 << 20;
+pub(crate) const REPORT_WRITER: u64 = 1 << 20;
 
 /// What a run holds whatever its inputs: the program's own data and the C
 /// library's and the runtime's. Measured 3.4 to 3.6 MB of `VmData` comparing
@@ -174,6 +174,48 @@ pub(crate) fn row_bytes(text: usize, cells: usize) -> usize {
 /// two cells, and its column.
 pub(crate) fn diff_bytes(x: Option<&str>, y: Option<&str>) -> usize {
     row_bytes(x.map_or(0, str::len) + y.map_or(0, str::len), 2) + 4
+}
+
+/// What an export may hold once its pair is joined, beside what a plan before
+/// the reading weighs, bounded from counts.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExportHeld {
+    /// Both files' rows, as planned.
+    pub rows: u64,
+    /// The bytes held at their own size ([`ReportRoom::hold`]) with every row
+    /// changed that can be.
+    pub every: u64,
+    /// The same with one row in [`FEW`] different, and what the lists then
+    /// count of them ([`ReportRoom::count`]).
+    pub few: u64,
+    pub few_lists: u64,
+}
+
+/// One row in how many differs, at most, in a pair whose export a refusal
+/// names the smaller budget for ([`ExportHeld::few`]).
+pub(crate) const FEW: u64 = 100;
+
+/// ": give `--memory NM` or more" for `least` megabytes, or `COMPARA_MEMORY=NM`
+/// where the budget came from there (not `flag`), and `few`, the budget that
+/// does where few rows differ ([`FEW`]), where it is lower. The one that holds
+/// more comes first: whoever takes the first value named takes one that
+/// answers.
+pub(crate) fn budget_hint(least: u64, few: Option<u64>, flag: bool) -> String {
+    let give = |megabytes: u64| {
+        if flag {
+            format!("`--memory {megabytes}M`")
+        } else {
+            format!("`COMPARA_MEMORY={megabytes}M`")
+        }
+    };
+    let mut hint = format!(": give {} or more", give(least));
+    if let Some(few) = few.filter(|&few| few < least) {
+        hint.push_str(&format!(
+            ", or {} where at most 1 row in {FEW} differs",
+            give(few)
+        ));
+    }
+    hint
 }
 
 impl ReportRoom {
@@ -320,12 +362,13 @@ impl ReportRoom {
     /// the budget its engine sizes buffers by, and, with a report, what the
     /// report's writer holds or the room the allocator kept, the larger
     /// ([`ReportRoom::check`] counts the same, with the rows the lists hold,
-    /// which are not known yet). The refusal names the least budget that
-    /// holds that and `beside` more, held at its own size beside the lists
-    /// ([`ReportRoom::hold`]): what the run may hold once its inputs are
-    /// joined, bounded from counts, so that the budget named answers
-    /// rather than being refused again by [`ReportRoom::check`]. `beside`
-    /// does not decide the refusal, a bound a run may hold far less than.
+    /// which are not known yet). With an export the refusal names the least
+    /// budget that also holds `export`, what the run may hold once its inputs
+    /// are joined, bounded from counts, and counts every thread as
+    /// [`ReportRoom::check`] does, so that the budget named answers rather
+    /// than being refused again there; and beside it the least one that holds
+    /// a pair of few different rows, where that is lower. `export` does not
+    /// decide the refusal, a bound a run may hold far less than.
     /// `what` says what the named budget holds. Every figure is a count, so
     /// the same inputs, budget and `--threads` answer or are refused the
     /// same everywhere. Answers what the run was weighed to need, 0 without
@@ -336,7 +379,7 @@ impl ReportRoom {
         threads: u64,
         keep_16: u64,
         what: &str,
-        beside: u64,
+        export: Option<ExportHeld>,
     ) -> Result<u64> {
         let Some(room) = ReportRoom::before(opt, base, threads, keep_16) else {
             return Ok(0);
@@ -351,12 +394,19 @@ impl ReportRoom {
         if need <= room.budget {
             return Ok(need);
         }
-        let least = room.least(0, beside);
-        let hint = if room.flag {
-            format!(": give `--memory {least}M` or more")
-        } else {
-            format!(": give `COMPARA_MEMORY={least}M` or more")
+        let (least, few) = match export {
+            Some(held) => {
+                let joined = ReportRoom {
+                    threads: opt.thread_budget() as u64,
+                    rows_16: TURBO_ROWS_16,
+                    ..room
+                };
+                let few = joined.least(held.few_lists, held.few);
+                (joined.least(0, held.every), Some(few))
+            }
+            None => (room.least(0, 0), None),
         };
+        let hint = budget_hint(least, few, opt.memory.is_some());
         Err(Error::input(format!(
             "comparing these files with the turbo engine needs about {least} MB here ({what}), \
              more than the {} budget",
@@ -414,11 +464,7 @@ impl ReportRoom {
         }
         let human = crate::source::human;
         let least = self.least(lists, fixed);
-        let mut hint = if self.flag {
-            format!(": give `--memory {least}M` or more")
-        } else {
-            format!(": give `COMPARA_MEMORY={least}M` or more")
-        };
+        let mut hint = budget_hint(least, None, self.flag);
         // The most rows a section may show that fit: each list holds one
         // past them, each row at most the most one took.
         let fits = |shown: u64| {

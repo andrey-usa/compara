@@ -137,6 +137,74 @@ fn an_export_s_first_refusal_names_a_budget_that_answers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The refusal also names what does where few rows differ, less than what
+/// holds every row changed, and says for which pairs: a pair with 1 row in
+/// 100 changed, added or removed answers under it, with a report too.
+#[test]
+fn a_refusal_names_a_smaller_budget_for_few_different_rows() {
+    let dir = std::env::temp_dir().join(format!("compara-export-few-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a temp directory");
+    let (a, b) = (dir.join("a.csv"), dir.join("b.csv"));
+    generate_as(50_000, &a, &b, 7, Format::Csv, Compression::None).expect("a fixture");
+    let pa = dir.join("a.parquet");
+    let pb = dir.join("b.parquet");
+    generate_as(50_000, &pa, &pb, 7, Format::Parquet, Compression::None).expect("a fixture");
+    // Of every 300 rows, one is changed in its last column, one dropped, and
+    // one is there again under a key of its own.
+    let text = std::fs::read_to_string(&a).expect("the fixture");
+    let mut few = String::with_capacity(text.len() + (1 << 16));
+    for (i, line) in text.lines().enumerate() {
+        match (i, i % 300) {
+            (0, _) | (_, 3..) => few.push_str(line),
+            (_, 0) => {
+                few.push_str(line);
+                few.push('x');
+            }
+            (_, 1) => continue,
+            _ => few.push_str(&format!("{line}\nN{line}")),
+        }
+        few.push('\n');
+    }
+    std::fs::write(&b, few).expect("written");
+    let (out, html) = (dir.join("out"), dir.join("r.html"));
+    let html = html.to_str().expect("a UTF-8 path");
+    for (a, kind) in [(&a, "csv"), (&pa, "parquet against csv")] {
+        for threads in ["1", "16"] {
+            for report in [&[][..], &["-o", html]] {
+                let case = format!("{kind}, {threads} threads, {report:?}");
+                let at = |memory: &str| {
+                    let args = [
+                        "--engine",
+                        "turbo",
+                        "--threads",
+                        threads,
+                        "--memory",
+                        memory,
+                    ];
+                    run(a, &b, &out, &[&args[..], report].concat())
+                };
+                let (code, said) = at("1M");
+                assert_eq!(code, 2, "{case}: answered under 1M: {said}");
+                let every = named_memory(&said).unwrap_or_else(|| panic!("{case}: {said}"));
+                let (_, rest) = said
+                    .split_once(" or more, or ")
+                    .unwrap_or_else(|| panic!("{case}: {said}"));
+                assert!(
+                    rest.contains("where at most 1 row in 100 differs"),
+                    "{said}"
+                );
+                let few = named_memory(rest).unwrap_or_else(|| panic!("{case}: {said}"));
+                let mb = |named: &str| named.trim_end_matches('M').parse::<u64>().expect("a size");
+                assert!(mb(few) < mb(every), "{case}: {said}");
+                let (code, again) = at(few);
+                assert_eq!(code, 1, "{case} at the smaller --memory {few}: {again}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An export of rows far longer than gen-data's holds no more than the budget
 /// stated: a block of changed rows is cut by their text, and a row longer than
 /// a block is counted. Cut by its number of cells, a block of these rows took

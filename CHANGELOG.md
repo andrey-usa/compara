@@ -41,6 +41,14 @@ All notable changes to this project are documented here. The format follows
   formatted, leaving no `changed.csv`. The block counts for 4 MB in the
   budget where it counted for 8 MB, so an export also answers from a budget
   4 MB lower.
+- With `--export-dir`, the `--memory` that `turbo` (and `auto` where it runs
+  it) names in a refusal before the files are read holds every row changed,
+  and was up to 2.97 times what a pair with 1 row in 100 changed takes
+  (41M for a run that holds 14 MB). The refusal now also names the budget
+  that does where at most 1 row in 100 differs: "give `--memory 40M` or
+  more, or `--memory 25M` where at most 1 row in 100 differs". The first
+  value also counts every thread the run starts, as the check after the
+  files are read does; it could be refused once more, naming 1 MB more.
 - A Delta table whose commit file holds a line that is not JSON was
   reported "at line 1" whatever line of the commit it was on: the error now
   names the commit file, its line and the column in it, and says to compare
