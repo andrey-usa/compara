@@ -40,6 +40,10 @@ All notable changes to this project are documented here. The format follows
   Dependabot moves the digests in pull requests, and a test fails on an
   image named by tag alone. `docker build` no longer takes a
   `RUST_VERSION` build argument: the compiler is the oldest supported Rust.
+- The release workflow runs the emulators and the BuildKit that build the
+  container image at pinned versions named by digest, where it took
+  whatever their floating tags pointed to; the same test fails on a
+  workflow image without a digest.
 
 ## [0.10.0] - 2026-12-21
 
