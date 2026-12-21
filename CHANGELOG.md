@@ -50,9 +50,11 @@ All notable changes to this project are documented here. The format follows
   workflow image without a digest.
 - An `http(s)://` input from a server that sends no length had no size
   limit: an endless body filled `TMPDIR`'s disk until the run failed with
-  "No space left on device". A download now has a cap: on Linux, `TMPDIR`'s
-  free space when it starts, less 1 GB or 5% of the disk (at most half of
-  what is free); on every system, `COMPARA_MAX_DOWNLOAD` (`512M`, `8G`)
+  "No space left on device". A download now has a cap, on Linux, macOS and
+  Windows alike: `TMPDIR`'s free space when the first download in flight
+  started, less 1 GB or 5% of the disk (at most half of what is free),
+  shared by the downloads in flight together (A and B, the parts of a
+  prefix), and for each download `COMPARA_MAX_DOWNLOAD` (`512M`, `8G`)
   where that is lower. A Content-Length over it is refused before a byte is
   written, a body with none as it passes the cap, and a planned ranged
   download before it begins (exit 2, naming the URL, the size, the cap,

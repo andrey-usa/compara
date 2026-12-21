@@ -28,11 +28,11 @@ or report a wrong count is a bug we want to hear about.
   refused (`COMPARA_ALLOW_LINK_LOCAL=1`), through a proxy too: the name is
   looked up before the request goes to the proxy. Other private and loopback hosts
   stay readable: they are where many tables live.
-- A download is capped at `COMPARA_MAX_DOWNLOAD` where it is set and, on
-  Linux, at what `TMPDIR`'s disk has free when it starts, less 1 GB or 5% of
-  the disk (at most half of what is free): a body from a server that sends
-  no length stops there, rather than filling the disk. On macOS and Windows
-  only `COMPARA_MAX_DOWNLOAD` caps it.
+- A download is capped at `COMPARA_MAX_DOWNLOAD` where it is set, and the
+  downloads in flight together at what `TMPDIR`'s disk had free when the
+  first of them started, less 1 GB or 5% of the disk (at most half of what
+  is free), on Linux, macOS and Windows: a body from a server that sends no
+  length stops there, rather than filling the disk.
 - What compara writes to the temporary directory (`TMPDIR`) is for the user
   who ran it alone: a spooled standard input, a download, a decompressed
   copy, the runs `sortmerge` spills, an export on its way to object storage.

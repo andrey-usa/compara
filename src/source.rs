@@ -1299,26 +1299,72 @@ pub fn free_space(dir: &Path) -> Option<u64> {
 }
 
 /// The bytes free to this process on the filesystem holding `dir`, and the
-/// filesystem's size, where the platform says.
+/// filesystem's size, where the platform says: every Unix and Windows, so
+/// that a download's cap (`remote::Cap`) and [`room_for`] hold on each.
 pub fn disk_space(dir: &Path) -> Option<(u64, u64)> {
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        unsafe extern "C" {
-            fn statvfs(path: *const std::ffi::c_char, buf: *mut u64) -> std::ffi::c_int;
-        }
         let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
-        // struct statvfs on 64-bit Linux: f_bsize, f_frsize, f_blocks,
-        // f_bfree, f_bavail, ... -- all 64-bit, well inside 32 words
-        // (`the_statvfs_words_read_are_the_c_library_s`).
-        let mut buf = [0u64; 32];
-        // SAFETY: a NUL-terminated path and a buffer larger than the struct.
-        if unsafe { statvfs(path.as_ptr(), buf.as_mut_ptr()) } != 0 {
-            return None;
+        // macOS's statvfs counts blocks in 32 bits; its statfs in 64.
+        #[cfg(target_vendor = "apple")]
+        {
+            let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+            // SAFETY: a NUL-terminated path, and a struct statfs for the
+            // call to fill; read only where it says it did.
+            if unsafe { libc::statfs(path.as_ptr(), fs.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            // SAFETY: statfs returned 0: it filled the struct.
+            let fs = unsafe { fs.assume_init() };
+            let block = u64::from(fs.f_bsize);
+            Some((
+                fs.f_bavail.saturating_mul(block),
+                fs.f_blocks.saturating_mul(block),
+            ))
         }
-        Some((buf[4].saturating_mul(buf[1]), buf[2].saturating_mul(buf[1])))
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let mut vfs = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+            // SAFETY: a NUL-terminated path, and a struct statvfs for the
+            // call to fill; read only where it says it did.
+            if unsafe { libc::statvfs(path.as_ptr(), vfs.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            // SAFETY: statvfs returned 0: it filled the struct.
+            let vfs = unsafe { vfs.assume_init() };
+            // The field types differ by platform (32 or 64 bits); none is
+            // wider than 64.
+            #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+            let (avail, blocks, unit) = (
+                vfs.f_bavail as u64,
+                vfs.f_blocks as u64,
+                vfs.f_frsize as u64,
+            );
+            Some((avail.saturating_mul(unit), blocks.saturating_mul(unit)))
+        }
     }
-    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                directory: *const u16,
+                free_to_caller: *mut u64,
+                total: *mut u64,
+                total_free: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let (mut free, mut total, mut all_free) = (0u64, 0u64, 0u64);
+        // SAFETY: a NUL-terminated wide path and three u64s, the layout of
+        // the ULARGE_INTEGERs the call writes.
+        let ok =
+            unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut all_free) };
+        (ok != 0).then_some((free, total))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = dir;
         None
@@ -1390,16 +1436,14 @@ impl std::fmt::Display for Human {
 
 #[cfg(test)]
 mod tests {
-    /// The words `free_space` reads from its buffer are the fields of the C
-    /// library's `struct statvfs`, which fits in it: a larger struct would be
-    /// written past the buffer.
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    /// The temporary directory's filesystem is read on every platform the
+    /// suite runs on (a download's cap rests on it), and says what a
+    /// filesystem can: some free, no more than its size.
     #[test]
-    fn the_statvfs_words_read_are_the_c_library_s() {
-        assert!(size_of::<libc::statvfs>() <= 32 * 8);
-        assert_eq!(std::mem::offset_of!(libc::statvfs, f_frsize), 8);
-        assert_eq!(std::mem::offset_of!(libc::statvfs, f_blocks), 2 * 8);
-        assert_eq!(std::mem::offset_of!(libc::statvfs, f_bavail), 4 * 8);
+    fn the_temporary_directory_s_free_space_is_read() {
+        let (free, total) = disk_space(&std::env::temp_dir()).expect("no free space read");
+        assert!(total > 0 && free <= total, "free {free} of {total}");
+        assert!(free_space(&std::env::temp_dir()).is_some());
     }
 
     /// The flag `memfd::create` passes is the C library's MFD_CLOEXEC.
