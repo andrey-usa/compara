@@ -19,6 +19,18 @@ All notable changes to this project are documented here. The format follows
   budget and threads are refused or answered the same on every machine and in
   a library call, and a refusal names a budget that answers. No run that
   answered before is refused, and no run holds more than its budget.
+- A library compare (`compara::engine::compare`) under a stated budget
+  (`Options::memory`, `COMPARA_MEMORY`) answered at the budget the command
+  line names but could hold well over it: nothing in a library process
+  chooses the malloc arenas, so the compare's threads kept the runtime's
+  2 MB stacks. Under a stated budget they now run on an engine's 512 KB
+  stack, decided from the budget, in a library call as on the command line
+  (where a budget at least twice the estimate also left them 2 MB); the
+  process's allocator settings and its own threads are left as they are.
+  What a library call can still hold over the budget is the arena glibc
+  gives each thread; `MALLOC_ARENA_MAX=1` in the process keeps it to one, as
+  the command line does. Which runs answer or are refused, the budgets
+  named, and the answers are unchanged.
 
 ## [0.10.0] - 2026-12-21
 
