@@ -33,7 +33,7 @@ use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, path::Path
 
 use super::delta;
 use super::many::{self, Combined, read_at, write_at};
-use super::{Source, Temp, Want, human, room_for, temp_file};
+use super::{Source, Temp, Want, human, room_for, temp_file, temp_write_failed};
 use crate::error::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -112,6 +112,7 @@ enum Reader {
 
 async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
     let started = Instant::now();
+    max_download()?;
     let url = url::Url::parse(spec).map_err(|e| Error::new(format!("{spec}: not a URL: {e}")))?;
     let scheme = url.scheme().to_ascii_lowercase();
     let store_scheme = scheme != "http" && scheme != "https";
@@ -225,6 +226,7 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
             ))
         })?;
         if footer_at < tail_at {
+            within_cap(tail_end - footer_at, spec)?;
             fetch_ranges(
                 &reader,
                 &file,
@@ -249,6 +251,7 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
     }
     let ranges = coalesce(ranges, if tail_end == size { tail_at } else { size });
     let fetched: u64 = ranges.iter().map(|r| r.end - r.start).sum::<u64>() + tail.len() as u64;
+    within_cap(fetched, spec)?;
     room_for(fetched, spec)?;
     fetch_ranges(&reader, &file, ranges, etag.as_deref(), size, spec).await?;
     file.sync_data().ok();
@@ -298,6 +301,7 @@ struct Part {
 /// comparison reads it, as for one object.
 async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
     let started = Instant::now();
+    max_download()?;
     // `table@v12`: a version of a Delta table, listed as its directory.
     let (table, version) = delta::split_version(spec);
     let as_dir;
@@ -475,6 +479,7 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
         .collect();
 
     if compressed {
+        within_cap(listed_bytes, spec)?;
         append_whole(&store, &whole, &mut combined).await?;
     } else {
         // The end of every object first: sizes, versions, Parquet footers.
@@ -505,6 +510,7 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
             // is downloaded whole and rewritten into place rather than read
             // in place.
             drop(parts);
+            within_cap(listed_bytes, spec)?;
             append_whole(&store, &whole, &mut combined).await?;
             let size = combined.finish()?;
             let _ = size;
@@ -579,6 +585,12 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
                 footer_at.push(at);
                 write_at(&combined.file, b"PAR1", base)?;
             }
+            let footer_bytes = footers
+                .iter()
+                .map(|j| j.range.end - j.range.start)
+                .sum::<u64>()
+                + parts.iter().map(|p| p.tail.len() as u64).sum::<u64>();
+            within_cap(footer_bytes, spec)?;
             fetch_jobs(footers, &combined.file, spec).await?;
             let mut wanted = 0;
             for ((p, &base), &at) in parts.iter().zip(&bases).zip(&footer_at) {
@@ -622,6 +634,7 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
             .map(|j| j.range.end - j.range.start)
             .sum::<u64>()
             + parts.iter().map(|p| p.tail.len() as u64).sum::<u64>();
+        within_cap(fetched, spec)?;
         room_for(fetched, spec)?;
         fetch_jobs(jobs, &combined.file, spec).await?;
         for (i, (p, &base)) in parts.iter().zip(&bases).enumerate() {
@@ -1790,7 +1803,10 @@ fn said_status(status: u16) -> String {
 /// A server that does not do ranges sent the whole object: this response is
 /// the download. It goes to disk as it comes, never whole into memory (a
 /// 1 GB object aborted the process), with the temporary directory's room
-/// checked first and as it grows.
+/// checked first and as it grows, and never past the download's [`Cap`]: by
+/// its Content-Length before a byte is written, and by the bytes that came
+/// before each is written, for a body of no stated length can be endless
+/// (it filled the temporary directory's disk).
 async fn whole(
     response: reqwest::Response,
     spec: &str,
@@ -1798,7 +1814,15 @@ async fn whole(
 ) -> std::result::Result<Got, FetchError> {
     let other = |e: Error| FetchError::Other(e.to_string());
     const STEP: u64 = 64 << 20;
+    let cap = Cap::now().map_err(other)?;
     if let Some(len) = response.content_length() {
+        if len > cap.bytes {
+            return Err(FetchError::Other(cap.refusal(
+                "download refused before it began: the server announces ",
+                len,
+                " (Content-Length)",
+            )));
+        }
         room_for(len, spec).map_err(other)?;
     }
     let (temp, mut file) = temp_file("download").map_err(other)?;
@@ -1816,9 +1840,24 @@ async fn whole(
             })
         })? {
             heard.now();
+            let reached = written + chunk.len() as u64;
+            if reached > cap.bytes {
+                return Err(FetchError::Other(cap.refusal(
+                    "download stopped at ",
+                    reached,
+                    "",
+                )));
+            }
+            // The disk is shared with B's download and everything else that
+            // writes there: what is kept free is checked as it fills.
+            if reached >> 20 != written >> 20
+                && let Some(why) = cap.overrun(reached)
+            {
+                return Err(FetchError::Other(why));
+            }
             std::io::Write::write_all(&mut file, &chunk)
-                .map_err(|e| FetchError::Other(format!("{spec}: {e}")))?;
-            written += chunk.len() as u64;
+                .map_err(|e| other(temp_write_failed(e)))?;
+            written = reached;
             if written >= checked + STEP {
                 room_for(STEP, spec).map_err(other)?;
                 checked = written;
@@ -1845,6 +1884,139 @@ fn the_end(span: &Range<u64>, size: u64, len: usize) -> std::result::Result<(), 
         span.start,
         span.end.saturating_sub(1)
     )))
+}
+
+/// The most one input's download may write to the temporary directory: what
+/// its filesystem has free when the download starts, less [`reserve`], or
+/// `COMPARA_MAX_DOWNLOAD` where that is lower. A body of no stated length
+/// had no bound at all: an endless one filled the disk, and the run and
+/// whatever else wrote there then failed on "No space left on device".
+struct Cap {
+    /// `u64::MAX` where neither the variable nor the platform names one.
+    bytes: u64,
+    /// `COMPARA_MAX_DOWNLOAD` as given, where it is the cap.
+    set: Option<String>,
+    /// The temporary directory's free bytes and the part of them kept free,
+    /// where the platform says.
+    free: Option<(u64, u64)>,
+}
+
+/// The free space a download leaves on the temporary directory's
+/// filesystem: 1 GiB or 5% of the filesystem, whichever is more, for the
+/// rest of the run (a decompressed copy, `sortmerge`'s runs, the exports)
+/// and for everything else that writes there, 5% being ext4's own reserve
+/// and where disk monitoring commonly warns. At most half the free space,
+/// so that a small or nearly full one (a container's tmpfs) still takes a
+/// file of up to half of what it has.
+fn reserve(free: u64, total: u64) -> u64 {
+    (1u64 << 30).max(total / 20).min(free / 2)
+}
+
+/// `COMPARA_MAX_DOWNLOAD` in bytes (`512M`, `8G`, as `--memory` takes), if
+/// it is set; an error if it is set to something else, rather than no cap.
+fn max_download() -> Result<Option<(String, u64)>> {
+    match std::env::var("COMPARA_MAX_DOWNLOAD") {
+        Ok(v) if !v.trim().is_empty() => match crate::memory::parse_size(&v) {
+            Some(n) => Ok(Some((v.trim().to_string(), n))),
+            None => Err(Error::new(format!(
+                "COMPARA_MAX_DOWNLOAD must be a size such as 512M or 8G, got: {v}"
+            ))),
+        },
+        _ => Ok(None),
+    }
+}
+
+impl Cap {
+    /// The cap for a download starting now.
+    fn now() -> Result<Cap> {
+        let disk = super::disk_space(&std::env::temp_dir());
+        Ok(Cap::of(max_download()?, disk))
+    }
+
+    /// The cap from `COMPARA_MAX_DOWNLOAD` and the temporary directory's
+    /// free and total bytes.
+    fn of(set: Option<(String, u64)>, disk: Option<(u64, u64)>) -> Cap {
+        let free = disk.map(|(free, total)| (free, reserve(free, total)));
+        let room = free.map_or(u64::MAX, |(free, kept)| free - kept);
+        match set {
+            Some((given, n)) if n <= room => Cap {
+                bytes: n,
+                set: Some(given),
+                free,
+            },
+            _ => Cap {
+                bytes: room,
+                set: None,
+                free,
+            },
+        }
+    }
+
+    /// The refusal of a download at `n` bytes where the temporary directory
+    /// now has less free than [`reserve`] kept free when it began: other
+    /// writers (the other input's download, another program) took the room
+    /// the cap counted on.
+    fn overrun(&self, n: u64) -> Option<String> {
+        let (_, kept) = self.free?;
+        let dir = std::env::temp_dir();
+        let (now, _) = super::disk_space(&dir)?;
+        (now < kept).then(|| {
+            format!(
+                "download stopped at {}: TMPDIR {} has {} free, under the {} kept free (other \
+                 writers are filling it); set TMPDIR to a larger disk, or COMPARA_MAX_DOWNLOAD \
+                 to a lower cap",
+                human(n),
+                dir.display(),
+                human(now),
+                human(kept)
+            )
+        })
+    }
+
+    /// The refusal of a download at `n` bytes, `before` and `after` saying
+    /// how far it got: the cap, where it comes from, the temporary
+    /// directory, and what to do. `n` and the cap are shown with their bytes
+    /// where they would read the same.
+    fn refusal(&self, before: &str, n: u64, after: &str) -> String {
+        let (mut said, mut cap) = (human(n), human(self.bytes));
+        if said == cap {
+            said = format!("{said} ({n} bytes)");
+            cap = format!("{cap} ({} bytes)", self.bytes);
+        }
+        let dir = std::env::temp_dir();
+        let tmp = match self.free {
+            Some((free, kept)) => format!(
+                "TMPDIR {} has {} free, {} of it kept free",
+                dir.display(),
+                human(free),
+                human(kept)
+            ),
+            None => format!("TMPDIR {}", dir.display()),
+        };
+        match &self.set {
+            Some(given) => format!(
+                "{before}{said}{after}, over the cap of {cap} set by \
+                 COMPARA_MAX_DOWNLOAD={given} ({tmp}); raise COMPARA_MAX_DOWNLOAD, or download \
+                 it first (curl -L -o FILE URL) and compare the local copy"
+            ),
+            None => format!(
+                "{before}{said}{after}, over the cap of {cap} ({tmp}); set TMPDIR to a larger \
+                 disk, or COMPARA_MAX_DOWNLOAD to a lower cap"
+            ),
+        }
+    }
+}
+
+/// Refuses a download of `bytes` over its [`Cap`] before it begins.
+fn within_cap(bytes: u64, spec: &str) -> Result<()> {
+    let cap = Cap::now()?;
+    if bytes > cap.bytes {
+        return Err(Error::new(format!(
+            "{spec}: {}",
+            cap.refusal("download refused before it began: it needs ", bytes, "")
+        )));
+    }
+    Ok(())
 }
 
 /// Fetches `ranges` into `file` at their offsets, in parts, several at a time.
@@ -3557,6 +3729,35 @@ mod tests {
             said(&e).starts_with("cannot connect: connection refused"),
             "{}",
             said(&e)
+        );
+    }
+
+    /// The download cap: 1 GiB or 5% of TMPDIR's filesystem kept free, at
+    /// most half of what is free; `COMPARA_MAX_DOWNLOAD` where it is lower;
+    /// none where neither says.
+    #[test]
+    fn the_download_cap_keeps_a_reserve_and_takes_a_lower_set_cap() {
+        const G: u64 = 1 << 30;
+        assert_eq!(reserve(100 * G, 200 * G), 10 * G);
+        assert_eq!(reserve(100 * G, 10 * G), G);
+        assert_eq!(reserve(64 << 20, 64 << 20), 32 << 20);
+        assert_eq!(reserve(0, 64 << 20), 0);
+        let cap = Cap::of(None, Some((100 * G, 200 * G)));
+        assert_eq!((cap.bytes, cap.set.is_none()), (90 * G, true));
+        let cap = Cap::of(Some(("1M".into(), 1 << 20)), Some((100 * G, 200 * G)));
+        assert_eq!((cap.bytes, cap.set.as_deref()), (1 << 20, Some("1M")));
+        // Not above what the disk can take.
+        let cap = Cap::of(Some(("1T".into(), 1 << 40)), Some((100 * G, 200 * G)));
+        assert_eq!((cap.bytes, cap.set.is_none()), (90 * G, true));
+        assert_eq!(Cap::of(None, None).bytes, u64::MAX);
+        assert_eq!(Cap::of(Some(("1M".into(), 1 << 20)), None).bytes, 1 << 20);
+        let said =
+            Cap::of(None, Some((100 * G, 200 * G))).refusal("download stopped at ", 90 * G + 1, "");
+        assert!(
+            said.starts_with("download stopped at 90.0 GB (96636764161 bytes), over the cap of 90.0 GB (96636764160 bytes) (TMPDIR ")
+                && said.contains("has 100.0 GB free, 10.0 GB of it kept free")
+                && said.contains("COMPARA_MAX_DOWNLOAD"),
+            "{said}"
         );
     }
 

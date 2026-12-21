@@ -1295,6 +1295,12 @@ pub fn temp_dir_writable() -> bool {
 /// The bytes free to this process on the filesystem holding `dir`, where the
 /// platform says.
 pub fn free_space(dir: &Path) -> Option<u64> {
+    disk_space(dir).map(|(free, _)| free)
+}
+
+/// The bytes free to this process on the filesystem holding `dir`, and the
+/// filesystem's size, where the platform says.
+pub fn disk_space(dir: &Path) -> Option<(u64, u64)> {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -1310,7 +1316,7 @@ pub fn free_space(dir: &Path) -> Option<u64> {
         if unsafe { statvfs(path.as_ptr(), buf.as_mut_ptr()) } != 0 {
             return None;
         }
-        Some(buf[4].saturating_mul(buf[1]))
+        Some((buf[4].saturating_mul(buf[1]), buf[2].saturating_mul(buf[1])))
     }
     #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
     {
@@ -1335,6 +1341,26 @@ pub(crate) fn room_for(bytes: u64, what: &str) -> Result<()> {
         ))),
         _ => Ok(()),
     }
+}
+
+/// A write to a temporary file that failed: where the temporary directory is
+/// full, said so and where, with what to do, rather than the system's bare
+/// "No space left on device".
+pub(crate) fn temp_write_failed(e: std::io::Error) -> Error {
+    if e.kind() == std::io::ErrorKind::StorageFull {
+        return Error::new(temp_full());
+    }
+    Error::from(e)
+}
+
+/// What [`temp_write_failed`] says of a full temporary directory.
+pub(crate) fn temp_full() -> String {
+    let dir = std::env::temp_dir();
+    format!(
+        "no space left in the temporary directory {} (TMPDIR); set TMPDIR to a larger disk \
+         (in Kubernetes, an emptyDir with room for it)",
+        dir.display()
+    )
 }
 
 pub fn human(bytes: u64) -> String {
@@ -1372,6 +1398,7 @@ mod tests {
     fn the_statvfs_words_read_are_the_c_library_s() {
         assert!(size_of::<libc::statvfs>() <= 32 * 8);
         assert_eq!(std::mem::offset_of!(libc::statvfs, f_frsize), 8);
+        assert_eq!(std::mem::offset_of!(libc::statvfs, f_blocks), 2 * 8);
         assert_eq!(std::mem::offset_of!(libc::statvfs, f_bavail), 4 * 8);
     }
 
@@ -1738,6 +1765,22 @@ mod tests {
             })
             .collect();
         assert_eq!(got, want);
+    }
+
+    /// A full temporary directory is said as that, and where, not as the
+    /// bare "No space left on device".
+    #[test]
+    fn a_full_temp_dir_is_named() {
+        let e = temp_write_failed(std::io::Error::from(std::io::ErrorKind::StorageFull));
+        let e = e.to_string();
+        assert!(
+            e.contains("no space left in the temporary directory")
+                && e.contains(&std::env::temp_dir().display().to_string())
+                && e.contains("TMPDIR"),
+            "{e}"
+        );
+        let e = temp_write_failed(std::io::Error::other("other")).to_string();
+        assert_eq!(e, "other");
     }
 
     #[test]

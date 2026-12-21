@@ -44,6 +44,17 @@ All notable changes to this project are documented here. The format follows
   container image at pinned versions named by digest, where it took
   whatever their floating tags pointed to; the same test fails on a
   workflow image without a digest.
+- An `http(s)://` input from a server that sends no length had no size
+  limit: an endless body filled `TMPDIR`'s disk until the run failed with
+  "No space left on device". A download now has a cap: on Linux, `TMPDIR`'s
+  free space when it starts, less 1 GB or 5% of the disk (at most half of
+  what is free); on every system, `COMPARA_MAX_DOWNLOAD` (`512M`, `8G`)
+  where that is lower. A Content-Length over it is refused before a byte is
+  written, a body with none as it passes the cap, and a planned ranged
+  download before it begins (exit 2, naming the URL, the size, the cap,
+  `TMPDIR` and the variable). A `COMPARA_MAX_DOWNLOAD` that is not a size is
+  an error. A full `TMPDIR` is said as that, with what to set, where it was
+  the system's bare "No space left on device".
 
 ## [0.10.0] - 2026-12-21
 

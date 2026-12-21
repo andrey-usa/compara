@@ -1989,10 +1989,13 @@ fn copy_buffered(input: &mut dyn Read, out: File, at: u64, name: &str) -> Result
         .map_err(|e| Error::new(format!("cannot read {name}: {e}")))
 }
 
+/// Writes `bytes` at `at` in `file`, a temporary file: a full temporary
+/// directory is said as that ([`super::temp_write_failed`]).
 #[cfg(unix)]
 pub(crate) fn write_at(file: &File, bytes: &[u8], at: u64) -> Result<()> {
     use std::os::unix::fs::FileExt;
-    Ok(file.write_all_at(bytes, at)?)
+    file.write_all_at(bytes, at)
+        .map_err(super::temp_write_failed)
 }
 
 #[cfg(unix)]
@@ -2005,7 +2008,9 @@ pub(crate) fn read_at(file: &File, buf: &mut [u8], at: u64) -> Result<()> {
 pub(crate) fn write_at(file: &File, mut bytes: &[u8], mut at: u64) -> Result<()> {
     use std::os::windows::fs::FileExt;
     while !bytes.is_empty() {
-        let n = file.seek_write(bytes, at)?;
+        let n = file
+            .seek_write(bytes, at)
+            .map_err(super::temp_write_failed)?;
         bytes = &bytes[n..];
         at += n as u64;
     }

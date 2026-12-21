@@ -1975,3 +1975,177 @@ fn metadata_addresses_are_not_read() {
         "the proxy was asked"
     );
 }
+
+/// A server on a thread of its own that answers every request with `head`
+/// and then `body` bytes, `piece` at a time as HTTP/1.1 chunks where
+/// `chunked`; then holds the connection for `hold`. Its URL, with a user,
+/// a password and a signature for the error to leave out, and the body
+/// bytes it has sent.
+fn raw_server(
+    head: &'static str,
+    body: u64,
+    chunked: bool,
+    hold: std::time::Duration,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sent = std::sync::Arc::new(AtomicU64::new(0));
+    let counted = sent.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let counted = counted.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                if stream.write_all(head.as_bytes()).is_err() {
+                    return;
+                }
+                let mut piece = String::from("id,v\n");
+                let mut row = 0;
+                while piece.len() < 64 << 10 {
+                    piece.push_str(&format!("{row},x\n"));
+                    row += 1;
+                }
+                let mut left = body;
+                while left > 0 {
+                    let n = (piece.len() as u64).min(left) as usize;
+                    let wrote = if chunked {
+                        stream
+                            .write_all(format!("{n:x}\r\n").as_bytes())
+                            .and_then(|()| stream.write_all(&piece.as_bytes()[..n]))
+                            .and_then(|()| stream.write_all(b"\r\n"))
+                    } else {
+                        stream.write_all(&piece.as_bytes()[..n])
+                    };
+                    if wrote.is_err() {
+                        return;
+                    }
+                    counted.fetch_add(n as u64, Ordering::SeqCst);
+                    left -= n as u64;
+                }
+                if chunked {
+                    let _ = stream.write_all(b"0\r\n\r\n");
+                }
+                std::thread::sleep(hold);
+            });
+        }
+    });
+    (
+        format!("http://user:PASSWORD@127.0.0.1:{port}/a.csv?sig=SIGNATURE"),
+        sent,
+    )
+}
+
+/// `compara head` of `url` under `env`, killed after `limit`: its exit code
+/// (-2 if killed) and stderr.
+fn head_within(url: &str, env: &[(&str, &str)], limit: std::time::Duration) -> (i32, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_compara"))
+        .args(["head", url])
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let mut killed = false;
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > limit {
+            let _ = child.kill();
+            killed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    if killed {
+        return (-2, format!("{err}\n(killed: no exit within {limit:?})"));
+    }
+    (out.status.code().unwrap_or(-1), err)
+}
+
+/// A body of no stated length from a server that takes no ranges is
+/// stopped at the download's cap (COMPARA_MAX_DOWNLOAD here): exit 2, the
+/// error naming the URL without its credentials, the size reached, the cap,
+/// TMPDIR and the variable. It had been downloaded to the end however long
+/// it was: an endless one filled TMPDIR's disk. This one ends after 64 MB,
+/// so that a build without the cap fails here rather than filling a disk.
+#[test]
+fn an_endless_body_is_stopped_at_the_download_cap() {
+    let (url, sent) = raw_server(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        64 << 20,
+        true,
+        std::time::Duration::ZERO,
+    );
+    let (code, err) = head_within(
+        &url,
+        &[("COMPARA_MAX_DOWNLOAD", "1M")],
+        std::time::Duration::from_secs(60),
+    );
+    assert_eq!(code, 2, "{err}");
+    for said in [
+        "127.0.0.1",
+        "download stopped at 1.0 MB (",
+        "over the cap of 1.0 MB (1048576 bytes)",
+        "COMPARA_MAX_DOWNLOAD=1M",
+        "TMPDIR",
+    ] {
+        assert!(err.contains(said), "no {said:?} in: {err}");
+    }
+    assert!(
+        !err.contains("PASSWORD") && !err.contains("SIGNATURE"),
+        "{err}"
+    );
+    // What the connection's buffers held past the cap, no more.
+    let sent = sent.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(sent < 32 << 20, "the server sent {sent} bytes");
+}
+
+/// A Content-Length over the cap is refused before a byte of the body is
+/// read: this server sends none, and the refusal comes at once, where the
+/// body was waited for until the read timeout.
+#[test]
+fn a_content_length_over_the_download_cap_is_refused_before_the_body() {
+    let (url, sent) = raw_server(
+        "HTTP/1.1 200 OK\r\nContent-Length: 1073741824\r\n\r\n",
+        0,
+        false,
+        std::time::Duration::from_secs(30),
+    );
+    let (code, err) = head_within(
+        &url,
+        &[
+            ("COMPARA_MAX_DOWNLOAD", "1M"),
+            ("COMPARA_READ_TIMEOUT", "20"),
+        ],
+        std::time::Duration::from_secs(15),
+    );
+    assert_eq!(code, 2, "{err}");
+    for said in [
+        "127.0.0.1",
+        "download refused before it began: the server announces 1.0 GB (Content-Length)",
+        "over the cap of 1.0 MB set by COMPARA_MAX_DOWNLOAD=1M",
+        "TMPDIR",
+    ] {
+        assert!(err.contains(said), "no {said:?} in: {err}");
+    }
+    assert!(
+        !err.contains("PASSWORD") && !err.contains("SIGNATURE"),
+        "{err}"
+    );
+    assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+    // A cap that is not a size is an error, not no cap.
+    let (code, err) = head_within(
+        &url,
+        &[("COMPARA_MAX_DOWNLOAD", "lots")],
+        std::time::Duration::from_secs(15),
+    );
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("COMPARA_MAX_DOWNLOAD must be a size such as 512M or 8G, got: lots"),
+        "{err}"
+    );
+}

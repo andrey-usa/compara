@@ -63,6 +63,15 @@ aws s3 cp s3://bucket/a.ndjson - | compara compare - b.ndjson -k id --json -
   so is a request whose server sends nothing for 30 s
   (`COMPARA_READ_TIMEOUT`); a slow one that keeps sending is waited for. A
   server that sends nothing on any request for twice that is an error.
+- **A download has a size cap**: on Linux, what `TMPDIR`'s disk has free
+  when it starts, less 1 GB or 5% of the disk (whichever is more, at most
+  half of what is free), or `COMPARA_MAX_DOWNLOAD` (`512M`, `8G`, as
+  `--memory` takes) where that is lower; on macOS and Windows,
+  `COMPARA_MAX_DOWNLOAD` alone. A body over it is refused (exit 2) by its
+  Content-Length before a byte is written, or, from a server that sends no
+  length, as it passes the cap, so an endless one stops before the disk
+  fills; the error names the URL, the size reached, the cap, `TMPDIR` and
+  `COMPARA_MAX_DOWNLOAD`. A full `TMPDIR` is said as that.
 - **Outputs go up** in one request, or as a multipart upload for a large
   export. `--json -` prints the summary on stdout and the counts on stderr.
   A plain `http(s)://` PUT is sent from the file as the server takes it; a
