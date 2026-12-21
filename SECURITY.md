@@ -10,9 +10,13 @@ or report a wrong count is a bug we want to hear about.
   a panic, an abort or a hang is a bug. `tests/hostile.rs` holds one file per
   way this has failed before (deep or oversized footers, wrapping lengths,
   decompression bombs, truncated rows), and CI runs it on every push.
-- No `unsafe` code depends on the file's contents: the `unsafe` blocks are
-  SIMD loads behind bounds checks, prefetches, a `set_len` after the writes
-  it covers, and the memory map.
+- The `unsafe` blocks are SIMD loads behind bounds checks, prefetches, hash
+  table slots masked to the table's size, a `set_len` after the writes it
+  covers, the memory map, and system calls (temporary files, memory limits,
+  signals). The one place a file's values reach an unchecked read is the
+  Parquet engine's dictionary lookups, and the decoder refuses an index past
+  its dictionary before any lookup runs (`tests/hostile.rs` holds such a
+  file).
 - Memory grows with the row counts a file declares. A valid Parquet file can
   describe a billion equal values in a few kilobytes, so a small file is not
   a small comparison; run untrusted inputs under a memory limit (`ulimit -v`,
