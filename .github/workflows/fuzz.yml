@@ -55,6 +55,13 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-fuzz@0.13.2
+      # cargo-fuzz has no --locked: this fails if fuzz/Cargo.lock no longer
+      # matches the manifests (a version bump of compara), rather than let
+      # the build pick versions no one checked. Fix: `cargo fetch` in fuzz/
+      # and commit the lock it writes; security.yml checks its advisories.
+      - name: The fuzz lock, as committed
+        working-directory: fuzz
+        run: cargo +nightly fetch --locked
       - name: The corpus the last run left
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

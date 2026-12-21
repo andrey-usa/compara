@@ -1,8 +1,9 @@
 name: security
 
 # Static checks that need no browser: the workflows themselves (zizmor),
-# the dependencies (cargo-deny: advisories, licenses, sources; on pull
-# requests also GitHub's dependency review). Findings go to code scanning.
+# the dependencies (cargo-deny: advisories, licenses, sources; the fuzz
+# targets' lock for advisories; on pull requests also GitHub's dependency
+# review). Findings go to code scanning.
 
 on:
   push:
@@ -39,6 +40,16 @@ jobs:
         with:
           arguments: --locked
           command: check
+      # The fuzz targets build from a lock of their own (fuzz/Cargo.lock),
+      # which nothing ships but every night's fuzz run compiles and runs:
+      # its advisories, under the root's deny.toml, so it cannot go stale
+      # unseen.
+      - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
+        with:
+          manifest-path: fuzz/Cargo.toml
+          arguments: --locked
+          command: check
+          command-arguments: advisories
 
   dependency-review:
     if: github.event_name == 'pull_request'
