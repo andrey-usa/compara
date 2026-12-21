@@ -56,8 +56,7 @@ jobs:
           code=0
           cargo "+$TOOLCHAIN" miri test --locked --no-default-features --lib -- \
             engine::turbo::field:: engine::turbo::text:: engine::turbo::append_tests:: \
-            parquet::tests:: guarded:: alloc:: \
-            --skip a_control_character_stops_the_scan 2>&1 | tee miri.log || code=$?
+            parquet::tests:: guarded:: alloc:: 2>&1 | tee miri.log || code=$?
           if [ "$code" != 0 ]; then
             # Miri's report follows the test's own "test <name> ... " on its
             # line, so the first such line names the test and what it did.

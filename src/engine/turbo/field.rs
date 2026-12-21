@@ -941,6 +941,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "safe code only: the native run covers it, and every case takes hours here"
+    )]
     fn a_control_character_stops_the_scan_as_a_byte_at_a_time_scan_does() {
         // Every byte value at every place of two words and the tail, after
         // bytes that borrow (0x00, 0x1f) or sit at the edges (0x20, 0x7f,
