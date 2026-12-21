@@ -40,6 +40,13 @@ All notable changes to this project are documented here. The format follows
   again, up to three times, as a part of a ranged download is. A request
   given up after its tries now says how many there were and to try again
   later.
+- Under a heap limit (`ulimit -d`, a container's) or a stated budget, a check
+  of the heap in use could count a large block twice while another thread
+  grew it: Linux counts a block the kernel moves at its new place before it
+  unmaps the old one, and the count was read with no lock. A check in that
+  moment could make a thread wait, start fewer threads or refuse a run that
+  fits. The heap in use is now read only while none of compara's large
+  blocks is being reallocated.
 
 ### Security
 
