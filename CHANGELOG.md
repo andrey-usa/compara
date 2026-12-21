@@ -637,6 +637,22 @@ All notable changes to this project are documented here. The format follows
   now names one that answers. Which runs answer and which are refused is
   unchanged.
 
+### Security
+
+- A URL given where the command goes (`compara https://user:token@host/a.csv
+  b.csv -k id`, with `compare` left out) was printed whole, credentials
+  included, in the "unknown command" error. It is now masked there as in
+  every other message that names a URL.
+- serde_json 1.0.157, for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659. None of them was reachable through compara: the first
+  two need serde_json's `raw_value` feature, which nothing in compara's build
+  turns on, and the third needs JSON read straight into a map with `bool`
+  keys, which compara does not do. The update clears the scanners that flag
+  0.9.1.
+- The release workflow installs the Zig tools that link the Linux binaries
+  at pinned versions checked against their published hashes, and the
+  package checker at a pinned version.
+
 ## [0.9.1] - 2026-12-03
 
 ### Changed
