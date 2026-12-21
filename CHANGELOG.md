@@ -85,48 +85,36 @@ All notable changes to this project are documented here. The format follows
   with no estimate, every file is written behind as before.
   `COMPARA_PHASES` prints how much is left to the page cache.
 - The estimate behind that line counts what a report takes now that it is
-  written as it is made from rows kept packed: a run with a report of two
-  200,000-row CSV files at four threads is estimated at 201 MB, where it was
-  445 MB, so it gets an arena a thread under a heap limit of 402 MB and up,
-  where it needed 889 MB. The estimate also counts the inputs' bytes (a text
-  file's size, a compressed one's expansion, what a Parquet file's pages
-  expand to), as what a report and an export hold and what Parquet decodes
-  goes with them: with rows and cells alone, rows 1 KB or 4 KB wide took up
-  to seven times the estimate, so such a run was given an arena a thread,
-  and started its threads without the check, under limits it came near.
-  `compara env` names the row size its example assumes.
+  written as it is made from rows kept packed: a run with a report is
+  estimated lower and gets an arena a thread under lower heap limits. The
+  estimate also counts the inputs' bytes (a text file's size, a compressed
+  one's expansion, what a Parquet file's pages expand to), as what a report
+  and an export hold and what Parquet decodes goes with them: with rows and
+  cells alone, rows 1 KB or 4 KB wide took several times the estimate, so
+  such a run was given an arena a thread, and started its threads without
+  the check, under limits it came near. `compara env` names the row size its
+  example assumes.
 - That estimate counts the rows `native` holds (`--engine native`): it reads
   both files into memory, where the other engines index files they map, and
-  took up to ten times the estimate (a pair of 4 KB rows with no output, 276
-  MB against 26 MB), so such a run was given an arena a thread, and started
-  its threads without the check, under limits it needed nearly all of. A run
-  with `-o` of two 1M-row CSV files at four threads is estimated at 1,212
-  MB, where it was 259 MB and took 564 MB: it gets an arena a thread from a
-  heap limit of 2,424 MB, where it got one from 518 MB; at 560 MB it
-  answered once in four runs with an arena a thread, and four times in four
-  with one shared. `native` writes an export from the rows it holds, so an
-  export no longer adds to its estimate. The other engines' estimates are
-  unchanged.
+  took several times the estimate, so such a run was given an arena a
+  thread, and started its threads without the check, under limits it needed
+  nearly all of; it now gets one only under a limit twice what it holds.
+  `native` writes an export from the rows it holds, so an export no longer
+  adds to its estimate. The other engines' estimates are unchanged.
 - With a report (`-o`), `native`'s estimate is the larger of what it holds
   with the copies it makes of the rows the report shows, and the report, not
   the rows and the report added up: it drops the rows it holds before the
-  report is made from the copies. A run with `-o` of two 200,000-row CSV
-  files at four threads is estimated at 342 MB, where it was 392 MB (it
-  took 131 MB), and gets an arena a thread from a heap limit of 684 MB,
-  where it got one from 784 MB. The other engines' estimates, and
-  `native`'s without a report, are unchanged.
+  report is made from the copies, so it gets an arena a thread under lower
+  heap limits. The other engines' estimates, and `native`'s without a
+  report, are unchanged.
 - A CSV table partitioned by directory is copied with fewer instructions:
-  each line's quotes, and with the part's own partition column replaced
-  each record's fields, are found 64 bytes at a time with masks, where they
-  were found a byte at a time. Copying two 1,000,000-row parts takes 58%
-  fewer instructions, with the column replaced (10.8 to 4.6 billion) and
-  with it appended (2.7 to 1.1 billion). The bytes copied are unchanged.
+  each line's quotes, and with the part's own partition column replaced each
+  record's fields, are found 64 bytes at a time with masks, where they were
+  found a byte at a time. The bytes copied are unchanged.
 - A CSV table partitioned by directory whose parts lack a partition column
   is copied with fewer instructions: the fields each row gets for it are
   made once a part, where each was made, in an allocation of its own, for
-  every row. Comparing two 1,000,000-row parts takes 5.9% fewer
-  instructions (9.86 to 9.27 billion), and 3.9% with the parts gzipped
-  (17.23 to 16.55 billion). The bytes copied are unchanged.
+  every row. The bytes copied are unchanged.
 - A report section cut at `--max-rows` chooses the rows it shows with fewer
   instructions under `turbo` and the columnar Parquet path: a CSV key whose
   columns are the row's first fields is read straight from the row, a key of
@@ -138,18 +126,13 @@ All notable changes to this project are documented here. The format follows
   it keeps, where each cell was a string of its own that the threads took
   turns to allocate and free, and the changed-row export decodes each block
   of rows on every thread, where a block the budget keeps small was decoded
-  on one. On a 200,000-row pair whose every row changed, at 4 threads, the
-  report's rows took 0.70 s and take 0.06 s, and the export's changed rows
-  took 1.05 s and take 0.38 s, in 38% fewer instructions (12.0 to 7.5
-  billion). The bytes written are unchanged.
+  on one. The bytes written are unchanged.
 - `turbo`'s changed-row export (`--export-dir`) formats its rows as the
   file's bytes on every thread, where one thread wrote them a field at a
   time, and puts them in key order by a word a row that holds the first
-  key's leading bytes, comparing keys in full only where two words tie. On
-  a 200,000-row pair whose every row changed, CSV or Parquet, the export
-  takes 24% fewer instructions at any thread count (7.42 to 5.62 billion,
-  CSV at 4 threads), and at 4 threads its changed rows took 0.38 s and take
-  0.23 s. The bytes written are unchanged.
+  key's leading bytes, comparing keys in full only where two words tie, in
+  fewer instructions at any thread count, CSV or Parquet. The bytes written
+  are unchanged.
 
 ### Fixed
 
@@ -158,78 +141,64 @@ All notable changes to this project are documented here. The format follows
   the same files: the C library decided whether a buffer of a few megabytes
   was a mapping of its own or a stretch of the shared heap from the blocks
   freed before it, in whatever order the threads freed them, and a stretch
-  of the heap went on counting against the limit after it was freed. Under
-  a heap limit the size from which a block is mapped on its own now stays
-  at the C library's 128 KB, and the free room the heap keeps at its top at
-  1 MB. A pair `auto` hands from `turbo` to `sortmerge` (4,000 rows of four
-  1 KB cells, all changed, report and export, 4 threads) needed 79.5 MB and
-  was still refused in about one run in fifty up to 14 MB above that; it
-  now answers from 67.8 MB, every run from 68 MB.
+  of the heap went on counting against the limit after it was freed. Under a
+  heap limit the size from which a block is mapped on its own now stays at
+  the C library's 128 KB, and the free room the heap keeps at its top at
+  1 MB. A pair that was refused in some runs well above what it needed now
+  answers on every run just above it.
 - A stated budget (`--memory`, `COMPARA_MEMORY`) for a Parquet pair, under
   `turbo` and on the columnar path, counted each thread by the malloc arenas
   the process had chosen, which a library call (`compara::engine::compare`)
   never chooses: the same files, budget and `--threads` were refused there
-  where the command line answered, and named a larger budget (gen-data's
-  200,000-row pairs at 16 threads: 108 MB where the command line named
-  52 MB, 180 MB where it named 124 MB). Each thread now counts as the
-  budget has the arenas chosen, so the refusal and the budget it names
-  depend only on the inputs, the budget and `--threads`. The command line's
-  decisions, and how many columns it decodes at once, are unchanged.
+  where the command line answered, and named a larger budget. Each thread
+  now counts as the budget has the arenas chosen, so the refusal and the
+  budget it names depend only on the inputs, the budget and `--threads`. The
+  command line's decisions, and how many columns it decodes at once, are
+  unchanged.
 - A stated budget for a Parquet file against a CSV or JSON file, under
-  `turbo` and `auto`, weighed only the Parquet file's decoded columns, so
-  a run whose key indexes, program and threads took it past the budget
-  answered anyway: gen-data's 200,000-row Parquet file against its CSV file
-  held 56-65 MB at `--memory 48M` to `64M`, and a 10,000-row Parquet file
-  against a 1M-row CSV file 30-38 MB at `--memory 8M`. Such a pair is now
-  refused before a page is read for what it holds for certain (the
-  Parquet file's decode as far as its pages say, a column of it in flight,
-  both key indexes, the program's own and the threads, the text file's
-  rows from a sample of it), naming a budget that answers (64M and 72M for
-  the 200,000-row pair at 1 and 16 threads, 33M for the 1M-row CSV file);
-  run, the decode keeps to what the rest leaves it, and the text file's
-  rows are counted before its index is made.
-- Under a stated budget that chooses one arena for every thread, what a
-  run held could still change from run to run with the order its threads
-  freed their blocks, as it did under a heap limit: the C library's
-  mapping size and heap top are now kept fixed there too. A Parquet file
-  of eight number columns against its CSV file at `--memory 48M` held
-  48.6-50.4 MB and holds 44.4 MB on every run.
+  `turbo` and `auto`, weighed only the Parquet file's decoded columns, so a
+  run whose key indexes, program and threads took it past the budget
+  answered anyway, holding more than the budget. Such a pair is now refused
+  before a page is read for what it holds for certain (the Parquet file's
+  decode as far as its pages say, a column of it in flight, both key
+  indexes, the program's own and the threads, the text file's rows from a
+  sample of it), naming a budget that answers; run, the decode keeps to what
+  the rest leaves it, and the text file's rows are counted before its index
+  is made.
+- Under a stated budget that chooses one arena for every thread, what a run
+  held could still change from run to run with the order its threads freed
+  their blocks, as it did under a heap limit: the C library's mapping size
+  and heap top are now kept fixed there too, so what such a run holds no
+  longer changes from run to run.
 - A stated budget for two CSV or JSON files, under `turbo` and `auto`,
-  weighed nothing before the files were read, so a budget below what the
-  key indexes, the program and the threads take was answered anyway:
-  gen-data's 200,000-row CSV pair held 20-23 MB at 16 threads under
-  `--memory 3M` to `16M`, a 1,000-row pair 10 MB there, and the 1M-row
-  pair 52-59 MB at 1 to 16 threads under `--memory 3M` to `48M`. Such a
-  pair is now refused before it is read, from counts alone (each file's key
-  index for the rows a sample of it gives, the program's own, the threads
-  as the budget has the arenas chosen, the sweep's lists, and with a report
-  or export the room its rows start in), naming a budget that answers: 16M
-  and 24M for the 200,000-row pair at 1 and 16 threads, 55M to 64M for the
-  1M-row pair. Joined after both are indexed, each file's rows are counted
-  once swept, before its index is made, so a sample that gave too few is
-  refused there. A pair that a cold page cache or little free memory
-  would join inside the first file's sweep, which holds more, is joined
-  after both are indexed where the budget holds only that, so whether it is
-  refused before it is read does not turn on what the machine holds. `auto`
-  refuses such a pair as `turbo` does; it still moves a CSV pair to
-  `sortmerge` under a heap limit (`ulimit -d`, a container's) that
-  `turbo`'s indexes do not fit.
-- With a report (`-o`) and many threads, `turbo` (and `auto` on CSV or
-  JSON) could hold more than a stated budget it had answered, by a different
+  weighed nothing before the files were read, so a budget below what the key
+  indexes, the program and the threads take was answered anyway, holding
+  more than the budget. Such a pair is now refused before it is read, from
+  counts alone (each file's key index for the rows a sample of it gives, the
+  program's own, the threads as the budget has the arenas chosen, the
+  sweep's lists, and with a report or export the room its rows start in),
+  naming a budget that answers. Joined after both are indexed, each file's
+  rows are counted once swept, before its index is made, so a sample that
+  gave too few is refused there. A pair that a cold page cache or little
+  free memory would join inside the first file's sweep, which holds more, is
+  joined after both are indexed where the budget holds only that, so whether
+  it is refused before it is read does not turn on what the machine holds.
+  `auto` refuses such a pair as `turbo` does; it still moves a CSV pair to
+  `sortmerge` under a heap limit (`ulimit -d`, a container's) that `turbo`'s
+  indexes do not fit.
+- With a report (`-o`) and many threads, `turbo` (and `auto` on CSV or JSON)
+  could hold more than a stated budget it had answered, by a different
   amount on each run: each part of the join, choosing the rows with the
   least keys a capped section shows, held every key it chose among at once,
   and how many parts did so at the same moment turned on the threads, which
-  the budget did not count. gen-data's 1M-row pair, every row changed, at
-  `--memory 80M` and 16 threads held 75-98 MB (over the budget in 14 of 20
-  runs), and at `--max-rows 20000` 80-99 MB (20 of 20). Under a budget the
-  parts now hold their keys only while they choose, four at a time, and the
-  budget counts what four of them held, from what they held; the merge,
-  which chooses among every part's rows anyway, no longer has each part
-  encode all its keys first. The same runs hold 66.5-67.1 MB and 64-68 MB,
-  and a pair whose join's keys outweigh its report's rows is refused naming
-  a budget that holds them. Without a budget the parts no longer encode
-  every key to trim their lists before the merge: 5-6% fewer
-  instructions on that pair at the default `--max-rows`.
+  the budget did not count. Under a budget the parts now hold their keys
+  only while they choose, four at a time, and the budget counts what four of
+  them held, from what they held; the merge, which chooses among every
+  part's rows anyway, no longer has each part encode all its keys first.
+  Such runs now keep to the budget, and a pair whose join's keys outweigh
+  its report's rows is refused naming a budget that holds them. Without a
+  budget the parts no longer encode every key to trim their lists before the
+  merge, which takes fewer instructions.
 - Under a heap limit, a part of `turbo`'s join whose room for its keys ran
   out part way through could start choosing again with the keys it had
   plus all of them, and stop on an internal error (exit 101) instead of the
@@ -248,165 +217,126 @@ All notable changes to this project are documented here. The format follows
   move is the one each output ended with already. A name written in place (a
   FIFO, a device, a directory that takes no new file) is written as before.
 - A stated budget (`--memory`, `COMPARA_MEMORY`) did not count the rows a
-  report (`-o`) or an export (`--export-dir`) holds, under any engine: on a
-  200,000-row pair whose every cell changed, `--memory 32M` took `turbo` to
-  88.9 MB with a report and 303.7 MB with `--max-rows 1000000`, `sortmerge`
-  to 63.2 and 192.4 MB, and `turbo` on Parquet to 177.9 MB at the 118M it
-  named; two Parquet files with an export took 48M to 163.9 MB (4 threads).
-  Now each row the lists keep is counted at its bytes, beside what the
-  engine holds of the inputs, and a run they would take past the budget is
-  refused (exit 2), naming a `--memory` that holds them and, for a report, a
-  `--max-rows` that does. The decision is made from counts alone, so the
-  same files, budget, `--threads` and `--max-rows` answer or are refused the
-  same on every system and every run, and in a library call. What the
-  engine holds is counted as it holds it -- `turbo`'s index and decoded
-  Parquet columns as allocated, `native`'s stores, `sortmerge`'s buffers --
-  not from the memory estimates, which are about twice that: a run whose
-  report fits beside it answers (the 200,000-row pair with a few rows
-  changed peaks at 16.4 MB, and answers at `--memory 24M` and 4 threads),
-  and a refused run names a `--memory` 1.0 to 1.3 times what it then takes
-  (`sortmerge` up to 1.4: its buffers are counted at the share of the budget
-  they may take). The answers are unchanged.
+  report (`-o`) or an export (`--export-dir`) holds, under any engine, so a
+  run with many changed rows could hold several times its budget. Now each
+  row the lists keep is counted at its bytes, beside what the engine holds
+  of the inputs, and a run they would take past the budget is refused (exit
+  2), naming a `--memory` that holds them and, for a report, a `--max-rows`
+  that does. The decision is made from counts alone, so the same files,
+  budget, `--threads` and `--max-rows` answer or are refused the same on
+  every system and every run, and in a library call. What the engine holds
+  is counted as it holds it -- `turbo`'s index and decoded Parquet columns
+  as allocated, `native`'s stores, `sortmerge`'s buffers -- not from the
+  memory estimates: a run whose report fits beside it answers. `sortmerge`'s
+  buffers are counted at the share of the budget they may take. The answers
+  are unchanged.
 - Under a stated budget (`--memory`, `COMPARA_MEMORY`) `turbo` wrote an
   export's changed rows (`--export-dir`) in blocks of 16,384 rows decoded
-  whole, 50 MB on a 200,000-row pair of 20 columns, past a 32 MB budget by
-  itself. Under a budget a block now holds about 4 MB. On that pair, every
-  cell changed, at `--memory 32M` and 4 threads: 141.7 MB before this and
-  the fix below, 33.0 MB now; its Parquet pair at 118M, 232.8 to 121.0 MB.
-  The export files are unchanged.
-- An export (`--export-dir`) without a report held the report's first
-  50,001 changed rows, which nothing read, under `turbo` and `sortmerge`
-  (and `sortmerge` decoded them into cells): on a 200,000-row pair whose
-  every cell changed, at `--memory 32M` and 4 threads, 140 and 143 MB.
-  They now hold none: 68 and 18 MB.
-  The export files are unchanged.
-- A report (`-o`) written under a heap limit (`ulimit -d`, or a
-  container's) could abort ("memory allocation of 65536 bytes failed", exit
-  134) instead of being refused: the room for each gzip compressor was
-  checked by asking for its blocks and giving them back, and the C library
-  then placed the compressor's own blocks elsewhere, where the last one
-  found no room. The check now asks twice, the second time from where the
-  compressor starts. A 30,000-row pair with a report, every kilobyte of
-  headroom from 2,480 to 2,510 KB: 79 of 4,960 runs aborted before, none
-  now; the rest answer or are refused as before.
+  whole, which on a wide pair could pass a small budget by itself. Under a
+  budget a block now holds about 4 MB. The export files are unchanged.
+- An export (`--export-dir`) without a report held the report's first 50,001
+  changed rows, which nothing read, under `turbo` and `sortmerge` (and
+  `sortmerge` decoded them into cells): They now hold none. The export files
+  are unchanged.
+- A report (`-o`) written under a heap limit (`ulimit -d`, or a container's)
+  could abort ("memory allocation of 65536 bytes failed", exit 134) instead
+  of being refused: the room for each gzip compressor was checked by asking
+  for its blocks and giving them back, and the C library then placed the
+  compressor's own blocks elsewhere, where the last one found no room. The
+  check now asks twice, the second time from where the compressor starts,
+  and such a run answers or is refused, without the abort.
 - Two Parquet files compared under a heap limit (`ulimit -d`, or a
   container's) were refused or answered at random near the limit: the
   columnar path read as many columns at once as it had threads, whatever the
   limit, so the room a run needed was whichever columns the threads happened
-  to read together. gen-data's 200,000-row Parquet pair, every row changed,
-  with a report, was refused on some draws and answered on others from 48
-  to 52 MB at 4 threads and from 50 to 60 MB at 16. Under a heap limit the columns in flight are now
-  planned from the room it leaves, and a column's two dictionaries share one
-  id table that points at their values rather than copying each, sized once,
-  with a column's changed pairs kept as one bit each: that pair now answers
-  on every draw from 38 MB at 4 and at 16 threads, and is refused on every
-  draw below. Without a limit the plan is as before; the id table and the
-  bits take that pair's dictionary pages 17% fewer instructions under `auto`
-  (691 to 572 million). The answers are unchanged.
+  to read together. Under a heap limit the columns in flight are now planned
+  from the room it leaves, and a column's two dictionaries share one id
+  table that points at their values rather than copying each, sized once,
+  with a column's changed pairs kept as one bit each: such a pair now
+  answers or is refused the same on every draw, and needs less. Without a
+  limit the plan is as before; the id table and the bits take dictionary
+  pages fewer instructions under `auto`. The answers are unchanged.
 - A stated budget (`--memory`, `COMPARA_MEMORY`) for two Parquet files was
   weighed against a figure under what the columnar path needs: the key
-  columns, their index and one column at a word a row a side, about 25 MB
-  for gen-data's 200,000-row pairs, which need 30-33 MB under a heap limit
-  (`ulimit -d`) and 47-60 MB of VmData without one. A budget that passed
-  was refused partway under a heap limit of its size, or answered over it
-  without one, and the budget a refusal named did not hold the run. The
-  need is now weighed from the footers: the key columns (read in runs, and
-  coded where both files keep a dictionary), the index and the pairs, the
-  threads (as the budget has the malloc arenas chosen, as the other engines
-  count them), and
-  each compared column in flight, the costliest first; the columns in
-  flight under a budget are as many as it holds. What a report (`-o`)
-  keeps of the changed, added and removed rows is weighed as the columns
-  are compared, and a report that would take the run past the budget is
-  refused then (exit 2), naming a budget that holds it. Over 120 runs of
-  gen-data's Parquet pairs (10,000 to 1,000,000 rows, dictionary, plain and
-  zstd pages, small row groups, every cell changed, 1 and 4 threads, with a
-  report and without), the least budget that answers is 1.17 times or more
-  the lowest heap limit the run answers under. Budgets that answered before
-  without holding the run are refused: the 200,000-row pairs now need 48 MB
-  (dictionary pages) and 43 MB (plain) at 1 thread, 60 and 55 MB at 4, and
-  44-47 and 39-42 MB under a heap limit of the same size; they needed 26.
-  A budget under a megabyte is said in kilobytes, where a 4 KB budget read
-  as "the 0 MB budget".
+  columns, their index and one column at a word a row a side. A budget that
+  passed was refused partway under a heap limit of its size, or answered
+  over it without one, and the budget a refusal named did not hold the run.
+  The need is now weighed from the footers: the key columns (read in runs,
+  and coded where both files keep a dictionary), the index and the pairs,
+  the threads (as the budget has the malloc arenas chosen, as the other
+  engines count them), and each compared column in flight, the costliest
+  first; the columns in flight under a budget are as many as it holds. What
+  a report (`-o`) keeps of the changed, added and removed rows is weighed as
+  the columns are compared, and a report that would take the run past the
+  budget is refused then (exit 2), naming a budget that holds it. Budgets
+  that answered before without holding the run are refused, naming one that
+  holds it. A budget under a megabyte is said in kilobytes, where a 4 KB
+  budget read as "the 0 MB budget".
 - A stated budget (`--memory`, `COMPARA_MEMORY`) with no heap limit left
   each thread a malloc arena of its own and the runtime's 2 MB stack, so a
-  budget named for two Parquet files counted 4 MB a thread: 103-109 MB for
-  gen-data's 200,000-row pairs at 16 threads. A stated budget now chooses
-  the arenas as a heap limit (`ulimit -d`, or a container's) does, the
-  smaller of the two where there are both: under twice what the run is
+  budget named for two Parquet files counted 4 MB a thread. A stated budget
+  now chooses the arenas as a heap limit (`ulimit -d`, or a container's)
+  does, whichever is less where there are both: under twice what the run is
   estimated to need, every thread shares one arena and an engine's thread
-  runs on a 512 KB stack, and a thread counts half a megabyte. Those pairs
-  now name 41-47 MB at 1 and 4 threads and 48-53 MB at 16, answer at that
-  budget with 30-38 MB of VmData, and answer under a heap limit of its
-  size. `turbo` on the 200,000-row CSV pair at 16 threads under
-  `--memory 32M` holds 21-23 MB where it held 45-48. With no budget, or a
-  budget at least twice the estimate, nothing changes. The answers are
-  unchanged.
+  runs on a 512 KB stack, and a thread counts half a megabyte, so budgets
+  named for many threads are lower, and a run answers under a heap limit of
+  the budget it names. With no budget, or a budget at least twice the
+  estimate, nothing changes. The answers are unchanged.
 - Without a report (no `-o`), the columnar path held the first 50,001
-  changed cells of every compared column, and of the added and removed
-  rows, though nothing showed them: two 50,000-row Parquet files that differ
-  in every cell needed 43 MB under a heap limit at 4 threads and now need
-  17 MB; 200,000 rows against 50,000, 39 MB and now 21 MB. The answers are
-  unchanged.
+  changed cells of every compared column, and of the added and removed rows,
+  though nothing showed them. It holds none of them now, so such a pair
+  needs less under a heap limit. The answers are unchanged.
 - A stated budget (`--memory`, `COMPARA_MEMORY`) raised `turbo`'s memory on
   text files instead of bounding it. A pair past half the budget was joined
-  inside A's sweep, the plan for a pair past what the machine can cache,
-  and each 16 MB stretch of A that sweep read set aside room for a whole
-  report section of copied rows: gen-data's 200,000-row CSV pair at four
-  threads with a report held 147 MB under any budget from 16 MB to 128 MB,
-  against 22 MB with none, and under a heap limit (`ulimit -d`) with the
-  same `--memory` it was refused (or, under `auto`, handed to `sortmerge`)
-  at 20-40 MB where it answered at 16 MB without one. A stated budget no
-  longer chooses the join, which is the machine's page cache's to decide
-  (a pair on disk is still joined inside its sweep, as before), so that
-  pair now holds 21 MB under every budget, as with none. Where a pair is
-  joined inside its sweep (read from disk, or past what the machine can
-  cache), the sweep's copies of the report's rows take the room they need,
-  an eighth of a stated budget or heap limit at most and nothing past the
-  budget, instead of a section's worth for every stretch: gen-data's
-  8M-row CSV pair read from disk with a report held 0.72 GB where it held
-  3.97 GB, in the same time. The answers are unchanged.
+  inside A's sweep, the plan for a pair past what the machine can cache, and
+  each stretch of A that sweep read set aside room for a whole report
+  section of copied rows: with a report, such a pair held several times more
+  under a budget than with none, and under a heap limit (`ulimit -d`) with
+  the same `--memory` it was refused (or, under `auto`, handed to
+  `sortmerge`) where it answered without one. A stated budget no longer
+  chooses the join, which is the machine's page cache's to decide (a pair on
+  disk is still joined inside its sweep, as before), so such a pair holds
+  under every budget what it holds with none. Where a pair is joined inside
+  its sweep (read from disk, or past what the machine can cache), the
+  sweep's copies of the report's rows take the room they need, an eighth of
+  a stated budget or heap limit at most and nothing past the budget, instead
+  of a section's worth for every stretch. The answers are unchanged.
 - The estimate of a zstd input whose content is shorter than a sample
   decompressed the whole file when skippable frames followed the content
   (the sample's 64 KiB of output was never filled, so the decoder streamed
-  every compressed byte to prove the content had ended: comparing a 64 MB
-  file of them took 0.63-0.69 s, 0.34-0.36 s now). The sample now reads at
-  most 64 KiB + 32,768 x 8 bytes of compressed input; a file cut by that
-  room keeps the bound its frames gave. The sample's decoder buffer and its
-  room are taken with a check, so under a heap limit too small for them the
-  estimate is skipped and the run refuses as before (exit 2). The answers
-  are unchanged.
+  every compressed byte to prove the content had ended). The sample now
+  reads at most 64 KiB + 32,768 x 8 bytes of compressed input; a file cut by
+  that room keeps the bound its frames gave. The sample's decoder buffer and
+  its room are taken with a check, so under a heap limit too small for them
+  the estimate is skipped and the run refuses as before (exit 2). The
+  answers are unchanged.
 - `turbo` took no notice of `--memory` (or `COMPARA_MEMORY`) on Parquet,
-  named or taken by `auto` (a Parquet file against a text one, or a pair
-  the columnar path declines): it decoded every compared column whatever
-  the budget, so gen-data's 200,000-row pairs held 96-151 MB under
-  `--memory 16M`. For two Parquet files under a stated budget it now
-  weighs, from the footer and the page headers, what the decode, the key
-  indexes and a column of each file in flight need, and refuses before a
-  page is decoded a budget that cannot hold them, naming the one that
-  would (``give `--memory 117M` or more`` there, on one thread); the budget
-  left over sets how many columns are decoded at once. A file whose pages
-  decode to more than the weighing allowed (prefix-shared byte arrays) is
-  stopped between columns. A Parquet file against a text one is refused
-  only a budget under what its decode holds for certain (the dictionary
-  pair's A against the CSV pair's B: ``give `--memory 40M` or more``), and
-  stopped only once its decode holds more than the whole budget. With no
-  budget stated nothing changes.
-- A CSV file with tens of thousands of columns could abort `sortmerge`
-  under a heap limit (`ulimit -d`, or a container's) on a busy machine:
-  exit 134, "memory allocation of 131072 bytes failed" for a pair of
-  100,000 columns at 47-52 MB, about 1 run in 700 beside four busy loops.
-  The buffer a row is written through to a sorted run grew to 128 KB with
-  no check while the other side's rows had taken the rest of the heap. It
-  is now taken with a check, as is the list the merge reads a row's cells
-  back into, and a run without the room is refused (exit 2), naming what
-  needed it.
+  named or taken by `auto` (a Parquet file against a text one, or a pair the
+  columnar path declines): it decoded every compared column whatever the
+  budget, holding several times a small one. For two Parquet files under a
+  stated budget it now weighs, from the footer and the page headers, what
+  the decode, the key indexes and a column of each file in flight need, and
+  refuses before a page is decoded a budget that cannot hold them, naming
+  the one that would; the budget left over sets how many columns are decoded
+  at once. A file whose pages decode to more than the weighing allowed
+  (prefix-shared byte arrays) is stopped between columns. A Parquet file
+  against a text one is refused only a budget under what its decode holds
+  for certain, and stopped only once its decode holds more than the whole
+  budget. With no budget stated nothing changes.
+- A CSV file with tens of thousands of columns could abort `sortmerge` under
+  a heap limit (`ulimit -d`, or a container's) on a busy machine: exit 134,
+  "memory allocation of 131072 bytes failed", rarely, for a pair of 100,000
+  columns. The buffer a row is written through to a sorted run grew to
+  128 KB with no check while the other side's rows had taken the rest of the
+  heap. It is now taken with a check, as is the list the merge reads a row's
+  cells back into, and a run without the room is refused (exit 2), naming
+  what needed it.
 - `--json` built a `serde_json::Value` of every column's statistics before
-  printing it, and a 100,000-column table ran a 96 MB heap limit (`ulimit
-  -d`) out while the tree grew ("memory allocation of 632 bytes failed",
-  abort, under every engine). The summary is streamed from the result through
-  a fixed, checked buffer instead; its bytes are unchanged, and the same pair
-  answers at 64-128 MB where it aborted.
+  printing it, and a 100,000-column table could run a heap limit
+  (`ulimit -d`) out while the tree grew ("memory allocation of 632 bytes
+  failed", abort, under every engine). The summary is streamed from the
+  result through a fixed, checked buffer instead; its bytes are unchanged,
+  and such a pair answers where it aborted.
 - `auto` refused a Parquet pair with a text column on version-1 pages in
   DELTA_LENGTH_BYTE_ARRAY or DELTA_BYTE_ARRAY ("only PLAIN and dictionary
   parquet encodings are read here", exit 2), though `--engine turbo` reads
@@ -430,10 +360,10 @@ All notable changes to this project are documented here. The format follows
   which no one can act on. It says `turbo`'s alone now, as `--engine turbo`
   does: the column, the length, and to leave the column out (`--ignore`).
 - `auto` on a Parquet pair whose plain or dictionary pages hold a value
-  longer than a field (8 MB) said only "a parquet value is larger than eight
-  megabytes" and the file. It now says what `--engine turbo` says, word for
-  word: the file, the column, the value's length, and to leave the column out
-  (`--ignore`).
+  longer than a field (8 MB) said only
+  `a parquet value is larger than eight megabytes` and the file. It now says
+  what `--engine turbo` says, word for word: the file, the column, the
+  value's length, and to leave the column out (`--ignore`).
 - A Parquet file compressed with Brotli or LZO, which no engine reads, was
   refused under `auto` with "the parquet schema is not one this path
   reads" and the other reader's "this Parquet file is compressed with
@@ -444,22 +374,22 @@ All notable changes to this project are documented here. The format follows
 - `turbo` sized its row lists for a directory or glob of many small text
   parts at many times their rows: each part's header after the first is
   blanked to newlines where the parts are joined, and the lists were sized
-  from a sample's newlines, those empty lines included. A directory of 500
-  parts of 200,000 rows, the first 250 one row each, peaked at 251 MB of heap
-  where the same rows as one file take 18, and `--engine turbo` needed 256 MB
-  under a heap limit (`ulimit -d`) where the file needs 16. Empty lines are
-  not counted or scaled now: every such directory peaks within 1 MB of the
-  file, and the answers are unchanged.
+  from a sample's newlines, those empty lines included. A directory whose
+  first parts held one row each could peak at many times the heap the same
+  rows take as one file, and `--engine turbo` needed as much more under a
+  heap limit (`ulimit -d`). Empty lines are not counted or scaled now: such
+  a directory peaks about as the one file does, and the answers are
+  unchanged.
 - A CSV row with tens of thousands of fields in its first 64 KB (empty or
   short fields) could abort `native` and `sortmerge` under a heap limit
-  (`ulimit -d`, or a container's): exit 134, "memory allocation of 524288
-  bytes failed" for a row of 60,000 empty fields at limits of 4.0-6.5 MB,
-  and, rarely, for a 2 MB row read by both of `sortmerge`'s sides at once at
-  24 MB. The reader's list of where each field ends grew to 512 KB with no
-  check, as a row was looked at only past its first 64 KB. Each block's
-  delimiters are now counted, and a row with more fields than the reader
-  has room for is looked at from there: the growth is checked, and a run
-  without the room is refused (exit 2), naming what the row needs.
+  (`ulimit -d`, or a container's): exit 134, "memory allocation of
+  524288 bytes failed" for a row of 60,000 empty fields, and, rarely, for a
+  2 MB row read by both of `sortmerge`'s sides at once. The reader's list of
+  where each field ends grew to 512 KB with no check, as a row was looked at
+  only past its first 64 KB. Each block's delimiters are now counted, and a
+  row with more fields than the reader has room for is looked at from there:
+  the growth is checked, and a run without the room is refused (exit 2),
+  naming what the row needs.
 - `turbo` read a Parquet value longer than a field can be (8 MB) as no
   value: two different values of 9 MB were the same (changed 0, exit 0), in
   any encoding and in a fixed-length column. So did `auto` for a Parquet
@@ -482,14 +412,13 @@ All notable changes to this project are documented here. The format follows
   cells were not.
 - A CSV header of tens of thousands of columns or more could abort every
   engine under a heap limit (`ulimit -d`, or a container's): exit 134,
-  "memory allocation of 3145728 bytes failed" for 100,000 columns at 4 MB,
-  and at limits up to 64 MB for 600,000. Every list, lookup and tally kept
-  per column is allocated with a check now, and such a pair is refused (exit
-  2), naming what did not fit and its size, where the run answered before
-  it still answers. `native` and `sortmerge` also find a wide pair's
-  columns through one sorted order of the header, where they searched the
-  header once for each column, in time that grew with the square of its
-  width.
+  "memory allocation of 3145728 bytes failed" for 100,000 columns, and for
+  600,000. Every list, lookup and tally kept per column is allocated with a
+  check now, and such a pair is refused (exit 2), naming what did not fit
+  and its size, where the run answered before it still answers. `native` and
+  `sortmerge` also find a wide pair's columns through one sorted order of
+  the header, where they searched the header once for each column, in time
+  that grew with the square of its width.
 - A glob over a directory tree (`compare 'g/*/*.csv' ...`) was refused
   (exit 2) when symlinks led more than 16 ways into a directory the pattern
   could never match. The walk now enters only directories a prefix of the
@@ -523,10 +452,10 @@ All notable changes to this project are documented here. The format follows
   there, its work done by the thread that asked for it.
 - Under a heap limit, turbo could abort the run (exit 134, "memory
   allocation of 1568 bytes failed") once a sweep's chunks were done, growing
-  the list their threads' results were gathered in (a 200,000-row pair at
-  16 threads, about 6.3 MB). That list, the threads', and the lists the
-  chunks are then gathered into are now sized before the sweep starts, and
-  refused (exit 2) if they do not fit.
+  the list their threads' results were gathered in (a 200,000-row pair at 16
+  threads). That list, the threads', and the lists the chunks are then
+  gathered into are now sized before the sweep starts, and refused (exit 2)
+  if they do not fit.
 - With `--export-dir` under a heap limit (`ulimit -d`, or a container's),
   the run could abort (exit 134) where it should have answered or refused:
   `pqdiff` grew each lane's block of encoded rows with no refusal, and the
@@ -542,29 +471,26 @@ All notable changes to this project are documented here. The format follows
   files:", "writing the export files:" or "making the report:"; the same
   with `--engine turbo`, and for a Parquet file against a text one
   ("comparing the files:"). Exit codes and answers are unchanged.
-- A gzip or zstd part of a directory or glob, a gzip or zstd input
-  expanded to a temporary file, or standard input under a heap limit could
-  abort (exit 134, "memory allocation of 1048576 bytes failed"): the
-  buffer a part was read through (gzip; zstd's decoder's own), the one a
-  part with no partition columns was copied through, the one an input was
-  expanded to disk through and the one standard input was spooled through
-  had no refusal. They are now taken with one; of 2,023 runs of the
-  200,000-row pair in these shapes at limits from 1 to 16 MB, 336 aborted
-  and none now do: they are refused, naming the buffer and the limit
-  (exit 2). The bytes copied are unchanged.
+- A gzip or zstd part of a directory or glob, a gzip or zstd input expanded
+  to a temporary file, or standard input under a heap limit could abort
+  (exit 134, "memory allocation of 1048576 bytes failed"): the buffer a part
+  was read through (gzip; zstd's decoder's own), the one a part with no
+  partition columns was copied through, the one an input was expanded to
+  disk through and the one standard input was spooled through had no
+  refusal. They are now taken with one, and such runs are refused, naming
+  the buffer and the limit (exit 2). The bytes copied are unchanged.
 - A gzip or zstd input under a heap limit could abort (exit 134, "memory
   allocation of 1048576 bytes failed") while it was expanded: its read
   buffer, the zstd decoder's own and the buffer it is expanded into had no
   refusal. They are now taken with one, and the decoders read through the
-  one buffer rather than a second of their own; the runs in the band where
-  it aborted (the 200,000-row pair, about 6.3-7.9 MB) are refused, naming
-  the buffer and the limit (exit 2). The expanded bytes are unchanged.
+  one buffer rather than a second of their own; the runs where it aborted
+  are refused, naming the buffer and the limit (exit 2). The expanded bytes
+  are unchanged.
 - With `--export-dir` under a heap limit, `turbo` could abort (exit 134,
   "memory allocation of 262144 bytes failed") writing the changed rows'
   file: it gathered each block of 16,384 rows into a list of its own. The
   list is now sized once, with a refusal, and reused for every block; the
-  runs in the band where it aborted (the 200,000-row pair, about 97-100 MB)
-  now answer. The export files are unchanged.
+  runs where it aborted now answer. The export files are unchanged.
 - With a report (`-o`) under a heap limit, `turbo` could abort (exit 134,
   "memory allocation of 480000 bytes failed") sorting the report's rows:
   the stable sort's scratch, whose room was checked first and then freed for
@@ -584,80 +510,73 @@ All notable changes to this project are documented here. The format follows
 - A CSV whose lines end in a carriage return alone was read whole to sniff
   its delimiter, by `native` and by `sortmerge`, the engines `auto` hands
   such a file to: under a heap limit the run aborted (exit 134, "memory
-  allocation of 16777216 bytes failed", a 50,000-row pair at nearly every
-  limit from 4 to 64 MB). The delimiter is sniffed from the header line
-  alone.
+  allocation of 16777216 bytes failed"). The delimiter is sniffed from the
+  header line alone.
 - A directory or glob of CSV parts whose lines end in a carriage return
   alone had no header found in its parts: a second part was refused for a
   header unlike the first's, or, alike to the byte, blanked out as a
   repeated header, so the side was its first part alone and the run said
   nothing (two such parts of 20,002 rows each counted 20,002 rows, exit 0).
-  A table partitioned by directory read such a part as one line, held
-  whole: its partition value went after its last row only, and under a heap
-  limit the run aborted (exit 134; a 9 MB part at every limit from 4 to 64
-  MB). Such a part's header ends at either line ending, a partitioned part
-  is read a line at a time, and a side whose parts end their lines unalike
-  is refused (exit 2), naming both.
+  A table partitioned by directory read such a part as one line, held whole:
+  its partition value went after its last row only, and under a heap limit
+  the run aborted (exit 134). Such a part's header ends at either line
+  ending, a partitioned part is read a line at a time, and a side whose
+  parts end their lines unalike is refused (exit 2), naming both.
 - A table partitioned by directory whose part ends its lines in a line feed
   read each line into a buffer that grew unchecked, so one line longer than
-  the heap allows aborted the run under a heap limit (exit 134): a part
-  whose rows were one 9 MB line, at every limit from 4 to 36 MB, and to 64
-  MB with the part's own partition column replaced, whose record was copied
-  again. Each line, the copy of a record, the header's fields and the
-  buffers a part is read and copied through grow through a check (the
-  buffers' megabyte aborted the run when the other side's line had taken
-  the heap), and a line too long for the heap is refused (exit 2), naming
-  the part. Such a part is also copied with fewer instructions: its
-  line endings are found 32 bytes at a time. The bytes written are
-  unchanged.
+  the heap allows aborted the run under a heap limit (exit 134), and under
+  higher limits with the part's own partition column replaced, whose record
+  was copied again. Each line, the copy of a record, the header's fields and
+  the buffers a part is read and copied through grow through a check (the
+  buffers' megabyte aborted the run when the other side's line had taken the
+  heap), and a line too long for the heap is refused (exit 2), naming the
+  part. Such a part is also copied with fewer instructions: its line endings
+  are found 32 bytes at a time. The bytes written are unchanged.
 - `native` and `sortmerge` read a CSV record into buffers the `csv` crate
   doubles unchecked, so under a heap limit (`ulimit -d`, or a container's)
-  one long record aborted the run (exit 134) where `turbo` refused it: a
-  6 MB field at every limit from 4 to 28 MB, and a row of two million empty
-  fields to 64 MB, `auto` included when it hands such a pair on. Each
-  doubling past a record of 64 KB has its room promised first, and a record
-  too long for the heap is refused (exit 2, "out of memory: a CSV record
-  needs ..."). The room counted is what a copy of the buffers would take
-  (three copies for the header, which the reader copies twice once it is
-  read), and while it is promised the large checked allocations of other
-  threads (`sortmerge`'s batches among them) keep out of it. Where that
-  room is not there, a buffer of a megabyte or more that the C library
-  keeps in a mapping of its own, and so grows in place, is counted by its
-  growth alone, and the room is weighed again once what other threads
-  promised for growth already made is given back: a row of two million
-  fields under `sortmerge` at 96-128 MB, which counting copies refused, is
-  read as it was without the check. Records are read as before, and no
-  record under 64 KB, nor any run without a heap limit, is looked at.
-- A column name is a field of the header, and every engine copies the
-  names a few times (the resolved columns, the report's and the export's
-  headers) with no failure path, so under a heap limit a long name aborted
-  the run (exit 134): a 6 MB name under `turbo`, and so `auto`, at every
-  limit from 4 to 24 MB and again at 48 to 80 MB, and under `sortmerge` at
-  96 and 128 MB. Each copy is now checked, and a name too long for the heap
-  is refused (exit 2, "out of memory: a column name needs ..."; `auto` hands
+  one long record aborted the run (exit 134) where `turbo` refused it (a
+  6 MB field, or a row of two million empty fields), `auto` included when it
+  hands such a pair on. Each doubling past a record of 64 KB has its room
+  promised first, and a record too long for the heap is refused (exit 2,
+  "out of memory: a CSV record needs ..."). The room counted is what a copy
+  of the buffers would take (three copies for the header, which the reader
+  copies twice once it is read), and while it is promised the large checked
+  allocations of other threads (`sortmerge`'s batches among them) keep out
+  of it. Where that room is not there, a buffer of a megabyte or more that
+  the C library keeps in a mapping of its own, and so is extended in place,
+  is counted by its growth alone, and the room is weighed again once what
+  other threads promised for growth already made is given back: a row of two
+  million fields under `sortmerge`, which counting copies refused under some
+  limits, is read as it was without the check. Records are read as before,
+  and no record under 64 KB, nor any run without a heap limit, is looked at.
+- A column name is a field of the header, and every engine copies the names
+  a few times (the resolved columns, the report's and the export's headers)
+  with no failure path, so under a heap limit a long name aborted the run
+  (exit 134): a 6 MB name under `turbo`, and so `auto`, and under
+  `sortmerge`. Each copy is now checked, and a name too long for the heap is
+  refused (exit 2, "out of memory: a column name needs ..."; `auto` hands
   the pair to `sortmerge` where it has room). Names are copied once per
   header, never per row, and two copies no run read are no longer made.
-- An error that names columns copied each name whole into its message: a
-  key not found beside a 6 MB column name made a 6 MB error, an `-i` or
-  `-c` name in neither file and a column named twice 12 MB, and under a
-  heap limit those copies aborted the run (exit 134) somewhere from 16 to
-  64 MB under every engine. An error now shows a name's first 64 bytes or
-  less, then `…` and its length in bytes. A JSON key first met in a later
-  object was copied without a check, kept so by `turbo`'s reader, and,
-  written with an escape, decoded into a copy in every row that holds it;
-  one in the first object was copied for each piece of the file read on a
-  thread of its own: a 6 MB key aborted `turbo` from 4 to 64 MB. Each copy
-  is now checked or not made, the escaped key is looked up as it is read,
-  and a key too long for the heap is refused (exit 2, "out of memory: a
-  column name needs ..."). The answers are unchanged.
+- An error that names columns copied each name whole into its message: a key
+  not found beside a 6 MB column name made a 6 MB error, an `-i` or `-c`
+  name in neither file and a column named twice 12 MB, and under a heap
+  limit those copies aborted the run (exit 134) under every engine. An error
+  now shows a name's first 64 bytes or less, then `…` and its length in
+  bytes. A JSON key first met in a later object was copied without a check,
+  kept so by `turbo`'s reader, and, written with an escape, decoded into a
+  copy in every row that holds it; one in the first object was copied for
+  each piece of the file read on a thread of its own: a 6 MB key aborted
+  `turbo`. Each copy is now checked or not made, the escaped key is looked
+  up as it is read, and a key too long for the heap is refused (exit 2, "out
+  of memory: a column name needs ..."). The answers are unchanged.
 - `sortmerge` refused a row of a few megabytes, read back from a sorted run
   under a heap limit, with "error: the sortmerge engine failed: out of
-  memory" and nothing else (a 6 MB field at 48 to 60 MB, every run). It now
-  says what ran out, its size and the limit ("out of memory: a row read back
-  from a sorted run needs 6 MB, and this process may use 48.0 MB ...: raise
-  it"), and reads such a row a megabyte at a time, each step checked. Any
-  other read or write refused memory by the system says the limit and what
-  to do, too, and `auto` counts it as a refusal.
+  memory" and nothing else (a 6 MB field). It now says what ran out, its
+  size and the limit ("out of memory: a row read back from a sorted run
+  needs 6 MB, and this process may use 48.0 MB ...: raise it"), and reads
+  such a row a megabyte at a time, each step checked. Any other read or
+  write refused memory by the system says the limit and what to do, too, and
+  `auto` counts it as a refusal.
 - `native` keeps a row's number in 32 bits, and past 4,294,967,294 rows in
   a file a run would have answered wrong. It refuses the next row (exit 2,
   "too many rows for the 32-bit key index", naming the file), as `turbo`
@@ -668,62 +587,55 @@ All notable changes to this project are documented here. The format follows
   Lines are now counted as the parts end them, a carriage return alone
   ending one in a file whose first line ends that way.
 - A part of a directory or glob whose header passes its first 64 KB had it
-  looked for in a window as long as the part (up to 16 MB, for a header of
-  120 KB), copied twice more, and a Parquet part's footer was copied whole
-  three times, each with no failure path: under a heap limit (`ulimit -d`,
-  or a container's) the run aborted (exit 134) before comparing, at 4-16 MB
-  for such a header and 4-24 MB for a footer of 12 MB. The window now grows
-  from 64 KB as it is read, a later part's header is blanked where it was
-  read, and the copies are refused (exit 2, "out of memory: the header of
-  ... needs ...") when the heap has no room for them.
+  looked for in a window as long as the part (up to 16 MB), copied twice
+  more, and a Parquet part's footer was copied whole three times, each with
+  no failure path: under a heap limit (`ulimit -d`, or a container's) the
+  run aborted (exit 134) before comparing. The window now starts at 64 KB
+  and is extended as it is read, a later part's header is blanked where it
+  was read, and the copies are refused (exit 2, "out of memory: the header
+  of ... needs ...") when the heap has no room for them.
 - serde 1.0.230: 1.0.229, which the lockfile had, was yanked upstream.
 - Under a heap limit (`ulimit -d`, or a container's), `native` and
   `sortmerge` could leave the room held for the reader's copies of a wide
   CSV header short of what the copies took: each time one of the header's
   two buffers grew, the room held was replaced by room for that buffer's
-  copies alone, so a header of 100,000 short names held 3.9 MB for 4.2-4.7
-  MB, and one long name followed by a few more held 0.8 MB for 8 MB. A
-  check in another thread before the copies could take the rest, and a
-  copy could then abort (exit 134). The room held now covers the copies of
-  both buffers, and each new hold replaces the last in one weighing, so a
-  header that fits is read as before and one that does not is refused
-  (exit 2).
+  copies alone, so a wide header, or one long name followed by a few more,
+  held less than its copies took. A check in another thread before the
+  copies could take the rest, and a copy could then abort (exit 134). The
+  room held now covers the copies of both buffers, and each new hold
+  replaces the last in one weighing, so a header that fits is read as before
+  and one that does not is refused (exit 2).
 - With an export (`--export-dir`), a stated budget's refusal before the
   files are read (`--memory`, `COMPARA_MEMORY`) named a `--memory` that the
   export then refused again: it left out the changed rows' keys the export
-  holds while it puts them in key order, and the join's picks of them. On
-  gen-data's 200,000-row pairs whose every row changed, `turbo` at 16
-  threads named 36M for CSV and was refused again naming 46M; two Parquet
-  files named 124M, then 128M; a Parquet file against a CSV file 72M, then
-  87M. The refusal now names a budget that holds as many changed rows' keys
-  as the smaller file has rows, as long as a sample of the first file's
-  rows has them (a Parquet file's from its footer), and that budget answers:
-  50M, 134M and 89M there, for CSV, JSON and Parquet under `turbo`, and
-  under `auto` but for two Parquet files, at 1 to 32 threads. Which runs
-  answer and which are refused is unchanged. Where few rows changed, the
-  budget named is more than the run needs, by up to 15 MB on that pair. A
-  report's rows (`-o`), an export's added and removed rows, and the changed
-  rows `auto` exports from two Parquet files are known only once the files
-  are joined, so a run with many of them is still refused once more,
-  naming the budget that holds them.
+  holds while it puts them in key order, and the join's picks of them. The
+  refusal now names a budget that holds as many changed rows' keys as the
+  smaller file has rows, as long as a sample of the first file's rows has
+  them (a Parquet file's from its footer), and that budget answers, for CSV,
+  JSON and Parquet under `turbo`, and under `auto` but for two Parquet
+  files. Which runs answer and which are refused is unchanged. Where few
+  rows changed, the budget named is more than the run needs. A report's rows
+  (`-o`), an export's added and removed rows, and the changed rows `auto`
+  exports from two Parquet files are known only once the files are joined,
+  so a run with many of them is still refused once more, naming the budget
+  that holds them.
 - `auto` on two Parquet files with an export (`--export-dir`) under a stated
   budget (`--memory`, `COMPARA_MEMORY`) held more than the budget at 32
   threads: the export's files are encoded in blocks on every thread, and a
-  wave of 8,192-row blocks, one a thread, was every block of gen-data's
-  200,000-row pair whose every row changed, 65 MB that the budget did not
-  count. At the `--memory 215M` its refusal named, the run held 220.6 MB,
-  and under a heap limit of 215 MB (`ulimit -d`) it was refused. Blocks are
-  now written in order as they are done, while the threads encode the next
-  ones, with at most 16 blocks and 8 MB of text in flight however many
-  threads there are, counted where the compared columns kept for the export,
-  gone by then, do not already hold it: the run holds 170 MB there and
-  answers under that heap limit. The same files are written, at 4 threads in
-  about four fifths of the time the write took. And at 16 threads, a budget
-  past the run's floor such as `--memory 240M` named `--memory 152M`, which
-  was refused again naming 263M: the budget named was weighed with the run's
-  own choice of keeping the compared columns, not with the one a run under
-  it makes. It now names 263M, which answers. Which runs answer and which
-  are refused is unchanged.
+  wave of 8,192-row blocks, one a thread, could be every block of a pair,
+  which the budget did not count. At the budget its refusal named, the run
+  held more than that budget, and under a heap limit of that size
+  (`ulimit -d`) it was refused. Blocks are now written in order as they are
+  done, while the threads encode the next ones, with at most 16 blocks and
+  8 MB of text in flight however many threads there are, counted where the
+  compared columns kept for the export, gone by then, do not already hold
+  it: the run now holds less than that budget and answers under that heap
+  limit. The same files are written. And at 16 threads, a budget past the
+  run's floor could name a lower one, which was refused again naming a
+  higher one: the budget named was weighed with the run's own choice of
+  keeping the compared columns, not with the one a run under it makes. It
+  now names one that answers. Which runs answer and which are refused is
+  unchanged.
 
 ## [0.9.1] - 2026-12-03
 
