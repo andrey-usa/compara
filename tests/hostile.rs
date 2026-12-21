@@ -284,6 +284,25 @@ fn a_bit_width_wider_than_its_values_is_refused() {
     assert!(stderr.contains("bits wide"), "{stderr}");
 }
 
+#[test]
+fn a_dictionary_index_past_the_dictionary_is_refused() {
+    // The Parquet engine looks a pair's dictionary ids up unchecked: the
+    // decoder's range check on every index is what keeps those reads inside
+    // the dictionary, so a file that breaks it must stop at the decoder.
+    // Compared with itself: against another file it shares only `id` with,
+    // the broken column is never read.
+    let file = fixture("hostile/dict_index_past_end.parquet");
+    refused(&[Path::new("head"), &file], &[], Duration::from_secs(20));
+    for engine in ["auto", "turbo"] {
+        let stderr = refused(
+            &[Path::new("compare"), &file, &file],
+            &["-k", "id", "--summary", "--engine", engine],
+            Duration::from_secs(20),
+        );
+        assert!(stderr.contains("dictionary"), "{stderr}");
+    }
+}
+
 /// Keys built to share one hash under the FNV the engines used before
 /// `keyhash`: a second word that cancels the first (`w2 = f(w1) ^ C`). Every
 /// row landed in one probe chain, and 40,000 rows took 40 s.
