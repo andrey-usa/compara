@@ -26,7 +26,8 @@ jobs:
     env:
       # Miri needs a nightly; rust-toolchain.toml keeps the compiler every
       # other job builds with. A dated one, so a night's red is the code's,
-      # not a new nightly's. Move it by hand.
+      # not a new nightly's. Move it by hand, with fuzz.yml's, which names
+      # the same one.
       TOOLCHAIN: nightly-2026-11-10
       # Miri answers the CPU-feature checks from the target's features, so
       # these make the AVX2 scans and their unsafe loads run.

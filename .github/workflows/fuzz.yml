@@ -42,6 +42,9 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       SEEDS: ${{ matrix.seeds }}
+      # The sanitizers need a nightly. A dated one, miri.yml's, so a night's
+      # red is the code's, not a new nightly's. Move both by hand.
+      TOOLCHAIN: nightly-2026-11-10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -51,7 +54,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # v1
         with:
-          toolchain: nightly
+          toolchain: ${{ env.TOOLCHAIN }}
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-fuzz@0.13.2
@@ -61,7 +64,7 @@ jobs:
       # and commit the lock it writes; security.yml checks its advisories.
       - name: The fuzz lock, as committed
         working-directory: fuzz
-        run: cargo +nightly fetch --locked
+        run: cargo "+$TOOLCHAIN" fetch --locked
       - name: The corpus the last run left
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -103,9 +106,9 @@ jobs:
           # The installed cargo-fuzz is a static (musl) build and would build
           # the target for musl too, which the sanitizer cannot link: name
           # the host.
-          host=$(rustc +nightly -vV | sed -n 's/^host: //p')
+          host=$(rustc "+$TOOLCHAIN" -vV | sed -n 's/^host: //p')
           code=0
-          cargo +nightly fuzz run --fuzz-dir . --target "$host" "$TARGET" "corpus/$TARGET" -- \
+          cargo "+$TOOLCHAIN" fuzz run --fuzz-dir . --target "$host" "$TARGET" "corpus/$TARGET" -- \
             -max_total_time="$DURATION" -rss_limit_mb=2048 -timeout=10 -max_len=65536 \
             -artifact_prefix="$PWD/artifacts/" > "$log" 2>&1 || code=$?
           # What the run did, without the line libFuzzer prints per input.
@@ -116,7 +119,7 @@ jobs:
             what=$(grep -m1 -E '^SUMMARY: |^error(\[E[0-9]+\])?: ' "$log" || echo "exit $code")
             input=$(ls artifacts | grep -m1 -E '^(crash|oom|timeout|leak|slow-unit)-' || true)
             if [ -n "$input" ]; then
-              next="Input: fuzz/artifacts/$input in the artifact fuzz-$TARGET. Run it: cargo +nightly fuzz run --fuzz-dir fuzz $TARGET <the file>; then keep it as a test."
+              next="Input: fuzz/artifacts/$input in the artifact fuzz-$TARGET. Run it: cargo +$TOOLCHAIN fuzz run --fuzz-dir fuzz $TARGET <the file>; then keep it as a test."
             else
               next="No input was written: the target did not build or run. The last lines are in this job's log."
             fi
