@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-21
+
 ### Changed
 
 - `--engine sortmerge` or `native` named where `turbo` fits (no memory
