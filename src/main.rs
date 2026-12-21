@@ -247,14 +247,16 @@ fn run(args: &[String]) -> u8 {
         },
         other => {
             // The one line that matters, not 60 lines of usage it scrolls
-            // away under.
+            // away under. Named as every message names a URL: without its
+            // credentials.
+            let shown = compara::redact::urls(other);
             let hint = if std::path::Path::new(other).exists() || other.contains('.') {
-                format!(" (to compare files: compara compare {other} B -k KEY)")
+                format!(" (to compare files: compara compare {shown} B -k KEY)")
             } else {
                 String::new()
             };
             eprintln!(
-                "error: unknown command {other:?}{hint}; the commands are compare, columns, \
+                "error: unknown command {shown:?}{hint}; the commands are compare, columns, \
                  head, env, skill and version (compara --help)"
             );
             2

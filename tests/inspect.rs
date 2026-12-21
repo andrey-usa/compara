@@ -256,6 +256,43 @@ fn an_unknown_command_lists_the_commands() {
     );
 }
 
+/// A URL given where the command goes is named without its credentials, as
+/// every other message names one: the line can land in a shared CI log.
+#[test]
+fn an_unknown_command_names_a_url_without_its_credentials() {
+    for (given, shown) in [
+        (
+            "https://alice:SECRET@h.example/a.csv",
+            "https://…@h.example/a.csv",
+        ),
+        (
+            "https://h.example/a.csv?X-Amz-Credential=AKIA&X-Amz-Signature=SECRET",
+            "https://h.example/a.csv?…",
+        ),
+        (
+            "https://h.example/c/a.csv?sv=1&sig=SECRET",
+            "https://h.example/c/a.csv?…",
+        ),
+    ] {
+        let out = Command::new(BIN)
+            .args([given, "b.csv", "-k", "id"])
+            .output()
+            .expect("runs");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        assert!(!stderr.contains("SECRET"), "{stderr}");
+        assert!(!stderr.contains("AKIA"), "{stderr}");
+        assert!(
+            stderr.contains(&format!("unknown command \"{shown}\"")),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("compara compare {shown} B -k KEY")),
+            "{stderr}"
+        );
+    }
+}
+
 /// Standard input and a compressed file are named as the user gave them,
 /// not as the temporary copy compara read; a forced delimiter that isn't in
 /// the header says so.
