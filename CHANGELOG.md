@@ -35,6 +35,9 @@ All notable changes to this project are documented here. The format follows
   reported "at line 1" whatever line of the commit it was on: the error now
   names the commit file, its line and the column in it, and says to compare
   an export of the table.
+- A file downloaded whole, from a server that takes no ranges, failed the
+  run at once when its connection dropped part-way. It is now asked for
+  again, up to three times, as a part of a ranged download is.
 
 ### Security
 

@@ -267,6 +267,7 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
         human(size),
         human((fetched as f64 / secs.max(1e-3)) as u64)
     ));
+    cap.keep();
     Ok(source)
 }
 
@@ -526,6 +527,7 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
             source
                 .steps
                 .push(format!("{}{delta_note}", combined.note()));
+            cap.keep();
             return Ok(source);
         }
         if let Some(odd) = parts
@@ -662,6 +664,7 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
     source
         .steps
         .push(format!("{}{delta_note}", combined.note()));
+    cap.keep();
     Ok(source)
 }
 
@@ -1839,13 +1842,8 @@ async fn whole(
     let mut response = response;
     let result: std::result::Result<(), FetchError> = async {
         while let Some(chunk) = response.chunk().await.map_err(|e| {
-            stall_of(&e, true).unwrap_or_else(|| {
-                if e.is_timeout() || e.is_body() {
-                    FetchError::Transient(said(&e))
-                } else {
-                    FetchError::Other(said(&e))
-                }
-            })
+            // A body cut off part-way is asked for again, as a part's is.
+            stall_of(&e, true).unwrap_or_else(|| FetchError::Transient(said(&e)))
         })? {
             heard.now();
             let reached = written + chunk.len() as u64;
@@ -1872,8 +1870,9 @@ async fn whole(
         Ok(())
     }
     .await;
-    // An error drops the file with `temp`.
+    // An error drops the file with `temp`, and then what `cap` took for it.
     result?;
+    cap.keep();
     Ok(Got::Whole(temp, written))
 }
 
@@ -1906,6 +1905,8 @@ struct Cap {
     set: Option<(String, u64)>,
     /// What this download has taken.
     took: u64,
+    /// Whether its file stays once it ends ([`Cap::keep`]).
+    kept: bool,
 }
 
 /// The free space a download leaves on the temporary directory's
@@ -2000,7 +2001,19 @@ impl Cap {
     fn now() -> Result<Cap> {
         let set = max_download()?;
         ledger().join(temp_disk);
-        Ok(Cap { set, took: 0 })
+        Ok(Cap {
+            set,
+            took: 0,
+            kept: false,
+        })
+    }
+
+    /// Ends a download whose file stays: what it took stays taken while
+    /// others are in flight. One that ends any other way leaves no file, and
+    /// what it took is given back: a body cut off and asked for again would
+    /// count twice, and a run that fits be refused.
+    fn keep(mut self) {
+        self.kept = true;
     }
 
     /// Takes `n` bytes more for this download, or refuses them: the
@@ -2073,7 +2086,11 @@ impl Cap {
 
 impl Drop for Cap {
     fn drop(&mut self) {
-        ledger().in_flight -= 1;
+        let mut shared = ledger();
+        shared.in_flight -= 1;
+        if !self.kept {
+            shared.taken -= self.took;
+        }
     }
 }
 
@@ -3864,6 +3881,9 @@ mod tests {
     /// A disk of the test's choosing for the download cap ([`temp_disk`]).
     pub(super) static FAKE_DISK: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
 
+    /// Held by each test that sets [`FAKE_DISK`]: the ledger is the process's.
+    static ONE_DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A server that takes no ranges and answers every request with `body`
     /// bytes of no stated length; its URL.
     fn endless(body: u64) -> String {
@@ -3895,15 +3915,60 @@ mod tests {
         format!("http://127.0.0.1:{port}/a.csv")
     }
 
-    /// Two bodies of no stated length read at once (A and B) stop within
-    /// one cap: together they take no more than the room the disk had less
-    /// its reserve, where each had been checked against that room alone and
-    /// together they could take twice it. The disk here is 64 MiB, 32 MiB of
-    /// it kept free; each body is 64 MiB.
+    /// A server that takes no ranges and sends `body` bytes, their length
+    /// stated, cutting the first answer off half way; its URL.
+    fn cut_once(body: usize) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut sent = body / 2;
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {body}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream
+                    .write_all(head.as_bytes())
+                    .and_then(|()| stream.write_all(&vec![b'1'; sent]));
+                sent = body;
+            }
+        });
+        format!("http://127.0.0.1:{port}/a.csv")
+    }
+
+    /// A download cut off and asked for again counts once: its first file is
+    /// gone, so what it took is the ledger's again. Counted twice, a run
+    /// that fits was refused while the other input was still coming.
+    #[test]
+    fn a_download_asked_for_again_is_counted_once() {
+        const M: u64 = 1 << 20;
+        let _alone = ONE_DISK.lock().unwrap_or_else(|e| e.into_inner());
+        *FAKE_DISK.lock().unwrap() = Some((64 * M, 64 * M));
+        let mut other = Cap::now().unwrap();
+        other.take(5 * M, "", "").unwrap();
+        let got = fetch(&cut_once(20 << 20), &Want::all());
+        let taken = ledger().taken;
+        *FAKE_DISK.lock().unwrap() = None;
+        let got = got.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(got.stored, 20 * M);
+        assert_eq!(taken, 25 * M);
+    }
+
+    /// Bodies of no stated length read at once (A and B) stop within the one
+    /// cap they share with every download in flight, and give back what they
+    /// took. The disk here is 64 MiB, 32 MiB of it kept free; a third
+    /// download holds 8 MiB of the rest, so that each body, of 64 MiB, is
+    /// stopped by a cap that counts another's bytes however they interleave.
     #[test]
     fn two_endless_bodies_at_once_stop_within_one_cap() {
-        let urls = [endless(64 << 20), endless(64 << 20)];
-        *FAKE_DISK.lock().unwrap() = Some((64 << 20, 64 << 20));
+        const M: u64 = 1 << 20;
+        let _alone = ONE_DISK.lock().unwrap_or_else(|e| e.into_inner());
+        let urls = [endless(64 * M), endless(64 * M)];
+        *FAKE_DISK.lock().unwrap() = Some((64 * M, 64 * M));
+        let mut third = Cap::now().unwrap();
+        third.take(8 * M, "", "").unwrap();
         let start = std::sync::Barrier::new(2);
         let errors: Vec<String> = std::thread::scope(|s| {
             let runs: Vec<_> = urls
@@ -3921,26 +3986,18 @@ mod tests {
                 .collect();
             runs.into_iter().map(|r| r.join().unwrap()).collect()
         });
-        *FAKE_DISK.lock().unwrap() = None;
         let taken = ledger().taken;
-        assert!(
-            taken <= 32 << 20 && taken > 30 << 20,
-            "taken {taken}: {errors:?}"
-        );
+        *FAKE_DISK.lock().unwrap() = None;
         for e in &errors {
             assert!(
                 e.contains("download stopped at ")
-                    && e.contains("over the cap of 32.0 MB")
+                    && e.contains("over the cap of 32.0 MB with ")
+                    && e.contains("taken by this run's other downloads")
                     && e.contains("32.0 MB of it kept free"),
                 "{e}"
             );
         }
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.contains("taken by this run's other downloads")),
-            "{errors:?}"
-        );
+        assert_eq!(taken, 8 * M, "{errors:?}");
     }
 
     #[test]
