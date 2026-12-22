@@ -2990,7 +2990,9 @@ impl Capped {
     /// The room for the row is asked for once, at the most its JSON can be
     /// (a byte escaped is at most six), and the row written straight into
     /// the payload's buffer: written a piece at a time through the buffer's
-    /// check, the pieces cost more than the text.
+    /// check, the pieces cost more than the text. A row that may be longer
+    /// than the buffer's slack asks for it a piece at a time
+    /// ([`crate::report::Pieces`]).
     fn write_row(&self, r: usize, out: &mut Checked<'_>) -> std::io::Result<()> {
         let width = self.rows.width();
         let diffs = if self.changed {
@@ -3004,45 +3006,34 @@ impl Capped {
                 .map(|d| self.diffs.row_raw(d).1.len())
                 .sum::<usize>();
         let most = text * 6 + width * 8 + diffs.len() * 48 + 8;
-        let buf = out.with_room(most)?;
-        let start = buf.len();
-        buf.push(b'[');
+        let mut to = out.pieces(most)?;
+        to.room(1)?.push(b'[');
         for i in 0..width {
             if i > 0 {
-                buf.push(b',');
+                to.room(1)?.push(b',');
             }
-            write_json_text(self.rows.cell(r, i), buf)?;
+            to.text(self.rows.cell(r, i))?;
         }
         if self.changed {
-            buf.extend_from_slice(b",[");
+            to.room(2)?.extend_from_slice(b",[");
             for d in diffs.clone() {
+                // The column, at most ten digits, and what is around it.
+                let buf = to.room(16)?;
                 if d > diffs.start {
                     buf.push(b',');
                 }
                 buf.push(b'[');
-                serde_json::to_writer(&mut *buf, &(self.columns[d] as usize))?;
+                serde_json::to_writer(&mut *buf, &self.columns[d])?;
                 buf.push(b',');
-                write_json_text(self.diffs.cell(d, 0), buf)?;
-                buf.push(b',');
-                write_json_text(self.diffs.cell(d, 1), buf)?;
-                buf.push(b']');
+                to.text(self.diffs.cell(d, 0))?;
+                to.room(1)?.push(b',');
+                to.text(self.diffs.cell(d, 1))?;
+                to.room(1)?.push(b']');
             }
-            buf.push(b']');
+            to.room(1)?.push(b']');
         }
-        buf.push(b']');
-        debug_assert!(buf.len() - start <= most, "a row's JSON past its bound");
+        to.room(1)?.push(b']');
         Ok(())
-    }
-}
-
-/// An absent cell as `null`, a present one as the JSON string it is.
-fn write_json_text(text: Option<&str>, out: &mut Vec<u8>) -> std::io::Result<()> {
-    match text {
-        Some(s) => serde_json::to_writer(&mut *out, &s).map_err(std::io::Error::other),
-        None => {
-            out.extend_from_slice(b"null");
-            Ok(())
-        }
     }
 }
 

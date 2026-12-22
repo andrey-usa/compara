@@ -66,10 +66,19 @@ impl<'a> Checked<'a> {
         self.failed.take()
     }
 
+    /// The buffer, for a row whose JSON is `most` bytes at most, asked for
+    /// once where that is a piece or less ([`PIECE`]) and a piece at a time
+    /// where it is more ([`Pieces`]).
+    pub(crate) fn pieces(&mut self, most: usize) -> std::io::Result<Pieces<'_, 'a>> {
+        let left = most.min(PIECE);
+        self.with_room(left)?;
+        Ok(Pieces { out: self, left })
+    }
+
     /// The buffer, with room for `bytes` more, for a writer that knows the
     /// most it will write: it asks once and writes straight into the buffer,
     /// not a call through this writer's check for each piece of a row.
-    pub(crate) fn with_room(&mut self, bytes: usize) -> std::io::Result<&mut Vec<u8>> {
+    fn with_room(&mut self, bytes: usize) -> std::io::Result<&mut Vec<u8>> {
         if bytes > 0 {
             self.spill_if_full()?;
         }
@@ -89,7 +98,7 @@ impl<'a> Checked<'a> {
             Some(s) if cap - len < bytes => {
                 let to = len
                     .saturating_add(bytes)
-                    .max(cap.saturating_mul(2).min(s.batch() + SPILL_SLACK));
+                    .max(cap.saturating_mul(2).min(s.batch() + PIECE));
                 let _turn = s.turn().map(my_turn);
                 crate::alloc::grow(self.out, to - len, self.what)
             }
@@ -117,12 +126,19 @@ impl Write for Checked<'_> {
             return Ok(0);
         }
         self.spill_if_full()?;
-        if let Err(e) = self.room(buf.len()) {
+        // A spilling buffer takes no more than it is to hold, and the rest of
+        // a long name or cell once that is spilled.
+        let n = match &self.spill {
+            Some(s) => (s.batch() + PIECE).saturating_sub(self.out.len()).max(1),
+            None => buf.len(),
+        };
+        let now = &buf[..buf.len().min(n)];
+        if let Err(e) = self.room(now.len()) {
             self.failed = Some(e);
             return Err(std::io::Error::other("out of memory"));
         }
-        self.out.extend_from_slice(buf);
-        Ok(buf.len())
+        self.out.extend_from_slice(now);
+        Ok(now.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -130,9 +146,75 @@ impl Write for Checked<'_> {
     }
 }
 
-/// Room past a spilling buffer's batch for the row that crosses it: a row
-/// asks for room for the most its JSON can be before it is written.
-const SPILL_SLACK: usize = 1 << 16;
+/// The most a row's writer asks room for at once, and so the room past a
+/// spilling buffer's batch for the piece that crosses it.
+const PIECE: usize = 1 << 16;
+
+/// The text of a cell written at once, its JSON at most a piece: a byte
+/// escaped is at most six, and there are the quotes.
+const CELL_PIECE: usize = PIECE / 8;
+
+/// The buffer a row writes its JSON into, with room for a piece of it at a
+/// time. Room for a whole row at the most its JSON can be was six times the
+/// row's text: 48 MB for a changed row with a cell of 4 MB, where the rows'
+/// lists hold 8.
+pub(crate) struct Pieces<'o, 'a> {
+    out: &'o mut Checked<'a>,
+    /// The room had and not yet given out.
+    left: usize,
+}
+
+impl Pieces<'_, '_> {
+    /// The buffer, with room for `bytes` more, a piece at most. The room is
+    /// counted down rather than read off the buffer, so a row asked for whole
+    /// asks nothing more.
+    #[inline]
+    pub(crate) fn room(&mut self, bytes: usize) -> io::Result<&mut Vec<u8>> {
+        debug_assert!(bytes <= PIECE, "more than a piece at once");
+        if bytes > self.left {
+            self.out.with_room(PIECE)?;
+            self.left = PIECE;
+        }
+        self.left -= bytes;
+        Ok(self.out.out)
+    }
+
+    /// An absent cell as `null`, a present one as the JSON string it is, in
+    /// at most six bytes a byte of text and eight more.
+    pub(crate) fn text(&mut self, text: Option<&str>) -> io::Result<()> {
+        let Some(mut rest) = text else {
+            self.room(4)?.extend_from_slice(b"null");
+            return Ok(());
+        };
+        let mut first = true;
+        loop {
+            let (now, later) = rest.split_at(char_boundary_within(rest, CELL_PIECE));
+            let buf = self.room(now.len() * 6 + 2)?;
+            let at = buf.len();
+            serde_json::to_writer(&mut *buf, now).map_err(io::Error::other)?;
+            // One string to its reader: the quotes between its pieces go.
+            if !first {
+                buf.remove(at);
+            }
+            if later.is_empty() {
+                return Ok(());
+            }
+            buf.pop();
+            (rest, first) = (later, false);
+        }
+    }
+}
+
+/// The most bytes of `s`, `most` or fewer, that end between characters.
+fn char_boundary_within(s: &str, most: usize) -> usize {
+    if s.len() <= most {
+        return s.len();
+    }
+    (0..=most)
+        .rev()
+        .find(|&at| s.is_char_boundary(at))
+        .unwrap_or(0)
+}
 
 /// Takes a payload's bytes a batch at a time as they are written, so that no
 /// whole payload is held: compresses or escapes them and writes them on.
@@ -737,8 +819,7 @@ impl<'s, 'w, 'p, 'e> GzipStream<'s, 'w, 'p, 'e> {
         let at = loop {
             {
                 let ring = lanes.ring();
-                // A unit longer than the lanes hold (a row of several blocks)
-                // goes alone.
+                // A unit longer than the lanes hold goes alone.
                 if ring.len < units && (ring.len == 0 || ring.blocks + count <= lanes.budget) {
                     break (ring.head + ring.len) % units;
                 }
@@ -759,7 +840,7 @@ impl<'s, 'w, 'p, 'e> GzipStream<'s, 'w, 'p, 'e> {
             }
             // The unit's bytes go to its place in the ring, and the payload
             // goes on in the buffer that place held, the bytes past the unit
-            // copied there: never more than a block and a row.
+            // copied there: never more than a block and a piece.
             let mut data = write_lock(&lanes.data[at]);
             let rest = buf.len() - whole;
             std::mem::swap(&mut *data, buf);
@@ -847,13 +928,7 @@ impl<'s, 'w, 'p, 'e> GzipStream<'s, 'w, 'p, 'e> {
             ring.len -= 1;
             ring.blocks -= count;
         }
-        // A buffer a long row grew is given back, not kept for the next.
-        let mut data = write_lock(&lanes.data[at]);
-        if data.capacity() > FILL {
-            *data = Vec::new();
-        } else {
-            data.clear();
-        }
+        write_lock(&lanes.data[at]).clear();
         Ok(())
     }
 
@@ -962,8 +1037,8 @@ impl Write for Encoded<'_, '_> {
 const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff];
 
 /// What a buffer the payload is written into holds before its blocks are
-/// handed over: a block, the byte held back, and the row that crosses.
-const FILL: usize = BLOCK + 1 + SPILL_SLACK;
+/// handed over: a block, the byte held back, and the piece that crosses.
+const FILL: usize = BLOCK + 1 + PIECE;
 
 /// The lanes a streamed payload's blocks are compressed on ([`GzipStream`]).
 ///
@@ -1588,7 +1663,7 @@ mod gzip_tests {
         // what the lanes hold: slow, so one size.
         let raw = payload(held + BLOCK / 3);
         assert!(gzip_in_pieces(&raw, 3).expect("gzip") == whole(&raw));
-        // A row longer than the lanes hold goes as one unit of many blocks.
+        // A piece longer than the lanes hold is taken a part at a time.
         let raw = payload(3 * held + 5);
         assert!(gzip_in_pieces(&raw, held + BLOCK + 7).expect("gzip") == whole(&raw));
     }
@@ -1679,6 +1754,70 @@ mod gzip_tests {
                 .map_err(|e| Error::new(e.to_string()))
         });
         assert!(got.is_err_and(|e| e.to_string().contains("not UTF-8")));
+    }
+
+    /// Takes a payload's batches as they are spilled, keeping the last byte
+    /// back as the gzip does, and the most room its buffer had.
+    struct Kept {
+        got: Vec<u8>,
+        most: usize,
+    }
+
+    impl Spill for Kept {
+        fn batch(&self) -> usize {
+            BLOCK + 1
+        }
+
+        fn spill(&mut self, buf: &mut Vec<u8>) -> Result<()> {
+            self.most = self.most.max(buf.capacity());
+            let whole = buf.len() - 1;
+            self.got.extend(buf.drain(..whole));
+            Ok(())
+        }
+
+        fn finish(&mut self, buf: &mut Vec<u8>) -> Result<()> {
+            self.most = self.most.max(buf.capacity());
+            self.got.append(buf);
+            Ok(())
+        }
+    }
+
+    /// A cell written in pieces is the string `serde_json` writes whole, and
+    /// the buffer never has room for more than a batch and a piece, however
+    /// long the cell, nor for a long name written through the writer.
+    #[test]
+    fn a_cell_in_pieces_is_the_json_of_the_whole_in_a_buffer_that_stays_small() {
+        let odd = "\"\\\n\u{1}é漢🦀< ";
+        let mut texts = vec![String::new(), "\u{1}".repeat(BLOCK * 3)];
+        for n in 0..5 {
+            texts.push("x".repeat(CELL_PIECE - 2 + n));
+            texts.push("x".repeat(CELL_PIECE - 2 + n) + "é漢🦀");
+            texts.push("x".repeat(n) + &odd.repeat(BLOCK / 8));
+        }
+        let json = |text: &str| serde_json::to_string(text).expect("json");
+        for whole in [false, true] {
+            let mut kept = Kept {
+                got: Vec::new(),
+                most: 0,
+            };
+            let mut want = String::new();
+            payload_through(&mut Vec::new(), &mut kept, &mut |w| {
+                for text in &texts {
+                    want.push_str(&json(text));
+                    if whole {
+                        w.write_all(json(text).as_bytes())?;
+                    } else {
+                        w.pieces(text.len() * 6 + 8)?.text(Some(text))?;
+                    }
+                }
+                w.pieces(4)?.text(None)?;
+                want.push_str("null");
+                Ok(())
+            })
+            .expect("written");
+            assert!(kept.got == want.as_bytes(), "whole: {whole}");
+            assert!(kept.most <= FILL, "whole: {whole}: {} bytes", kept.most);
+        }
     }
 
     /// A writer that fails once it has taken `left` bytes.

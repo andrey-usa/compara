@@ -306,7 +306,9 @@ impl ReportRoom {
     /// The least budget, in megabytes, that holds lists of `lists` counted
     /// bytes and `fixed` more. Weighed first as under one arena shared by
     /// every thread; a budget that large may give each thread its own, which
-    /// counts more a thread, and is then weighed as that.
+    /// counts more a thread, and is then weighed as that. So is one at or
+    /// under the budget refused: that budget gave each thread its own, where
+    /// a smaller one, which would answer, gives them one to share.
     fn least(&self, lists: u64, fixed: u64) -> u64 {
         let at = |budget: u64| {
             let named =
@@ -316,12 +318,13 @@ impl ReportRoom {
                 .div_ceil(1 << 20)
                 .max(1)
         };
+        let over = (self.budget >> 20) + 1;
         let shared = at(0);
         let bytes = shared.saturating_mul(1 << 20);
-        if self.need_under(bytes, lists, fixed) <= bytes {
+        if shared >= over && self.need_under(bytes, lists, fixed) <= bytes {
             shared
         } else {
-            at(u64::MAX)
+            at(u64::MAX).max(over)
         }
     }
 
@@ -506,5 +509,50 @@ impl ReportRoom {
             human(self.budget),
         ))
         .with_hint(hint))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A refusal names a budget over the one it refuses, and that one holds
+    /// what it was named for: also where the budget refused gives each thread
+    /// an arena and one below it, which has them share one, would answer.
+    #[test]
+    fn a_refusal_names_a_budget_over_the_one_refused_that_answers() {
+        const MB: u64 = 1 << 20;
+        let mut refused_over_one_that_answers = 0;
+        for keep_16 in [0, 4] {
+            for plan in (40..100).step_by(5) {
+                let mut answered = false;
+                for budget in 2..300 {
+                    let opt = Options {
+                        memory: Some(budget * MB + 7),
+                        threads: Some(4),
+                        row_lists: true,
+                        ..Options::with_key(["id"])
+                    };
+                    let base = Base {
+                        plan: plan * MB,
+                        ..Base::of(1000, 100 * MB)
+                    };
+                    let room = ReportRoom::of(&opt, base, keep_16, TURBO_ROWS_16, [false; 3])
+                        .expect("a stated budget");
+                    let lists = 3 * MB;
+                    room.count(0, lists as usize);
+                    if room.check().is_ok() {
+                        answered = true;
+                        continue;
+                    }
+                    let named = room.least(lists, 0);
+                    assert!(named > budget, "{budget}M refused, {named}M named");
+                    let need = room.need_under(named * MB, lists, 0);
+                    assert!(need <= named * MB, "{named}M named, {need} needed");
+                    refused_over_one_that_answers += u32::from(answered);
+                }
+            }
+        }
+        assert!(refused_over_one_that_answers > 0, "the case is not covered");
     }
 }
