@@ -144,6 +144,22 @@ fn with_sizes(data: &[u8], name: &str, sizes: [Option<i64>; 2]) -> Vec<u8> {
     out
 }
 
+/// The compressed size a footer gives column `name`'s chunk.
+fn compressed_size(data: &[u8], name: &str) -> i64 {
+    // The codec, then num_values and the two sizes, varints behind a header.
+    let mut at = codec_at(data, name);
+    let mut last = 0u64;
+    for _ in 0..4 {
+        let from = at;
+        while data[at] & 0x80 != 0 {
+            at += 1;
+        }
+        last = (from..=at).rfold(0, |n, i| n << 7 | u64::from(data[i] & 0x7F));
+        at += 2;
+    }
+    (last >> 1) as i64
+}
+
 /// A side of two files, the fixture `first` and these bytes, each a partition
 /// of its own, so that under [`PART_KEY`] no row of one repeats a key of the
 /// other and what is read of either shows in the answer.
@@ -203,6 +219,51 @@ fn a_footer_that_names_another_codec_than_its_pages_is_refused() {
                 refused_by_both(&alone.0, &mate, "id");
                 refused_by_both(&side.0, &mates.0, PART_KEY);
             }
+        }
+    }
+}
+
+/// A chunk's pages end where its footer says its bytes do. A damaged page
+/// header that moved its page along was read as other values where they still
+/// decoded. The one thing let past is what parquet-mr until 1.2.9 left out of
+/// a chunk's size, the header of its dictionary page, to the byte.
+#[test]
+fn a_page_that_runs_past_its_column_chunk_is_refused() {
+    let answer = |a: &Path, b: &Path, engine: &str| {
+        let out = Command::new(BIN)
+            .args(["compare", "-k", "id", "--engine", engine])
+            .args([a, b])
+            .output()
+            .expect("run compara");
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let counts = said.split(" | engine").next().unwrap().to_string();
+        (out.status.code(), counts)
+    };
+    for (name, mate, column, dictionary) in [
+        ("a_dict_v2", "b_dict_snappy", "status", true),
+        ("a_plain_none", "b_dict_snappy", "status", false),
+        ("words_a_v2", "words_b", "small", true),
+        ("words_a_plain", "words_b_plain", "small", false),
+    ] {
+        let mate = fixture(&format!("formats/{mate}.parquet"));
+        let sound = fixture(&format!("formats/{name}.parquet"));
+        let data = std::fs::read(&sound).unwrap();
+        let size = |by: i64| {
+            let at = compressed_size(&data, column);
+            let less = with_sizes(&data, column, [None, Some(at - by)]);
+            Scratch::new(&format!("chunk-end-{name}-{by}"), &less)
+        };
+        for engine in ["auto", "turbo"] {
+            let want = answer(&sound, &mate, engine);
+            assert_eq!(answer(&size(0).0, &mate, engine), want, "{name}, {engine}");
+            let read = (1..=40)
+                .filter(|&by| {
+                    let got = answer(&size(by).0, &mate, engine);
+                    assert!(got == want || got.0 == Some(2), "{name}, {by}: {got:?}");
+                    got == want
+                })
+                .count();
+            assert_eq!(read, usize::from(dictionary), "{name}, {engine}");
         }
     }
 }

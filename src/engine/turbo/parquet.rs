@@ -36,7 +36,7 @@ use super::thrift::{self, kind};
 use crate::alloc;
 use crate::columns::Typed;
 use crate::error::{Error, Result};
-use crate::parquet::{PageHead, length_prefixed, read_page_head};
+use crate::parquet::{ChunkEnd, PageHead, length_prefixed, read_page_head};
 
 const MAGIC: &[u8; 4] = b"PAR1";
 
@@ -1057,6 +1057,7 @@ impl Reader {
             let end = start
                 .saturating_add(chunk.total_compressed_size.max(0) as usize)
                 .min(data.len());
+            let mut chunk_end = ChunkEnd::new(end);
             let mut at = start;
             // A dictionary belongs to one column chunk, so it is decoded once
             // per row group and every row of that group points into it.
@@ -1083,6 +1084,7 @@ impl Reader {
                 let body = data
                     .get(header.after..next)
                     .ok_or_else(|| Error::new("a Parquet page runs past the end of the file"))?;
+                chunk_end.hold(&header, at, &self.path)?;
                 at = next;
 
                 match header.ty {

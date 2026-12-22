@@ -1268,6 +1268,41 @@ pub(crate) fn read_page_head(data: &[u8], at: usize, path: &str) -> Result<PageH
     Ok(out)
 }
 
+/// Where a column chunk's pages stop, by the footer, for the readers to hold
+/// each page to: its `total_compressed_size` counts them all, headers too. A
+/// damaged header that moves its page's bytes along would otherwise be read
+/// as other values wherever they still decode.
+///
+/// parquet-mr until 1.2.9 left the dictionary page's header out of that size,
+/// so a chunk with a dictionary may stop exactly that far past it.
+pub(crate) struct ChunkEnd {
+    stop: usize,
+    dictionary_header: usize,
+}
+
+impl ChunkEnd {
+    pub(crate) fn new(stop: usize) -> Self {
+        ChunkEnd {
+            stop,
+            dictionary_header: 0,
+        }
+    }
+
+    /// Refuses the page `h`, whose header is at `at`, where it runs past.
+    pub(crate) fn hold(&mut self, h: &PageHead, at: usize, path: &str) -> Result<()> {
+        if h.ty == PAGE_DICTIONARY {
+            self.dictionary_header = h.after - at;
+        }
+        let past = (h.after as u64)
+            .saturating_add(h.compressed as u64)
+            .saturating_sub(self.stop as u64);
+        if past != 0 && past != self.dictionary_header as u64 {
+            return fail("a parquet page runs past its column chunk", path);
+        }
+        Ok(())
+    }
+}
+
 /// A page taken apart ([`PageHead::parts`]).
 pub(crate) struct PageParts<'a> {
     /// A version-2 page's definition levels, bare: no length before them.
@@ -2280,6 +2315,7 @@ fn byte_run<A: Arena>(
             c.data_page_offset as usize
         };
         let stop = at.saturating_add(c.total_compressed_size.max(0) as usize);
+        let mut chunk_end = ChunkEnd::new(stop);
         let mut seen = 0i64;
         let dict_base = dict.len();
 
@@ -2288,6 +2324,7 @@ fn byte_run<A: Arena>(
             if h.compressed as u64 > (data.len() - h.after) as u64 {
                 return fail("a parquet page runs past the file", path);
             }
+            chunk_end.hold(&h, at, path)?;
             let body_len = h.compressed as usize;
 
             // Where the page's bytes live, and what a slice into them counts
@@ -2795,6 +2832,7 @@ fn words_run(
             c.data_page_offset as usize
         };
         let stop = at.saturating_add(c.total_compressed_size.max(0) as usize);
+        let mut chunk_end = ChunkEnd::new(stop);
         let mut seen = 0i64;
 
         while at < stop && at < data.len() && seen < c.num_values {
@@ -2802,6 +2840,7 @@ fn words_run(
             if h.compressed as u64 > (data.len() - h.after) as u64 {
                 return fail("a parquet page runs past the file", path);
             }
+            chunk_end.hold(&h, at, path)?;
             let stored = &data[h.after..h.after + h.compressed as usize];
             let parts = h.parts(stored, chunk_codec, path)?;
             let body: &[u8] = if parts.codec != Codec::None {

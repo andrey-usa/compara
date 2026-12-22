@@ -34,6 +34,11 @@ All notable changes to this project are documented here. The format follows
   with `parquet_2_0` and no dictionaries stores not one byte for the values of
   such a page, and was refused in the same words. A Delta checkpoint with such
   a page in a column it is read for was refused for its encoding.
+- A Parquet page that ends past what the footer says its column chunk holds
+  is refused by `auto` and `turbo`, as pyarrow refuses it: a damaged page
+  header that moved an uncompressed page along could be read as other values.
+  Files by parquet-mr before 1.2.9, which left the header of a dictionary's
+  page out of that size, are still read.
 - A `type_length` on a Parquet column that is not of fixed-length values,
   which means nothing and which fastparquet writes on its integers, is no
   longer taken for part of the column's type. A directory of parts by
