@@ -123,6 +123,8 @@ struct ColumnInfo {
 /// One column's bytes within one row group.
 #[derive(Clone)]
 struct Chunk {
+    /// The physical type its pages were written in, which is the schema's.
+    physical: i32,
     codec: Codec,
     num_values: i64,
     data_page_offset: u64,
@@ -668,6 +670,14 @@ fn read_metadata(data: &[u8]) -> Result<(Vec<ColumnInfo>, Vec<RowGroup>, usize)>
                 "this Parquet file has a row group with a different column count from its schema",
             ));
         }
+        for (chunk, column) in group.chunks.iter().zip(&columns) {
+            if !matches!(Physical::from_id(chunk.physical), Ok(p) if p == column.physical) {
+                return Err(Error::new(format!(
+                    "column {}: its type in a row group is not the one the schema gives",
+                    column.name
+                )));
+            }
+        }
     }
     let counted: usize = row_groups.iter().map(|g| g.num_rows).sum();
     if counted != rows {
@@ -934,6 +944,7 @@ fn read_row_group(r: &mut thrift::Reader) -> Result<RowGroup> {
 
 fn read_column_chunk(r: &mut thrift::Reader) -> Result<Chunk> {
     let mut chunk = Chunk {
+        physical: -1,
         codec: Codec::None,
         num_values: 0,
         data_page_offset: 0,
@@ -950,6 +961,10 @@ fn read_column_chunk(r: &mut thrift::Reader) -> Result<Chunk> {
         }
         3 => {
             r.read_struct(|r, g| match g.id {
+                1 => {
+                    chunk.physical = r.i32()?;
+                    Ok(true)
+                }
                 2 => {
                     let (n, element) = r.list_begin()?;
                     for _ in 0..n {

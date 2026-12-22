@@ -317,6 +317,29 @@ fn a_run_that_ends_past_its_page_is_refused() {
     }
 }
 
+/// A column's type is in the footer twice, in the schema and beside each of
+/// its chunks. `auto` read the pages by the second and `turbo` by the first,
+/// so where one of them was damaged, one of the two compared other values.
+#[test]
+fn a_chunk_of_another_type_than_its_schema_s_is_refused() {
+    let sound = std::fs::read(fixture("formats/mix_snappy.parquet")).unwrap();
+    let mate = fixture("formats/mix_b.parquet");
+    // `id`, an INT64 (2, so 4 in zigzag): in the schema it is followed by its
+    // repetition and name, in the chunk by its encodings and path.
+    let schema = b"\x15\x04\x25\x00\x18\x02id";
+    let chunk = b"\x15\x04\x19\x15\x00\x19\x18\x02id";
+    for (place, before) in [("schema", &schema[..]), ("chunk", &chunk[..])] {
+        let at = sound.windows(before.len()).rposition(|w| w == before);
+        let at = at.expect("the column's type") + 1;
+        for (ty, zigzag) in [("BOOLEAN", 0), ("DOUBLE", 10)] {
+            let mut data = sound.clone();
+            data[at] = zigzag;
+            let file = Scratch::new(&format!("type-{place}-{ty}.parquet"), &data);
+            refused_by_both(&file.0, &mate, "id");
+        }
+    }
+}
+
 fn varint(mut n: u64) -> Vec<u8> {
     let mut out = Vec::new();
     loop {

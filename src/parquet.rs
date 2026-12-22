@@ -403,6 +403,8 @@ pub(crate) struct FileMeta {
     optional: Vec<bool>,
     /// Bytes per value of a FIXED_LEN_BYTE_ARRAY column.
     type_length: Vec<usize>,
+    /// The physical type the schema gives each column, -1 for none.
+    types: Vec<i64>,
     groups: Vec<RowGroupMeta>,
     rows: i64,
 }
@@ -484,17 +486,19 @@ pub(crate) fn read_file_meta(data: &[u8], path: &str) -> Result<FileMeta> {
             2 => {
                 let (_, n) = t.list()?;
                 for i in 0..n {
-                    // SchemaElement: type_length is 2, repetition_type 3, name 4,
-                    // num_children 5.
+                    // SchemaElement: type is 1, type_length 2, repetition_type 3,
+                    // name 4, num_children 5.
                     let (mut sid, mut slast) = (0i16, 0i16);
                     let mut name = String::new();
                     let (mut repetition, mut children, mut type_length) = (-1i64, 0i64, 0i64);
+                    let mut physical = -1i64;
                     loop {
                         let st = t.field(&mut sid, &mut slast)?;
                         if st == T_STOP {
                             break;
                         }
                         match sid {
+                            1 => physical = t.zigzag()?,
                             2 => type_length = t.zigzag()?,
                             3 => repetition = t.zigzag()?,
                             4 => name = String::from_utf8_lossy(t.binary()?).into_owned(),
@@ -514,6 +518,7 @@ pub(crate) fn read_file_meta(data: &[u8], path: &str) -> Result<FileMeta> {
                     out.optional.push(repetition == 1);
                     out.type_length
                         .push(type_length.clamp(0, i32::MAX as i64) as usize);
+                    out.types.push(physical);
                 }
             }
             3 => out.rows = t.zigzag()?,
@@ -529,6 +534,16 @@ pub(crate) fn read_file_meta(data: &[u8], path: &str) -> Result<FileMeta> {
     }
     if out.names.is_empty() {
         return fail("the parquet schema has no columns", path);
+    }
+    // The pages are read by the chunk's type here and by the schema's in
+    // `turbo`: where the two differ, one of them is damage.
+    for g in &out.groups {
+        if (g.columns.iter().zip(&out.types)).any(|(c, &ty)| c.ty != ty) {
+            return fail(
+                "a parquet column's type is not the one its schema gives",
+                path,
+            );
+        }
     }
     Ok(out)
 }

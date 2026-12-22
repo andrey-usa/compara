@@ -119,6 +119,9 @@ All notable changes to this project are documented here. The format follows
   ends in the middle of a value"): categorical columns of more than 128
   categories by fastparquet before 2026.9.0, and dictionary columns by Polars
   0.19. They are now read, as the columnar path already read them.
+- A Parquet file whose footer gives a column one type in its schema and
+  another beside its pages could be answered from misread values: `auto` read
+  the pages by the second type and `turbo` by the first. Both now refuse it.
 
 ### Security
 
