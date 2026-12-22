@@ -4786,7 +4786,7 @@ fn join(
 }
 
 /// What a join's lists are made beside, for a stated budget's room: `held`
-/// bytes it neither made nor counts; whether the fused sweep's copies of
+/// bytes it neither made nor counts, the columns' names among them; whether the fused sweep's copies of
 /// report rows are held (`kept`), counted at the share of the budget they
 /// may take ([`KEPT_SHARE`]) whatever they took, which a heap limit also
 /// bounds; and whether a second join makes the same lists again after it
@@ -6351,6 +6351,7 @@ fn compare_fused(
     release: bool,
     want_packed: bool,
     plan: &Plan,
+    names: u64,
 ) -> Result<EngineResult> {
     let nc = resolved.compared.len();
     let exporting = opt.export_dir.is_some();
@@ -6433,10 +6434,12 @@ fn compare_fused(
             exporting,
             total,
             Beside {
-                held: fused_held(&fused.seen).saturating_add(
-                    ((fused.totals.changed.capacity() + fused.totals.removed.capacity())
-                        * size_of::<Pick>()) as u64,
-                ),
+                held: names
+                    .saturating_add(fused_held(&fused.seen))
+                    .saturating_add(
+                        ((fused.totals.changed.capacity() + fused.totals.removed.capacity())
+                            * size_of::<Pick>()) as u64,
+                    ),
                 kept: fused.kept.is_some(),
                 again: false,
             },
@@ -6476,7 +6479,7 @@ fn compare_fused(
             Beside {
                 kept: fused.kept.is_some(),
                 again: fused_forced(),
-                ..Beside::default()
+                held: names,
             },
         )?;
         if fused_forced() {
@@ -6492,7 +6495,9 @@ fn compare_fused(
                 exporting,
                 total,
                 Beside {
-                    held: fused_held(&fused.seen).saturating_add(joined.held()),
+                    held: names
+                        .saturating_add(fused_held(&fused.seen))
+                        .saturating_add(joined.held()),
                     kept: fused.kept.is_some(),
                     again: false,
                 },
@@ -6644,6 +6649,8 @@ enum Input {
         /// The objects of a JSON file, counted when its keys were read; 0 for
         /// CSV, whose rows nothing has counted yet.
         objects: usize,
+        /// The pieces of a JSON file walked at once for its keys; 0 for CSV.
+        walks: usize,
         /// No object of a JSON file names a member twice, so its key-only
         /// parse may stop at the keys (`RowParser::names_unique`). Read with
         /// its keys; false for CSV, where it means nothing.
@@ -6663,13 +6670,14 @@ enum Input {
 /// the runs are taken in file order, so the names come out in the order a
 /// reader of the file would meet them, whatever the thread count. The threads
 /// share one budget for the names they hold, so the memory a file's names may
-/// take is the same on one core as on sixty-four.
+/// take is the same on one core as on sixty-four. Answers the runs walked at
+/// once too, each of which holds lookups of the names ([`opening_held`]).
 fn json_keys_after_the_first(
     slab: &Slab,
     first: &[String],
     rows: usize,
     opt: &Options,
-) -> Result<LaterKeys> {
+) -> Result<(LaterKeys, usize)> {
     let data = slab.data();
     let array = json_framed(data);
     let budget = || {
@@ -6679,14 +6687,17 @@ fn json_keys_after_the_first(
         )
     };
     if rows != usize::MAX {
-        return json_later_keys(slab, 0, data.len(), array, first, rows, &budget());
+        let walked = json_later_keys(slab, 0, data.len(), array, first, rows, &budget())?;
+        return Ok((walked, 1));
     }
     let bounds = chunk_bounds(data, 0, opt.thread_budget(), Dialect::Json, true)?;
-    if bounds.len() <= 2 {
-        return json_later_keys(slab, 0, data.len(), array, first, usize::MAX, &budget());
+    let whole = || json_later_keys(slab, 0, data.len(), array, first, usize::MAX, &budget());
+    let walks = bounds.len().saturating_sub(1).max(1);
+    if walks == 1 {
+        return Ok((whole()?, 1));
     }
     let shared = budget().for_pieces();
-    let found = in_parallel(bounds.len() - 1, |i| {
+    let found = in_parallel(walks, |i| {
         json_later_keys(
             slab,
             bounds[i],
@@ -6730,7 +6741,7 @@ fn json_keys_after_the_first(
             return Err(shared.refusal());
         }
         drop(once);
-        return json_later_keys(slab, 0, data.len(), array, first, usize::MAX, &budget());
+        return Ok((whole()?, walks));
     }
     // Each name moves from its piece into the map, or is dropped there as one
     // an earlier piece had: never copied.
@@ -6749,11 +6760,12 @@ fn json_keys_after_the_first(
             later.entry(name).or_insert(at);
         }
     }
-    Ok(LaterKeys {
+    let found = LaterKeys {
         names: in_order(later),
         rows: objects,
         repeats,
-    })
+    };
+    Ok((found, walks))
 }
 
 /// The cells a JSON file's comparison may touch whatever the file's size.
@@ -6844,20 +6856,22 @@ impl Input {
         slab.set_dialect(dialect);
         if dialect == Dialect::Json {
             let mut header = json_header(&slab, path)?;
+            let (found, walks) =
+                json_keys_after_the_first(&slab, &header, rows, opt).map_err(|e| {
+                    // A file that is not what it is read as is the input's
+                    // fault, and is said so, not as an engine that failed; a
+                    // name with no room stays a refusal for want of memory.
+                    if e.is_input() || e.is_out_of_memory() {
+                        e.context(format!("{}: ", path.display()))
+                    } else {
+                        Error::new(format!("{}: {e}", path.display()))
+                    }
+                })?;
             let LaterKeys {
                 names: later,
                 rows: objects,
                 repeats,
-            } = json_keys_after_the_first(&slab, &header, rows, opt).map_err(|e| {
-                // A file that is not what it is read as is the input's
-                // fault, and is said so, not as an engine that failed; a
-                // name with no room stays a refusal for want of memory.
-                if e.is_input() || e.is_out_of_memory() {
-                    e.context(format!("{}: ", path.display()))
-                } else {
-                    Error::new(format!("{}: {e}", path.display()))
-                }
-            })?;
+            } = found;
             header.extend(later);
             if header.is_empty() {
                 return Err(Error::new(format!(
@@ -6871,6 +6885,7 @@ impl Input {
                 from: 0,
                 header,
                 objects,
+                walks,
                 names_unique: !repeats,
             });
         }
@@ -6888,6 +6903,7 @@ impl Input {
             from,
             header,
             objects: 0,
+            walks: 0,
             names_unique: false,
         })
     }
@@ -7131,6 +7147,49 @@ fn text_rows_planned(input: &Input, windows: usize, size: usize) -> Option<u64> 
     }
 }
 
+/// What the names of the files' columns hold, counted from the names.
+///
+/// A name is held in its file's header and in the lists made of it, and what
+/// is looked up by it takes a word or more a column. Measured under one arena
+/// on pairs of one row, of 5,000 to 40,000 columns and names of 6 to 10,000
+/// bytes, CSV and newline-delimited JSON, at 1, 4 and 16 threads: a column of
+/// one file took two copies of its name and 104 B, and one compared four
+/// copies more and 98 B, or 145 B with a report. A Parquet file's footer keeps
+/// about 100 B more a column until its pages are read. `sortmerge`'s count (its own
+/// `names_held`) is of its readers, and comes to half of this.
+fn names_held(inputs: [&Input; 2], compared: &[String]) -> u64 {
+    // A name's block: its length rounded up, and the C library's beside it.
+    let block = |name: &String| (name.len().next_multiple_of(16) + 16).max(32) as u64;
+    let each = |names: &[String], copies: u64, more: u64| {
+        names.iter().fold(0u64, |sum, name| {
+            sum.saturating_add(copies * block(name) + more)
+        })
+    };
+    inputs.iter().fold(each(compared, 4, 145), |sum, input| {
+        let more = match input {
+            Input::Text { .. } => 110,
+            Input::Parquet { .. } => 210,
+        };
+        sum.saturating_add(each(input.header(), 2, more))
+    })
+}
+
+/// What opening the files held: their headers' names, and for a JSON file what
+/// each thread walking a piece of it for its keys made of them
+/// ([`LaterKeys::held`]), as many at once as there are pieces. All but the
+/// names is given back before a row is read.
+fn opening_held(inputs: [&Input; 2]) -> u64 {
+    let walked = inputs.map(|input| match input {
+        Input::Text { walks, header, .. } => {
+            (*walks as u64).saturating_mul(LaterKeys::held(header))
+        }
+        Input::Parquet { .. } => 0,
+    });
+    // Half of what `names_held` counts of a header: one copy of its names.
+    let names = names_held(inputs, &[]) / 2;
+    names.saturating_add(walked[0].max(walked[1]))
+}
+
 /// Plans the decode of the Parquet files among `inputs` under the budget
 /// someone stated (`--memory`, `COMPARA_MEMORY`), and refuses, before a page
 /// is read, a pair that budget cannot hold.
@@ -7161,6 +7220,7 @@ fn plan_parquet(
     opt: &Options,
     per_file: usize,
     threads: usize,
+    names: u64,
 ) -> Result<Plan> {
     let mut plan = Plan {
         lanes: per_file,
@@ -7187,17 +7247,17 @@ fn plan_parquet(
     let flag = opt.memory.is_some();
     let human = crate::source::human;
     if parquet == 1 {
-        return plan_one_sided(inputs, needs, opt, budget, per_file, threads);
+        return plan_one_sided(inputs, needs, opt, budget, per_file, threads, names);
     }
     let held = |lanes: u64| {
-        needs
-            .iter()
-            .flatten()
-            .fold(crate::memory::need::FIXED, |sum, (need, index)| {
+        needs.iter().flatten().fold(
+            crate::memory::need::FIXED.max(room::PROGRAM + names),
+            |sum, (need, index)| {
                 sum.saturating_add(need.held)
                     .saturating_add(*index)
                     .saturating_add(need.per_column.saturating_mul(lanes))
-            })
+            },
+        )
     };
     // Each thread counts as the budget has the arenas chosen from the run's
     // planning estimate, as the command line chooses them, not as this
@@ -7393,6 +7453,7 @@ fn plan_one_sided(
     budget: u64,
     per_file: usize,
     threads: usize,
+    names: u64,
 ) -> Result<Plan> {
     let flag = opt.memory.is_some();
     let Some((need, index)) = needs.iter().flatten().next().copied() else {
@@ -7409,8 +7470,10 @@ fn plan_one_sided(
     });
     let text = texts.iter().flatten().sum::<u64>();
     // What the run holds beside the Parquet file's decoded values: the
-    // program's own, both key indexes.
-    let beside = room::PROGRAM.saturating_add(index).saturating_add(text);
+    // program's own, both key indexes, the columns' names.
+    let beside = [room::PROGRAM, index, text, names]
+        .into_iter()
+        .fold(0, u64::saturating_add);
     let certain = |lanes: u64| {
         beside
             .saturating_add(need.least)
@@ -7504,6 +7567,7 @@ fn plan_text(
     inputs: [&Input; 2],
     opt: &Options,
     fused: bool,
+    names: u64,
 ) -> Result<([Option<TextRoom>; 2], bool)> {
     let Some(budget) = crate::memory::stated(opt.memory) else {
         return Ok(([None, None], fused));
@@ -7536,7 +7600,10 @@ fn plan_text(
     }
     let threads = opt.thread_budget() as u64;
     let sweep = SWEEP_THREAD.saturating_mul(threads).min(indexes / 4);
-    let held = indexes.saturating_add(read).saturating_add(sweep);
+    let held = [indexes, read, sweep, names]
+        .into_iter()
+        .fold(0, u64::saturating_add)
+        .max(opening_held(inputs));
     let mut base = room::Base::of(rows, held).planned(sides, crate::Engine::Turbo, opt);
     let what = if opt.export_dir.is_some() {
         base = base.and(EXPORT_BLOCK_BYTES as u64);
@@ -7638,10 +7705,11 @@ pub(crate) fn compare_staged(
     let fused = past_memory || on_disk(&a_input, &b_input, opt, total);
     // Two text files are weighed against a stated budget here, which may
     // keep them on the ordinary join ([`plan_text`]).
-    let (texts, fused) = plan_text([&a_input, &b_input], opt, fused)?;
+    let names = names_held([&a_input, &b_input], &resolved.compared);
+    let (texts, fused) = plan_text([&a_input, &b_input], opt, fused, names)?;
     let past_memory = past_memory && fused;
     let per_file = if fused { total } else { (total / 2).max(1) };
-    let mut plan = plan_parquet([&a_input, &b_input], &wanted, opt, per_file, total)?;
+    let mut plan = plan_parquet([&a_input, &b_input], &wanted, opt, per_file, total, names)?;
     if texts.iter().any(Option::is_some) {
         plan.texts = texts;
     }
@@ -7671,6 +7739,7 @@ pub(crate) fn compare_staged(
             past_memory,
             want_packed,
             &plan,
+            names,
         );
     }
 
@@ -7769,7 +7838,10 @@ pub(crate) fn compare_staged(
         &resolved.compared,
         opt.export_dir.is_some(),
         total,
-        Beside::default(),
+        Beside {
+            held: names,
+            ..Beside::default()
+        },
     )?;
 
     phases.mark("join");

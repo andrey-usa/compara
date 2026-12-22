@@ -247,6 +247,11 @@ All notable changes to this project are documented here. The format follows
   is read in memory that grows with its paths rather than its rows: a row used
   to take 72 bytes, null or not. One too large for the heap limit is refused
   where it aborted.
+- `auto` and `turbo` did not count the names of the files' columns in a
+  stated budget (`--memory`, `COMPARA_MEMORY`): a pair of 20,000 columns was
+  answered at 14 MB under a budget of 5. They are counted now, 0.6 KB a
+  compared column with a short name, and such a budget is refused, naming one
+  that answers.
 
 ## [0.10.0] - 2026-12-21
 

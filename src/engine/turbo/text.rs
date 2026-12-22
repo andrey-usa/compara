@@ -1283,6 +1283,28 @@ pub(super) struct LaterKeys {
     pub(super) repeats: bool,
 }
 
+impl LaterKeys {
+    /// The bytes a walk holds of the `known` names ([`later_keys`]): a member's
+    /// spelling and its place in the list and in a register's record, the map
+    /// the names are looked up in, and two rows a name.
+    pub(super) fn held(known: &[String]) -> u64 {
+        // As the map sizes itself: a power of two, an eighth of it free, a
+        // byte a slot beside the entry.
+        let slots = (known.len() * 8).div_ceil(7).next_power_of_two();
+        let map = slots * (size_of::<(&str, usize)>() + 1);
+        let member = size_of::<Vec<u8>>() + size_of::<Spell>() + 2 * size_of::<usize>();
+        known.iter().fold(map as u64, |sum, name| {
+            // A spelling's block: the name, two quotes, a colon and a comma.
+            let spelled = if name.len() > SPELLING_MAX {
+                0
+            } else {
+                (name.len() + 4).next_multiple_of(16) + 16
+            };
+            sum.saturating_add((member + spelled) as u64)
+        })
+    }
+}
+
 /// A member name whose bytes are not UTF-8, said with its line and what to
 /// do. JSON text is UTF-8 (RFC 8259 8.1) and json.loads refuses it; read
 /// lossily for the header and as written by the parser, the column had no
