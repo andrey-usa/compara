@@ -3056,6 +3056,11 @@ fn nested_chunk(
             }
         }
         let body_at = t.at;
+        if let Some(refusal) =
+            crate::source::page_bomb(n.max(0) as u64, raw.max(0) as u64, stored.max(0) as u64)
+        {
+            return Err(Error::new(format!("{refusal}: {name}")));
+        }
         let body_end = body_at.saturating_add(stored.max(0) as usize);
         if body_end > end {
             return fail("a parquet page runs past its column chunk", name);

@@ -94,6 +94,9 @@ All notable changes to this project are documented here. The format follows
   so a small file could keep the run busy for minutes. `--profile NAME` reads
   the `compara.toml` of the working directory, so a checked-out repository
   could hang the run. Both are now read once; what a file means is unchanged.
+- A page of a Delta table's Parquet checkpoint sized its buffers from what its
+  header claims, so a small file could end the run by a signal instead of a
+  refusal. It is now held to the limit every other Parquet page is.
 
 ## [0.10.0] - 2026-12-21
 

@@ -614,6 +614,88 @@ fn a_delta_checkpoint_nested_past_any_writer_is_refused_on_either_side() {
     }
 }
 
+/// A Delta checkpoint of one row, `add.path`, whose only page is `stored`
+/// bytes of zeros that its header says are of `codec` and hold `values` values
+/// in `uncompressed` bytes.
+fn checkpoint_page(codec: i64, values: i64, uncompressed: i64, stored: usize) -> Vec<u8> {
+    let zigzag = |n: i64| varint(((n << 1) ^ (n >> 63)) as u64);
+    // PageHeader: type (field 1) a data page, uncompressed and compressed
+    // size (2, 3), DataPageHeader (5): num_values (1), encoding (2) plain.
+    let mut page = vec![0x15];
+    page.extend(zigzag(0));
+    page.push(0x15);
+    page.extend(zigzag(uncompressed));
+    page.push(0x15);
+    page.extend(zigzag(stored as i64));
+    page.extend([0x2C, 0x15]);
+    page.extend(zigzag(values));
+    page.extend([0x15, 0, 0x00, 0x00]);
+    page.extend(std::iter::repeat_n(0, stored));
+    // FileMetaData field 2, three SchemaElements: the root, `add` and `path`,
+    // the last two optional.
+    let mut meta = vec![0x29, 0x3C, 0x48, 6];
+    meta.extend(b"schema");
+    meta.extend([0x15, 2, 0x00]);
+    meta.extend([0x35, 2, 0x18, 3]);
+    meta.extend(b"add");
+    meta.extend([0x15, 2, 0x00]);
+    meta.extend([0x35, 2, 0x18, 4]);
+    meta.extend(b"path");
+    meta.push(0x00);
+    // Field 4, one row group of one chunk: its ColumnMetaData (field 3) with
+    // codec (4), num_values (5), total_compressed_size (7) and
+    // data_page_offset (9), just past the file's magic.
+    meta.extend([0x29, 0x1C, 0x19, 0x1C, 0x3C, 0x45]);
+    meta.extend(zigzag(codec));
+    meta.push(0x16);
+    meta.extend(zigzag(1));
+    meta.push(0x26);
+    meta.extend(zigzag(page.len() as i64));
+    meta.push(0x26);
+    meta.extend(zigzag(4));
+    meta.extend([0x00; 4]);
+    let mut file = b"PAR1".to_vec();
+    file.extend(page);
+    file.extend_from_slice(&with_footer(&meta)[4..]);
+    file
+}
+
+#[test]
+fn a_delta_checkpoint_page_is_held_to_what_any_other_page_is() {
+    // The checkpoint's reader has a page walk of its own, which sized its
+    // buffers from the header alone: a page of 1 KB that claimed a trillion
+    // values had 4 TB asked for them, and the run ended on signal 6.
+    let csv = Scratch::new("one-of-two.csv", b"id,v\n1,2\n");
+    let most = 1i64 << 40;
+    for (case, codec, values, uncompressed, claims) in [
+        // As it is stored, and zstd.
+        ("values", 0, most, 1024, "claims 1099511627776 values"),
+        ("bytes", 6, 1, most, "claims 1.0 TB"),
+    ] {
+        let table = ScratchDir(std::env::temp_dir().join(format!(
+            "compara-hostile-{}-delta-page-{case}",
+            std::process::id()
+        )));
+        let log = table.0.join("_delta_log");
+        std::fs::create_dir_all(&log).expect("make the log");
+        std::fs::write(
+            log.join("00000000000000000000.checkpoint.parquet"),
+            checkpoint_page(codec, values, uncompressed, 1024),
+        )
+        .expect("write the checkpoint");
+        let err = refused(
+            &[Path::new("compare"), &table.0, &csv.0],
+            &["-k", "id"],
+            Duration::from_secs(20),
+        );
+        assert!(
+            err.contains("a Parquet page ") && err.contains("decompression bomb"),
+            "{case}: {err}"
+        );
+        assert!(err.contains(claims), "{case}: {err}");
+    }
+}
+
 #[test]
 fn a_delta_commit_that_is_not_json_is_placed_by_its_line() {
     // Each line of a commit is parsed alone, so serde_json's own position
