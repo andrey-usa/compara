@@ -79,6 +79,15 @@ All notable changes to this project are documented here. The format follows
   moment could make a thread wait, start fewer threads or refuse a run that
   fits. The heap in use is now read only while none of compara's large
   blocks is being reallocated.
+- `auto` refused a side made of Parquet files that differ in page compression
+  ("a parquet column changes compression between row groups", exit 2), where
+  `--engine turbo` read them: a directory or glob of such files, or an
+  ordinary Delta table, whose compacted files are zstd beside the snappy ones
+  appended since. Each column chunk is now read by its own codec, in any mix
+  of none, Snappy, gzip, zstd and LZ4_RAW, on the columnar path.
+- `auto` on a Parquet file whose footer calls a column uncompressed when its
+  pages are not could answer from the compressed bytes. An uncompressed page
+  must now be as long as its header says, as `turbo` requires.
 
 ### Security
 

@@ -65,7 +65,9 @@ fn refused(args: &[&Path], extra: &[&str], limit: Duration) -> String {
         Some(2),
         "compara {args:?} {extra:?}: {status}, stderr: {stderr}"
     );
-    assert!(stderr.starts_with("error: "), "no message: {stderr}");
+    // After a line per side that is several files, where one is.
+    let said = stderr.lines().any(|l| l.starts_with("error: "));
+    assert!(said, "no message: {stderr}");
     assert!(
         !stderr.contains("internal:"),
         "a panic, reported as an error: {stderr}"
@@ -97,6 +99,192 @@ fn refused_reading(file: &Path) {
 fn refused_everywhere(file: &Path) {
     refused(&[Path::new("columns"), file], &[], Duration::from_secs(20));
     refused_reading(file);
+}
+
+/// Where the footer of the Parquet file `data` gives column `name`'s codec: a
+/// byte, after the path in its schema, a list of that one name.
+fn codec_at(data: &[u8], name: &str) -> usize {
+    let mut before = vec![0x19, 0x18, name.len() as u8];
+    before.extend(name.as_bytes());
+    before.push(0x15);
+    let at = data.windows(before.len()).rposition(|w| w == before);
+    at.expect("the column's chunk") + before.len()
+}
+
+/// The sizes a footer gives column `name`'s chunk, uncompressed then
+/// compressed, replaced by `sizes` (`None` keeps one).
+fn with_sizes(data: &[u8], name: &str, sizes: [Option<i64>; 2]) -> Vec<u8> {
+    let varint_end = |mut at: usize| {
+        while data[at] & 0x80 != 0 {
+            at += 1;
+        }
+        at + 1
+    };
+    // The codec, then num_values, each a varint behind its field's header.
+    let mut at = varint_end(codec_at(data, name));
+    assert_eq!(data[at], 0x16);
+    at = varint_end(at + 1);
+    let mut out = data[..at].to_vec();
+    for size in sizes {
+        assert_eq!(data[at], 0x16);
+        let end = varint_end(at + 1);
+        out.push(0x16);
+        match size {
+            Some(n) => out.extend(varint(((n << 1) ^ (n >> 63)) as u64)),
+            None => out.extend(&data[at + 1..end]),
+        }
+        at = end;
+    }
+    let footer_end = data.len() - 8;
+    let len = u32::from_le_bytes(data[footer_end..footer_end + 4].try_into().unwrap()) as usize;
+    out.extend(&data[at..footer_end]);
+    let meta = out.len() - (footer_end - len);
+    out.extend((meta as u32).to_le_bytes());
+    out.extend(b"PAR1");
+    out
+}
+
+/// A side of two files, the fixture `first` and these bytes, each a partition
+/// of its own, so that under [`PART_KEY`] no row of one repeats a key of the
+/// other and what is read of either shows in the answer.
+fn mixed(tag: &str, first: &str, second: &[u8]) -> ScratchDir {
+    let dir = ScratchDir(std::env::temp_dir().join(format!(
+        "compara-hostile-{}-mixed-{tag}",
+        std::process::id()
+    )));
+    for (part, bytes) in [
+        ("part=0", &std::fs::read(fixture(first)).unwrap()[..]),
+        ("part=1", second),
+    ] {
+        let part = dir.0.join(part);
+        std::fs::create_dir_all(&part).expect("make the directory");
+        std::fs::write(part.join("p.parquet"), bytes).expect("write the file");
+    }
+    dir
+}
+
+const PART_KEY: &str = "part,id";
+
+/// [`mixed`] of one fixture twice: the sound side the others are compared with.
+fn twice(tag: &str, name: &str) -> ScratchDir {
+    mixed(tag, name, &std::fs::read(fixture(name)).unwrap())
+}
+
+/// `a` against `b`, refused by the readers of both engines.
+fn refused_by_both(a: &Path, b: &Path, key: &str) {
+    for engine in ["auto", "turbo"] {
+        let said = refused(
+            &[Path::new("compare"), a, b],
+            &["-k", key, "--summary", "--engine", engine],
+            Duration::from_secs(20),
+        );
+        assert!(said.contains("reading the Parquet files: "), "{said}");
+    }
+}
+
+#[test]
+fn a_footer_that_names_another_codec_than_its_pages_is_refused() {
+    // Alone, and as the second file of a side whose first is sound: an
+    // uncompressed column was read in place without its pages' sizes looked
+    // at, so gzip pages a footer called uncompressed were read as booleans.
+    let mate = fixture("formats/mix_b.parquet");
+    let mates = twice("codec-mate", "formats/mix_b.parquet");
+    let codecs = [("none", 0), ("snappy", 1), ("gzip", 2), ("zstd", 6)];
+    for (real, _) in codecs {
+        let sound = std::fs::read(fixture(&format!("formats/mix_{real}.parquet"))).unwrap();
+        for (claimed, id) in codecs.into_iter().filter(|c| c.0 != real) {
+            for column in ["id", "label", "note", "qty", "price", "flag"] {
+                let mut lie = sound.clone();
+                lie[codec_at(&sound, column)] = id * 2;
+                let what = format!("{real}-as-{claimed}-{column}");
+                let alone = Scratch::new(&what, &lie);
+                let first = if claimed == "none" { "zstd" } else { "none" };
+                let side = mixed(&what, &format!("formats/mix_{first}.parquet"), &lie);
+                refused_by_both(&alone.0, &mate, "id");
+                refused_by_both(&side.0, &mates.0, PART_KEY);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_page_in_a_second_chunk_that_does_not_expand_to_its_size_is_refused() {
+    let mates = twice("page-mate", "formats/b_dict_snappy.parquet");
+    let names = [
+        "a_plain_none",
+        "a_dict_snappy",
+        "a_dict_gzip",
+        "a_plain_zstd",
+        "a_plain_lz4",
+    ];
+    for (i, name) in names.iter().enumerate() {
+        // The first page of `id`, from its header's start: the page's type,
+        // then its uncompressed size, whose lowest bits come first. Its
+        // second bit is one byte more or less.
+        let mut page = std::fs::read(fixture(&format!("formats/{name}.parquet"))).unwrap();
+        assert_eq!([page[4], page[6]], [0x15, 0x15], "{name}");
+        page[7] ^= 2;
+        let first = format!("formats/{}.parquet", names[(i + 1) % names.len()]);
+        let side = mixed(name, &first, &page);
+        refused_by_both(&side.0, &mates.0, PART_KEY);
+    }
+}
+
+#[test]
+fn a_second_chunk_whose_sizes_do_not_hold_is_refused_or_read_and_never_panics() {
+    // What a chunk expands to is the footer's word, and sizes the buffer every
+    // chunk of a compressed column shares: below zero it is refused, too small
+    // it is only a hint, and the pages, held to their own sizes, are read.
+    let mates = twice("size-mate", "formats/mix_b.parquet");
+    let run = |side: &Path, engine: &str| {
+        Command::new(BIN)
+            .arg("compare")
+            .args([side, &mates.0])
+            .args(["-k", PART_KEY, "--summary", "--engine", engine])
+            .args(["--threads", "4"])
+            .output()
+            .expect("run compara")
+    };
+    for (first, second) in [("none", "zstd"), ("zstd", "none"), ("snappy", "gzip")] {
+        let sound = std::fs::read(fixture(&format!("formats/mix_{second}.parquet"))).unwrap();
+        let first = format!("formats/mix_{first}.parquet");
+        let whole = mixed(&format!("{second}-sound"), &first, &sound);
+        let counts = |out: &std::process::Output| {
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.split(" | engine").next().unwrap_or("").to_string()
+        };
+        let want = run(&whole.0, "turbo");
+        assert_eq!(want.status.code(), Some(1), "{want:?}");
+        for column in ["label", "note"] {
+            // (uncompressed, compressed, refused)
+            for (i, (sizes, refuse)) in [
+                ([Some(-1), None], true),
+                ([Some(i64::MIN), None], true),
+                ([Some(i64::MAX), None], true),
+                ([Some(1), None], false),
+                ([None, Some(-1)], true),
+                // Its first page alone: the dictionary, or every value.
+                ([None, Some(3)], column == "label"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let what = format!("{second}, {column}, {sizes:?}");
+                let lie = with_sizes(&sound, column, sizes);
+                let side = mixed(&format!("{second}-{column}-{i}"), &first, &lie);
+                let out = run(&side.0, "auto");
+                let said = String::from_utf8_lossy(&out.stderr);
+                assert!(!said.contains("internal:"), "{what}: {said}");
+                if refuse {
+                    assert_eq!(out.status.code(), Some(2), "{what}: {out:?}");
+                    assert!(said.contains("error: "), "{what}: {said}");
+                } else {
+                    assert_eq!(out.status.code(), Some(1), "{what}: {out:?}");
+                    assert_eq!(counts(&out), counts(&want), "{what}");
+                }
+            }
+        }
+    }
 }
 
 fn varint(mut n: u64) -> Vec<u8> {

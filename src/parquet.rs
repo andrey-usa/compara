@@ -86,8 +86,8 @@ const T_STRUCT: u8 = 12;
 /// column. Forty bits of offset is a terabyte; twenty-three of length is eight
 /// megabytes, and a longer value is refused by name rather than truncated.
 ///
-/// The offset is into the mapped file where the page was stored uncompressed,
-/// and into the reader's own buffer where it had to be decompressed --
+/// The offset is into the mapped file where no page of the column is
+/// compressed, and into the reader's own buffer where any is --
 /// [`Column::owned`] says which.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Slice(u64);
@@ -144,10 +144,11 @@ pub struct Column {
     pub index: Vec<i32>,
     /// Plain form: one per row.
     pub values: Vec<Slice>,
-    /// Decompressed pages, when the column was compressed. A column is either
-    /// wholly compressed or wholly not -- the reader refuses anything else --
-    /// so this one field says where every slice in the column points: into
-    /// `owned` when it is non-empty, into the mapping when it is not.
+    /// Decompressed pages, when any of the column's chunks is compressed
+    /// ([`expands`]). A slice has no room to say what it points into, so a
+    /// column has one base for all of them: `owned` when it is non-empty, the
+    /// mapping when it is not. The values of an uncompressed chunk beside a
+    /// compressed one are copied here to share it.
     pub owned: Vec<u8>,
     /// Word form, for a column of word-sized values; the fields above are then
     /// empty.
@@ -1283,6 +1284,19 @@ fn expand_append(
     Ok(())
 }
 
+/// An uncompressed page, read where it is stored. It must be as long as its
+/// header says it expands to, the check every codec's decoder makes: a footer
+/// that calls gzip pages uncompressed had their bytes read as booleans.
+fn as_stored<'a>(stored: &'a [u8], expected: i64, path: &str) -> Result<&'a [u8]> {
+    if usize::try_from(expected) != Ok(stored.len()) {
+        return Err(Error::new(format!(
+            "an uncompressed Parquet page holds {} bytes where its header says {expected}: {path}",
+            stored.len()
+        )));
+    }
+    Ok(stored)
+}
+
 /// Snappy raw block format: a varint of the uncompressed length, then a stream
 /// of literal and copy elements.
 ///
@@ -1724,14 +1738,17 @@ pub(crate) fn read_meta(fm: &FileMeta) -> Meta {
     let rows = fm.rows.max(0) as u64;
     let held = (0..fm.names.len())
         .map(|c| {
-            let expanded: u64 = fm
-                .groups
-                .iter()
-                .filter_map(|g| g.columns.get(c))
-                .filter(|m| m.ty == TYPE_BYTE_ARRAY && m.codec != CODEC_UNCOMPRESSED)
-                .map(|m| m.total_uncompressed_size.max(0) as u64)
-                .sum();
-            rows.saturating_mul(8).saturating_add(expanded)
+            let owned = if expands(fm, c) {
+                fm.groups
+                    .iter()
+                    .filter_map(|g| g.columns.get(c))
+                    .filter(|m| m.ty == TYPE_BYTE_ARRAY)
+                    .map(|m| m.total_uncompressed_size.max(0) as u64)
+                    .fold(0u64, u64::saturating_add)
+            } else {
+                0
+            };
+            rows.saturating_mul(8).saturating_add(owned)
         })
         .collect();
     let expanded = (0..fm.names.len())
@@ -1740,7 +1757,7 @@ pub(crate) fn read_meta(fm: &FileMeta) -> Meta {
                 .iter()
                 .filter_map(|g| g.columns.get(c))
                 .map(|m| m.total_uncompressed_size.max(0) as u64)
-                .sum()
+                .fold(0u64, u64::saturating_add)
         })
         .collect();
     Meta {
@@ -1750,6 +1767,16 @@ pub(crate) fn read_meta(fm: &FileMeta) -> Meta {
         held,
         expanded,
     }
+}
+
+/// Whether any chunk of column `which` is compressed. Its values are then read
+/// from [`Column::owned`], every chunk's: the files of a table a writer
+/// compacted hold snappy chunks beside zstd ones, or beside plain ones.
+fn expands(fm: &FileMeta, which: usize) -> bool {
+    fm.groups
+        .iter()
+        .filter_map(|g| g.columns.get(which))
+        .any(|c| c.codec != CODEC_UNCOMPRESSED)
 }
 
 /// How many values the dictionary pages of byte-array column `which` hold,
@@ -1815,12 +1842,19 @@ pub(crate) fn read_column(
         return read_words(data, fm, which, ty, path, ways);
     }
 
-    let mut uncompressed = 0i64;
+    let expands = expands(fm, which);
+    let mut uncompressed = 0usize;
     for rg in &fm.groups {
-        if which >= rg.columns.len() {
+        let Some(c) = rg.columns.get(which) else {
             return fail("a row group is missing a column", path);
+        };
+        if expands {
+            // The sizes of an uncompressed column size nothing.
+            let Ok(bytes) = usize::try_from(c.total_uncompressed_size) else {
+                return fail("a parquet column chunk has a negative size", path);
+            };
+            uncompressed = uncompressed.saturating_add(bytes);
         }
-        uncompressed += rg.columns[which].total_uncompressed_size;
     }
 
     if let Some(runs) = runs(fm, which, ways)
@@ -1836,7 +1870,7 @@ pub(crate) fn read_column(
         which,
         0..fm.groups.len(),
         fm.rows as usize,
-        uncompressed as usize,
+        uncompressed,
         &mut owned,
         path,
     )?
@@ -2018,11 +2052,12 @@ struct ByteRun {
     dict: Vec<Slice>,
     index: Vec<i32>,
     values: Vec<Slice>,
-    codec: Option<Codec>,
 }
 
 /// The page walk of a byte-array column over `groups`, expanding compressed
-/// pages into `owned`. `rows` sizes the per-row vectors and `uncompressed`
+/// pages into `owned`, and copying there the uncompressed ones that hold
+/// values when any chunk of the column, in `groups` or not, is compressed
+/// ([`expands`]). `rows` sizes the per-row vectors and `uncompressed`
 /// the arena, both up front. `Ok(None)` when `owned` is a region a page does
 /// not fit.
 #[allow(clippy::too_many_arguments)]
@@ -2056,7 +2091,12 @@ fn byte_run<A: Arena>(
     let mut dict: Vec<Slice> = Vec::new();
     let mut index: Vec<i32> = Vec::new();
     let mut values: Vec<Slice> = Vec::new();
-    let mut codec: Option<Codec> = None;
+    let expands = expands(fm, which);
+    if expands {
+        // The slack is what the snappy decoder may spill past the last page;
+        // without it, the last page's reserve would move the whole column.
+        owned.reserve(uncompressed.saturating_add(SNAPPY_SLACK))?;
+    }
 
     // Reused across pages so the per-page work allocates nothing, and sized
     // once from the footer's row count so appending a page never has to move
@@ -2080,26 +2120,6 @@ fn byte_run<A: Arena>(
             return unsupported("only BYTE_ARRAY parquet columns are read here", path);
         }
         let chunk_codec = codec_of(c.codec, path)?;
-        // Every chunk has to agree about compression, because a slice is an
-        // offset with no room to say what it is an offset *into*. Uncompressed
-        // pages are read in place and their offsets are into the mapping;
-        // compressed ones are expanded into `owned` and their offsets are into
-        // that. One column, one base.
-        if codec.is_none() {
-            codec = Some(chunk_codec);
-            if chunk_codec != Codec::None {
-                // The slack is what the snappy decoder may spill past the last
-                // page; without it, the last page's reserve would move the
-                // whole column.
-                owned.reserve(uncompressed.saturating_add(SNAPPY_SLACK))?;
-            }
-        } else if codec != Some(chunk_codec) {
-            return fail(
-                "a parquet column changes compression between row groups",
-                path,
-            );
-        }
-
         let mut at = if c.dictionary_page_offset > 0 {
             c.dictionary_page_offset as usize
         } else {
@@ -2122,26 +2142,23 @@ fn byte_run<A: Arena>(
             let body_len = h.compressed as usize;
 
             // Where the page's bytes live, and what a slice into them counts
-            // from. `in_owned` is the whole of the distinction.
-            let (page_from, page_len, page_base, in_owned) = if chunk_codec != Codec::None {
+            // from. Every slice of a column that expands counts from `owned`,
+            // so an uncompressed page is copied there when slices will point
+            // into it: a dictionary, or plain values. A page of dictionary
+            // indices is read in place.
+            let stored = &data[h.after..h.after + body_len];
+            let in_owned = chunk_codec != Codec::None
+                || (expands && (h.ty == PAGE_DICTIONARY || h.encoding == ENC_PLAIN));
+            let (body, page_base): (&[u8], u64) = if in_owned {
                 let was = owned.len();
-                if !owned.expand(
-                    chunk_codec,
-                    &data[h.after..h.after + body_len],
-                    h.uncompressed,
-                    path,
-                )? {
+                if !owned.expand(chunk_codec, stored, h.uncompressed, path)? {
                     return Ok(None);
                 }
-                (was, owned.len() - was, was as u64, true)
+                (owned.bytes(was, owned.len()), was as u64)
             } else {
-                (h.after, body_len, h.after as u64, false)
+                (as_stored(stored, h.uncompressed, path)?, h.after as u64)
             };
-            let body: &[u8] = if in_owned {
-                owned.bytes(page_from, page_from + page_len)
-            } else {
-                &data[page_from..page_from + page_len]
-            };
+            let page_len = body.len();
 
             if h.ty == PAGE_DICTIONARY {
                 if h.encoding != ENC_PLAIN && h.encoding != ENC_PLAIN_DICTIONARY {
@@ -2299,7 +2316,6 @@ fn byte_run<A: Arena>(
         dict,
         index,
         values,
-        codec,
     }))
 }
 
@@ -2316,8 +2332,7 @@ fn bytes_in_runs(
     // stretch of it, so the pages are expanded once, where they stay -- not
     // into a buffer per run and then copied together, which would hold the
     // column twice.
-    let compressed =
-        codec_of(fm.groups[runs[0].groups.start].columns[which].codec, path).ok()? != Codec::None;
+    let compressed = expands(fm, which);
     let mut starts = Vec::with_capacity(runs.len());
     let mut total = 0usize;
     for r in runs {
@@ -2378,12 +2393,6 @@ fn bytes_in_runs(
         })
     };
     let decoded: Vec<(ByteRun, usize)> = decoded.into_iter().collect::<Option<_>>()?;
-    if decoded
-        .iter()
-        .any(|(run, _)| run.codec != decoded[0].0.codec)
-    {
-        return None;
-    }
 
     // Every byte below the buffer's length has to be written: the stretches
     // the runs left unused are zeroed, though nothing points into them.
@@ -2649,7 +2658,7 @@ fn words_run(
                 expand_append(chunk_codec, stored, h.uncompressed, &mut page, path)?;
                 &page
             } else {
-                stored
+                as_stored(stored, h.uncompressed, path)?
             };
             let n_vals = h.num_values as usize;
 
@@ -3631,6 +3640,80 @@ mod tests {
         out
     }
 
+    /// Fixtures that differ in page compression, as one file: their bytes one
+    /// after another, and a footer of every row group.
+    fn joined() -> Vec<(Vec<String>, Vec<u8>)> {
+        let all = fixtures();
+        [
+            &["mix_none", "mix_zstd", "mix_snappy", "mix_gzip"][..],
+            &["mix_gzip", "mix_none"],
+            &["a_plain_none", "a_dict_snappy", "a_plain_lz4"],
+            &["a_dict_row_groups", "a_plain_none"],
+            &["rg_snappy", "rg_zstd"],
+        ]
+        .iter()
+        .map(|names| {
+            let parts: Vec<&(String, Vec<u8>)> = names
+                .iter()
+                .map(|n| {
+                    let file = format!("{n}.parquet");
+                    all.iter().find(|(name, _)| name.ends_with(&file)).unwrap()
+                })
+                .collect();
+            let mut whole = Vec::new();
+            let mut metas = Vec::new();
+            for (_, data) in &parts {
+                let end = data.len() - 8;
+                let len = u32::from_le_bytes(data[end..end + 4].try_into().unwrap()) as usize;
+                metas.push((whole.len() as u64, &data[end - len..end]));
+                whole.extend_from_slice(data);
+            }
+            let footer = merge_footers(&metas, names).unwrap();
+            whole.extend_from_slice(&footer);
+            whole.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+            whole.extend_from_slice(b"PAR1");
+            (parts.iter().map(|p| p.0.clone()).collect(), whole)
+        })
+        .collect()
+    }
+
+    /// A column whose chunks differ in page compression is its chunks' values
+    /// one after another, in the room its footer's sizes were counted for; and
+    /// where those sizes are too small, it is still that.
+    #[test]
+    #[cfg_attr(miri, ignore = "zstd decodes in C, which Miri cannot call")]
+    fn a_column_of_several_codecs_is_each_chunk_s_values() {
+        for (files, data) in joined() {
+            let name = files.join(" + ");
+            let fm = read_file_meta(&data, &name).unwrap();
+            let held = read_meta(&fm).held;
+            for which in 0..fm.names.len() {
+                let what = format!("{name} {}", fm.names[which]);
+                let want: Vec<_> = files
+                    .iter()
+                    .flat_map(|file| {
+                        let part = std::fs::read(file).unwrap();
+                        let meta = read_file_meta(&part, file).unwrap();
+                        cells(&part, &read_column(&part, &meta, which, file, 1).unwrap())
+                    })
+                    .collect();
+                let col = read_column(&data, &fm, which, &name, 1).unwrap();
+                assert_eq!(cells(&data, &col), want, "{what}");
+                let rows = fm.rows as u64 * 8;
+                assert!(rows + col.owned.len() as u64 <= held[which], "{what}");
+
+                let mut small = read_file_meta(&data, &name).unwrap();
+                for g in small.groups.iter_mut() {
+                    g.columns[which].total_uncompressed_size = 1;
+                }
+                for ways in [1, 3] {
+                    let got = read_column(&data, &small, which, &name, ways).unwrap();
+                    assert_eq!(cells(&data, &got), want, "{what} undersold, {ways} ways");
+                }
+            }
+        }
+    }
+
     /// Reads every column of every fixture in one pass and in two to five
     /// runs, and holds the runs to the pass: the same form, the same
     /// dictionary, the same value in every row.
@@ -3642,7 +3725,15 @@ mod tests {
         // both, which is every `set_len` here; the larger ones take minutes
         // each there.
         let small = |name: &str| !cfg!(miri) || name.ends_with("a_dict_row_groups.parquet");
-        for (name, data) in fixtures().into_iter().filter(|(name, _)| small(name)) {
+        let joined = if cfg!(miri) { Vec::new() } else { joined() };
+        let together = joined
+            .into_iter()
+            .map(|(files, data)| (files.join(" + "), data));
+        for (name, data) in fixtures()
+            .into_iter()
+            .chain(together)
+            .filter(|(name, _)| small(name))
+        {
             let Ok(fm) = read_file_meta(&data, &name) else {
                 continue;
             };

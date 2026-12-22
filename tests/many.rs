@@ -196,6 +196,107 @@ fn a_directory_or_a_glob_is_its_files_in_path_order() {
     );
 }
 
+fn format_fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/formats")
+        .join(name)
+}
+
+/// `files` as the parts of one table, `part=0/`, `part=1/` and on, so the same
+/// rows in two of them have keys of their own.
+fn parts(root: PathBuf, files: &[&str]) -> String {
+    for (i, name) in files.iter().enumerate() {
+        let dir = root.join(format!("part={i}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ext = name.rsplit_once('.').unwrap().1;
+        std::fs::copy(format_fixture(name), dir.join(format!("p.{ext}"))).unwrap();
+    }
+    root.to_string_lossy().into_owned()
+}
+
+/// The files of one side may differ in page compression, as those of a table
+/// a writer compacted do: `auto` reads them on the columnar path, whatever the
+/// codecs and their order, with `turbo`'s answer and the text files'. Any two
+/// that differed were an error. `mix_*` are written by DuckDB, dictionary and
+/// plain pages of text and of words; the others by pyarrow, text alone.
+#[test]
+fn files_of_one_side_may_differ_in_page_compression() {
+    let d = scratch("codecs");
+    let mut made = 0;
+    let mut side = |files: &[&str]| {
+        made += 1;
+        parts(d.0.join(made.to_string()), files)
+    };
+    /// One table in several codecs, what it is compared with, and the two of
+    /// them as text where there is that.
+    struct Set {
+        names: &'static [&'static str],
+        b: &'static str,
+        text: Option<[&'static str; 2]>,
+    }
+    let sets = [
+        Set {
+            names: &[
+                "mix_none.parquet",
+                "mix_snappy.parquet",
+                "mix_gzip.parquet",
+                "mix_zstd.parquet",
+            ],
+            b: "mix_b.parquet",
+            text: None,
+        },
+        Set {
+            names: &[
+                "a_plain_none.parquet",
+                "a_dict_snappy.parquet",
+                "a_dict_gzip.parquet",
+                "a_plain_zstd.parquet",
+                "a_plain_lz4.parquet",
+            ],
+            b: "b_dict_snappy.parquet",
+            text: Some(["a.csv", "b.csv"]),
+        },
+    ];
+    let key = ["-k", "part,id"];
+    for Set { names, b, text } in sets {
+        // Every pair in both orders, and all of them at once, which four
+        // threads read in runs of files that differ.
+        let mut cases: Vec<Vec<&str>> = names
+            .iter()
+            .flat_map(|x| names.iter().map(|y| vec![*x, *y]))
+            .collect();
+        cases.push(names.to_vec());
+        for files in cases {
+            let a = side(&files);
+            let b = side(&vec![b; files.len()]);
+            let want = compare(&a, &b, &[&key[..], &["--engine", "turbo"]].concat());
+            assert_eq!(want.0, 1, "{files:?} by turbo: {}", want.1);
+            if let Some([x, y]) = text {
+                let (x, y) = (side(&vec![x; files.len()]), side(&vec![y; files.len()]));
+                let got = compare(&x, &y, &key);
+                assert_eq!((got.0, &got.2), (want.0, &want.2), "{files:?} as text");
+            }
+            for threads in ["1", "4"] {
+                for (x, y) in [(&a, &b), (&b, &a)] {
+                    let args = [&key[..], &["--threads", threads]].concat();
+                    let got = compare(x, y, &args);
+                    assert_eq!(got.0, 1, "{files:?}, {threads} threads: {}", got.1);
+                    if x == &a {
+                        assert_eq!(got.2, want.2, "{files:?}, {threads} threads");
+                    }
+                }
+            }
+            let out = Command::new(env!("CARGO_BIN_EXE_compara"))
+                .args(["compare", &a, &b, "--summary"])
+                .args(key)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(said.contains("engine parquet"), "{files:?}: {said}");
+        }
+    }
+}
+
 /// Compressed parts, parts without a last newline, CRLF and a byte-order
 /// mark: one table all the same.
 #[test]
