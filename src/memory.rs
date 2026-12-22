@@ -210,8 +210,11 @@ pub fn data_in_use() -> Option<u64> {
 /// How long a reading waits for the reallocations under way to end, and a
 /// reallocation for the readings under way ([`data_in_use`], [`moving`]).
 /// Either is a system call or a copy, microseconds; this is for a thread the
-/// scheduler stopped inside one on a busy machine.
-const MOVE_WAIT: std::time::Duration = std::time::Duration::from_millis(5);
+/// scheduler stopped inside one on a busy machine, which waits its turn
+/// behind every thread queued on its core, a few milliseconds each. At 5 ms,
+/// with three busy threads a core, a few checks in 100,000 of
+/// `tests/moves.rs` still read a block twice.
+const MOVE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Whether reallocations and readings wait for each other: only where the
 /// kernel's count can be read ([`rlimit::data_in_use`]).
@@ -3945,7 +3948,7 @@ mod tests {
 
     /// A reading waits for a large reallocation under way, and for no
     /// longer than [`MOVE_WAIT`]: a thread stopped inside one, or one that
-    /// never ends, costs a reading 5 ms, not a hang. A small one is not
+    /// never ends, costs a reading that long, not a hang. A small one is not
     /// counted, and is not waited for.
     #[cfg(all(target_os = "linux", target_pointer_width = "64", not(miri)))]
     #[test]
