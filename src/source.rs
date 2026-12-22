@@ -1903,8 +1903,6 @@ mod tests {
         assert_eq!(got, want);
     }
 
-    /// A full temporary directory is said as that, and where, not as the
-    /// bare "No space left on device".
     /// [`a_compressed_part_expands_no_further_than_a_single_input`], of the
     /// objects under a prefix or matching a glob: downloaded whole and
     /// expanded, each is refused by its URL as the same object alone is.
@@ -1974,6 +1972,8 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// A full temporary directory is said as that, and where, not as the
+    /// bare "No space left on device".
     #[test]
     fn a_full_temp_dir_is_named() {
         let e = temp_write_failed(std::io::Error::from(std::io::ErrorKind::StorageFull));

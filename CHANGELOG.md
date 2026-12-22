@@ -53,6 +53,8 @@ All notable changes to this project are documented here. The format follows
   naming one that does: before the files are sorted where their first rows
   tell, and as soon as they do otherwise. The same files, budget and threads
   answer or are refused the same on every machine and in a library call.
+  Writing a report (`-o`) of rows of several megabytes can still take more
+  than the budget, under every engine.
 - With `--export-dir`, the `--memory` that `turbo` (and `auto` where it runs
   it) names in a refusal before the files are read holds every row changed,
   far more than a pair with few changed rows takes. The refusal now also
