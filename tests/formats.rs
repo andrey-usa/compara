@@ -117,6 +117,29 @@ fn a_text_column_with_no_values_is_read_under_auto() {
     }
 }
 
+/// The format packs values in whole groups of eight, and some writers end a
+/// page's last group after its last value: fastparquet until 2026.9.0 in
+/// version-1 pages, Polars 0.19 in version-2 ones. Their files are read, by
+/// either engine, as the same table in plain values and as text.
+#[test]
+fn a_last_group_cut_after_its_last_value_is_read() {
+    for (name, path) in [
+        ("cut_fastparquet.parquet", "parquet"),
+        ("cut_polars.parquet", "turbo"),
+    ] {
+        for (mate, auto_path) in [("cut_whole.parquet", path), ("cut.csv", "turbo")] {
+            for (engine, path) in [("auto", auto_path), ("turbo", "turbo")] {
+                let mut opt = options(&["id"]);
+                opt.engine = engine.to_string();
+                let got = run(&fixture(name), &fixture(mate), &mut opt);
+                let case = format!("{name} against {mate}, {engine}");
+                assert_eq!(got.meta.engine, path, "{case}");
+                assert_eq!((got.counts.matched, got.counts.changed), (139, 0), "{case}");
+            }
+        }
+    }
+}
+
 /// Text columns on version-1 pages in either delta byte array encoding, which
 /// the columnar path does not read and `turbo` does, are answered under `auto`
 /// by `turbo`, with the CSV pair's answer. They were refused as a broken file,

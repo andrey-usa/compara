@@ -177,14 +177,12 @@ impl<'a> Hybrid<'a> {
                 return Ok(());
             }
             // The run's bytes must be in the page, which bounds `groups`.
-            let bytes = groups
-                .checked_mul(self.width as usize)
-                .ok_or_else(truncated)?;
-            let from = self.at;
-            let to = from.checked_add(bytes).ok_or_else(truncated)?;
-            let slice = self.data.get(from..to).ok_or_else(truncated)?;
-            self.at = to;
-            unpack(slice, 0, self.width, groups * 8, &mut self.buffer)?;
+            let there = &self.data[self.at..];
+            let (count, bytes) =
+                crate::parquet::packed_run(groups, self.width as usize, there.len())
+                    .ok_or_else(truncated)?;
+            self.at += bytes;
+            unpack(&there[..bytes], 0, self.width, count, &mut self.buffer)?;
         } else {
             // A run of one repeated value, written in whole bytes.
             let count = (header >> 1) as usize;
@@ -308,6 +306,24 @@ mod tests {
             hybrid.next().expect("the two values that are there");
         }
         assert!(hybrid.next().is_err());
+    }
+
+    #[test]
+    fn a_last_group_cut_after_its_last_value_is_read_that_far() {
+        // Ten values of three bits in two groups, the bytes ending with the
+        // tenth: four of the six.
+        let whole = [0x05, 0x88, 0xC6, 0xFA, 0x35, 0, 0];
+        for end in 1..=whole.len() {
+            let mut hybrid = Hybrid::new(&whole[..end], 3);
+            let mut got = Vec::new();
+            while let Ok(v) = hybrid.next() {
+                got.push(v);
+            }
+            // A second group none of whose values is there is a run's damage.
+            let holds = if end < 5 { 0 } else { (end - 1) * 8 / 3 };
+            let want = [0, 1, 2, 3, 4, 5, 6, 7, 5, 6, 0, 0, 0, 0, 0, 0];
+            assert_eq!(got, want[..holds], "{end} bytes");
+        }
     }
 
     #[test]

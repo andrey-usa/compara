@@ -51,6 +51,7 @@ CSV, as newline-delimited JSON, or as any of the Parquet encodings a writer migh
 | `words_b_wider.parquet` | B with one column stored as INT64, which the columnar path does not compare word for word with A's INT32 |
 | `rg_snappy.parquet`, `rg_zstd.parquet`, `rg_none.parquet` | four row groups, a string column dictionary encoded in two of them and plain in the other two, nulls in most columns: a column read in runs of row groups on several threads must read as it does in one pass. Written by DuckDB (`scripts/make_row_group_fixtures.sql`) |
 | `mix_none.parquet`, `mix_snappy.parquet`, `mix_gzip.parquet`, `mix_zstd.parquet`, `mix_b.parquet` | one table in four page compressions, and the table it is compared with: any two of the four as one side, in either order, must read as one table. Dictionary and plain pages of text and of numbers, nulls in most columns. Written by DuckDB 2.0.1 (`scripts/make_mixed_codec_fixtures.sql`) |
+| `cut_fastparquet.parquet`, `cut_polars.parquet`, `cut_whole.parquet`, `cut.csv` | one table by two writers that end a page's last bit-packed group after its last value instead of writing the group in full, fastparquet 2026.5.0 (version-1 pages) and Polars 0.19.19 (version-2 pages); by fastparquet as plain values, which have no groups; and as text (`scripts/make_cut_group_fixtures.py`) |
 
 They are written by pyarrow (`scripts/make_parquet_fixtures.py`), not by this project: a reader
 tested only against files its own writer produced tests nothing. `typed.csv` is the stated

@@ -114,6 +114,11 @@ All notable changes to this project are documented here. The format follows
   left was read to the page's end, and values past it as zeros. One changed
   byte could turn every row into a changed one. Such a run is now refused in
   definition levels, dictionary indices and a Delta checkpoint's pages.
+- `turbo`, and `auto` wherever it runs it, refused Parquet files whose writer
+  ends a page's last bit-packed group after its last value ("a Parquet page
+  ends in the middle of a value"): categorical columns of more than 128
+  categories by fastparquet before 2026.9.0, and dictionary columns by Polars
+  0.19. They are now read, as the columnar path already read them.
 
 ### Security
 
