@@ -223,6 +223,30 @@ fn a_page_of_nulls_alone_or_of_one_value_is_read_whatever_its_encoding() {
     }
 }
 
+/// Numbers, dates, times and decimals under the delta encodings are the ones
+/// the same table has on plain pages. The deltas of 32-bit numbers wrap at 32
+/// bits and were summed in 64, so a column whose neighbours lie far apart, or
+/// an unsigned one of 2^31 and more, read as other numbers; and a decimal of
+/// DELTA_BYTE_ARRAY read as the bytes it is stored in.
+#[test]
+fn typed_columns_under_the_delta_encodings_are_the_plain_ones() {
+    let delta = fixture("words_a_delta_v2.parquet");
+    let (a, b) = (fixture("words_a.parquet"), fixture("words_b.parquet"));
+    let want = answer(&run(&a, &b, &mut options(&["id"])));
+    assert_eq!(
+        run(&delta, &a, &mut options(&["id"])).counts.changed,
+        0,
+        "the same table"
+    );
+    for engine in ["auto", "turbo"] {
+        let mut opt = options(&["id"]);
+        opt.engine = engine.to_string();
+        let got = run(&delta, &b, &mut opt);
+        assert_eq!(got.meta.engine, "turbo", "{engine}");
+        assert_eq!(answer(&got), want, "{engine}");
+    }
+}
+
 /// Either side may be in any format, and the two need not agree: a CSV export
 /// compares against the Parquet a warehouse emits.
 #[test]

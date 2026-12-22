@@ -329,6 +329,14 @@ def main(argv):
               data_page_version="2.0")
         write(f"words_{side}_plain_v2.parquet", table, compression="none", use_dictionary=False,
               store_decimal_as_integer=True, data_page_version="2.0")
+    # And the delta encodings, version-2 pages: `wide` wraps at 32 bits from one
+    # row to the next, and `money` is fixed-length values, not text.
+    write("words_a_delta_v2.parquet", words_a, compression="none", use_dictionary=False,
+          data_page_version="2.0", row_group_size=150,
+          column_encoding={"name": "DELTA_BYTE_ARRAY", "money": "DELTA_BYTE_ARRAY",
+                           **{c: "DELTA_BINARY_PACKED" for c in (
+                               "id", "small", "level", "count", "wide", "day",
+                               "at_ms", "at_us", "at_ns", "clock")}})
     # The same B with one column stored wider, which the columnar path does not
     # compare word for word with A's.
     write("words_b_wider.parquet", words_b.cast(schema.set(3, pa.field("small", pa.int64()))),

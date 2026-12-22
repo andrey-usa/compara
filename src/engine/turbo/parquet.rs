@@ -228,10 +228,7 @@ impl ValueKind {
                 let v = raw as i64 as i32;
                 match self.render {
                     Render::Date => write_date(out, v as i64),
-                    Render::Int { signed: false } => {
-                        write_number(out, (v as u32) as i64, self.render)
-                    }
-                    _ => write_number(out, v as i64, self.render),
+                    render => write_number(out, int32(v, render), render),
                 }
             }
             Physical::Int64 | Physical::FixedLen => write_number(out, raw as i64, self.render),
@@ -1264,6 +1261,12 @@ fn decode_values(
             let (ints, _) = delta_binary_packed(data, count)?;
             let mut out = alloc::sized(count, "the values of a Parquet page")?;
             for &v in ints.iter().take(count) {
+                // The deltas of an INT32 wrap at its 32 bits: what is summed
+                // here in 64 is the value in the low half alone.
+                let v = match info.physical {
+                    Physical::Int32 => int32(v as i32, info.render),
+                    _ => v,
+                };
                 out.push(push_number(arena, scratch, v, info)?);
             }
             Ok(out)
@@ -1278,7 +1281,7 @@ fn decode_values(
                     .get(at..at + len)
                     .ok_or_else(|| Error::new("a delta-length Parquet page ends mid-value"))?;
                 at += len;
-                out.push(push_bytes(arena, bytes)?);
+                out.push(push_scalar(arena, scratch, bytes, info)?);
             }
             Ok(out)
         }
@@ -1304,7 +1307,7 @@ fn decode_values(
                 }
                 previous.truncate(prefix);
                 previous.extend_from_slice(bytes);
-                out.push(push_bytes(arena, &previous)?);
+                out.push(push_scalar(arena, scratch, &previous, info)?);
             }
             Ok(out)
         }
@@ -1352,10 +1355,7 @@ fn plain(
                 let v = i32::from_le_bytes(bytes.try_into().expect("four bytes"));
                 out.push(match info.render {
                     Render::Date => push_date(arena, scratch, v as i64)?,
-                    Render::Int { signed: false } => {
-                        push_number(arena, scratch, (v as u32) as i64, info)?
-                    }
-                    _ => push_number(arena, scratch, v as i64, info)?,
+                    render => push_number(arena, scratch, int32(v, render), info)?,
                 });
             }
             Physical::Int64 => {
@@ -1474,6 +1474,15 @@ fn push_scalar(
             push_bytes(arena, scratch)
         }
         _ => push_bytes(arena, bytes),
+    }
+}
+
+/// The number an INT32 holds: of an unsigned column, its bits as they are.
+#[inline]
+fn int32(v: i32, render: Render) -> i64 {
+    match render {
+        Render::Int { signed: false } => i64::from(v as u32),
+        _ => i64::from(v),
     }
 }
 

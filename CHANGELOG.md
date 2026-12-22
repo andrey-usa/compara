@@ -26,6 +26,12 @@ All notable changes to this project are documented here. The format follows
   compressed values under a header that calls them uncompressed; such a file
   is now refused. A page of nulls alone that stores nothing for its values is
   read, where a compressed column of them was refused.
+- `turbo` read other values than a Parquet file holds, with no word of it,
+  from pages of the delta encodings: 32-bit integers where one lies 2^31 or
+  more from the one before it, unsigned ones of 2^31 and more, and decimals
+  stored as DELTA_BYTE_ARRAY, which came out as their raw bytes. Such pages
+  are what pyarrow writes when asked for these encodings and what arrow-rs
+  writes with `parquet_2_0` and no dictionaries.
 - A Parquet page of one value under a delta encoding is read: "a Parquet page
   ends in the middle of a value" was said of the files of pyarrow, DuckDB
   (`parquet_version v2`) and the Rust writer (arrow-rs) alike, for a table of
