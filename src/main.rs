@@ -557,10 +557,8 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
     check_outputs(&args, [("A", a_spec), ("B", b_spec)])?;
 
     // Before the first thread: glibc fixes its arenas when one first needs
-    // one. The report's gzip lanes are the machine's whatever `--threads` says.
-    let threads = opt
-        .thread_budget()
-        .max(std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get));
+    // one. The report's gzip lanes can be more than `--threads`.
+    let threads = opt.thread_budget().max(compara::report::lanes_for(&opt));
     let outputs = compara::memory::Outputs {
         report_rows: opt.row_lists.then_some(opt.max_rows as u64),
         export: opt.export_dir.is_some(),

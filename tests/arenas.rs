@@ -72,9 +72,15 @@ fn pair(rows: std::ops::Range<usize>) -> (String, String) {
 }
 
 /// What the binary estimates for `compare A B --threads 1` with no report or
-/// export: it counts `--threads 1`, or the machine's cores if more.
+/// export under a heap limit: it counts `--threads 1`, or the machine's cores
+/// if more, for the report's gzip lanes.
 fn estimate(a: &str, b: &str) -> Result<u64, &'static str> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    estimate_on(cores, a, b)
+}
+
+/// [`estimate`] for a run counted at `threads`.
+fn estimate_on(threads: usize, a: &str, b: &str) -> Result<u64, &'static str> {
     let outputs = compara::memory::Outputs {
         report_rows: None,
         export: false,
@@ -388,12 +394,14 @@ fn run_with(
 /// A stated budget (`--memory`) takes the line a heap limit takes: an arena
 /// a thread from twice the run's estimated need, one shared by every thread
 /// a byte under it; and with both, the smaller of the two chooses. A budget
-/// is a limit to keep to, and an arena each keeps what its heap grew to.
+/// is a limit to keep to, and an arena each keeps what its heap grew to. The
+/// need is `--threads`' own, whatever cores the machine has: the budget gives
+/// a report its gzip lanes, so the same run chooses the same everywhere.
 #[test]
 fn a_stated_budget_chooses_the_arenas_as_a_heap_limit_does() {
     let f = Fixture::new("stated", 2000);
     let (a, b) = (f.spec("a.csv"), f.spec("b.csv"));
-    let need = estimate(&a, &b).expect("an estimate for two local CSV files");
+    let need = estimate_on(1, &a, &b).expect("an estimate for two local CSV files");
     let line = need * compara::memory::ROOM_FOR_ARENAS;
     let keys = ["-k", "account_id,txn_id", "--memory"];
     let with = |kb: Option<u64>, budget: u64| {

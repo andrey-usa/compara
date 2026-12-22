@@ -1245,7 +1245,7 @@ const LANE_BUDGET: u64 = 8 << 20;
 const LANES_MOST: usize = 8;
 
 /// The gzip lanes of a report of a run with the options `opt`.
-fn lanes_for(opt: &Options) -> usize {
+pub fn lanes_for(opt: &Options) -> usize {
     match crate::memory::stated(opt.memory) {
         Some(budget) => lanes_within(budget, opt.threads),
         None => gzip_lanes(),

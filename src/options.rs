@@ -199,9 +199,10 @@ impl Options {
     /// columnar Parquet reader asked the machine, so `--threads 1` on a Parquet
     /// pair ran on every core -- which is the one thing that flag is for.
     ///
-    /// The report's gzip lanes are still the machine's, because [`crate::report::render`]
-    /// is handed a result and not the options that produced it. On `--threads 1`
-    /// that is the difference between 1.00x cores and the 1.19x measured.
+    /// The report's gzip lanes are counted apart ([`crate::report::lanes_for`]):
+    /// the machine's cores, or, under a stated budget, what it has room for up
+    /// to `--threads`. Without a budget, `--threads 1` with a report measured
+    /// 1.19x cores for them.
     pub fn thread_budget(&self) -> usize {
         self.threads.unwrap_or_else(|| {
             std::thread::available_parallelism()

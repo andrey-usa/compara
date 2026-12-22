@@ -1320,10 +1320,10 @@ pub fn thread_need() -> u64 {
 /// arena from twice that, where the command line kept one shared up to twice
 /// its larger estimate: gen-data's 200,000-row Parquet pair with an export at
 /// 16 threads was refused from 195 to 258 MB, naming 263 MB, where it held
-/// 162 MB with one arena. The command line also counts the machine's cores
-/// where they are more than `--threads` (the report's gzip lanes): its
-/// estimate is then larger, so a budget counted here as an arena a thread may
-/// run on one shared, counted at more than it holds.
+/// 162 MB with one arena. The command line also counts the report's gzip lanes
+/// where they are more than `--threads` or the cores there are: its estimate
+/// is then larger, so a budget counted here as an arena a thread may run on
+/// one shared, counted at more than it holds.
 pub fn thread_need_planned(stated: u64, plan: u64) -> u64 {
     arenas_within(None, Some(stated), Ok(plan)).thread_need()
 }

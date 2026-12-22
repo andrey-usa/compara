@@ -93,6 +93,10 @@ All notable changes to this project are documented here. The format follows
   stated budget it is now made in a file in `TMPDIR`, removed with the run;
   where there can be none, `-o -` is refused before the files are compared.
   Without a budget nothing changes.
+- Under a stated budget, whether each thread gets a malloc arena of its own
+  was decided for as many gzip lanes as the machine has cores, where the
+  report has the lanes the budget gives it: the same run could take another
+  arena choice on a larger machine. It is now decided for those lanes.
 - A report refused under `--memory` could be told to give a budget no larger
   than the one refused ("give `--memory 316M` or more" at 320M): where a
   budget has room for a malloc arena a thread, a smaller one that has the
