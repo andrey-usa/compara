@@ -103,7 +103,11 @@ at its bytes, beside what the engine holds (counted as it holds it:
 `sortmerge`'s merge buffers at their share of the budget), and a run they
 would take past the budget is refused once the lists are filled, naming a
 `--memory` that holds them and, for a report, a `--max-rows` that does.
-Nothing the process or the allocator holds is read for it, so the same
+`sortmerge` counts its sort the same way, two batches of each file's rows,
+each a sixteenth of the budget and at least 1 MB, or as long as the longest
+row: a budget that does not hold them is refused with the one that does,
+from the files' first rows before anything is sorted, or once longer rows
+are read. Nothing the process or the allocator holds is read for it, so the same
 files, budget, `--threads` and `--max-rows` answer or are refused the same
 on every system and every run, and in a library call. Without a report the engines hold none of its rows,
 and under a budget `turbo` writes an export's changed rows a few megabytes

@@ -67,11 +67,7 @@ const RUN_BUFFER_MIN: usize = 4 << 10;
 /// and a batch can briefly hold twice its size while it grows. Of the limit,
 /// what an engine before this one left `held` is not this one's.
 fn batch_bytes(opt: &Options, held: u64) -> usize {
-    if let Some(n) = std::env::var(BATCH_BYTES_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
-    {
+    if let Some(n) = batch_named() {
         return n;
     }
     let allowance = [
@@ -81,10 +77,18 @@ fn batch_bytes(opt: &Options, held: u64) -> usize {
     .into_iter()
     .flatten()
     .min();
-    match allowance {
-        Some(bytes) => ((bytes / 16) as usize).clamp(1 << 20, DEFAULT_BATCH_BYTES),
-        None => DEFAULT_BATCH_BYTES,
-    }
+    allowance.map_or(DEFAULT_BATCH_BYTES, batch_within)
+}
+
+/// The batch size [`BATCH_BYTES_ENV`] names, if it does.
+fn batch_named() -> Option<usize> {
+    let named = std::env::var(BATCH_BYTES_ENV).ok()?;
+    named.trim().parse().ok().filter(|n| *n > 0)
+}
+
+/// The batch size of a sort that may use `bytes` in all.
+fn batch_within(bytes: u64) -> usize {
+    ((bytes / 16) as usize).clamp(1 << 20, DEFAULT_BATCH_BYTES)
 }
 
 pub fn compare(
@@ -123,26 +127,48 @@ pub(crate) fn compare_after(
     let work = guard.dir();
 
     let mut phases = Phases::new("");
-    let sort = |side: &str, path: &Path, header: &[String]| -> Result<Runs> {
-        stream_into(work, side, path, header, &resolved.compared, opt, budget)
+    let paths = [a_path, b_path];
+    let headers = [&a_header, &b_header];
+    let weigh = Weigh::of(paths, headers, &resolved.compared, opt, budget)?;
+    let weigh = weigh.as_ref();
+    let sort = |side: usize| -> Result<Runs> {
+        let (path, header) = (paths[side], headers[side]);
+        stream_into(
+            work,
+            side,
+            path,
+            header,
+            &resolved.compared,
+            opt,
+            budget,
+            weigh,
+        )
     };
-    let sort_b = || sort("b", b_path, &b_header);
+    let sort_b = || sort(1);
     let (a_runs, b_runs) = if opt.thread_budget() > 1 {
         std::thread::scope(|scope| {
             // Refused a thread, B is sorted here, after A.
             let b = crate::parallel::spawn(scope, &sort_b);
-            let a = sort("a", a_path, &a_header);
+            let a = sort(0);
             let b = b
                 .join()
                 .unwrap_or_else(|_| Err(Error::new("sorting the B file panicked")));
             (a, b)
         })
     } else {
-        (sort("a", a_path, &a_header), sort_b())
+        (sort(0), sort_b())
     };
     let (a_runs, b_runs) = (a_runs?, b_runs?);
     let (a_rows, b_rows) = (a_runs.rows, b_runs.rows);
-    let longest = [a_runs.longest, b_runs.longest];
+    let longest = [a_runs.held.longest, b_runs.held.longest];
+    let held = [a_runs.held, b_runs.held];
+    let mut read_ahead = opt.thread_budget() > 2;
+    if let Some(weigh) = weigh {
+        weigh.refuse_over(held, held)?;
+        // Read ahead only where the budget has the room, which rows longer
+        // than a block can take: read in turn, the merge holds none of it.
+        read_ahead &= weigh.need(held, true) <= weigh.budget;
+    }
     phases.mark("read and sort (2 ways)");
 
     let (ca, cb) = (a_runs.sorted()?, b_runs.sorted()?);
@@ -155,7 +181,9 @@ pub(crate) fn compare_after(
     let exporting = opt.export_dir.is_some();
     let room = ReportRoom::of(
         opt,
-        merge_base([a_path, b_path], [a_rows, b_rows], width, opt),
+        weigh.map_or(room::Base::default(), |weigh| {
+            weigh.merge_base(held, read_ahead, opt)
+        }),
         MERGE_KEEP_16,
         if exporting {
             CELLS_ROWS_16
@@ -164,8 +192,8 @@ pub(crate) fn compare_after(
         },
         [false, exporting, exporting],
     );
-    let mut dup_a = Dups::new(&opt.key, opt.max_rows, opt.row_lists);
-    let mut dup_b = Dups::new(&opt.key, opt.max_rows, opt.row_lists);
+    let dups = || Dups::new(&opt.key, opt.max_rows, opt.row_lists).within(room.as_ref());
+    let (mut dup_a, mut dup_b) = (dups(), dups());
     let mut join = |mut ca: Box<dyn Cursor>, mut cb: Box<dyn Cursor>| {
         merge_join(
             &mut ca,
@@ -181,7 +209,7 @@ pub(crate) fn compare_after(
             room.as_ref(),
         )
     };
-    let merged = if opt.thread_budget() > 2 {
+    let merged = if read_ahead {
         std::thread::scope(|scope| {
             let ca = Ahead::start(scope, ca, width, Block::of(budget, longest[0]))?;
             let cb = Ahead::start(scope, cb, width, Block::of(budget, longest[1]))?;
@@ -191,6 +219,13 @@ pub(crate) fn compare_after(
         join(ca, cb)?
     };
     if let Some(room) = &room {
+        // The duplicate keys' sections are made one after the other, each
+        // one's packed keys going once it is, and in the room the merge's
+        // buffers had.
+        let (a, b) = (dup_a.section_held(), dup_b.section_held());
+        let sections = a.max((a + b).saturating_sub(dup_a.counted));
+        let merge = weigh.map_or(0, |weigh| weigh.after_merge(held, read_ahead));
+        room.hold(sections.saturating_sub(merge));
         room.check()?;
     }
     // The cursors, their runs' buffers and the read-ahead threads are gone
@@ -231,6 +266,422 @@ pub(crate) fn compare_after(
     };
     drop(guard);
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Weighing a stated budget
+// ---------------------------------------------------------------------------
+
+/// What the sort and the merge hold of one file, counted.
+#[derive(Clone, Copy, Debug, Default)]
+struct Side {
+    /// The file's bytes, which a batch's text is sized from.
+    file: usize,
+    /// Its rows and their bytes in the batches, as the batches are cut.
+    rows: usize,
+    packed: usize,
+    /// The most rows of one batch.
+    most: usize,
+    /// The bytes of text its longest row holds, and of its longest record.
+    longest: usize,
+    record: usize,
+    /// What its runs' buffers and heads hold ([`merge_cost`]), once it is
+    /// sorted.
+    merge: usize,
+}
+
+impl Side {
+    /// Counts a batch that has all of its rows.
+    fn batch(&mut self, batch: &Packed) {
+        self.rows = self.rows.saturating_add(batch.len());
+        self.packed = self.packed.saturating_add(batch_size(batch));
+        self.most = self.most.max(batch.len());
+        self.longest = self.longest.max(batch.longest_row());
+    }
+
+    /// Whether the file takes more than one batch of `batch` bytes.
+    fn spills(&self, batch: usize) -> bool {
+        self.packed >= batch
+    }
+
+    /// What a batch holds: its text, sized at once or as long as a row past
+    /// that, and its cells' ends and rows' starts, which double as they fill.
+    fn a_batch(&self, batch: usize, width: usize) -> usize {
+        let text = self.file.min(batch).max(self.longest);
+        text.saturating_add(ends_held(self.most, width))
+    }
+
+    /// What sorting it holds: the batch being filled and the one being
+    /// written, its order, the buffers it is read and written through, and
+    /// the record being read, whose buffer doubles.
+    fn sort(&self, batch: usize, width: usize) -> usize {
+        let batches = if self.spills(batch) { 2 } else { 1 };
+        self.a_batch(batch, width)
+            .saturating_mul(batches)
+            .saturating_add(self.most.saturating_mul(SORT_ROW))
+            .saturating_add(RUN_BUFFER_MAX)
+            .saturating_add(self.record.saturating_add(1).next_power_of_two())
+    }
+
+    /// What it holds once sorted: nothing but its runs' names if it spilled,
+    /// or else its one batch and that one's order. Nothing is certain of a
+    /// file no batch of which was seen.
+    fn sorted(&self, batch: usize, width: usize) -> usize {
+        if self.rows == 0 || self.spills(batch) {
+            return 0;
+        }
+        self.a_batch(batch, width)
+            .saturating_add(self.most.saturating_mul(size_of::<u32>()))
+    }
+
+    /// What merging it holds: its batch, or its runs' buffers and heads and a
+    /// row as it is read back; the row being compared; and the blocks read
+    /// ahead of it, if they are.
+    fn merge(&self, batch: usize, width: usize, ahead: bool) -> usize {
+        let row = self.longest.saturating_add(ends_held(1, width));
+        let from = if self.spills(batch) {
+            let runs = if self.merge > 0 {
+                self.merge
+            } else {
+                batch.max(2 * RUN_BUFFER_MIN + 2 * head_cost(self.longest, width))
+            };
+            runs.saturating_add(row)
+        } else {
+            self.sorted(batch, width)
+        };
+        let blocks = if ahead {
+            Block::of(batch, self.longest).held(width) * AHEAD_BLOCKS
+        } else {
+            0
+        };
+        from.saturating_add(row).saturating_add(blocks)
+    }
+
+    /// The same file in batches of `to` bytes, not `from`.
+    fn in_batches(self, from: usize, to: usize) -> Side {
+        if from == to {
+            return self;
+        }
+        let most = self.most as u128 * to as u128 / from.max(1) as u128 + 1;
+        Side {
+            most: usize::try_from(most).unwrap_or(usize::MAX).min(self.rows),
+            merge: 0,
+            ..self
+        }
+    }
+}
+
+/// What sorting a batch holds for each of its rows ([`sorted_order`]).
+const SORT_ROW: usize = size_of::<u128>() + size_of::<u32>();
+
+/// The bytes a batch is counted at against its budget: its rows, and four a
+/// row for its order.
+fn batch_size(batch: &Packed) -> usize {
+    batch.bytes() + batch.len() * 4
+}
+
+/// What [`Packed`] holds of `rows` rows of `width` cells besides their text:
+/// four bytes a cell and eight a row, in rooms that double as they fill.
+fn ends_held(rows: usize, width: usize) -> usize {
+    let doubled = |least: usize, n: usize| {
+        let mut room = if n == 0 { 0 } else { least.max(4) };
+        while room < n {
+            room = room.saturating_mul(2);
+        }
+        room
+    };
+    let ends = doubled(width, rows.saturating_mul(width));
+    let starts = doubled(1, rows);
+    ends.saturating_mul(4)
+        .saturating_add(starts.saturating_mul(8))
+}
+
+/// A run under a stated budget (`--memory`, `COMPARA_MEMORY`), weighed by what
+/// its sort and its merge hold. All of it is counted from the files and the
+/// options, never asked of the process, so the same files, budget and
+/// `--threads` answer or are refused the same on every machine and in a
+/// library call.
+struct Weigh {
+    budget: u64,
+    /// Whether the budget came from `--memory`, not `COMPARA_MEMORY`.
+    flag: bool,
+    width: usize,
+    /// The threads it starts besides the caller's: B's, and one a file to
+    /// write its batches, whose stacks the merge's read-ahead takes over.
+    /// One, with one thread: the files are sorted in turn.
+    threads: u64,
+    /// The planning estimate the arenas are chosen on, from the files'
+    /// samples, as the command line has it.
+    plan: u64,
+    /// The bytes of a batch in this run.
+    batch: usize,
+    /// What the columns' names and their tallies hold ([`names_held`]).
+    names: u64,
+    /// Each file as its first rows have it: `certain` counts nothing they do
+    /// not show, `likely` takes the rest of the file to be like them.
+    certain: [Side; 2],
+    likely: [Side; 2],
+}
+
+/// What the names of the files' columns hold: in the readers, whose buffers
+/// double, in the lists made of them and with each column's tallies. Measured
+/// on one-row pairs of 20,000 and 40,000 columns, past the rest of
+/// [`Weigh::need_at`]: with names of 10 bytes, 120 B a column of both files and
+/// 4.3 B a byte of their names at one thread; 142 and 7.1 with both files read
+/// at once.
+fn names_held(headers: [&Vec<String>; 2], at_once: bool) -> u64 {
+    let columns = headers.iter().map(|h| h.len() as u64).sum::<u64>();
+    let text = headers.iter().copied().flatten();
+    let text = text.fold(0u64, |sum, name| sum.saturating_add(name.len() as u64 + 1));
+    let (a_column, a_byte) = if at_once { (150, 8) } else { (125, 5) };
+    (columns * a_column).saturating_add(text.saturating_mul(a_byte))
+}
+
+/// What a thread's own arena takes, but for the blocks it keeps once freed:
+/// 0 to 1.1 MB for all three threads together over ten shapes of rows up to
+/// 500 KB.
+const ARENA: u64 = 1 << 20;
+
+/// The longest block an arena may hold: the C library moves the size from
+/// which a block is a mapping of its own up to this, as mapped ones are freed.
+/// So a record's buffer, doubled as it fills, stays with the arena: on rows of
+/// 2 to 16 MB the arenas took 4 to 5.5 times the longest record in all, where
+/// one arena, whose size is set, gives them back.
+const ARENA_BLOCK_MOST: usize = 32 << 20;
+
+/// How much of a file [`Weigh::of`] reads, and how much more, for this many
+/// rows, where they are long.
+const SAMPLE_BYTES: u64 = 64 << 10;
+const SAMPLE_ROWS: usize = 16;
+const SAMPLE_LONG: u64 = 1 << 20;
+
+impl Weigh {
+    /// `None` without a stated budget; the refusal, before either file is
+    /// sorted, where the budget does not hold what is certain to be held.
+    fn of(
+        paths: [&Path; 2],
+        headers: [&Vec<String>; 2],
+        compared: &[String],
+        opt: &Options,
+        batch: usize,
+    ) -> Result<Option<Weigh>> {
+        let Some(budget) = crate::memory::stated(opt.memory) else {
+            return Ok(None);
+        };
+        let [a, b] = [0, 1].map(|side| sampled(paths[side], headers[side], compared, opt, batch));
+        let ((a, like_a), (b, like_b)) = (a?, b?);
+        // As the command line estimates it before either file is read; what
+        // has no estimate there gets one arena, as a run of any size does.
+        let input = |side: usize| crate::memory::input(&paths[side].to_string_lossy()).ok();
+        let plan = input(0).zip(input(1)).map_or(u64::MAX, |(a, b)| {
+            crate::memory::planned([a, b], crate::Engine::SortMerge, opt)
+        });
+        let weigh = Weigh {
+            budget,
+            flag: opt.memory.is_some(),
+            width: opt.key.len() + compared.len(),
+            threads: if opt.thread_budget() > 1 { 3 } else { 1 },
+            plan,
+            batch,
+            names: names_held(headers, opt.thread_budget() > 1),
+            certain: [a, b],
+            likely: [like_a, like_b],
+        };
+        weigh.refuse_over(weigh.certain, weigh.likely)?;
+        Ok(Some(weigh))
+    }
+
+    /// What the run needs under `budget`, in batches of `batch` bytes, holding
+    /// `sides`, and with `ahead`, the merge's read-ahead.
+    fn need_at(&self, budget: u64, batch: usize, sides: [Side; 2], ahead: bool) -> u64 {
+        let [a, b] = sides;
+        let w = self.width;
+        let sort = if self.threads > 1 {
+            a.sort(batch, w).saturating_add(b.sort(batch, w))
+        } else {
+            let then = a.sorted(batch, w).saturating_add(b.sort(batch, w));
+            a.sort(batch, w).max(then)
+        };
+        let merge = a
+            .merge(batch, w, ahead)
+            .saturating_add(b.merge(batch, w, ahead));
+        let threads = self.a_thread(budget, sides).saturating_mul(self.threads);
+        room::PROGRAM
+            .saturating_add(self.names)
+            .saturating_add(threads)
+            .saturating_add(sort.max(merge) as u64)
+    }
+
+    /// What a thread holds under `budget` besides what is counted by name.
+    /// With an arena each, also the longest records' buffers it freed.
+    fn a_thread(&self, budget: u64, sides: [Side; 2]) -> u64 {
+        let shared = crate::memory::thread_need_planned(0, self.plan);
+        if crate::memory::thread_need_planned(budget, self.plan) == shared {
+            return shared;
+        }
+        let record = sides[0].record.max(sides[1].record);
+        let buffer = record.saturating_add(1).next_power_of_two();
+        ARENA.saturating_add(2 * buffer.min(ARENA_BLOCK_MOST) as u64)
+    }
+
+    /// [`Weigh::need_at`] the run's budget.
+    fn need(&self, sides: [Side; 2], ahead: bool) -> u64 {
+        self.need_at(self.budget, self.batch, sides, ahead)
+    }
+
+    /// The least budget over this one, in megabytes, that holds `sides`.
+    fn least(&self, sides: [Side; 2]) -> u64 {
+        let mut mb = (self.budget >> 20) + 1;
+        loop {
+            let budget = mb.saturating_mul(1 << 20);
+            let batch = batch_named().unwrap_or_else(|| batch_within(budget));
+            let sides = sides.map(|side| side.in_batches(self.batch, batch));
+            let need = self.need_at(budget, batch, sides, false).div_ceil(1 << 20);
+            // What a run needs grows with its budget, by a part of it.
+            if need <= mb {
+                return mb;
+            }
+            mb = need;
+        }
+    }
+
+    /// Refuses the run if `sides` take it past the budget, naming one that
+    /// holds `likely`, what the files are taken to hold in all.
+    fn refuse_over(&self, sides: [Side; 2], likely: [Side; 2]) -> Result<()> {
+        let need = self.need(sides, false);
+        if std::env::var_os("COMPARA_PHASES").is_some() {
+            eprintln!(
+                "sortmerge budget: need {need} of {} for {sides:?}",
+                self.budget
+            );
+        }
+        if need <= self.budget {
+            return Ok(());
+        }
+        let least = self.least(likely);
+        Err(Error::input(format!(
+            "comparing these files with the sortmerge engine needs about {least} MB here (two \
+             batches of each file's rows to sort, a merge's buffers, and the program and its \
+             threads), more than the {} budget",
+            crate::source::human(self.budget)
+        ))
+        .with_hint(room::budget_hint(least, None, self.flag)))
+    }
+
+    /// Refuses the run once what file `side` has shown so far takes it past
+    /// the budget: a budget short of a file's long rows is not found out
+    /// after hours of sorting. Only this file's rows are counted, with what
+    /// is certain of the other's, so what is said does not depend on how far
+    /// the other's sort is.
+    fn refuse_side(&self, side: usize, held: Side) -> Result<()> {
+        let mut sides = self.certain;
+        sides[side] = held;
+        let likely = self.likely.map(|like| Side {
+            rows: like.rows.max(held.rows),
+            packed: like.packed.max(held.packed),
+            most: like.most.max(held.most),
+            longest: like.longest.max(held.longest),
+            record: like.record.max(held.record),
+            ..like
+        });
+        self.refuse_over(sides, likely)
+    }
+
+    /// What the merge of `sides` holds besides its lists, the columns' names
+    /// among it.
+    fn merged(&self, sides: [Side; 2], ahead: bool) -> u64 {
+        let merge = sides.iter().fold(0usize, |sum, side| {
+            sum.saturating_add(side.merge(self.batch, self.width, ahead))
+        });
+        self.names.saturating_add(merge as u64)
+    }
+
+    /// The room there is once the merge is done: the share of the budget kept
+    /// for it, or what it held past that, but for the names, held to the end.
+    fn after_merge(&self, sides: [Side; 2], ahead: bool) -> u64 {
+        let kept = self.budget / 16 * MERGE_KEEP_16;
+        kept.max(self.merged(sides, ahead))
+            .saturating_sub(self.names)
+    }
+
+    /// What the merge holds besides its lists and [`MERGE_KEEP_16`], for the
+    /// budget's [`ReportRoom`]: the program's own, and what the merge of
+    /// `sides` takes past that share.
+    fn merge_base(&self, sides: [Side; 2], ahead: bool, opt: &Options) -> room::Base {
+        let kept = self.budget / 16 * MERGE_KEEP_16;
+        // The room counts its own threads, but not the records' buffers.
+        let threads = self
+            .a_thread(self.budget, sides)
+            .saturating_mul(self.threads);
+        let theirs = crate::memory::thread_need_planned(self.budget, self.plan)
+            .saturating_mul(opt.thread_budget() as u64);
+        let input = |side: Side| crate::memory::Input::Text {
+            rows: side.rows as u64,
+            columns: self.width as u64,
+            bytes: side.file as u64,
+        };
+        room::Base {
+            held: room::PROGRAM
+                .saturating_add(self.merged(sides, ahead).saturating_sub(kept))
+                .saturating_add(threads.saturating_sub(theirs)),
+            ..room::Base::default()
+        }
+        .planned(sides.map(input), crate::Engine::SortMerge, opt)
+    }
+}
+
+/// A file as its first rows have it ([`Weigh`]): what they show, and what the
+/// whole file is likely to hold if the rest are like them.
+fn sampled(
+    path: &Path,
+    header: &[String],
+    compared: &[String],
+    opt: &Options,
+    batch: usize,
+) -> Result<(Side, Side)> {
+    let width = opt.key.len() + compared.len();
+    let index = crate::columns::places(header, opt.key.iter().chain(compared))?;
+    let file = std::fs::metadata(path).map_or(0, |m| m.len());
+    let mut rdr = reader(path, opt)?;
+    let mut record = csv::StringRecord::new();
+    let mut certain = Side {
+        file: usize::try_from(file).unwrap_or(usize::MAX),
+        ..Side::default()
+    };
+    let (mut rows, mut packed, mut longest) = (0usize, 0usize, 0usize);
+    let (mut from, mut read) = (None, 0);
+    // A row that cannot be read is the sort's to report, in its order.
+    while (read < SAMPLE_BYTES || (rows < SAMPLE_ROWS && read < SAMPLE_LONG))
+        && crate::engine::native::read_record(&mut rdr, &mut record).unwrap_or(false)
+    {
+        let start = *from.get_or_insert(record.position().map_or(0, |p| p.byte()));
+        read = rdr.position().byte().saturating_sub(start);
+        let text = kept_text(&index, &record, false);
+        (rows, packed) = (rows + 1, packed + text + width * 4 + 12);
+        certain.record = certain.record.max(record.as_slice().len());
+        longest = longest.max(text);
+    }
+    // Trimmed, or its case folded, a cell can be held shorter than it is.
+    if !opt.trim && !opt.ignore_case {
+        certain.longest = longest;
+    }
+    let Some(start) = from else {
+        return Ok((certain, certain));
+    };
+    let of_file = |n: usize| {
+        let body = file.saturating_sub(start);
+        let all = n as u128 * u128::from(body) / u128::from(read.max(1)) + 1;
+        usize::try_from(all).unwrap_or(usize::MAX)
+    };
+    let (all, row) = (of_file(rows), packed / rows);
+    let likely = Side {
+        rows: all,
+        packed: of_file(packed),
+        most: all.min(batch / row.max(1) + 1),
+        longest,
+        ..certain
+    };
+    Ok((certain, likely))
 }
 
 // ---------------------------------------------------------------------------
@@ -284,17 +735,19 @@ fn read_header(path: &Path, opt: &Options) -> Result<Vec<String>> {
 }
 
 /// Streams a file into the sorter, projecting and normalising a row at a time.
+#[allow(clippy::too_many_arguments)]
 fn stream_into(
     work: &WorkDir,
-    side: &str,
+    side: usize,
     path: &Path,
     header: &[String],
     compared: &[String],
     opt: &Options,
     budget: usize,
+    weigh: Option<&Weigh>,
 ) -> Result<Runs> {
     let width = opt.key.len() + compared.len();
-    let dir = Arc::new(work.make_dir(side)?);
+    let dir = Arc::new(work.make_dir(["a", "b"][side])?);
     let index = crate::columns::places(header, opt.key.iter().chain(compared))?;
     let key_size = opt.key.len();
     let halves = room_halves(&index, opt.ignore_case)?;
@@ -357,7 +810,11 @@ fn stream_into(
         let mut here: Option<(Vec<Run>, Vec<u8>)> =
             spiller.is_err().then(|| (Vec::new(), Vec::new()));
 
-        let mut read = || -> Result<(Packed, i64)> {
+        let mut read = || -> Result<(Packed, i64, Side)> {
+            let mut held = Side {
+                file: file_len,
+                ..Side::default()
+            };
             let mut batch = new_batch();
             let mut rows = 0i64;
             let mut sent = false;
@@ -368,35 +825,41 @@ fn stream_into(
             // failed (it says why when it is joined). The one being written
             // is waited for: this batch is not taken before it is done, and a
             // third made meanwhile was held for nothing.
-            let mut hand_over = |batch: &mut Packed, out: &mut usize| -> Result<bool> {
-                let returned = if *out > 0 { back.recv().ok() } else { None };
-                let next = match returned {
-                    Some(b) => {
-                        *out -= 1;
-                        b
+            let mut hand_over =
+                |batch: &mut Packed, out: &mut usize, held: &mut Side| -> Result<bool> {
+                    held.batch(batch);
+                    if let Some(weigh) = weigh {
+                        weigh.refuse_side(side, *held)?;
                     }
-                    None => new_batch(),
-                };
-                let full = std::mem::replace(batch, next);
-                batch.clear();
-                if let Some((spilled, rowbuf)) = here.as_mut() {
-                    let run = spill(&full, spilled.len(), rowbuf)?;
-                    crate::alloc::push(spilled, run, RUN_NAMES)?;
-                    *batch = full;
+                    let returned = if *out > 0 { back.recv().ok() } else { None };
+                    let next = match returned {
+                        Some(b) => {
+                            *out -= 1;
+                            b
+                        }
+                        None => new_batch(),
+                    };
+                    let full = std::mem::replace(batch, next);
                     batch.clear();
-                } else if to_spill.send(full).is_err() {
-                    return Ok(false);
-                } else {
-                    *out += 1;
-                }
-                Ok(true)
-            };
+                    if let Some((spilled, rowbuf)) = here.as_mut() {
+                        let run = spill(&full, spilled.len(), rowbuf)?;
+                        crate::alloc::push(spilled, run, RUN_NAMES)?;
+                        *batch = full;
+                        batch.clear();
+                    } else if to_spill.send(full).is_err() {
+                        return Ok(false);
+                    } else {
+                        *out += 1;
+                    }
+                    Ok(true)
+                };
             let mut rdr = reader(path, opt)?;
             let mut record = csv::StringRecord::new();
             while crate::engine::native::read_record(&mut rdr, &mut record)
                 .map_err(|e| crate::engine::native::read_error(path, e, "sortmerge"))?
             {
                 rows += 1;
+                held.record = held.record.max(record.as_slice().len());
                 // A batch that cannot grow to take the row -- under a heap
                 // limit, `ulimit -d` or a container's -- is spilled as it is,
                 // early, rather than aborting the process. An empty one waits
@@ -411,16 +874,16 @@ fn stream_into(
                     need = kept_text(&index, &record, opt.ignore_case);
                     if !batch.is_empty() && batch.bytes_text().saturating_add(need) > budget {
                         sent = true;
-                        if !hand_over(&mut batch, &mut out)? {
-                            return Ok((batch, rows)); // the spiller says why
+                        if !hand_over(&mut batch, &mut out, &mut held)? {
+                            return Ok((batch, rows, held)); // the spiller says why
                         }
                     }
                 }
                 while !batch.try_room(need) {
                     if !batch.is_empty() {
                         sent = true;
-                        if !hand_over(&mut batch, &mut out)? {
-                            return Ok((batch, rows)); // the spiller says why
+                        if !hand_over(&mut batch, &mut out, &mut held)? {
+                            return Ok((batch, rows, held)); // the spiller says why
                         }
                     } else if out > 0 {
                         match back.recv() {
@@ -429,7 +892,7 @@ fn stream_into(
                                 batch = b;
                                 batch.clear();
                             }
-                            Err(_) => return Ok((batch, rows)),
+                            Err(_) => return Ok((batch, rows, held)),
                         }
                     } else {
                         return Err(no_room_to_sort(need, width));
@@ -437,13 +900,14 @@ fn stream_into(
                 }
                 batch
                     .push_normalised(index.iter().map(|at| at.and_then(|i| record.get(i))), opt)?;
-                if batch.bytes() + batch.len() * 4 >= budget {
+                if batch_size(&batch) >= budget {
                     sent = true;
-                    if !hand_over(&mut batch, &mut out)? {
+                    if !hand_over(&mut batch, &mut out, &mut held)? {
                         break; // the spiller failed, and says why below
                     }
                 }
             }
+            held.batch(&batch);
             // Once anything has spilled, the rest is one more run; a file that
             // never filled a batch stays in memory and is sorted here.
             if sent && !batch.is_empty() {
@@ -455,7 +919,7 @@ fn stream_into(
                     let _ = to_spill.send(rest);
                 }
             }
-            Ok((batch, rows))
+            Ok((batch, rows, held))
         };
         let got = read();
         drop(to_spill);
@@ -471,7 +935,7 @@ fn stream_into(
         // room taken (the 2M-row pair was refused a run's buffer at 13-20 MB
         // of heap with them held).
         while back.try_recv().is_ok() {}
-        let (last, rows) = got?;
+        let (last, rows, mut held) = got?;
         // Here rather than when the merge starts, so the two files' passes,
         // if they need any, run at once as their sorts did.
         let merge_budget = budget;
@@ -481,7 +945,7 @@ fn stream_into(
         } else {
             Vec::new()
         };
-        let longest = longest_of(&spilled).max(last.longest_row());
+        held.merge = merge_cost(merge_budget, &spilled, width);
         Ok(Runs {
             width,
             key_size,
@@ -490,7 +954,7 @@ fn stream_into(
             last,
             order,
             rows,
-            longest,
+            held,
             merge_budget,
         })
     })
@@ -623,11 +1087,6 @@ struct Run {
     longest: usize,
 }
 
-/// The bytes of text the longest row of `runs` holds.
-fn longest_of(runs: &[Run]) -> usize {
-    runs.iter().map(|run| run.longest).max().unwrap_or(0)
-}
-
 /// One file, sorted: the runs spilled to disk, or the one batch it took and
 /// that batch's order.
 struct Runs {
@@ -639,8 +1098,8 @@ struct Runs {
     last: Packed,
     order: Vec<u32>,
     rows: i64,
-    /// The bytes of text its longest row holds.
-    longest: usize,
+    /// What was held of it, and will be, as counted.
+    held: Side,
     /// What the merge may spend on its read buffers: a batch's worth. The
     /// sort holds none once it is done, but the other file may still be
     /// sorting, with two of its own, while this one merges in passes.
@@ -706,6 +1165,14 @@ fn run_buffer(budget: usize, runs: &[Run], width: usize, more: usize) -> usize {
     let files = (runs.len() + more).max(1);
     (budget.saturating_sub(heads) / files).clamp(RUN_BUFFER_MIN, RUN_BUFFER_MAX)
         & !(RUN_BUFFER_MIN - 1)
+}
+
+/// What a merge of `runs` holds: each one's buffer and head.
+fn merge_cost(budget: usize, runs: &[Run], width: usize) -> usize {
+    let buffer = run_buffer(budget, runs, width, 0);
+    runs.iter().fold(0usize, |sum, run| {
+        sum.saturating_add(buffer + head_cost(run.longest, width))
+    })
 }
 
 /// Merges runs into one, in order, until those left fit one merge: until
@@ -896,13 +1363,19 @@ struct Block {
 
 impl Block {
     /// The blocks of a file whose longest row holds `longest` bytes of text,
-    /// sorted in batches of `batch` bytes: all of them hold a batch at most,
-    /// as the ends and starts of their rows are in rooms that double.
+    /// sorted in batches of `batch` bytes: all of them hold a batch at most.
     fn of(batch: usize, longest: usize) -> Self {
         Block {
             bytes: batch / (2 * AHEAD_BLOCKS),
             longest,
         }
+    }
+
+    /// The most a block holds: twice its bytes, since the ends and starts of
+    /// its rows are in rooms that double, or its one long row.
+    fn held(self, width: usize) -> usize {
+        let row = self.longest.saturating_add(ends_held(1, width));
+        self.bytes.saturating_mul(2).max(row)
     }
 }
 
@@ -1139,7 +1612,7 @@ impl MergeCursor {
         // The room rows are read back into, sized for the longest: grown by
         // the rows, it doubled past it. One past a megabyte is read a step at
         // a time. Where there is no room, the first row says so.
-        let longest = longest_of(runs);
+        let longest = runs.iter().map(|run| run.longest).max().unwrap_or(0);
         let whole = longest.saturating_add(row_lengths_most(width, longest));
         let _ = c.scratch.try_reserve_exact(whole.min(LONG_ROW_STEP));
         // Taken whole and checked: a thousand runs' heads are 80 KB, and
@@ -1566,39 +2039,10 @@ mod run_format {
 
 /// The share of a stated budget the merge's buffers take, in sixteenths:
 /// each side's batch or its runs' read buffers, a sixteenth of the budget
-/// each ([`batch_bytes`]), and as much again while a batch grows.
+/// each ([`batch_bytes`]), and as much again for a batch's order or the blocks
+/// read ahead of its runs. What they take past it is counted beside it
+/// ([`Weigh::merge_base`]).
 const MERGE_KEEP_16: u64 = 4;
-
-/// What the merge holds besides its lists and [`MERGE_KEEP_16`], for a stated
-/// budget's [`ReportRoom`], counted from the inputs: the program's own, and
-/// with read-ahead threads ([`Ahead`]) each side's blocks of rows, at the
-/// files' bytes a row packed. Nothing without a stated budget.
-fn merge_base(paths: [&Path; 2], rows: [i64; 2], width: usize, opt: &Options) -> room::Base {
-    if crate::memory::stated(opt.memory).is_none() {
-        return room::Base::default();
-    }
-    let threads = opt.thread_budget();
-    let sizes = paths.map(|p| std::fs::metadata(p).map_or(0, |m| m.len()));
-    let counts = rows.map(|n| u64::try_from(n).unwrap_or(0));
-    let bytes = sizes[0].saturating_add(sizes[1]);
-    let rows = counts[0].saturating_add(counts[1]).max(1);
-    let row = (bytes / rows).saturating_add(row_bytes(0, width) as u64);
-    let ahead = if threads > 2 {
-        row.saturating_mul(2 * (AHEAD_BLOCKS + 2) as u64 * AHEAD_ROWS as u64)
-    } else {
-        0
-    };
-    let input = |side: usize| crate::memory::Input::Text {
-        rows: counts[side],
-        columns: width as u64,
-        bytes: sizes[side],
-    };
-    room::Base {
-        held: room::PROGRAM.saturating_add(ahead),
-        ..room::Base::default()
-    }
-    .planned([input(0), input(1)], crate::Engine::SortMerge, opt)
-}
 
 /// Walks two sorted cursors and builds the finished join.
 ///
@@ -2661,6 +3105,10 @@ struct Dups {
     best: std::collections::BinaryHeap<(std::cmp::Reverse<i64>, u32)>,
     keys: i64,
     rows: i64,
+    /// The stated budget it is counted in, if any, and the bytes counted: the
+    /// most it held.
+    room: Option<Arc<ReportRoom>>,
+    counted: u64,
 }
 
 /// What the duplicate-key report is, in a refusal, and the way out it has.
@@ -2678,7 +3126,23 @@ impl Dups {
             best: std::collections::BinaryHeap::new(),
             keys: 0,
             rows: 0,
+            room: None,
+            counted: 0,
         }
+    }
+
+    /// The same list, what it holds counted in `room`, if any.
+    fn within(mut self, room: Option<&Arc<ReportRoom>>) -> Self {
+        self.room = room.cloned();
+        self
+    }
+
+    /// What its section holds: a row of values a key, the count beside them.
+    fn section_held(&self) -> u64 {
+        let rows = self.best.len().min(self.cap);
+        // A block of its own each, 16 bytes more than what is asked for.
+        let row = size_of::<Vec<Cell>>() + 16 + (self.key_size + 1) * (size_of::<Cell>() + 16);
+        (rows * row + self.held.bytes_text().min(rows * self.held.longest_row())) as u64
     }
 
     fn refusal(bytes: usize) -> Error {
@@ -2735,6 +3199,14 @@ impl Dups {
             }
         } else {
             self.best.push(dup);
+        }
+        if let Some(room) = &self.room {
+            let slots = self.best.capacity() * size_of::<(i64, u32)>();
+            let held = (self.held.held() + slots) as u64;
+            if held > self.counted {
+                room.hold(held - self.counted);
+                self.counted = held;
+            }
         }
         Ok(())
     }

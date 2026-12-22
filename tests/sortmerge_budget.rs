@@ -1,12 +1,14 @@
 //! Under a stated budget (`--memory`) `sortmerge` holds the budget it answers
-//! under, whatever the length of the rows.
+//! under, whatever the length of the rows, and refuses the budget it cannot
+//! hold with one it can.
 //!
-//! What it reads ahead of its merge was cut in blocks of 4,096 rows, however
-//! long: rows of 10 KB took 264 MB of it under an 8 MB budget at four threads.
+//! What it reads ahead of its merge, and the rows its sorted runs hold at
+//! their heads, were counted in rows. Rows of 10 KB took 264 MB of
+//! read-ahead under an 8 MB budget at four threads.
 #![cfg(target_os = "linux")]
 
 use std::io::{BufWriter, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 struct Scratch(PathBuf);
@@ -91,6 +93,103 @@ fn watched(mut command: Command) -> (i32, String, String, u64) {
     )
 }
 
+/// The first budget a refusal names.
+fn named_memory(said: &str) -> Option<String> {
+    let at = said.find("`--memory ")? + "`--memory ".len();
+    Some(said[at..].split('`').next()?.to_string())
+}
+
+/// The summary's counts, without the engine and the time.
+fn counts(summary: &str) -> String {
+    let line = summary.lines().find(|l| l.contains("matched"));
+    let line = line.unwrap_or_default();
+    line.split("| engine").next().unwrap_or(line).to_string()
+}
+
+fn exported(dir: &Path) -> Vec<u8> {
+    std::fs::read(dir.join("changed.csv")).expect("the export")
+}
+
+/// From a budget too small, the budget each refusal names, until one answers:
+/// what the run then holds is within it, and it answers under a heap limit
+/// there too, with the counts and the export of a run with no budget.
+#[test]
+fn a_sort_merge_holds_the_budget_it_answers_under() {
+    let scratch = Scratch::new("long");
+    // Rows of 10 KB; rows of 100 KB, whose runs' heads outgrow a batch; rows
+    // of 1 MB, each as long as a batch; and 20,000 columns, whose names are
+    // most of what is held; and rows of 8 MB, whose freed buffers a thread's
+    // own arena keeps.
+    for (rows, cells, length) in [
+        (4_000, 20, 500),
+        (400, 4, 25_000),
+        (40, 4, 250_000),
+        (50, 20_000, 1),
+        (6, 1, 8_000_000),
+    ] {
+        let pair = scratch.pair(rows, cells, length, "\n");
+        let out = scratch.0.join("x");
+        let export = out.to_string_lossy().into_owned();
+        let free = compara(&pair, &["--engine", "turbo", "--export-dir", &export])
+            .output()
+            .expect("compara runs");
+        assert_eq!(free.status.code(), Some(1));
+        let (want, want_export) = (
+            counts(&String::from_utf8_lossy(&free.stdout)),
+            exported(&out),
+        );
+        for threads in ["1", "4"] {
+            let case = format!("rows of {} bytes, {threads} threads", cells * length);
+            let mut memory = "2M".to_string();
+            for tries in 0.. {
+                let _ = std::fs::remove_dir_all(&out);
+                let args = [
+                    "--engine",
+                    "sortmerge",
+                    "--threads",
+                    threads,
+                    "--memory",
+                    &memory,
+                    "--export-dir",
+                    &export,
+                ];
+                let (code, summary, said, held) = watched(compara(&pair, &args));
+                if code == 2 {
+                    assert!(tries < 3, "{case}: {said}");
+                    memory = named_memory(&said).unwrap_or_else(|| panic!("{case}: {said}"));
+                    continue;
+                }
+                assert_eq!(code, 1, "{case}: {said}");
+                let mb: u64 = memory.trim_end_matches('M').parse().expect("a named size");
+                assert!(
+                    held <= mb * 1024,
+                    "{case}: answered under --memory {memory} holding {held} KB"
+                );
+                assert_eq!(counts(&summary), want, "{case}");
+                assert!(exported(&out) == want_export, "{case}: another export");
+                let limited = Command::new("sh")
+                    .arg("-c")
+                    .arg(format!(
+                        "ulimit -d {}; exec \"$0\" \"$@\"",
+                        mb.max(10) * 1024
+                    ))
+                    .arg(env!("CARGO_BIN_EXE_compara"))
+                    .arg("compare")
+                    .args(&pair)
+                    .args(["-k", "id"])
+                    .args(args)
+                    .env("COMPARA_CONTAIN", "0")
+                    .env_remove("COMPARA_MEMORY")
+                    .output()
+                    .expect("compara runs");
+                let said = String::from_utf8_lossy(&limited.stderr);
+                assert_eq!(limited.status.code(), Some(1), "{case}: {said}");
+                break;
+            }
+        }
+    }
+}
+
 /// `auto` hands a file whose lines end in a carriage return alone to
 /// `sortmerge`, with the budget it was given: that run holds it too.
 #[test]
@@ -106,5 +205,42 @@ fn auto_holds_its_budget_where_sortmerge_reads_the_file() {
             held <= 24 * 1024,
             "{threads} threads: answered under --memory 24M holding {held} KB"
         );
+    }
+}
+
+/// A report's lists of repeated keys are counted in its budget as its other
+/// lists are: keys far longer than the rest of their rows, each of them twice.
+#[test]
+fn a_report_of_long_repeated_keys_holds_the_budget_it_answers_under() {
+    let scratch = Scratch::new("repeated");
+    let pair = ['a', 'b'].map(|last| {
+        let path = scratch.0.join(format!("{last}.csv"));
+        let mut text = String::from("id,v\n");
+        for r in 0..60_000 {
+            text.push_str(&format!("{}{:06},{r}{last}\n", "k".repeat(300), r / 2));
+        }
+        std::fs::write(&path, text).expect("a fixture");
+        path
+    });
+    let report = scratch.0.join("r.html").to_string_lossy().into_owned();
+    for threads in ["1", "4"] {
+        let mut memory = "16M".to_string();
+        for tries in 0.. {
+            let args = ["--engine", "sortmerge", "--threads", threads, "-o", &report];
+            let args = [&args[..], &["--memory", &memory]].concat();
+            let (code, _, said, held) = watched(compara(&pair, &args));
+            if code == 2 {
+                assert!(tries < 3, "{threads} threads: {said}");
+                memory = named_memory(&said).unwrap_or_else(|| panic!("{said}"));
+                continue;
+            }
+            assert_eq!(code, 1, "{threads} threads: {said}");
+            let mb: u64 = memory.trim_end_matches('M').parse().expect("a named size");
+            assert!(
+                held <= mb * 1024,
+                "{threads} threads: answered under --memory {memory} holding {held} KB"
+            );
+            break;
+        }
     }
 }
