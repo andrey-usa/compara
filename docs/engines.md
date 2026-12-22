@@ -145,7 +145,8 @@ take the run past the budget is refused once every column is counted,
 naming the budget it needs, rather than answered over it. A budget, like a heap limit, under twice what the run is estimated
 to need has every thread share one malloc arena and run on a smaller stack,
 so it counts half a megabyte a thread, where an arena each counts four. A column the two files store as
-different types, or with an encoding or page outside PLAIN, dictionary and v1
-pages, goes the row-by-row way instead, with the same answer. A file
+different types, or in an encoding other than PLAIN, dictionary and, for
+booleans, RLE, goes the row-by-row way instead, with the same answer; data
+pages v1 and v2 are read either way. A file
 compressed with LZO or Brotli is read by neither way: the refusal names the
 file and the codecs to recompress it with.

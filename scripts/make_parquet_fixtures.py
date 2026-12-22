@@ -191,8 +191,10 @@ def main(argv):
 
     table_a, table_b = pa.table(a), pa.table(b)
 
-    def write(name, table, **kwargs):
-        pq.write_table(table, record(os.path.join(out_dir, name)), **kwargs)
+    def write(name, table, data_page_version="1.0", **kwargs):
+        # Said, not left to pyarrow: its default was 1.0 and is 2.0 since 27.
+        pq.write_table(table, record(os.path.join(out_dir, name)),
+                       data_page_version=data_page_version, **kwargs)
 
     # One file per writer decision the reader has to survive.
     write("a_dict_snappy.parquet", table_a, compression="snappy", use_dictionary=True)
@@ -207,6 +209,16 @@ def main(argv):
           column_encoding={"id": "DELTA_BYTE_ARRAY", "status": "DELTA_LENGTH_BYTE_ARRAY",
                            "amount": "DELTA_BYTE_ARRAY", "note": "DELTA_LENGTH_BYTE_ARRAY",
                            "maybe": "DELTA_BYTE_ARRAY"})
+    # Version 2 pages as pyarrow writes them by default since 27: dictionary
+    # pages and snappy, a page left uncompressed where that saves nothing. And
+    # plain values under zstd, and under snappy where most pages save too little
+    # to be compressed, several row groups of each.
+    write("a_dict_v2.parquet", table_a, compression="snappy", use_dictionary=True,
+          data_page_version="2.0")
+    write("a_plain_v2.parquet", table_a, compression="zstd", use_dictionary=False,
+          data_page_version="2.0", row_group_size=64)
+    write("a_mostly_raw_v2.parquet", table_a, compression="snappy", use_dictionary=False,
+          data_page_version="2.0", row_group_size=64, min_compression_savings=0.6)
     # The same two encodings on version-1 pages, one per file, every text column
     # in it: a reader may stop at the first column it declines, so each encoding
     # has a file of its own.
@@ -233,6 +245,8 @@ def main(argv):
     for name, changed in (("sparse_a.parquet", False), ("sparse_b.parquet", True)):
         write(name, sparse(changed), compression="snappy", use_dictionary=True,
               data_page_version="1.0", row_group_size=30)
+    write("sparse_a_v2.parquet", sparse(False), compression="snappy", use_dictionary=True,
+          data_page_version="2.0", row_group_size=30)
 
     # The typed columns: every one of these has to become the text a CSV of the
     # same data would hold. `typed.csv` is that text, written from the same
@@ -309,6 +323,12 @@ def main(argv):
     # And zstd with dictionary pages, which is what polars writes by default.
     write("words_a_zstd.parquet", words_a, compression="zstd", row_group_size=150)
     write("words_b_zstd.parquet", words_b, compression="zstd", row_group_size=150)
+    # Version-2 pages, dictionary and plain: `flag` is stored as runs in them.
+    for side, table in (("a", words_a), ("b", words_b)):
+        write(f"words_{side}_v2.parquet", table, compression="snappy", row_group_size=150,
+              data_page_version="2.0")
+        write(f"words_{side}_plain_v2.parquet", table, compression="none", use_dictionary=False,
+              store_decimal_as_integer=True, data_page_version="2.0")
     # The same B with one column stored wider, which the columnar path does not
     # compare word for word with A's.
     write("words_b_wider.parquet", words_b.cast(schema.set(3, pa.field("small", pa.int64()))),

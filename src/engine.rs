@@ -207,7 +207,7 @@ fn run(
                 .map_err(|e| e.context_unless_input(stage.context(true)));
         }
         // The columnar path reads a narrow slice of Parquet on purpose -- PLAIN
-        // and dictionary v1 pages of byte arrays and word-sized types -- and
+        // and dictionary pages of byte arrays and word-sized types -- and
         // everything outside it used to come back as a flat refusal, from a
         // binary carrying a second reader that handles more. A real
         // file (NYC TLC trip data, zstd) was turned away by it, and naming

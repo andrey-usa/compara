@@ -472,7 +472,7 @@ fn the_report_names_the_path_that_ran() {
 /// It used to fall through to `turbo`, which was itself the fix for an NYC TLC
 /// trip-data file, zstd, turned away with "only uncompressed and snappy
 /// parquet are read here" by a build that read zstd perfectly well through
-/// `turbo`. What still falls through, version-2 pages, is held to that in
+/// `turbo`. What still falls through, the delta encodings, is held to that in
 /// tests/formats.rs.
 #[test]
 fn a_zstd_pair_is_read_on_the_columnar_path() {
@@ -826,7 +826,7 @@ fn a_parquet_value_longer_than_a_field_is_refused_not_read_as_absent() {
 enum Stored {
     /// BYTE_ARRAY, PLAIN, on a version-1 data page: the columnar path reads it.
     Plain,
-    /// BYTE_ARRAY, PLAIN, on a version-2 data page.
+    /// BYTE_ARRAY, PLAIN, on a version-2 data page: read there too.
     PlainV2,
     /// BYTE_ARRAY, DELTA_LENGTH_BYTE_ARRAY, on a version-1 page.
     DeltaLength,
@@ -1070,14 +1070,15 @@ fn raw_parquet(path: &Path, columns: [(Stored, &[&str]); 2], codec: i32) {
     std::fs::write(path, file).unwrap();
 }
 
-/// A pair the columnar path declines -- for a text column's encoding or page
-/// version, a word column's encoding, or a column stored as neither text nor
-/// one word-sized type in both files -- goes to `turbo` under `auto`, and when
+/// A pair the columnar path declines -- for a text column's encoding, a word
+/// column's, or a column stored as neither text nor one word-sized type in
+/// both files -- goes to `turbo` under `auto`, and when
 /// `turbo` then refuses it for a value longer than a field, that refusal is
 /// said alone: it names the column and the length and says to leave the column
 /// out, where the columnar half ("only PLAIN and dictionary parquet encodings
 /// are read here") said nothing anyone could act on. It is word for word what
-/// a named `turbo` says. A pair neither reader can read for what it is (a
+/// a named `turbo` says, and what the columnar path says of a version-2 page,
+/// which it reads itself. A pair neither reader can read for what it is (a
 /// codec) still says both.
 #[test]
 fn a_long_value_the_columnar_path_declines_is_refused_by_turbo_alone() {
@@ -1162,7 +1163,8 @@ fn a_long_value_the_columnar_path_declines_is_refused_by_turbo_alone() {
         // What it says to do works: without the column, turbo answers.
         let r = compare(&a, &b, &mut opt(Engine::Auto, true)).expect("compared without v");
         assert_eq!(r.counts.changed, 0, "{what}, v ignored");
-        // And the same pair with short values is read, by turbo, and differs.
+        // And the same pair with short values is read, by turbo where the
+        // columnar path declines it, and differs.
         // Nine bytes, so a fixed-length column is not one the columnar path
         // reads as a word.
         let sa = dir.join(format!("{what}-short-a.parquet"));
@@ -1179,7 +1181,14 @@ fn a_long_value_the_columnar_path_declines_is_refused_by_turbo_alone() {
         let r = compare(&sa, &sb, &mut opt(Engine::Auto, false)).expect("short values are read");
         assert_eq!(
             (r.meta.engine.as_str(), r.counts.changed),
-            ("turbo", 1),
+            (
+                if what == "page v2" {
+                    "parquet"
+                } else {
+                    "turbo"
+                },
+                1
+            ),
             "{what}, short values"
         );
         for p in [a, b, sa, sb] {

@@ -6,7 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `auto` compares Parquet files with version-2 data pages on the columnar
+  path, where it handed every one of them to `turbo`: pyarrow 27 writes them
+  by default. A pair of pyarrow's with a million rows a side takes 2.7 times
+  (text) to 10 times (dates and timestamps) fewer instructions, what the same
+  pair with version-1 pages takes. Pages a writer leaves uncompressed in a
+  compressed column are read too, and booleans stored as runs, as pyarrow
+  stores them in these pages. The delta encodings still go to `turbo`. The
+  answers are the same.
+
 ### Fixed
+
+- A version-2 Parquet page is held to its header by every reader: `turbo`
+  took a negative length of its levels for none, did not check the size of
+  values the header calls uncompressed, nor the length before booleans stored
+  as runs, and could answer from misread values. Arrow before 3.0 wrote
+  compressed values under a header that calls them uncompressed; such a file
+  is now refused. A page of nulls alone that stores nothing for its values is
+  read, where a compressed column of them was refused.
 
 - `auto` and `turbo` on Parquet files under a stated budget (`--memory`,
   `COMPARA_MEMORY`) counted each thread an arena of its own from a budget

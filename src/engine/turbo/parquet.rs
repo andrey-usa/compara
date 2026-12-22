@@ -26,7 +26,6 @@
 //! and timestamps ISO 8601. A Parquet file compares against a CSV of the same
 //! data exactly when the CSV spells its values that way.
 
-use std::borrow::Cow;
 use std::path::Path;
 
 use super::codec::{Codec, decompress};
@@ -37,6 +36,7 @@ use super::thrift::{self, kind};
 use crate::alloc;
 use crate::columns::Typed;
 use crate::error::{Error, Result};
+use crate::parquet::{PageHead, length_prefixed, read_page_head};
 
 const MAGIC: &[u8; 4] = b"PAR1";
 
@@ -584,21 +584,22 @@ impl Reader {
         // The text a page of whole values holds: its size, less the length
         // before each value of a byte array.
         let lengths = info.physical == Physical::ByteArray;
-        let text = |header: &PageHeader| {
-            if lengths {
-                header.uncompressed.saturating_sub(4 * header.num_values) as u64
+        let text = |header: &PageHead| {
+            let lengths = if lengths {
+                4 * header.num_values as u64
             } else {
-                header.uncompressed as u64
-            }
+                0
+            };
+            (header.uncompressed as u64).saturating_sub(lengths)
         };
         let (mut at, mut seen, mut bound, mut exact) = (start, 0i64, 0u64, 0u64);
         while at < end && seen < chunk.num_values {
-            let Ok(header) = read_page_header(data, at) else {
+            let Ok(header) = read_page_head(data, at, &self.path) else {
                 return (footer_bound(chunk, info), 0);
             };
-            at = header.body_at.saturating_add(header.compressed);
+            at = header.after.saturating_add(header.compressed as usize);
             let values = header.num_values as u64;
-            let (page, certain) = match header.kind {
+            let (page, certain) = match header.ty {
                 2 => match widest {
                     // A dictionary has no nulls: every entry is there whole.
                     None => (text(&header), true),
@@ -1021,104 +1022,6 @@ fn read_column_chunk(r: &mut thrift::Reader) -> Result<Chunk> {
 // The pages
 // ---------------------------------------------------------------------------
 
-/// One page's header, and where its bytes begin.
-struct PageHeader {
-    kind: i32,
-    uncompressed: usize,
-    compressed: usize,
-    num_values: usize,
-    encoding: i32,
-    /// Version 2 keeps its levels outside the compressed part.
-    v2_def_bytes: usize,
-    v2_rep_bytes: usize,
-    v2_compressed: bool,
-    body_at: usize,
-}
-
-fn read_page_header(data: &[u8], at: usize) -> Result<PageHeader> {
-    let mut r = thrift::Reader::new(&data[at..]);
-    let mut h = PageHeader {
-        kind: 0,
-        uncompressed: 0,
-        compressed: 0,
-        num_values: 0,
-        encoding: 0,
-        v2_def_bytes: 0,
-        v2_rep_bytes: 0,
-        v2_compressed: true,
-        body_at: 0,
-    };
-    r.read_struct(|r, f| match f.id {
-        1 => {
-            h.kind = r.i32()?;
-            Ok(true)
-        }
-        2 => {
-            h.uncompressed = r.i32()?.max(0) as usize;
-            Ok(true)
-        }
-        3 => {
-            h.compressed = r.i32()?.max(0) as usize;
-            Ok(true)
-        }
-        5 | 7 => {
-            // Data page v1 and dictionary page: both carry a count and an
-            // encoding in the same two field ids.
-            r.read_struct(|r, g| match g.id {
-                1 => {
-                    h.num_values = r.i32()?.max(0) as usize;
-                    Ok(true)
-                }
-                2 => {
-                    h.encoding = r.i32()?;
-                    Ok(true)
-                }
-                _ => Ok(false),
-            })?;
-            Ok(true)
-        }
-        8 => {
-            r.read_struct(|r, g| match g.id {
-                1 => {
-                    h.num_values = r.i32()?.max(0) as usize;
-                    Ok(true)
-                }
-                4 => {
-                    h.encoding = r.i32()?;
-                    Ok(true)
-                }
-                5 => {
-                    h.v2_def_bytes = r.i32()?.max(0) as usize;
-                    Ok(true)
-                }
-                6 => {
-                    h.v2_rep_bytes = r.i32()?.max(0) as usize;
-                    Ok(true)
-                }
-                7 => {
-                    h.v2_compressed = matches!(g.kind, kind::TRUE);
-                    if !matches!(g.kind, kind::TRUE | kind::FALSE) {
-                        h.v2_compressed = r.i32()? != 0;
-                    }
-                    Ok(true)
-                }
-                _ => Ok(false),
-            })?;
-            Ok(true)
-        }
-        _ => Ok(false),
-    })?;
-    h.body_at = at + r.position();
-    if let Some(refusal) = crate::source::page_bomb(
-        h.num_values as u64,
-        h.uncompressed as u64,
-        h.compressed as u64,
-    ) {
-        return Err(Error::new(refusal));
-    }
-    Ok(h)
-}
-
 impl Reader {
     /// Decodes one column across every row group into a field per row.
     fn decode_column(&self, leaf: usize, limit: usize) -> Result<Decoded> {
@@ -1170,18 +1073,19 @@ impl Reader {
             };
 
             while at < end && seen < chunk.num_values {
-                let header = read_page_header(data, at)?;
+                let header = read_page_head(data, at, &self.path)?;
+                let next = header.after.saturating_add(header.compressed as usize);
                 let body = data
-                    .get(header.body_at..header.body_at + header.compressed)
+                    .get(header.after..next)
                     .ok_or_else(|| Error::new("a Parquet page runs past the end of the file"))?;
-                at = header.body_at + header.compressed;
+                at = next;
 
-                match header.kind {
+                match header.ty {
                     2 => {
-                        let page = decompress(chunk.codec, body, header.uncompressed)?;
+                        let page = decompress(chunk.codec, body, header.uncompressed as usize)?;
                         dictionary = decode_dictionary(
                             &page,
-                            header.num_values,
+                            header.num_values as usize,
                             info,
                             &mut out.arena,
                             &mut scratch,
@@ -1225,7 +1129,7 @@ impl Reader {
     #[allow(clippy::too_many_arguments)]
     fn decode_data_page(
         &self,
-        header: &PageHeader,
+        header: &PageHead,
         body: &[u8],
         chunk: &Chunk,
         info: &ColumnInfo,
@@ -1237,49 +1141,23 @@ impl Reader {
         // values are decompressed; version 1 compresses the whole page. The
         // levels and values are slices of the page: an uncompressed page is
         // the file's own bytes, and neither part is copied out of it.
-        let page;
-        let (levels, values): (&[u8], &[u8]) = if header.kind == 3 {
-            let level_bytes = header.v2_def_bytes + header.v2_rep_bytes;
-            let levels = body
-                .get(..level_bytes)
-                .ok_or_else(|| Error::new("a Parquet v2 page is shorter than its levels"))?;
-            let rest = &body[level_bytes..];
-            page = if header.v2_compressed && chunk.codec != Codec::None {
-                let expected = header
-                    .uncompressed
-                    .checked_sub(level_bytes)
-                    .ok_or_else(|| {
-                        Error::new("a Parquet v2 page's levels are longer than the whole page")
-                    })?;
-                decompress(chunk.codec, rest, expected)?
-            } else {
-                Cow::Borrowed(rest)
-            };
-            (&levels[header.v2_rep_bytes..], &page[..])
-        } else {
-            page = decompress(chunk.codec, body, header.uncompressed)?;
-            if info.max_def_level == 0 {
-                (&[], &page[..])
-            } else {
+        let parts = header.parts(body, chunk.codec, &self.path)?;
+        let page = decompress(parts.codec, parts.body, parts.expanded as usize)?;
+        let (levels, values): (&[u8], &[u8]) = match parts.levels {
+            Some(levels) => (levels, &page[..]),
+            None if info.max_def_level == 0 => (&[], &page[..]),
+            None => {
                 // Version 1 prefixes its level data with a four-byte length.
-                let n = u32::from_le_bytes(
-                    page.get(..4)
-                        .ok_or_else(|| {
-                            Error::new("a Parquet page is shorter than its level header")
-                        })?
-                        .try_into()
-                        .expect("four bytes"),
-                ) as usize;
-                let levels = page
-                    .get(4..4 + n)
+                let levels = length_prefixed(&page)
                     .ok_or_else(|| Error::new("a Parquet page is shorter than its levels"))?;
-                (levels, &page[4 + n..])
+                (levels, &page[4 + levels.len()..])
             }
         };
 
         // Which rows have a value at all, and how many values the page holds.
-        let mut present = alloc::filled(true, header.num_values, "the page's null flags")?;
-        let mut wanted = header.num_values;
+        let count = header.num_values as usize;
+        let mut present = alloc::filled(true, count, "the page's null flags")?;
+        let mut wanted = count;
         if info.max_def_level > 0 {
             let mut hybrid = Hybrid::new(levels, bit_width(info.max_def_level as u32));
             wanted = 0;
@@ -1297,14 +1175,14 @@ impl Reader {
             dictionary,
             &mut out.arena,
             scratch,
-        )?;
-        values.reverse(); // popped from the back, which is the front of the page
+        )?
+        .into_iter();
         // Sized from the footer's row count, so this only grows for a file
         // whose pages hold more values than its row groups say.
         alloc::room(&mut out.fields, present.len(), FIELDS)?;
         for slot in present {
             out.fields.push(if slot {
-                values.pop().ok_or_else(|| {
+                values.next().ok_or_else(|| {
                     Error::new("a Parquet page holds fewer values than its levels promise")
                 })?
             } else {
@@ -1330,7 +1208,7 @@ fn decode_dictionary(
 #[allow(clippy::too_many_arguments)]
 fn decode_values(
     data: &[u8],
-    encoding: i32,
+    encoding: i64,
     count: usize,
     info: &ColumnInfo,
     dictionary: &[Field],
@@ -1359,9 +1237,15 @@ fn decode_values(
             }
             Ok(out)
         }
-        3 => {
-            // RLE, which in a data page means booleans.
-            let mut hybrid = Hybrid::new(&data[4.min(data.len())..], 1);
+        3 if info.physical == Physical::Boolean => {
+            // RLE, which in a data page means booleans, behind their length.
+            // A page of nulls alone may have neither.
+            let runs = match length_prefixed(data) {
+                Some(runs) => runs,
+                None if count == 0 => &[],
+                None => return Err(Error::new("a Parquet page is shorter than its booleans")),
+            };
+            let mut hybrid = Hybrid::new(runs, 1);
             let mut out = alloc::sized(count, "the values of a Parquet page")?;
             for _ in 0..count {
                 out.push(push_bool(arena, hybrid.next()? != 0)?);
@@ -2022,7 +1906,9 @@ mod tests {
             for (what, info, page, encoding) in cases {
                 let (mut arena, mut scratch) = (Vec::new(), Vec::new());
                 let got = match encoding {
-                    Some(e) => decode_values(page, e, 1, info, &[], &mut arena, &mut scratch),
+                    Some(e) => {
+                        decode_values(page, e.into(), 1, info, &[], &mut arena, &mut scratch)
+                    }
                     None => decode_dictionary(page, 1, info, &mut arena, &mut scratch),
                 };
                 if len as u64 <= MAX_FIELD_LEN {

@@ -43,7 +43,7 @@ fn answer(result: &CompareResult) -> String {
     out
 }
 
-/// The same table written eight ways, compared against the same other side.
+/// The same table written thirteen ways, compared against the same other side.
 ///
 /// Each of these is a *writer* decision — dictionary or plain, five codecs,
 /// version-2 delta pages, one row group or five — and none of them is allowed to
@@ -62,6 +62,9 @@ fn every_encoding_of_a_parquet_file_reads_the_same_way() {
         "a_plain_zstd.parquet",
         "a_plain_lz4.parquet",
         "a_delta_v2.parquet",
+        "a_dict_v2.parquet",
+        "a_plain_v2.parquet",
+        "a_mostly_raw_v2.parquet",
         "a_dlba_v1.parquet",
         "a_dict_row_groups.parquet",
         "a.ndjson",
@@ -75,9 +78,11 @@ fn every_encoding_of_a_parquet_file_reads_the_same_way() {
 /// Gzip, zstd and LZ4 pages are read on the columnar path, with the row
 /// reader's answer, as snappy and uncompressed ones always were. Until they
 /// were, any of them sent the pair row by row, and zstd is what polars writes
-/// unless told otherwise. Version-2 pages still go row by row.
+/// unless told otherwise. So are version-2 pages, which pyarrow writes since
+/// 27, with a page left uncompressed in a compressed column where that saves
+/// nothing. Only the delta encodings still go row by row.
 #[test]
-fn every_codec_a_writer_picks_by_default_takes_the_columnar_path() {
+fn every_codec_and_page_a_writer_picks_by_default_takes_the_columnar_path() {
     let b = fixture("b_dict_snappy.parquet");
     for (name, path) in [
         ("a_dict_snappy.parquet", "parquet"),
@@ -85,14 +90,20 @@ fn every_codec_a_writer_picks_by_default_takes_the_columnar_path() {
         ("a_dict_gzip.parquet", "parquet"),
         ("a_plain_zstd.parquet", "parquet"),
         ("a_plain_lz4.parquet", "parquet"),
+        ("a_dict_v2.parquet", "parquet"),
+        ("a_plain_v2.parquet", "parquet"),
+        ("a_mostly_raw_v2.parquet", "parquet"),
         ("a_delta_v2.parquet", "turbo"),
     ] {
-        let mut columnar = options(&["id"]);
-        columnar.engine = "auto".to_string();
-        let got = run(&fixture(name), &b, &mut columnar);
-        assert_eq!(got.meta.engine, path, "{name}");
-        let want = run(&fixture(name), &b, &mut options(&["id"]));
-        assert_eq!(whole(&got), whole(&want), "{name}");
+        for threads in [1, 4] {
+            let mut columnar = options(&["id"]);
+            columnar.engine = "auto".to_string();
+            columnar.threads = Some(threads);
+            let got = run(&fixture(name), &b, &mut columnar);
+            assert_eq!(got.meta.engine, path, "{name}");
+            let want = run(&fixture(name), &b, &mut options(&["id"]));
+            assert_eq!(whole(&got), whole(&want), "{name}, {threads} threads");
+        }
     }
 }
 
@@ -102,7 +113,15 @@ fn every_codec_a_writer_picks_by_default_takes_the_columnar_path() {
 #[test]
 fn a_text_column_with_no_values_is_read_under_auto() {
     let (a, b) = (fixture("sparse_a.parquet"), fixture("sparse_b.parquet"));
-    for (a, b, changed) in [(&a, &b, 4), (&b, &a, 4), (&a, &a, 0), (&b, &b, 0)] {
+    let a_v2 = fixture("sparse_a_v2.parquet");
+    for (a, b, changed) in [
+        (&a, &b, 4),
+        (&b, &a, 4),
+        (&a, &a, 0),
+        (&b, &b, 0),
+        (&a_v2, &b, 4),
+        (&a, &a_v2, 0),
+    ] {
         for threads in [1, 4] {
             let mut auto = options(&["id"]);
             auto.engine = "auto".to_string();
@@ -123,11 +142,17 @@ fn a_text_column_with_no_values_is_read_under_auto() {
 /// either engine, as the same table in plain values and as text.
 #[test]
 fn a_last_group_cut_after_its_last_value_is_read() {
-    for (name, path) in [
-        ("cut_fastparquet.parquet", "parquet"),
-        ("cut_polars.parquet", "turbo"),
+    // fastparquet gives its integers a type length, which Polars does not, so
+    // `auto` takes the columnar path for Polars' file only beside its own like.
+    for (name, whole, own) in [
+        ("cut_fastparquet.parquet", "parquet", "parquet"),
+        ("cut_polars.parquet", "turbo", "parquet"),
     ] {
-        for (mate, auto_path) in [("cut_whole.parquet", path), ("cut.csv", "turbo")] {
+        for (mate, auto_path) in [
+            ("cut_whole.parquet", whole),
+            (name, own),
+            ("cut.csv", "turbo"),
+        ] {
             for (engine, path) in [("auto", auto_path), ("turbo", "turbo")] {
                 let mut opt = options(&["id"]);
                 opt.engine = engine.to_string();
@@ -461,6 +486,9 @@ fn a_parquet_pair_of_word_columns_is_compared_without_making_rows() {
         ("words_a.parquet", "words_b.parquet"),
         ("words_a_plain.parquet", "words_b_plain.parquet"),
         ("words_a_zstd.parquet", "words_b_zstd.parquet"),
+        ("words_a_v2.parquet", "words_b_v2.parquet"),
+        ("words_a_plain_v2.parquet", "words_b_plain_v2.parquet"),
+        ("words_a.parquet", "words_b_v2.parquet"),
     ] {
         for (label, tweak) in tweaks {
             let got = columnar(a, b, tweak);

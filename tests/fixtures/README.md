@@ -27,7 +27,7 @@ the same. Either is a defensible answer. Two implementations giving different on
 
 # Formats
 
-`formats/` holds one small table written nine ways, and the point of it is the same as above: what
+`formats/` holds one small table written twelve ways, and the point of it is the same as above: what
 the tests assert is not a particular answer but that the readers cannot disagree about one. The
 comparison has to return identical counts and identical per-column stats whether a side arrives as
 CSV, as newline-delimited JSON, or as any of the Parquet encodings a writer might choose.
@@ -42,12 +42,16 @@ CSV, as newline-delimited JSON, or as any of the Parquet encodings a writer migh
 | `a_plain_zstd.parquet` | zstd pages |
 | `a_plain_lz4.parquet` | LZ4 pages, whose block format the readers decode themselves |
 | `a_delta_v2.parquet` | version-2 data pages with the DELTA_BYTE_ARRAY family, a different decoder |
+| `a_dict_v2.parquet` | version-2 data pages with dictionary encoding and snappy, a page left uncompressed where that saves nothing — what pyarrow writes by default since 27 |
+| `a_plain_v2.parquet`, `a_mostly_raw_v2.parquet` | version-2 pages of plain values in five row groups: zstd in one; in the other snappy, with compressed and uncompressed pages in one column |
 | `a_dlba_v1.parquet`, `b_dba_v1.parquet` | version-1 data pages, every column DELTA_LENGTH_BYTE_ARRAY in one and DELTA_BYTE_ARRAY in the other: the columnar path declines them and the row reader answers |
 | `a_dict_row_groups.parquet` | five row groups, so a dictionary has to be carried per column chunk |
 | `sparse_a.parquet`, `sparse_b.parquet` | text columns with no value in the whole file, or in some of its three row groups, on version-1 dictionary pages: their dictionaries are empty |
+| `sparse_a_v2.parquet` | `sparse_a.parquet`'s table on version-2 pages |
 | `typed.parquet` + `typed.csv` | every non-string type, against the text it is required to render as |
 | `words_a.parquet`, `words_b.parquet` | a pair of numbers, dates, times and booleans, with nulls, both zeros, NaN and infinities, on dictionary pages: the columnar path compares these a word per value and must give the row-by-row answer |
 | `words_a_plain.parquet`, `words_b_plain.parquet` | the same pair on plain uncompressed pages, with the decimals stored as integers, as DuckDB writes them |
+| `words_a_v2.parquet`, `words_b_v2.parquet`, `words_a_plain_v2.parquet`, `words_b_plain_v2.parquet` | the same pair on version-2 pages, dictionary and plain, where pyarrow stores booleans as runs |
 | `words_b_wider.parquet` | B with one column stored as INT64, which the columnar path does not compare word for word with A's INT32 |
 | `rg_snappy.parquet`, `rg_zstd.parquet`, `rg_none.parquet` | four row groups, a string column dictionary encoded in two of them and plain in the other two, nulls in most columns: a column read in runs of row groups on several threads must read as it does in one pass. Written by DuckDB (`scripts/make_row_group_fixtures.sql`) |
 | `mix_none.parquet`, `mix_snappy.parquet`, `mix_gzip.parquet`, `mix_zstd.parquet`, `mix_b.parquet` | one table in four page compressions, and the table it is compared with: any two of the four as one side, in either order, must read as one table. Dictionary and plain pages of text and of numbers, nulls in most columns. Written by DuckDB 2.0.1 (`scripts/make_mixed_codec_fixtures.sql`) |

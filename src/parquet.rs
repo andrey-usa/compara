@@ -4,10 +4,10 @@
 //! bargain: it reads exactly what this job needs and refuses the rest by name.
 //! `BYTE_ARRAY` columns and the word-sized types (BOOLEAN, INT32, INT64, FLOAT,
 //! DOUBLE, a decimal in up to eight fixed bytes), PLAIN and dictionary
-//! encodings, uncompressed, snappy, gzip, zstd and LZ4 pages, v1 data pages.
-//! That covers what DuckDB, polars, pyarrow and this project's own generator
-//! write for string and numeric columns by default, and it is the shape the
-//! comparison actually meets.
+//! encodings and booleans as runs, uncompressed, snappy, gzip, zstd and LZ4
+//! pages, data pages v1 and v2. That covers what DuckDB, polars, pyarrow and
+//! this project's own generator write for string and numeric columns by
+//! default, and it is the shape the comparison actually meets.
 //!
 //! Two things it does that a general reader would not.
 //!
@@ -1167,22 +1167,43 @@ fn schema_difference(
 // Pages
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
-struct PageHead {
-    ty: i64,
-    uncompressed: i64,
-    compressed: i64,
-    num_values: i32,
-    encoding: i64,
+/// One page's header, whichever reader asks: no size, count or level length in
+/// it is negative.
+pub(crate) struct PageHead {
+    pub(crate) ty: i64,
+    pub(crate) uncompressed: i64,
+    pub(crate) compressed: i64,
+    pub(crate) num_values: i32,
+    pub(crate) encoding: i64,
+    /// How a version-1 page's definition levels are stored. A version-2 page's
+    /// are always RLE.
     def_encoding: i64,
+    /// What a version-2 page's definition and repetition levels take, before
+    /// its values and never compressed, and whether its values are.
+    def_bytes: i64,
+    rep_bytes: i64,
+    values_compressed: bool,
     /// Offset of the page body.
-    after: usize,
+    pub(crate) after: usize,
 }
 
-fn read_page_head(data: &[u8], at: usize, path: &str) -> Result<PageHead> {
+pub(crate) fn read_page_head(data: &[u8], at: usize, path: &str) -> Result<PageHead> {
     let mut t = Thrift::new(data, path);
     t.at = at;
-    let mut out = PageHead::default();
+    let mut num_values = 0i64;
+    let mut out = PageHead {
+        ty: 0,
+        uncompressed: 0,
+        compressed: 0,
+        num_values: 0,
+        encoding: 0,
+        def_encoding: 0,
+        def_bytes: 0,
+        rep_bytes: 0,
+        // What the format says of a header that leaves it out.
+        values_compressed: true,
+        after: 0,
+    };
     let (mut id, mut last) = (0i16, 0i16);
     loop {
         let ty = t.field(&mut id, &mut last)?;
@@ -1193,34 +1214,124 @@ fn read_page_head(data: &[u8], at: usize, path: &str) -> Result<PageHead> {
             1 => out.ty = t.zigzag()?,
             2 => out.uncompressed = t.zigzag()?,
             3 => out.compressed = t.zigzag()?,
-            5 | 7 => {
+            // The headers of a version-1 page, a dictionary and a version-2 page.
+            5 | 7 | 8 => {
                 let (mut hid, mut hlast) = (0i16, 0i16);
                 loop {
                     let ht = t.field(&mut hid, &mut hlast)?;
                     if ht == T_STOP {
                         break;
                     }
-                    match hid {
-                        1 => out.num_values = t.zigzag()? as i32,
-                        2 => out.encoding = t.zigzag()?,
-                        3 if id == 5 => out.def_encoding = t.zigzag()?,
+                    match (id, hid) {
+                        (_, 1) => num_values = t.zigzag()?,
+                        (5 | 7, 2) | (8, 4) => out.encoding = t.zigzag()?,
+                        (5, 3) => out.def_encoding = t.zigzag()?,
+                        (8, 5) => out.def_bytes = t.zigzag()?,
+                        (8, 6) => out.rep_bytes = t.zigzag()?,
+                        (8, 7) if ht == T_TRUE || ht == T_FALSE => {
+                            out.values_compressed = ht == T_TRUE;
+                        }
                         _ => t.skip(ht)?,
                     }
                 }
             }
-            8 => return unsupported("parquet data page v2 is not read here", path),
             _ => t.skip(ty)?,
         }
     }
     out.after = t.at;
+    if num_values < 0 {
+        return fail("a parquet page has a negative number of values", path);
+    }
+    if out.uncompressed < 0 || out.compressed < 0 {
+        return fail("a parquet page has a negative size", path);
+    }
+    if out.def_bytes < 0 || out.rep_bytes < 0 {
+        return fail("a parquet page has levels of a negative length", path);
+    }
     if let Some(refusal) = crate::source::page_bomb(
-        out.num_values.max(0) as u64,
-        out.uncompressed.max(0) as u64,
-        out.compressed.max(0) as u64,
+        num_values as u64,
+        out.uncompressed as u64,
+        out.compressed as u64,
     ) {
         return Err(Error::new(format!("{refusal}: {path}")));
     }
+    out.num_values = match i32::try_from(num_values) {
+        Ok(n) => n,
+        Err(_) => return fail("a parquet page has more than 2^31 - 1 values", path),
+    };
     Ok(out)
+}
+
+/// A page taken apart ([`PageHead::parts`]).
+pub(crate) struct PageParts<'a> {
+    /// A version-2 page's definition levels, bare: no length before them.
+    /// `None` for any other page, whose levels, if it has some, are in its body.
+    pub(crate) levels: Option<&'a [u8]>,
+    /// The body as it is stored, what it is compressed with, and what it
+    /// expands to.
+    pub(crate) body: &'a [u8],
+    pub(crate) codec: Codec,
+    pub(crate) expanded: i64,
+}
+
+impl PageHead {
+    /// The parts of the page `stored` in a chunk of `codec`. All of a page is
+    /// its body but for version 2, which is repetition levels, definition
+    /// levels, then the values: those alone are compressed, and only where the
+    /// header says so, as writers leave a page be that compressing gains
+    /// nothing.
+    ///
+    /// The lengths are the file's word: levels longer than the page, or than
+    /// the size it is said to expand to, are refused. Repetition levels are
+    /// stepped over: the columns read here have none that say anything.
+    pub(crate) fn parts<'a>(
+        &self,
+        stored: &'a [u8],
+        codec: Codec,
+        path: &str,
+    ) -> Result<PageParts<'a>> {
+        if self.ty != PAGE_DATA_V2 {
+            return Ok(PageParts {
+                levels: None,
+                body: stored,
+                codec,
+                expanded: self.uncompressed,
+            });
+        }
+        let before = self.rep_bytes.saturating_add(self.def_bytes);
+        if before > stored.len() as i64 || before > self.uncompressed {
+            return fail("a parquet page ends inside its levels", path);
+        }
+        let (levels, body) = stored.split_at(before as usize);
+        let expanded = self.uncompressed - before;
+        // A page of nulls alone has no values, and a writer may store nothing
+        // for them, not even the codec's own empty stream.
+        let bare = !self.values_compressed || (body.is_empty() && expanded == 0);
+        Ok(PageParts {
+            levels: Some(&levels[self.rep_bytes as usize..]),
+            body,
+            codec: if bare { Codec::None } else { codec },
+            expanded,
+        })
+    }
+}
+
+/// What a four-byte length at the start of `page` counts: a version-1 page's
+/// levels, or booleans stored as runs. `None` when the page ends first.
+pub(crate) fn length_prefixed(page: &[u8]) -> Option<&[u8]> {
+    let (len, rest) = page.split_first_chunk()?;
+    rest.get(..u32::from_le_bytes(*len) as usize)
+}
+
+/// A version-1 page's definition levels.
+fn prefixed_levels<'a>(h: &PageHead, body: &'a [u8], path: &str) -> Result<&'a [u8]> {
+    if h.def_encoding != ENC_RLE {
+        return fail("parquet definition levels are not RLE", path);
+    }
+    match length_prefixed(body) {
+        Some(levels) => Ok(levels),
+        None => fail("a parquet page ends inside its levels", path),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2168,13 +2279,8 @@ fn byte_run<A: Arena>(
 
         while at < stop && at < data.len() && seen < c.num_values {
             let h = read_page_head(data, at, path)?;
-            // Both sizes are the file's word, so neither may wrap a bound: a
-            // negative one cast to usize would.
-            if h.compressed < 0 || h.compressed as u64 > (data.len() - h.after) as u64 {
+            if h.compressed as u64 > (data.len() - h.after) as u64 {
                 return fail("a parquet page runs past the file", path);
-            }
-            if h.num_values < 0 {
-                return fail("a parquet page has a negative number of values", path);
             }
             let body_len = h.compressed as usize;
 
@@ -2182,18 +2288,23 @@ fn byte_run<A: Arena>(
             // from. Every slice of a column that expands counts from `owned`,
             // so an uncompressed page is copied there when slices will point
             // into it: a dictionary, or plain values. A page of dictionary
-            // indices is read in place.
-            let stored = &data[h.after..h.after + body_len];
-            let in_owned = chunk_codec != Codec::None
+            // indices is read in place, and so are the levels of a version-2
+            // page.
+            let end = h.after + body_len;
+            let parts = h.parts(&data[h.after..end], chunk_codec, path)?;
+            let in_owned = parts.codec != Codec::None
                 || (expands && (h.ty == PAGE_DICTIONARY || h.encoding == ENC_PLAIN));
             let (body, page_base): (&[u8], u64) = if in_owned {
                 let was = owned.len();
-                if !owned.expand(chunk_codec, stored, h.uncompressed, path)? {
+                if !owned.expand(parts.codec, parts.body, parts.expanded, path)? {
                     return Ok(None);
                 }
                 (owned.bytes(was, owned.len()), was as u64)
             } else {
-                (as_stored(stored, h.uncompressed, path)?, h.after as u64)
+                (
+                    as_stored(parts.body, parts.expanded, path)?,
+                    (end - parts.body.len()) as u64,
+                )
             };
             let page_len = body.len();
 
@@ -2202,36 +2313,29 @@ fn byte_run<A: Arena>(
                     return unsupported("only PLAIN parquet dictionaries are read here", path);
                 }
                 plain_slices(body, page_base, h.num_values, &mut dict, path).map_err(said)?;
-            } else if h.ty == PAGE_DATA {
+            } else if h.ty == PAGE_DATA || h.ty == PAGE_DATA_V2 {
                 let n_vals = h.num_values as usize;
                 let mut vat = 0usize;
                 let mut real = n_vals;
                 if optional {
-                    // Definition levels: RLE, four-byte length prefix in v1.
-                    if h.def_encoding != ENC_RLE {
-                        return fail("parquet definition levels are not RLE", path);
-                    }
-                    if page_len < 4 {
-                        return fail("a parquet page has no definition levels", path);
-                    }
-                    let dl = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
-                    if 4 + dl > page_len {
-                        return fail("a parquet page ends inside its levels", path);
-                    }
+                    let levels = match parts.levels {
+                        Some(levels) => levels,
+                        None => {
+                            let levels = prefixed_levels(&h, body, path)?;
+                            vat = 4 + levels.len();
+                            levels
+                        }
+                    };
                     // Grown when a page is longer than any before it, and not
                     // cleared: `fill` writes every entry it is given, so only
                     // the first `n_vals` are read, and zeroing them first was
                     // most of the 0.24B instructions of memset this function
                     // spent on the 2M pair. The same for `idx` below.
                     fit(&mut defs, n_vals, "definition levels for the page")?;
-                    if !RleReader::new(&body[4..4 + dl], 1).fill(&mut defs[..n_vals]) {
+                    if !RleReader::new(levels, 1).fill(&mut defs[..n_vals]) {
                         return fail("a parquet page ran out of definition levels", path);
                     }
                     real = defs[..n_vals].iter().filter(|&&d| d != 0).count();
-                    vat = 4 + dl;
-                }
-                if vat > page_len {
-                    return fail("a parquet page ends inside its levels", path);
                 }
                 let here = |i: usize| !optional || defs[i] != 0;
 
@@ -2342,8 +2446,6 @@ fn byte_run<A: Arena>(
                     );
                 }
                 seen += h.num_values as i64;
-            } else if h.ty == PAGE_DATA_V2 {
-                return unsupported("parquet data page v2 is not read here", path);
             } else if h.ty != PAGE_INDEX {
                 return fail("unknown parquet page type", path);
             }
@@ -2685,19 +2787,17 @@ fn words_run(
 
         while at < stop && at < data.len() && seen < c.num_values {
             let h = read_page_head(data, at, path)?;
-            if h.compressed < 0 || h.compressed as u64 > (data.len() - h.after) as u64 {
+            if h.compressed as u64 > (data.len() - h.after) as u64 {
                 return fail("a parquet page runs past the file", path);
             }
-            if h.num_values < 0 {
-                return fail("a parquet page has a negative number of values", path);
-            }
             let stored = &data[h.after..h.after + h.compressed as usize];
-            let body: &[u8] = if chunk_codec != Codec::None {
+            let parts = h.parts(stored, chunk_codec, path)?;
+            let body: &[u8] = if parts.codec != Codec::None {
                 page.clear();
-                expand_append(chunk_codec, stored, h.uncompressed, &mut page, path)?;
+                expand_append(parts.codec, parts.body, parts.expanded, &mut page, path)?;
                 &page
             } else {
-                as_stored(stored, h.uncompressed, path)?
+                as_stored(parts.body, parts.expanded, path)?
             };
             let n_vals = h.num_values as usize;
 
@@ -2708,7 +2808,7 @@ fn words_run(
                 if !plain_words(body, n_vals, ty, width, &mut dict) {
                     return fail("a parquet page holds fewer values than it says", path);
                 }
-            } else if h.ty == PAGE_DATA {
+            } else if h.ty == PAGE_DATA || h.ty == PAGE_DATA_V2 {
                 if n_vals > rows - len {
                     if !whole {
                         return Ok(None);
@@ -2721,22 +2821,19 @@ fn words_run(
                 let mut vat = 0usize;
                 let mut real = n_vals;
                 if optional {
-                    if h.def_encoding != ENC_RLE {
-                        return fail("parquet definition levels are not RLE", path);
-                    }
-                    if body.len() < 4 {
-                        return fail("a parquet page has no definition levels", path);
-                    }
-                    let dl = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
-                    if dl > body.len() - 4 {
-                        return fail("a parquet page ends inside its levels", path);
-                    }
+                    let levels = match parts.levels {
+                        Some(levels) => levels,
+                        None => {
+                            let levels = prefixed_levels(&h, body, path)?;
+                            vat = 4 + levels.len();
+                            levels
+                        }
+                    };
                     fit(&mut defs, n_vals, "definition levels for the page")?;
-                    if !RleReader::new(&body[4..4 + dl], 1).fill(&mut defs[..n_vals]) {
+                    if !RleReader::new(levels, 1).fill(&mut defs[..n_vals]) {
                         return fail("a parquet page ran out of definition levels", path);
                     }
                     real = defs[..n_vals].iter().filter(|&&d| d != 0).count();
-                    vat = 4 + dl;
                 }
 
                 got.clear();
@@ -2768,6 +2865,18 @@ fn words_run(
                         };
                         got.push(word);
                     }
+                } else if h.encoding == ENC_RLE && ty == TYPE_BOOLEAN {
+                    // Booleans as runs, which is how Arrow stores them on a
+                    // version-2 page.
+                    fit(&mut idx, real, "the booleans of a parquet page")?;
+                    if real > 0
+                        && !length_prefixed(&body[vat..])
+                            .is_some_and(|runs| RleReader::new(runs, 1).fill(&mut idx[..real]))
+                    {
+                        return fail("a parquet page ran out of booleans", path);
+                    }
+                    alloc::room(&mut got, real, "the values of a parquet page")?;
+                    got.extend(idx[..real].iter().map(|&v| u64::from(v != 0).to_le_bytes()));
                 } else {
                     return unsupported(
                         "only PLAIN and dictionary parquet encodings are read here",
@@ -2797,8 +2906,6 @@ fn words_run(
                     }
                 }
                 seen += n_vals as i64;
-            } else if h.ty == PAGE_DATA_V2 {
-                return unsupported("parquet data page v2 is not read here", path);
             } else if h.ty != PAGE_INDEX {
                 return fail("unknown parquet page type", path);
             }
@@ -3192,63 +3299,22 @@ fn nested_chunk(
     let mut done = 0usize;
     let width = level_width(max_def);
     while done < count && at < data.len() {
-        // PageHeader: type 1, uncompressed 2, compressed 3, data page 5,
-        // dictionary page 7, data page v2 8.
-        let mut t = Thrift::new(data, name);
-        t.at = at;
-        let (mut kind, mut raw, mut stored) = (0i64, 0i64, 0i64);
-        let (mut n, mut encoding, mut def_len, mut rep_len, mut compressed) =
-            (0i64, 0i64, 0i64, 0i64, true);
-        let (mut id, mut last) = (0i16, 0i16);
-        loop {
-            let ty = t.field(&mut id, &mut last)?;
-            if ty == T_STOP {
-                break;
-            }
-            match id {
-                1 => kind = t.zigzag()?,
-                2 => raw = t.zigzag()?,
-                3 => stored = t.zigzag()?,
-                5 | 7 | 8 => {
-                    let (mut hid, mut hlast) = (0i16, 0i16);
-                    loop {
-                        let ht = t.field(&mut hid, &mut hlast)?;
-                        if ht == T_STOP {
-                            break;
-                        }
-                        match (id, hid) {
-                            (_, 1) => n = t.zigzag()?,
-                            (5 | 7, 2) | (8, 4) => encoding = t.zigzag()?,
-                            (8, 5) => def_len = t.zigzag()?,
-                            (8, 6) => rep_len = t.zigzag()?,
-                            (8, 7) => compressed = ht == T_TRUE,
-                            _ => t.skip(ht)?,
-                        }
-                    }
-                }
-                _ => t.skip(ty)?,
-            }
-        }
-        let body_at = t.at;
-        if let Some(refusal) =
-            crate::source::page_bomb(n.max(0) as u64, raw.max(0) as u64, stored.max(0) as u64)
-        {
-            return Err(Error::new(format!("{refusal}: {name}")));
-        }
-        let body_end = body_at.saturating_add(stored.max(0) as usize);
+        let h = read_page_head(data, at, name)?;
+        let n = h.num_values as usize;
+        let body_end = h.after.saturating_add(h.compressed as usize);
         if body_end > data.len() {
             return fail("a parquet page runs past its column chunk", name);
         }
-        let body = &data[body_at..body_end];
+        let body = &data[h.after..body_end];
         at = body_end;
-        match kind {
-            2 => {
+        match h.ty {
+            PAGE_DICTIONARY => {
                 if !dictionary.is_empty() || !entries.is_empty() {
                     return fail("a parquet column chunk has two dictionary pages", name);
                 }
-                expand_append(codec, body, raw, &mut dictionary, name)?;
+                expand_append(codec, body, h.uncompressed, &mut dictionary, name)?;
                 let mut from = 0;
-                for _ in 0..n.max(0) {
+                for _ in 0..n {
                     let Some(value) = plain_value(&dictionary, from) else {
                         return fail("a dictionary page ends early", name);
                     };
@@ -3256,41 +3322,28 @@ fn nested_chunk(
                     alloc::push(&mut entries, (value, false), CHECKPOINT)?;
                 }
             }
-            0 | 3 => {
-                let rows = n.max(0) as usize;
+            PAGE_DATA | PAGE_DATA_V2 => {
+                let rows = n;
                 page.clear();
                 // The levels, then the values: v1 has all of it compressed and
                 // the levels length-prefixed; v2 has the levels first,
                 // uncompressed, with their lengths in the header.
-                let (levels, values): (&[u8], &[u8]) = if kind == 0 {
-                    expand_append(codec, body, raw, &mut page, name)?;
-                    if max_def > 0 {
-                        let Some(run) = plain_value(&page, 0) else {
+                let parts = h.parts(body, codec, name)?;
+                let values: &[u8] = if parts.codec != Codec::None {
+                    expand_append(parts.codec, parts.body, parts.expanded, &mut page, name)?;
+                    &page
+                } else {
+                    as_stored(parts.body, parts.expanded, name)?
+                };
+                let (levels, values): (&[u8], &[u8]) = match parts.levels {
+                    Some(levels) => (levels, values),
+                    None if max_def > 0 => {
+                        let Some(run) = plain_value(values, 0) else {
                             return fail("a data page ends early", name);
                         };
-                        (&page[run.clone()], &page[run.end..])
-                    } else {
-                        (&[], &page)
+                        (&values[run.clone()], &values[run.end..])
                     }
-                } else {
-                    let (rep_len, def_len) = (rep_len.max(0) as usize, def_len.max(0) as usize);
-                    let before = rep_len.saturating_add(def_len);
-                    let Some(levels) = body.get(rep_len..before) else {
-                        return fail("a data page ends early", name);
-                    };
-                    let tail = &body[before..];
-                    if compressed {
-                        expand_append(
-                            codec,
-                            tail,
-                            raw.saturating_sub(before as i64),
-                            &mut page,
-                            name,
-                        )?;
-                        (levels, &page)
-                    } else {
-                        (levels, tail)
-                    }
+                    None => (&[], values),
                 };
                 // A leaf that cannot be null has no levels: all of it is there.
                 let mut present = 0usize;
@@ -3314,7 +3367,7 @@ fn nested_chunk(
                     }
                 }
                 done = done.saturating_add(rows);
-                match encoding {
+                match h.encoding {
                     ENC_PLAIN => {
                         let mut from = 0;
                         for _ in 0..present {

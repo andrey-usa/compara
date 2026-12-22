@@ -882,6 +882,297 @@ fn page_of(kind: i64, encoding: i64, values: i64, uncompressed: i64, body: &[u8]
     page
 }
 
+/// A version-2 data page: what its header says, and what it stores.
+#[derive(Clone)]
+struct PageV2 {
+    values: i64,
+    uncompressed: i64,
+    encoding: i64,
+    def_bytes: i64,
+    rep_bytes: i64,
+    compressed: bool,
+    body: Vec<u8>,
+}
+
+impl PageV2 {
+    /// The page's bytes, its header first.
+    fn bytes(&self) -> Vec<u8> {
+        // PageHeader: type (field 1), uncompressed and compressed size (2, 3),
+        // DataPageHeaderV2 (8): num_values, num_nulls, num_rows, encoding, the
+        // lengths of the definition and the repetition levels (1 to 6) and
+        // is_compressed (7).
+        let mut page = Vec::new();
+        for n in [3, self.uncompressed, self.body.len() as i64] {
+            page.push(0x15);
+            page.extend(zigzag(n));
+        }
+        page.push(0x5C);
+        let (rows, levels) = (self.values, [self.def_bytes, self.rep_bytes]);
+        for n in [rows, 0, rows, self.encoding, levels[0], levels[1]] {
+            page.push(0x15);
+            page.extend(zigzag(n));
+        }
+        page.extend([if self.compressed { 0x11 } else { 0x12 }, 0x00, 0x00]);
+        page.extend_from_slice(&self.body);
+        page
+    }
+}
+
+fn zigzag(n: i64) -> Vec<u8> {
+    varint(((n << 1) ^ (n >> 63)) as u64)
+}
+
+/// A Parquet file of four rows: `id`, the texts 1 to 4, and `v`, a column of
+/// the physical type `ty` in a chunk of `codec`, stored as this one `page`.
+fn four_rows(ty: u8, optional: bool, codec: u8, page: &PageV2) -> Vec<u8> {
+    let ids: Vec<u8> = (b'1'..=b'4').flat_map(|c| [1, 0, 0, 0, c]).collect();
+    let ids = data_page(4, ids.len() as i64, &ids);
+    let page = page.bytes();
+    // FileMetaData: version (field 1), the schema (2), of a root and two
+    // columns: type (1), repetition_type (3), name (4).
+    let mut meta = vec![0x15, 2, 0x19, 0x3C, 0x48, 6];
+    meta.extend(b"schema");
+    meta.extend([0x15, 4, 0x00]);
+    meta.extend([0x15, 6 * 2, 0x25, 0, 0x18, 2, b'i', b'd', 0x00]);
+    meta.extend([0x15, ty * 2, 0x25, u8::from(optional) * 2]);
+    meta.extend([0x18, 1, b'v', 0x00]);
+    // num_rows (3) and one row group (4) of two chunks (1), each a file_offset
+    // (2) and a ColumnMetaData (3): type (1), encodings (2), path (3), codec
+    // (4), num_values (5), its sizes (6, 7) and data_page_offset (9).
+    meta.extend([0x16, 8, 0x19, 0x1C, 0x19, 0x2C]);
+    let chunks = [
+        ("id", 6, 0, 4, ids.len()),
+        ("v", ty, codec, 4 + ids.len(), page.len()),
+    ];
+    for (name, ty, codec, at, len) in chunks {
+        meta.extend([0x26, 0, 0x1C, 0x15, ty * 2, 0x19, 0x15, 0]);
+        meta.extend([0x19, 0x18, name.len() as u8]);
+        meta.extend(name.as_bytes());
+        meta.extend([0x15, codec * 2, 0x16, 8]);
+        for (field, n) in [(0x16, len), (0x16, len), (0x26, at)] {
+            meta.push(field);
+            meta.extend(zigzag(n as i64));
+        }
+        meta.extend([0x00, 0x00]);
+    }
+    // The group's total_byte_size (2) and num_rows (3).
+    meta.extend([0x16, 0, 0x16, 8, 0x00, 0x00]);
+    let mut file = b"PAR1".to_vec();
+    file.extend(ids);
+    file.extend(page);
+    file.extend_from_slice(&with_footer(&meta)[4..]);
+    file
+}
+
+/// What a version-2 page says of its levels and of its size is held to the
+/// page, by either engine. The levels are outside the compressed part, their
+/// lengths in the header: one below zero was taken for none at all, and a page
+/// that says its values are not compressed was read whatever size it gave,
+/// which made an answer of what Arrow wrote before 3.0, compressed values
+/// under a header that says they are not.
+#[test]
+fn a_version_2_page_is_held_to_its_header() {
+    const TEXT: u8 = 6;
+    const INT32: u8 = 1;
+    const SNAPPY: u8 = 1;
+    // x, null, y, z: a packed run of one group of levels, 1011 from the low
+    // bit up, then three texts.
+    let text = |last: u8| {
+        let mut body = vec![3, 0b1101];
+        for c in [b'x', b'y', last] {
+            body.extend([1, 0, 0, 0, c]);
+        }
+        PageV2 {
+            values: 4,
+            uncompressed: body.len() as i64,
+            encoding: 0,
+            def_bytes: 2,
+            rep_bytes: 0,
+            compressed: false,
+            body,
+        }
+    };
+    let sound = text(b'z');
+    // The same, its values one snappy literal.
+    let mut snappy = sound.clone();
+    snappy.compressed = true;
+    snappy.body.splice(2..2, [15, 14 << 2]);
+    // 1, 2, 3, 4 and no nulls, so no levels.
+    let ints = PageV2 {
+        values: 4,
+        uncompressed: 16,
+        encoding: 0,
+        def_bytes: 0,
+        rep_bytes: 0,
+        compressed: false,
+        body: (1..=4i32).flat_map(i32::to_le_bytes).collect(),
+    };
+    // Four nulls and not a byte of values, said to be compressed.
+    let nulls = PageV2 {
+        values: 4,
+        uncompressed: 2,
+        encoding: 0,
+        def_bytes: 2,
+        rep_bytes: 0,
+        compressed: true,
+        body: vec![4 << 1, 0],
+    };
+
+    let columns = [
+        ("text", TEXT, true, 0, &sound),
+        ("snappy", TEXT, true, SNAPPY, &snappy),
+        ("raw in snappy", TEXT, true, SNAPPY, &sound),
+        ("ints", INT32, false, 0, &ints),
+        ("raw ints in snappy", INT32, false, SNAPPY, &ints),
+        ("nulls", TEXT, true, SNAPPY, &nulls),
+        ("null ints", INT32, true, SNAPPY, &nulls),
+    ];
+    let mates = [
+        (TEXT, four_rows(TEXT, true, 0, &text(b'q'))),
+        (INT32, {
+            let mut other = ints.clone();
+            other.body[12] = 5;
+            four_rows(INT32, false, 0, &other)
+        }),
+    ];
+    let mates = mates.map(|(ty, bytes)| (ty, Scratch::new(&format!("v2-mate-{ty}"), &bytes)));
+    let mate = |ty: u8| &mates.iter().find(|m| m.0 == ty).unwrap().1.0;
+
+    // Each as it should be, first: a refusal below is then of what was changed.
+    for (what, ty, optional, codec, page) in columns {
+        let file = Scratch::new("v2-sound.parquet", &four_rows(ty, optional, codec, page));
+        // Against x, null, y, q or 1, 2, 3, 5.
+        let changed = match what {
+            "nulls" => 3,
+            "null ints" => 4,
+            _ => 1,
+        };
+        for engine in ["auto", "turbo"] {
+            let out = Command::new(BIN)
+                .args(["compare", "-k", "id", "--engine", engine])
+                .args([&file.0, mate(ty)])
+                .output()
+                .expect("run compara");
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                said.contains(&format!("matched 4 (changed {changed})")),
+                "{what}, {engine}: {said}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    type Damage = fn(&mut PageV2);
+    let damages: [(&str, Damage); 14] = [
+        ("definition levels of -1 bytes", |p| p.def_bytes = -1),
+        ("repetition levels of -1 bytes", |p| p.rep_bytes = -1),
+        ("lengths that cancel out", |p| {
+            (p.def_bytes, p.rep_bytes) = (p.def_bytes + 1, -1);
+        }),
+        ("the least length there is", |p| {
+            p.def_bytes = i32::MIN.into();
+        }),
+        ("levels past the page", |p| {
+            p.def_bytes = p.body.len() as i64 + 1;
+        }),
+        ("levels past the page together", |p| {
+            (p.def_bytes, p.rep_bytes) = (p.body.len() as i64, 1);
+        }),
+        ("the most the lengths can be", |p| {
+            (p.def_bytes, p.rep_bytes) = (i64::MAX, i64::MAX);
+        }),
+        ("levels past the expanded size", |p| {
+            (p.def_bytes, p.uncompressed) = (p.def_bytes + 1, p.def_bytes);
+        }),
+        ("a byte more than the values are", |p| p.uncompressed += 1),
+        ("a byte less than the values are", |p| p.uncompressed -= 1),
+        ("no size", |p| p.uncompressed = 0),
+        ("a size below zero", |p| p.uncompressed = -1),
+        ("more values than there are bytes for", |p| p.values = 9),
+        ("values below zero", |p| p.values = -4),
+    ];
+    for (what, ty, optional, codec, page) in columns {
+        for (how, damage) in damages {
+            let mut page = page.clone();
+            damage(&mut page);
+            let file = Scratch::new("v2-damaged.parquet", &four_rows(ty, optional, codec, &page));
+            for engine in ["auto", "turbo"] {
+                let out = Command::new(BIN)
+                    .args(["compare", "-k", "id", "--engine", engine])
+                    .args([&file.0, mate(ty)])
+                    .output()
+                    .expect("run compara");
+                let said = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(
+                    out.status.code(),
+                    Some(2),
+                    "{what}, {how}, {engine}: {said}"
+                );
+                assert!(
+                    said.contains("reading the Parquet files: ") && !said.contains("internal:"),
+                    "{what}, {how}, {engine}: {said}"
+                );
+            }
+        }
+    }
+
+    // Values compressed under a header that says they are not.
+    let mut lie = snappy.clone();
+    lie.compressed = false;
+    let file = Scratch::new("v2-lie.parquet", &four_rows(TEXT, true, SNAPPY, &lie));
+    refused_by_both(&file.0, mate(TEXT), "id");
+}
+
+/// Booleans stored as runs have their length before them, held to the page by
+/// either engine, and runs are read as booleans in a column of them alone.
+#[test]
+fn booleans_as_runs_are_held_to_their_length() {
+    const BOOLEAN: u8 = 0;
+    const INT32: u8 = 1;
+    // Yes, no, yes, yes, or the last one no.
+    let page = |bits: u8, length: u32, at: usize| {
+        let mut body = length.to_le_bytes().to_vec();
+        body.extend([3, bits]);
+        body.truncate(at);
+        PageV2 {
+            values: 4,
+            uncompressed: body.len() as i64,
+            encoding: 3,
+            def_bytes: 0,
+            rep_bytes: 0,
+            compressed: false,
+            body,
+        }
+    };
+    let file =
+        |name: &str, ty: u8, page: &PageV2| Scratch::new(name, &four_rows(ty, false, 0, page));
+    let mate = file("runs-mate.parquet", BOOLEAN, &page(0b0101, 2, 6));
+    let sound = file("runs-sound.parquet", BOOLEAN, &page(0b1101, 2, 6));
+    for engine in ["auto", "turbo"] {
+        let out = Command::new(BIN)
+            .args(["compare", "-k", "id", "--engine", engine])
+            .args([&sound.0, &mate.0])
+            .output()
+            .expect("run compara");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("matched 4 (changed 1)"), "{engine}: {said}");
+    }
+    for (length, at) in [
+        (3, 6),
+        (1, 6),
+        (0, 6),
+        (u32::MAX, 6),
+        (2, 5),
+        (2, 3),
+        (2, 0),
+    ] {
+        let damaged = file("runs-damaged.parquet", BOOLEAN, &page(0b1101, length, at));
+        refused_by_both(&damaged.0, &mate.0, "id");
+    }
+    let ints = file("runs-ints.parquet", INT32, &page(0b1101, 2, 6));
+    refused_by_both(&ints.0, &ints.0, "id");
+}
+
 /// A Delta checkpoint of one column, `add.path`, whose footer lists `groups`
 /// row groups of `rows` rows, every one of them these `pages` of `codec`.
 fn checkpoint(codec: i64, groups: u64, rows: i64, pages: &[u8]) -> Vec<u8> {
@@ -964,6 +1255,45 @@ fn a_delta_checkpoint_page_is_held_to_what_any_other_page_is() {
             "{case}: {err}"
         );
         assert!(err.contains(claims), "{case}: {err}");
+    }
+}
+
+/// A checkpoint's reader takes a version-2 page apart as the others do: a
+/// length below zero, or a size its uncompressed values do not have, is
+/// refused there too.
+#[test]
+fn a_delta_checkpoint_s_version_2_page_is_held_to_its_header() {
+    let csv = Scratch::new("one-of-four.csv", b"id,v\n1,2\n");
+    // One path, "p", under levels of two bytes: a run of one 2.
+    let page = PageV2 {
+        values: 1,
+        uncompressed: 7,
+        encoding: 0,
+        def_bytes: 2,
+        rep_bytes: 0,
+        compressed: false,
+        body: vec![1 << 1, 2, 1, 0, 0, 0, b'p'],
+    };
+    type Damage = fn(&mut PageV2);
+    let cases: [(&str, Damage, &str); 6] = [
+        // Read: the file it names is not there, which is the refusal.
+        ("sound", |_| {}, "names p, which is no longer there"),
+        ("def", |p| p.def_bytes = -1, "levels of a negative length"),
+        ("rep", |p| p.rep_bytes = -1, "levels of a negative length"),
+        ("past", |p| p.rep_bytes = 6, "ends inside its levels"),
+        ("more", |p| p.uncompressed += 1, "where its header says"),
+        ("less", |p| p.uncompressed -= 1, "where its header says"),
+    ];
+    for (case, damage, want) in cases {
+        let mut page = page.clone();
+        damage(&mut page);
+        let table = delta_table(&format!("v2-{case}"), &checkpoint(0, 1, 1, &page.bytes()));
+        let err = refused(
+            &[Path::new("compare"), &table.0, &csv.0],
+            &["-k", "id"],
+            Duration::from_secs(20),
+        );
+        assert!(err.contains(want), "{case}: {err}");
     }
 }
 

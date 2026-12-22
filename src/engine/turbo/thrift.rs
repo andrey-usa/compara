@@ -257,12 +257,6 @@ impl<'a> Reader<'a> {
         }
         Ok(())
     }
-
-    /// How far in the cursor has got, which a page header reader needs to know
-    /// where the page's own bytes begin.
-    pub(super) fn position(&self) -> usize {
-        self.at
-    }
 }
 
 #[cfg(test)]
