@@ -324,8 +324,9 @@ fn a_second_chunk_whose_sizes_do_not_hold_is_refused_or_read_and_never_panics() 
                 ([Some(i64::MAX), None], true),
                 ([Some(1), None], false),
                 ([None, Some(-1)], true),
-                // Its first page alone: the dictionary, or every value.
-                ([None, Some(3)], column == "label"),
+                // Less than its first page, which then runs past it: refused
+                // by pyarrow too, though `note`'s one page holds every value.
+                ([None, Some(3)], true),
             ]
             .into_iter()
             .enumerate()
