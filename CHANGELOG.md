@@ -59,7 +59,8 @@ All notable changes to this project are documented here. The format follows
   were held until the whole row was compressed. One changed cell of 4 MB took
   64 MB under `--memory 44M`. A row is now written in pieces, and the writer
   holds the same whatever the length of a row, with or without a budget. The
-  report is the same, byte for byte.
+  report is the same, byte for byte. A list of a few such rows is now
+  counted at the room it doubles into: `sortmerge` could hold 3% over.
 - Writing a report (`-o`) under a stated budget compressed it on a lane for
   every core of the machine, which the budget does not count: a pair answered
   within it on 4 cores and over it on 16 or more. Under a stated budget the

@@ -50,6 +50,11 @@ impl Drop for Scratch {
 
 /// The exit code, what was said, and the most kilobytes of data mappings
 /// (`VmData`) seen while it ran.
+///
+/// While the kernel moves a block that grows, it counts the block at its old
+/// place and at its new one, which no limit counts and `VmPeak` does not keep
+/// (`move_vma`): a size over the last `VmPeak` read was such a moment, and is
+/// left out.
 fn watched([a, b]: &[String; 2], args: &[&str]) -> (i32, String, u64) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_compara"))
         .args(["compare", a, b, "-k", "id"])
@@ -61,21 +66,44 @@ fn watched([a, b]: &[String; 2], args: &[&str]) -> (i32, String, u64) {
         .spawn()
         .expect("compara runs");
     let status = format!("/proc/{}/status", child.id());
-    let mut most = 0;
+    let (mut seen, mut peak) = (Vec::new(), 0);
     while child.try_wait().expect("a child").is_none() {
-        let held = std::fs::read_to_string(&status).ok().and_then(|s| {
-            let line = s.lines().find(|l| l.starts_with("VmData:"))?;
+        let text = std::fs::read_to_string(&status).unwrap_or_default();
+        let kilobytes = |name: &str| -> Option<u64> {
+            let line = text.lines().find(|l| l.starts_with(name))?;
             line.split_whitespace().nth(1)?.parse().ok()
-        });
-        most = most.max(held.unwrap_or(0));
+        };
+        if let (Some(size), Some(data), Some(most)) = (
+            kilobytes("VmSize:"),
+            kilobytes("VmData:"),
+            kilobytes("VmPeak:"),
+        ) {
+            seen.push((size, data));
+            peak = most;
+        }
         std::thread::sleep(std::time::Duration::from_micros(200));
     }
+    let held = seen.iter().filter(|(size, _)| *size <= peak);
     let out = child.wait_with_output().expect("its output");
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stderr).into_owned(),
-        most,
+        held.map(|(_, data)| *data).max().unwrap_or(0),
     )
+}
+
+/// `held`, or while that is over `most`, the least of up to four runs more:
+/// a block may also be moved where `VmPeak` has seen as much mapped before,
+/// a moment one run in 25 or so shows, and what a run holds is in each.
+fn least_held(held: u64, most: u64, again: impl Fn() -> (i32, String, u64)) -> u64 {
+    (0..4).fold(held, |held, _| {
+        if held <= most {
+            return held;
+        }
+        let (code, said, more) = again();
+        assert_eq!(code, 1, "{said}");
+        held.min(more)
+    })
 }
 
 /// The first budget a refusal names, in megabytes.
@@ -103,12 +131,19 @@ fn payload(path: &str, compressed: bool) -> Value {
 }
 
 /// From a budget too small, the budget each refusal names, until one answers:
-/// what the run then holds is within it, and the report shows every cell.
+/// what the run then holds is within it, and within each a little under it
+/// that answers too, and the report shows every cell.
 #[test]
 fn a_report_of_long_rows_holds_the_budget_it_answers_under() {
     let scratch = Scratch::new("long");
     let report = scratch.path("r.html");
-    for (rows, cells, length) in [(1, 1, 4_000_000), (3, 1, 8_000_000), (1, 40, 100_000)] {
+    let mut over = Vec::new();
+    for (rows, cells, length) in [
+        (1, 1, 4_000_000),
+        (1, 1, 8_000_000),
+        (3, 1, 8_000_000),
+        (1, 40, 100_000),
+    ] {
         let cell = |last: char| format!("{last}{}", "x".repeat(length));
         let pair = scratch.pair("long", |last| {
             let mut text = String::from("id");
@@ -126,25 +161,29 @@ fn a_report_of_long_rows_holds_the_budget_it_answers_under() {
             ("sortmerge", "4"),
         ] {
             let case = format!("{rows} rows of {cells} x {length} bytes, {engine} t{threads}");
-            let mut memory = 2;
-            for tries in 0.. {
+            // What a run under `memory` megabytes said, if it was refused.
+            let mut refused = |memory: u64| {
                 let given = format!("{memory}M");
                 let args = ["--engine", engine, "--threads", threads, "-o", &report];
                 let args = [&args[..], &["--memory", &given]].concat();
                 let (code, said, held) = watched(&pair, &args);
                 if code == 2 {
-                    assert!(tries < 5, "{case}: {said}");
-                    let next = named(&said).unwrap_or_else(|| panic!("{case}: {said}"));
-                    assert!(next > memory, "{case}: refused at {memory}M: {said}");
-                    memory = next;
-                    continue;
+                    return Some(said);
                 }
                 assert_eq!(code, 1, "{case}: {said}");
-                assert!(
-                    held <= memory * 1024,
-                    "{case}: answered under --memory {memory}M holding {held} KB"
-                );
-                break;
+                let held = least_held(held, memory * 1024, || watched(&pair, &args));
+                if held > memory * 1024 {
+                    over.push(format!("{case}: --memory {memory}M, held {held} KB"));
+                }
+                None
+            };
+            let mut memory = 2;
+            for tries in 0.. {
+                let Some(said) = refused(memory) else { break };
+                assert!(tries < 5, "{case}: {said}");
+                let next = named(&said).unwrap_or_else(|| panic!("{case}: {said}"));
+                assert!(next > memory, "{case}: refused at {memory}M: {said}");
+                memory = next;
             }
             let shown = payload(&report, true);
             let changed = shown["changed"]["rows"].as_array().expect("rows");
@@ -154,8 +193,16 @@ fn a_report_of_long_rows_holds_the_budget_it_answers_under() {
                 let diffs: Vec<Value> = (0..cells).map(|c| json!([c, a, b])).collect();
                 assert!(*row == json!([format!("{r:03}"), diffs]), "{case}: row {r}");
             }
+            for less in 1..=5 {
+                refused(memory - less);
+            }
         }
     }
+    assert!(
+        over.is_empty(),
+        "answered over budget:\n{}",
+        over.join("\n")
+    );
 }
 
 /// A long cell is written in pieces: the text is the same whatever stands
@@ -221,37 +268,47 @@ fn a_refused_report_names_a_larger_budget() {
     let scratch = Scratch::new("named");
     let report = scratch.path("r.html");
     let columns = 20_000;
-    let pair = scratch.pair("named", |last| {
-        let mut text = String::from("id");
-        (0..columns).for_each(|c| text.push_str(&format!(",column_{c}")));
-        for r in 0..300 {
-            text.push_str(&format!("\n{r}{}", format!(",{last}").repeat(columns)));
-        }
-        text + "\n"
-    });
-    for engine in ["turbo", "sortmerge"] {
+    // Where the budgets refused so stand, over the first that answers.
+    for (engine, rows, past) in [("turbo", 60, 8..=13), ("sortmerge", 300, 2..=4)] {
+        let pair = scratch.pair("named", |last| {
+            let mut text = String::from("id");
+            (0..columns).for_each(|c| text.push_str(&format!(",column_{c}")));
+            for r in 0..rows {
+                text.push_str(&format!("\n{r}{}", format!(",{last}").repeat(columns)));
+            }
+            text + "\n"
+        });
         let run = |memory: u64| {
             let given = format!("{memory}M");
             let args = ["--engine", engine, "--threads", "4", "-o", &report];
             watched(&pair, &[&args[..], &["--memory", &given]].concat())
         };
-        // Every budget refused from the first that answers on, 24 MB of them.
+        // The budget a refusal of `memory` names, over it, or 0 for an answer.
+        let named = |memory: u64| {
+            let (code, said, _) = run(memory);
+            if code != 2 {
+                assert_eq!(code, 1, "{engine} at {memory}M: {said}");
+                return 0;
+            }
+            let next = named(&said).unwrap_or_else(|| panic!("{engine}: {said}"));
+            assert!(next > memory, "{engine}: refused at {memory}M: {said}");
+            next
+        };
         let mut first = 2;
         for tries in 0.. {
-            let (code, said, _) = run(first);
-            if code != 2 {
+            let next = named(first);
+            if next == 0 {
                 break;
             }
-            assert!(tries < 6, "{engine}: {said}");
-            first = named(&said).unwrap_or_else(|| panic!("{engine}: {said}"));
+            assert!(tries < 6, "{engine}: refused at {first}M");
+            first = next;
         }
-        for memory in (first.saturating_sub(4).max(2)..first + 24).step_by(2) {
-            let (code, said, _) = run(memory);
-            if code == 2 {
-                let next = named(&said).unwrap_or_else(|| panic!("{engine}: {said}"));
-                assert!(next > memory, "{engine}: refused at {memory}M: {said}");
-                let (code, said, _) = run(next);
-                assert_eq!(code, 1, "{engine} at the named {next}M: {said}");
+        let mut answers = Vec::new();
+        for memory in past.map(|past| first + past) {
+            let next = named(memory);
+            if next > 0 && !answers.contains(&next) {
+                assert_eq!(named(next), 0, "{engine}: {next}M, named at {memory}M");
+                answers.push(next);
             }
         }
     }

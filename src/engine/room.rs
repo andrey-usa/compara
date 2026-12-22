@@ -73,6 +73,12 @@ pub(crate) struct ReportRoom {
 pub(crate) const TURBO_ROWS_16: u64 = 56;
 pub(crate) const HELD_ROWS_16: u64 = 28;
 
+/// The rows of a list, each as long as its longest, counted at all of the
+/// room a list may double into: 2, 4 or 8 long rows that lengthen by a byte
+/// leave it with twice their text, up to 1.03 times the budget when only the
+/// longest was counted so. With 16 and more the rest of the count covers it.
+const LONG_ROWS: u64 = 8;
+
 /// [`HELD_ROWS_16`] for `sortmerge`'s lists made cells, a `String` a cell,
 /// beside the packed rows, as an export has them. Measured 4.7 times what
 /// they hold packed.
@@ -285,10 +291,28 @@ impl ReportRoom {
         // Bytes held at their own size (an export's changed keys) are held
         // beside the room the allocator kept, not in it: within 1% of the
         // peak of a Parquet export when they were counted in it.
-        let lists = writer.saturating_add(counted);
+        let lists = writer
+            .saturating_add(counted)
+            .saturating_add(self.doubled());
         self.fixed_at(budget)
             .saturating_add(lists.max(self.retained).max(self.join))
             .saturating_add(fixed)
+    }
+
+    /// What lists of a few long rows take past the sixteenths a counted byte
+    /// is given ([`ReportRoom::rows_16`]): a list doubles as it fills, so a
+    /// short row after a long one takes the long one's room again, and a list
+    /// that is mostly [`LONG_ROWS`] rows or fewer may hold twice its bytes.
+    fn doubled(&self) -> u64 {
+        let short = 32u64.saturating_sub(self.rows_16);
+        let load = |n: &AtomicU64| n.load(AtomicOrdering::Relaxed);
+        self.bytes
+            .iter()
+            .zip(&self.most)
+            .fold(0, |sum, (all, most)| {
+                let long = load(all).min(load(most).saturating_mul(LONG_ROWS));
+                sum.saturating_add((long / 16).saturating_mul(short))
+            })
     }
 
     /// What the run needs under `budget` with lists of `lists` counted bytes
@@ -515,6 +539,27 @@ impl ReportRoom {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A list of a few long rows is counted at twice its bytes, and one of
+    /// many rows as its engine is measured.
+    #[test]
+    fn long_rows_count_the_room_their_list_doubles_into() {
+        let opt = Options {
+            memory: Some(1 << 30),
+            row_lists: true,
+            ..Options::with_key(["id"])
+        };
+        let need = |rows: usize, bytes: usize| {
+            let room = ReportRoom::of(&opt, Base::default(), 0, HELD_ROWS_16, [false; 3]);
+            let room = room.expect("a stated budget");
+            let empty = room.need(0, 0);
+            (0..rows).for_each(|_| assert!(room.count(0, bytes)));
+            room.need((rows * bytes) as u64, 0) - empty
+        };
+        assert_eq!(need(1, 32 << 20), 64 << 20);
+        assert_eq!(need(8, 4 << 20), 64 << 20);
+        assert_eq!(need(32 << 10, 1 << 10), (56 << 20) + 8 * 256);
+    }
 
     /// A refusal names a budget over the one it refuses, and that one holds
     /// what it was named for: also where the budget refused gives each thread
