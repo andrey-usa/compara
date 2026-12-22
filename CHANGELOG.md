@@ -39,6 +39,9 @@ All notable changes to this project are documented here. The format follows
   header that moved an uncompressed page along could be read as other values.
   Files by parquet-mr before 1.2.9, which left the header of a dictionary's
   page out of that size, are still read.
+- Such a file at a URL, compared with some of its columns left out, was
+  fetched only as far as that size says, and the last values of a column
+  could be read as others. What the size leaves out is now fetched too.
 - A `type_length` on a Parquet column that is not of fixed-length values,
   which means nothing and which fastparquet writes on its integers, is no
   longer taken for part of the column's type. A directory of parts by

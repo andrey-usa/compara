@@ -563,7 +563,9 @@ pub(crate) fn read_file_meta(data: &[u8], path: &str) -> Result<FileMeta> {
 /// A chunk is read from its first page, the dictionary's when there is one,
 /// for its stored size. The two readers here disagree only on a dictionary
 /// offset past the first data page, which one of them then starts at and the
-/// other ignores; the range covers both.
+/// other ignores; the range covers both. It takes in what a chunk's pages may
+/// run past its stored size ([`ChunkEnd`]): what is not fetched reads as
+/// zeros, which decode.
 #[cfg_attr(not(feature = "cloud"), allow(dead_code))]
 pub(crate) fn chunk_ranges(
     footer: &[u8],
@@ -587,7 +589,9 @@ pub(crate) fn chunk_ranges(
             let first = dict.map_or(data, |d| d.min(data));
             let last = dict.map_or(data, |d| d.max(data));
             let size = c.total_compressed_size.max(0) as u64;
-            out.push(first..last.saturating_add(size));
+            // Not only where the footer places a dictionary: the writers that
+            // leave out its header may not say there is one.
+            out.push(first..last.saturating_add(size + DICTIONARY_HEADER_MOST));
         }
     }
     Ok((fm.names, out))
@@ -1268,6 +1272,9 @@ pub(crate) fn read_page_head(data: &[u8], at: usize, path: &str) -> Result<PageH
     Ok(out)
 }
 
+/// More than the header of a dictionary's page takes: what Arrow allows for it.
+const DICTIONARY_HEADER_MOST: u64 = 100;
+
 /// Where a column chunk's pages stop, by the footer, for the readers to hold
 /// each page to: its `total_compressed_size` counts them all, headers too. A
 /// damaged header that moves its page's bytes along would otherwise be read
@@ -1290,8 +1297,9 @@ impl ChunkEnd {
 
     /// Refuses the page `h`, whose header is at `at`, where it runs past.
     pub(crate) fn hold(&mut self, h: &PageHead, at: usize, path: &str) -> Result<()> {
-        if h.ty == PAGE_DICTIONARY {
-            self.dictionary_header = h.after - at;
+        let header = h.after - at;
+        if h.ty == PAGE_DICTIONARY && header as u64 <= DICTIONARY_HEADER_MOST {
+            self.dictionary_header = header;
         }
         let past = (h.after as u64)
             .saturating_add(h.compressed as u64)
@@ -3835,6 +3843,31 @@ mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    /// A chunk's pages may run past the size its footer gives, by the header
+    /// of a dictionary the footer does not place ([`ChunkEnd`]). A remote file
+    /// of such chunks was fetched to that size, and the last values of a
+    /// column, never fetched, were read as zeros.
+    #[test]
+    fn a_remote_chunk_is_fetched_as_far_as_its_pages_may_run() {
+        for (path, data) in fixtures() {
+            let fm = read_file_meta(&data, &path).unwrap();
+            let end = data.len() - 8;
+            let len = u32::from_le_bytes(data[end..end + 4].try_into().unwrap()) as usize;
+            let (_, ranges) = chunk_ranges(&data[end - len..], &|_| true).unwrap();
+            let chunks: Vec<&ChunkMeta> = fm.groups.iter().flat_map(|g| &g.columns).collect();
+            assert_eq!(ranges.len(), chunks.len(), "{path}");
+            for (range, c) in ranges.iter().zip(chunks) {
+                let first = match c.dictionary_page_offset {
+                    0 => c.data_page_offset,
+                    at => at.min(c.data_page_offset),
+                };
+                assert_eq!(range.start, first as u64, "{path}");
+                let stop = (first + c.total_compressed_size) as u64;
+                assert!(range.end >= stop + DICTIONARY_HEADER_MOST, "{path}");
+            }
+        }
     }
 
     /// Fixtures that differ in page compression, as one file: their bytes one
