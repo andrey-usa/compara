@@ -109,6 +109,11 @@ All notable changes to this project are documented here. The format follows
 - `auto` on a Parquet file whose footer calls a column uncompressed when its
   pages are not could answer from the compressed bytes. An uncompressed page
   must now be as long as its header says, as `turbo` requires.
+- `auto` answered a damaged Parquet file that `turbo` refuses, wrongly and
+  without a word: a bit-packed run that claims more values than its page has
+  left was read to the page's end, and values past it as zeros. One changed
+  byte could turn every row into a changed one. Such a run is now refused in
+  definition levels, dictionary indices and a Delta checkpoint's pages.
 
 ### Security
 

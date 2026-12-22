@@ -287,6 +287,36 @@ fn a_second_chunk_whose_sizes_do_not_hold_is_refused_or_read_and_never_panics() 
     }
 }
 
+/// A bit-packed run that claims more than its page has left is damage. `auto`
+/// took the page's end for the run's and values past it for zeros, so one
+/// changed byte in a run's header was an answer with every row changed, or
+/// every key gone, and no word of it.
+#[test]
+fn a_run_that_ends_past_its_page_is_refused() {
+    refused_by_both(
+        &fixture("hostile/run_past_page.parquet"),
+        &fixture("formats/mix_b.parquet"),
+        "id",
+    );
+    for (name, mate, at, was, now) in [
+        // A run of 301 ones, as levels, made a packed run of no bytes: every
+        // key null, then every `status`.
+        ("a_plain_none", "b_dict_snappy", 50, 218, 255),
+        ("a_plain_none", "b_dict_snappy", 3110, 218, 255),
+        // A packed run of 32 groups, made one of 40: `price`'s levels and
+        // `qty`'s dictionary indices.
+        ("mix_none", "mix_b", 4889, 65, 81),
+        ("mix_none", "mix_b", 4768, 65, 81),
+    ] {
+        let mut data = std::fs::read(fixture(&format!("formats/{name}.parquet"))).unwrap();
+        assert_eq!(data[at], was, "{name} is not the file this was written for");
+        data[at] = now;
+        let file = Scratch::new(&format!("run-{at}.parquet"), &data);
+        let mate = fixture(&format!("formats/{mate}.parquet"));
+        refused_by_both(&file.0, &mate, "id");
+    }
+}
+
 fn varint(mut n: u64) -> Vec<u8> {
     let mut out = Vec::new();
     loop {

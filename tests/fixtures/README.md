@@ -95,3 +95,4 @@ footers small enough to write inline.
 | `bit_width_overflow.parquet` | found by fuzzing: a page whose packed values claim 110 bits each |
 | `snappy_length.parquet` | found by fuzzing: a snappy page of 11 bytes by its header whose stream opens with a length of 11.5 GB |
 | `dict_index_past_end.parquet` | a dictionary of three strings, and a data page whose run of 100 indices names a fourth (written by pyarrow, then the run's value byte set to 3) |
+| `run_past_page.parquet` | `formats/mix_zstd.parquet` with one byte changed in `qty`'s compressed page, which still expands: a bit-packed run in it claims 592 million values where 248 have bytes, and was read as 172 changed rows where 52 are |

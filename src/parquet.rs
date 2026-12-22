@@ -1503,6 +1503,26 @@ fn fit(v: &mut Vec<i32>, n: usize, what: &str) -> Result<()> {
 // RLE / bit-packed hybrid
 // ---------------------------------------------------------------------------
 
+/// How many values a bit-packed run holds and how many bytes they take, from
+/// the `groups` of eight its header names, `width` bits a value, and the bytes
+/// `there` are after the header. `None` for a run those bytes cannot be.
+///
+/// A group is exactly `width` bytes, but some writers end a page's last group
+/// after its last value (fastparquet before 2026.9.0, old Impala, Polars
+/// 0.19), so such a run holds the values its bytes have whole, and asking for
+/// more finds the page at its end. No writer leaves out a whole group: a run
+/// that says so is damage, and what follows it is not its values.
+#[inline]
+pub(crate) fn packed_run(groups: usize, width: usize, there: usize) -> Option<(usize, usize)> {
+    let values = groups.saturating_mul(8);
+    let bytes = groups.saturating_mul(width);
+    if bytes <= there {
+        return Some((values, bytes));
+    }
+    let whole = (there as u64 * 8 / width as u64) as usize;
+    (whole > values - 8).then_some((whole, there))
+}
+
 struct RleReader<'a> {
     d: &'a [u8],
     width: u32,
@@ -1560,15 +1580,17 @@ impl<'a> RleReader<'a> {
             }
             self.at += bytes;
         } else {
-            // Bit-packed run, in groups of eight. A group is exactly `width`
-            // bytes, so the whole run's length is known and `at` can jump
-            // straight to the next header while `bit` walks inside it.
+            // Bit-packed run. Its length is known from its header, so `at`
+            // can jump straight to the next one while `bit` walks inside it.
             self.packed = true;
-            let groups = (h >> 1) as usize;
-            self.left = groups.saturating_mul(8);
             self.bit = self.at * 8;
-            let run = groups.saturating_mul(self.width as usize);
-            self.at = self.at.saturating_add(run).min(self.d.len());
+            let there = self.d.len() - self.at;
+            let Some((values, bytes)) = packed_run((h >> 1) as usize, self.width as usize, there)
+            else {
+                return false;
+            };
+            self.left = values;
+            self.at += bytes;
         }
         self.left > 0
     }
@@ -3400,7 +3422,7 @@ pub const FIGURES_FOOTER_MAX: u64 = 16 << 20;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::guarded::rounds;
+    use crate::guarded::{every, rounds};
 
     /// A literal of `lit`, then one two-byte-offset copy of `len` at `offset`.
     fn stream(lit: &[u8], offset: usize, len: usize) -> Vec<u8> {
@@ -3484,6 +3506,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A run's bytes cut at every length, at every width: what is still whole
+    /// is read, by a fill and in stretches, and a value past it is refused,
+    /// not read as zeros. A run cut by a whole group is refused altogether.
+    #[test]
+    fn a_run_is_read_as_far_as_its_bytes_go() {
+        let mut rng = Rng(11);
+        for width in 1..=32u32 {
+            for groups in 1..=3usize {
+                let vals: Vec<u32> = (0..groups * 8)
+                    .map(|_| (rng.next() as u32) << 1 >> (32 - width) | 1)
+                    .collect();
+                let run = packed(&vals, width);
+                for cut in (0..groups * width as usize).step_by(every(7)) {
+                    // A run of one value first, so that the cut run is not
+                    // where the bytes begin.
+                    let mut bytes = vec![5 << 1];
+                    bytes.extend_from_slice(&vals[0].to_le_bytes()[..width.div_ceil(8) as usize]);
+                    bytes.extend_from_slice(&run[..1 + cut]);
+                    let bytes = crate::guarded::Guarded::ending(&bytes);
+                    let whole = cut * 8 / width as usize;
+                    let holds = if whole > (groups - 1) * 8 { whole } else { 0 };
+                    let mut want = vec![vals[0]; 5];
+                    want.extend_from_slice(&vals[..holds]);
+                    let case = format!("width {width}, {groups} groups, {cut} bytes");
+                    let mut got = vec![0i32; want.len()];
+                    assert!(RleReader::new(&bytes, width).fill(&mut got), "{case}");
+                    let got: Vec<u32> = got.iter().map(|&v| v as u32).collect();
+                    assert_eq!(got, want, "{case}");
+                    assert_eq!(
+                        stretched(&bytes, width, want.len()).as_ref(),
+                        Some(&want),
+                        "{case}"
+                    );
+                    let mut past = vec![0i32; want.len() + 1];
+                    assert!(!RleReader::new(&bytes, width).fill(&mut past), "{case}");
+                    assert_eq!(stretched(&bytes, width, past.len()), None, "{case}");
+                }
+            }
+            // A run of one value whose value is cut.
+            for cut in 0..width.div_ceil(8) as usize {
+                let bytes = [2, 1, 1, 1, 1];
+                let mut reader = RleReader::new(&bytes[..1 + cut], width);
+                assert!(!reader.fill(&mut [0]), "width {width}, {cut} bytes");
+                assert_eq!(stretched(&bytes[..1 + cut], width, 1), None);
+            }
+        }
+        // No bits take no bytes; more groups than can be counted are not there.
+        assert_eq!(packed_run(usize::MAX, 0, 0), Some((usize::MAX, 0)));
+        assert_eq!(packed_run(usize::MAX, 32, 1 << 20), None);
+        assert_eq!(packed_run(0, 5, 0), Some((0, 0)));
     }
 
     /// `n` values read as stretches, each written out in full.
