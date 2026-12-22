@@ -22,7 +22,9 @@ or report a wrong count is a bug we want to hear about.
   a small comparison; run untrusted inputs under a memory limit (`ulimit -v`,
   a container) if that matters.
 - A gzip or zstd input that expands past 1 GB to more than 1000 times its
-  size is refused (`COMPARA_MAX_EXPANSION`), and so is a Parquet page that
+  size is refused (`COMPARA_MAX_EXPANSION`), and so is a gzip or zstd file of
+  a directory, glob, Delta table or object storage prefix, each held to its
+  own size (what they expand to together is not limited), and a Parquet page that
   claims that many values or bytes from what it stores; an `http(s)://` input or
   redirect that leads to a link-local address (a cloud metadata service) is
   refused (`COMPARA_ALLOW_LINK_LOCAL=1`), through a proxy too: the name is

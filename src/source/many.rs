@@ -30,7 +30,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use super::{Temp, human, read_up_to, temp_file};
+use super::{Expanded, Temp, human, read_up_to, refusal_or, temp_file};
 use crate::buffered::{Buffered, Flushed};
 use crate::error::{Error, Result};
 
@@ -1087,7 +1087,7 @@ impl Combined {
             // copied: the one case that rewrites a part rather than copying it.
             let reader: Box<dyn Read> = match compression(&head[..n]) {
                 None => Box::new(input),
-                Some(kind @ ("gzip" | "zstd")) => decoder(kind, input, name)?,
+                Some(kind @ ("gzip" | "zstd")) => Box::new(decoder(kind, input, name)?),
                 Some(other) => {
                     return Err(Error::new(format!(
                         "{name} is {other}-compressed, which is not read here; gzip and zstd are"
@@ -1139,7 +1139,8 @@ impl Combined {
         base: u64,
         values: &[String],
     ) -> Result<u64> {
-        let cannot = |e: std::io::Error| Error::new(format!("cannot read {name}: {e}"));
+        let cannot =
+            |e: std::io::Error| refusal_or(e, |e| Error::new(format!("cannot read {name}: {e}")));
         // The buffers are taken with a check too: the other side's part is
         // copied on a thread of its own, and when its line took the heap, a
         // `BufReader`'s or `BufWriter`'s megabyte here aborted the run.
@@ -1955,8 +1956,9 @@ impl JsonRows {
 /// own (128 KB) had no failure path but the abort: both sides' parts are
 /// copied at once, and when the other side took the heap, the run ended on
 /// signal 6 rather than in a refusal that says what to raise. zstd's is the
-/// size its decoder takes in at a time, as it was.
-fn decoder(kind: &str, input: File, name: &str) -> Result<Box<dyn Read>> {
+/// size its decoder takes in at a time, as it was. A part that expands past
+/// what a single input may is refused by its name, as that is ([`Expanded`]).
+fn decoder(kind: &str, input: File, name: &str) -> Result<Expanded> {
     let size = match kind {
         "gzip" => 1 << 20,
         _ => zstd::zstd_safe::DCtx::in_size(),
@@ -1966,13 +1968,7 @@ fn decoder(kind: &str, input: File, name: &str) -> Result<Box<dyn Read>> {
         size,
         &format!("the buffer {name} is decompressed from"),
     )?;
-    Ok(match kind {
-        "gzip" => Box::new(flate2::bufread::MultiGzDecoder::new(input)),
-        _ => Box::new(
-            zstd::stream::read::Decoder::with_buffer(input)
-                .map_err(|e| Error::new(format!("cannot read {name}: {e}")))?,
-        ),
-    })
+    Expanded::new(kind, input, name).map_err(|e| Error::new(format!("cannot read {name}: {e}")))
 }
 
 /// `input`, a decompressed part, copied to `out` at `at` through a buffer
@@ -1986,7 +1982,7 @@ fn copy_buffered(input: &mut dyn Read, out: File, at: u64, name: &str) -> Result
     )?;
     w.copy_from(input)
         .and_then(|n| w.flush().map(|()| n))
-        .map_err(|e| Error::new(format!("cannot read {name}: {e}")))
+        .map_err(|e| refusal_or(e, |e| Error::new(format!("cannot read {name}: {e}"))))
 }
 
 /// Writes `bytes` at `at` in `file`, a temporary file: a full temporary

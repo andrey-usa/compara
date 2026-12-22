@@ -1533,7 +1533,8 @@ fn sixteenths_of(bytes: u64, sixteenths: u64) -> u64 {
 /// ([`crate::engine::resolve_engine`]); only [`Engine::Native`] changes the
 /// estimate. `Err` says why there is none: an input read from standard input
 /// or a URL, a compressed file whose expansion nothing bounds, or a directory
-/// or glob of too many parts or of such a file.
+/// or glob of too many parts or of a compressed one that does not say what it
+/// expands to ([`compressed`]).
 pub fn estimated_need(
     inputs: [&str; 2],
     engine: Engine,
@@ -1703,7 +1704,6 @@ fn parts(spec: &str) -> std::result::Result<(Input, u64), &'static str> {
         let bytes = std::fs::metadata(&path)
             .map_err(|_| "an input cannot be read")?
             .len();
-        // A part is decompressed with no limit on how far it expands.
         let (part, decoder) = file_input(&path, bytes, false)?;
         sum = Some(match (sum, part) {
             (None, part) => (part, decoder),
@@ -1798,8 +1798,8 @@ const MAGIC: u64 = 6;
 /// scaled; the spread ones, so that the lines a byte holds are seen in
 /// parts of every size and place. Parquet parts are not scaled, since how many rows a
 /// stored byte holds goes with how they are encoded, and neither are
-/// compressed ones, since nothing bounds what they expand to: a directory
-/// that holds either gets no estimate.
+/// compressed ones, whose stored bytes do not say what they expand to: a
+/// directory that holds either gets no estimate.
 fn sampled(files: &[std::path::PathBuf]) -> std::result::Result<Input, &'static str> {
     use std::io::Read;
     let mut sizes = Vec::with_capacity(files.len());
@@ -1880,13 +1880,12 @@ fn sample(sizes: &[u64]) -> Vec<bool> {
     read
 }
 
-/// [`sized`] of one local file of `bytes` bytes. `capped`: whether reading
-/// it refuses an expansion past [`crate::source::expansion_bound`], as a
-/// single compressed input does and a part does not.
+/// [`sized`] of one local file of `bytes` bytes. `single`: whether it is an
+/// input by itself, and not a part of one ([`compressed`]).
 fn file_input(
     path: &std::path::Path,
     bytes: u64,
-    capped: bool,
+    single: bool,
 ) -> std::result::Result<(Input, u64), &'static str> {
     use std::io::Read;
     let file = std::fs::File::open(path).map_err(|_| "an input cannot be read")?;
@@ -1895,7 +1894,7 @@ fn file_input(
         .read_to_end(&mut head)
         .map_err(|_| "an input cannot be read")?;
     match crate::source::compression(&head) {
-        Some(kind @ ("gzip" | "zstd")) => return compressed(path, bytes, kind, capped),
+        Some(kind @ ("gzip" | "zstd")) => return compressed(path, bytes, kind, single),
         Some(_) => return Err("an input is compressed in a format not read"),
         None => {}
     }
@@ -1980,8 +1979,14 @@ impl std::io::Read for SampleRoom {
 ///
 /// - zstd: the sum of its frames' content sizes, which a frame's header
 ///   holds when the compressor knew it ([`zstd_frames`]);
-/// - otherwise, with `capped`, the most a single compressed input may expand
-///   to before it is refused ([`crate::source::expansion_bound`]).
+/// - otherwise, for a `single` input, the most it may expand to before it is
+///   refused ([`crate::source::expansion_bound`]).
+///
+/// A part is held to that bound as well when it is read, but is not
+/// estimated from it: the bound is a gigabyte at least, so a few parts are
+/// put past half of most limits, and a table of small ones would be
+/// decompressed once more, up to a sample of each, to choose arenas its run
+/// takes no less time with.
 ///
 /// gzip's own size field is not a bound: it holds the last member's size
 /// alone, modulo 4 GB, so a file of several members, or of 4 GB or more,
@@ -1992,7 +1997,7 @@ fn compressed(
     path: &std::path::Path,
     bytes: u64,
     kind: &str,
-    capped: bool,
+    single: bool,
 ) -> std::result::Result<(Input, u64), &'static str> {
     use std::io::Read;
     let frames = if kind == "zstd" {
@@ -2002,7 +2007,7 @@ fn compressed(
     };
     let expanded = match frames {
         Some(f) if f.content.is_some() => f.content,
-        _ if capped => crate::source::expansion_bound(bytes),
+        _ if single => crate::source::expansion_bound(bytes),
         _ => None,
     }
     .ok_or(if kind == "zstd" {
@@ -2085,7 +2090,7 @@ fn compressed(
     // budget, and inside a container that file is taken off the heap limit
     // the choice is made under (`crate::source`); a part goes to a file on
     // disk.
-    let in_memory = if capped && contained().is_some() {
+    let in_memory = if single && contained().is_some() {
         expanded.min(in_memory_budget())
     } else {
         0
@@ -3701,8 +3706,8 @@ mod tests {
 
     /// A zstd file whose frames say what they expand to is estimated from
     /// that, frame by frame, skippable frames stepped over; one that does not
-    /// say, and every gzip file, from the most a single compressed input may
-    /// expand to, and as a part, where nothing bounds it, not at all.
+    /// say, and every gzip file, from the most a compressed input may expand
+    /// to, and as a part, where that is not worth a sample of each, not at all.
     #[cfg(unix)]
     #[test]
     fn a_compressed_input_is_estimated_only_where_its_expansion_is_bounded() {

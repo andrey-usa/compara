@@ -288,9 +288,9 @@ fn a_glob_of_more_parts_than_are_read_gets_an_arena_a_thread_from_twice_its_need
 
 /// gzip says nothing that bounds what it expands to (its size field is the
 /// last member's, modulo 4 GB): a single gzip input is estimated at the most
-/// it may expand to before it is refused, and a gzip part, which is not
-/// refused, or a single input with that refusal off, gets no estimate. Either
-/// way, one arena far above what the pair needs.
+/// it may expand to before it is refused, and a gzip part, or a single input
+/// with that refusal off, gets no estimate. Either way, one arena far above
+/// what the pair needs.
 #[test]
 fn a_gzip_input_keeps_one_arena_and_says_why() {
     use std::io::Write;
@@ -339,7 +339,7 @@ fn a_gzip_input_keeps_one_arena_and_says_why() {
         "{said}"
     );
 
-    // A part is not refused however far it expands: no estimate either.
+    // A part is refused past the same bound, and not estimated from it.
     let (pa, pb) = (f.spec("gz/a*.gz"), f.spec("gz/b*.gz"));
     let (code, said) = run(far, &pa, &pb, None, &[]);
     assert_eq!(code, 1, "{said}");

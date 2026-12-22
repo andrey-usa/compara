@@ -179,8 +179,8 @@ pub fn compression(head: &[u8]) -> Option<&'static str> {
     many::compression(head)
 }
 
-/// The most a single gzip or zstd input of `stored` bytes expands to and
-/// still is read: past [`EXPANSION_FLOOR`] of output, more than
+/// The most a gzip or zstd input of `stored` bytes, or a part of one, expands
+/// to and still is read: past [`EXPANSION_FLOOR`] of output, more than
 /// [`max_expansion`] times what has been read is refused. `None` when that is
 /// switched off (`COMPARA_MAX_EXPANSION=0`).
 pub fn expansion_bound(stored: u64) -> Option<u64> {
@@ -572,16 +572,12 @@ impl Source {
             Some(file) => Sink::Memory(file),
             None => Sink::disk(&mut self.temps, &self.spec)?,
         };
-        let read = std::rc::Rc::new(std::cell::Cell::new(0u64));
-        let input = Counted(input, read.clone());
         let bad = |e: std::io::Error| {
-            Error::new(format!("{} does not {kind}-decompress: {e}", self.spec))
+            refusal_or(e, |e| {
+                Error::new(format!("{} does not {kind}-decompress: {e}", self.spec))
+            })
         };
-        let mut decoder: Box<dyn Read> = match kind {
-            "gzip" => Box::new(flate2::bufread::MultiGzDecoder::new(input)),
-            _ => Box::new(zstd::stream::read::Decoder::with_buffer(input).map_err(bad)?),
-        };
-        let (ratio, floor) = (max_expansion(), expansion_floor());
+        let mut expanded = Expanded::new(kind, input, &self.spec).map_err(bad)?;
         let mut buf = crate::alloc::filled(
             0u8,
             EXPANSION_CHUNK,
@@ -589,7 +585,7 @@ impl Source {
         )?;
         let mut written = 0u64;
         loop {
-            let k = match decoder.read(&mut buf) {
+            let k = match expanded.read(&mut buf) {
                 Ok(0) => break,
                 Ok(k) => k,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -602,15 +598,6 @@ impl Source {
             }
             out.write_all(&buf[..k]).map_err(bad)?;
             written += k as u64;
-            if ratio > 0 && written > floor && written / read.get().max(1) > ratio {
-                return Err(Error::new(format!(
-                    "{} expands to more than {ratio} times its size ({} from {} so far): a \
-                     decompression bomb? COMPARA_MAX_EXPANSION=<times> (0: no limit) lets it",
-                    self.spec,
-                    human(written),
-                    human(read.get())
-                )));
-            }
         }
         out.flush().map_err(bad)?;
         // A downloaded or spooled compressed file is not needed once it is
@@ -734,6 +721,65 @@ mod memfd {
     }
 }
 
+/// A gzip or zstd input as what it holds, refused where that is more than
+/// such an input may expand to ([`expansion_bound`]): a single input and each
+/// part of a directory, a glob or a prefix are both read through this, a part
+/// by its own size. The refusal is the error of the read that passes the
+/// bound, before its bytes are handed on ([`refusal_or`]).
+struct Expanded {
+    decoder: Box<dyn Read>,
+    /// What messages call the input.
+    name: String,
+    /// The compressed bytes the decoder has taken.
+    read: std::rc::Rc<std::cell::Cell<u64>>,
+    written: u64,
+    ratio: u64,
+    floor: u64,
+}
+
+impl Expanded {
+    /// The `kind` ("gzip" or "zstd") input `name`, read from `input`.
+    fn new(kind: &str, input: Buffered<File>, name: &str) -> std::io::Result<Expanded> {
+        let read = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let input = Counted(input, read.clone());
+        Ok(Expanded {
+            decoder: match kind {
+                "gzip" => Box::new(flate2::bufread::MultiGzDecoder::new(input)),
+                _ => Box::new(zstd::stream::read::Decoder::with_buffer(input)?),
+            },
+            name: name.to_string(),
+            read,
+            written: 0,
+            ratio: max_expansion(),
+            floor: expansion_floor(),
+        })
+    }
+}
+
+impl Read for Expanded {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.decoder.read(buf)?;
+        self.written += n as u64;
+        let (written, read, ratio) = (self.written, self.read.get(), self.ratio);
+        if ratio > 0 && written > self.floor && written / read.max(1) > ratio {
+            return Err(std::io::Error::other(Error::new(format!(
+                "{} expands to more than {ratio} times its size ({} from {} so far): a \
+                 decompression bomb? COMPARA_MAX_EXPANSION=<times> (0: no limit) lets it",
+                self.name,
+                human(written),
+                human(read)
+            ))));
+        }
+        Ok(n)
+    }
+}
+
+/// `e` from a read through [`Expanded`]: its refusal as it is, anything else
+/// as `say` puts it.
+fn refusal_or(e: std::io::Error, say: impl FnOnce(std::io::Error) -> Error) -> Error {
+    e.downcast::<Error>().unwrap_or_else(say)
+}
+
 /// Tables expand 3 to 30 times their gzip or zstd size; a decompression
 /// bomb thousands of times. Past [`EXPANSION_FLOOR`] of output, more than
 /// this many times the input read so far is refused (`COMPARA_MAX_EXPANSION`,
@@ -761,6 +807,11 @@ fn expansion_floor() -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
     {
+        return floor;
+    }
+    // A test's, on its own thread: a gigabyte written for each case is not.
+    #[cfg(test)]
+    if let Some(floor) = tests::FLOOR.get() {
         return floor;
     }
     EXPANSION_FLOOR
@@ -1472,8 +1523,14 @@ mod tests {
     }
 
     use super::*;
+    use std::cell::Cell;
     #[cfg(unix)]
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// [`EXPANSION_FLOOR`] for the inputs this thread opens.
+        pub(super) static FLOOR: Cell<Option<u64>> = const { Cell::new(None) };
+    }
 
     /// What a test does to the name of one of a run's temporary files once
     /// what it holds is written, before it is read back: the file's tag
@@ -1545,9 +1602,8 @@ mod tests {
     #[cfg(unix)]
     const THEIRS: &[u8] = b"id,v\n1,x\n";
 
-    #[cfg(unix)]
     fn gzip(bytes: &[u8]) -> Vec<u8> {
-        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
         e.write_all(bytes).unwrap();
         e.finish().unwrap()
     }
@@ -1686,13 +1742,39 @@ mod tests {
     #[cfg(all(unix, feature = "cloud"))]
     #[test]
     fn a_download_is_read_back_only_as_the_run_wrote_it() {
-        use std::io::BufRead;
-        const CHILD: &str = "COMPARA_TEST_READ_BACK_SERVERS";
-        if let Ok(urls) = std::env::var(CHILD) {
+        if let Ok(urls) = std::env::var(OBJECTS) {
             let (url, whole) = urls.split_once(' ').unwrap();
             downloads_swapped(url, whole);
             return;
         }
+        with_objects(
+            "a_download_is_read_back_only_as_the_run_wrote_it",
+            |bucket| {
+                for dir in ["gz", "plain"] {
+                    std::fs::create_dir_all(bucket.join(dir)).unwrap();
+                }
+                std::fs::write(bucket.join("a.csv"), OURS).unwrap();
+                std::fs::write(bucket.join("a.csv.gz"), gzip(OURS)).unwrap();
+                for (name, rows) in [("1.csv", &b"id,v\n1,a\n"[..]), ("2.csv", b"id,v\n2,b\n")] {
+                    std::fs::write(bucket.join("plain").join(name), rows).unwrap();
+                    std::fs::write(bucket.join("gz").join(format!("{name}.gz")), gzip(rows))
+                        .unwrap();
+                }
+            },
+        );
+    }
+
+    /// Set in the child of [`with_objects`]: the URL of a server that serves
+    /// ranges, and of one that does not.
+    #[cfg(all(unix, feature = "cloud"))]
+    const OBJECTS: &str = "COMPARA_TEST_OBJECTS";
+
+    /// Runs `test`, of this module, again in a child -- this test binary --
+    /// whose environment points S3 at the objects `fill` puts in bucket `b`
+    /// and holds the servers' URLs ([`OBJECTS`]), and insists it passes.
+    #[cfg(all(unix, feature = "cloud"))]
+    fn with_objects(test: &str, fill: impl Fn(&Path)) {
+        use std::io::BufRead;
         let Some(python) = ["python3", "python"].into_iter().find(|p| {
             std::process::Command::new(p)
                 .arg("--version")
@@ -1702,18 +1784,10 @@ mod tests {
             return;
         };
         let root =
-            std::env::temp_dir().join(format!("compara-read-back-objects-{}", std::process::id()));
+            std::env::temp_dir().join(format!("compara-objects-{}-{test}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let bucket = root.join("b");
-        for dir in ["gz", "plain"] {
-            std::fs::create_dir_all(bucket.join(dir)).unwrap();
-        }
-        std::fs::write(bucket.join("a.csv"), OURS).unwrap();
-        std::fs::write(bucket.join("a.csv.gz"), gzip(OURS)).unwrap();
-        for (name, rows) in [("1.csv", &b"id,v\n1,a\n"[..]), ("2.csv", b"id,v\n2,b\n")] {
-            std::fs::write(bucket.join("plain").join(name), rows).unwrap();
-            std::fs::write(bucket.join("gz").join(format!("{name}.gz")), gzip(rows)).unwrap();
-        }
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        fill(&root.join("b"));
         let mut servers = Vec::new();
         let mut urls = Vec::new();
         for extra in [&[][..], &["--no-ranges"]] {
@@ -1741,11 +1815,11 @@ mod tests {
         let out = std::process::Command::new(exe)
             .args([
                 "--exact",
-                "source::tests::a_download_is_read_back_only_as_the_run_wrote_it",
+                &format!("source::tests::{test}"),
                 "--test-threads=1",
                 "--nocapture",
             ])
-            .env(CHILD, urls.join(" "))
+            .env(OBJECTS, urls.join(" "))
             .env("AWS_ENDPOINT_URL", &urls[0])
             .env("AWS_ACCESS_KEY_ID", "test")
             .env("AWS_SECRET_ACCESS_KEY", "test")
@@ -1831,6 +1905,75 @@ mod tests {
 
     /// A full temporary directory is said as that, and where, not as the
     /// bare "No space left on device".
+    /// [`a_compressed_part_expands_no_further_than_a_single_input`], of the
+    /// objects under a prefix or matching a glob: downloaded whole and
+    /// expanded, each is refused by its URL as the same object alone is.
+    #[cfg(all(unix, feature = "cloud"))]
+    #[test]
+    fn a_downloaded_part_expands_no_further_than_a_single_input() {
+        if std::env::var_os(OBJECTS).is_none() {
+            with_objects(
+                "a_downloaded_part_expands_no_further_than_a_single_input",
+                |bucket| {
+                    let bomb = one_value(1 << 20);
+                    let small = one_value((LOW_FLOOR as usize - 5) / 4);
+                    for (dir, text) in [("bomb", &bomb), ("small", &small)] {
+                        for (ending, packed) in [
+                            ("gz", gzip(text)),
+                            ("zst", zstd::bulk::compress(text, 3).unwrap()),
+                        ] {
+                            for place in ["part", "d=1"] {
+                                let at = bucket.join(format!("{dir}/{ending}/{place}"));
+                                std::fs::create_dir_all(&at).unwrap();
+                                std::fs::write(at.join("1.csv"), b"id,v\n7,7\n").unwrap();
+                                std::fs::write(at.join(format!("2.csv.{ending}")), &packed)
+                                    .unwrap();
+                            }
+                        }
+                    }
+                },
+            );
+            return;
+        }
+        FLOOR.set(Some(LOW_FLOOR));
+        let open = |spec: &str| Source::open(spec, &Want::all());
+        let mut wrong = Vec::new();
+        for ending in ["gz", "zst"] {
+            for place in ["part/", "d=1/", "part/*"] {
+                // The partition's prefix is the table: its values are added.
+                let under = |dir: &str| match place {
+                    "d=1/" => format!("s3://b/{dir}/{ending}/d=*/*.csv*"),
+                    _ => format!("s3://b/{dir}/{ending}/{place}"),
+                };
+                let at = place.split('/').next().unwrap();
+                let part = format!("s3://b/bomb/{ending}/{at}/2.csv.{ending}");
+                let alone = open(&part).err().expect("refused alone").to_string();
+                assert!(
+                    alone.starts_with(&format!("{part} expands to more than 1000 times")),
+                    "{alone}"
+                );
+                match open(&under("bomb")) {
+                    Ok(s) => wrong.push(format!(
+                        "{}: read as {} bytes",
+                        under("bomb"),
+                        std::fs::metadata(s.path()).unwrap().len()
+                    )),
+                    Err(e) if less_sizes(&e.to_string()) != less_sizes(&alone) => {
+                        wrong.push(format!("{}: {e}", under("bomb")));
+                    }
+                    Err(_) => {}
+                }
+                let small = open(&under("small")).unwrap_or_else(|e| panic!("{e}"));
+                let read = std::fs::metadata(small.path()).unwrap().len();
+                assert!(read >= LOW_FLOOR - 5, "{read}");
+                let text = std::fs::read_to_string(small.path()).unwrap();
+                assert_eq!(text.starts_with("id,v,d\n7,7,1\n"), at == "d=1", "{place}");
+            }
+        }
+        FLOOR.set(None);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     #[test]
     fn a_full_temp_dir_is_named() {
         let e = temp_write_failed(std::io::Error::from(std::io::ErrorKind::StorageFull));
@@ -2036,6 +2179,113 @@ mod tests {
     #[cfg(not(unix))]
     fn file_id(path: &Path) -> Option<()> {
         path.exists().then_some(())
+    }
+
+    /// The floor the tests of parts are held to in place of a gigabyte.
+    const LOW_FLOOR: u64 = 1 << 20;
+
+    /// `rows` rows of one value after a header, which gzip and zstd both
+    /// store in under a thousandth of their size.
+    fn one_value(rows: usize) -> Vec<u8> {
+        [&b"id,v\n"[..], &b"1,1\n".repeat(rows)].concat()
+    }
+
+    /// Rows that do not repeat, `bytes` of them or a little more, after a
+    /// header: past the floor, and expanded a few times their size.
+    fn varied(bytes: u64) -> Vec<u8> {
+        let mut text = b"id,v\n".to_vec();
+        let mut i = 0u32;
+        while (text.len() as u64) < bytes {
+            i += 1;
+            text.extend_from_slice(format!("{i},{}\n", i.wrapping_mul(2_654_435_761)).as_bytes());
+        }
+        text
+    }
+
+    /// `e` without the sizes it had come to, which go with how much was read
+    /// at a time, and with one separator in its path: a glob's or a log's own
+    /// `/` stays in a Windows path.
+    fn less_sizes(e: &str) -> String {
+        let (head, rest) = e.split_once('(').expect("the sizes");
+        let (_, tail) = rest.split_once("so far)").expect("the sizes");
+        format!("{head}{tail}").replace('\\', "/")
+    }
+
+    /// A gzip or zstd part of a directory, a glob or a Delta table is held to
+    /// what the same file alone is: past the bound it is refused, by its own
+    /// name and in the same words, with its path's partition values added to
+    /// its rows or without; up to the bound it is read.
+    #[test]
+    fn a_compressed_part_expands_no_further_than_a_single_input() {
+        let root = std::env::temp_dir().join(format!("compara-part-bound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        FLOOR.set(Some(LOW_FLOOR));
+        let zst = |text: &[u8]| zstd::bulk::compress(text, 3).unwrap();
+        type Pack<'a> = (&'a str, &'a dyn Fn(&[u8]) -> Vec<u8>);
+        let packs: [Pack; 2] = [("gz", &gzip), ("zst", &zst)];
+        let open = |spec: &str| Source::open(spec, &Want::all());
+        let mut wrong = Vec::new();
+        for (ending, pack) in packs {
+            let bomb = pack(&one_value(1 << 20));
+            assert!((4 << 20) / bomb.len() as u64 > MAX_EXPANSION, "{ending}");
+            let honest = varied(2 * LOW_FLOOR);
+            // As many times its size as the bomb, and under the floor.
+            let small = one_value((LOW_FLOOR as usize - 5) / 4);
+            for (layout, place, glob) in [
+                ("directory", "part", ""),
+                ("glob", "part", "/*/*"),
+                ("partitions", "d=1", ""),
+                ("delta", "part", ""),
+            ] {
+                let table = root.join(format!("{ending}-{layout}"));
+                std::fs::create_dir_all(table.join(place)).unwrap();
+                let spec = format!("{}{glob}", table.display());
+                std::fs::write(table.join(place).join("1.csv"), b"id,v\n7,7\n").unwrap();
+                let name = format!("2.csv.{ending}");
+                let part = table.join(place).join(&name);
+                if layout == "delta" {
+                    let log = table.join("_delta_log");
+                    std::fs::create_dir_all(&log).unwrap();
+                    let adds = ["1.csv", &name]
+                        .map(|n| format!("{{\"add\":{{\"path\":\"{place}/{n}\"}}}}\n"));
+                    std::fs::write(log.join(format!("{:020}.json", 0)), adds.concat()).unwrap();
+                }
+                let added = if layout == "partitions" { ",1" } else { "" };
+                for (what, text) in [("honest", &honest), ("small", &small)] {
+                    std::fs::write(&part, pack(text)).unwrap();
+                    match open(&spec) {
+                        Ok(s) => {
+                            // The part's header is blanked out where it lies.
+                            let rows = std::str::from_utf8(&text[5..]).unwrap();
+                            let want = rows.replace('\n', &format!("{added}\n"));
+                            let got = std::fs::read_to_string(s.path()).unwrap();
+                            assert!(got.ends_with(&want), "{ending} {layout} {what}");
+                        }
+                        Err(e) => wrong.push(format!("{ending} {layout} {what}: {e}")),
+                    }
+                }
+                std::fs::write(&part, &bomb).unwrap();
+                let part = part.to_str().unwrap();
+                let alone = open(part).err().expect("refused alone").to_string();
+                assert!(alone.starts_with(&format!("{part} expands to more than 1000 times")));
+                match open(&spec) {
+                    Ok(s) => {
+                        let read = std::fs::metadata(s.path()).unwrap().len();
+                        wrong.push(format!(
+                            "{ending} {layout}: {} bytes were read as {read}",
+                            bomb.len()
+                        ));
+                    }
+                    Err(e) if less_sizes(&e.to_string()) != less_sizes(&alone) => {
+                        wrong.push(format!("{ending} {layout}: {e}"));
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        FLOOR.set(None);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]

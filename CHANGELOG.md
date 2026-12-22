@@ -94,6 +94,11 @@ All notable changes to this project are documented here. The format follows
   so a small file could keep the run busy for minutes. `--profile NAME` reads
   the `compara.toml` of the working directory, so a checked-out repository
   could hang the run. Both are now read once; what a file means is unchanged.
+- A gzip or zstd file inside a directory, a glob, a Delta table or an object
+  storage prefix was expanded into `TMPDIR` however far it went, where the
+  same file given by itself is refused past 1 GB and 1000 times its size. It
+  is now refused as that one is, naming the file, and `COMPARA_MAX_EXPANSION`
+  sets the bound for both.
 - A page of a Delta table's Parquet checkpoint sized its buffers from what its
   header claims, so a small file could end the run by a signal instead of a
   refusal. It is now held to the limit every other Parquet page is.
