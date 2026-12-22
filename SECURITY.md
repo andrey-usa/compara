@@ -24,7 +24,8 @@ or report a wrong count is a bug we want to hear about.
 - A gzip or zstd input that expands past 1 GB to more than 1000 times its
   size is refused (`COMPARA_MAX_EXPANSION`), and so is a gzip or zstd file of
   a directory, glob, Delta table or object storage prefix, each held to its
-  own size (what they expand to together is not limited), and a Parquet page that
+  own size (what they expand to together is held to `TMPDIR`'s room, below),
+  and a Parquet page that
   claims that many values or bytes from what it stores; an `http(s)://` input or
   redirect that leads to a link-local address (a cloud metadata service) is
   refused (`COMPARA_ALLOW_LINK_LOCAL=1`), through a proxy too: the name is
@@ -32,9 +33,19 @@ or report a wrong count is a bug we want to hear about.
   stay readable: they are where many tables live.
 - A download is capped at `COMPARA_MAX_DOWNLOAD` where it is set, and the
   downloads in flight together at what `TMPDIR`'s disk had free when the
-  first of them started, less 1 GB or 5% of the disk (at most half of what
+  first of them started, what the run itself has written there not counted,
+  less 1 GB or 5% of the disk (at most half of what
   is free), on Linux, macOS and Windows: a body from a server that sends no
   length stops there, rather than filling the disk.
+- What a run turns its inputs into in the temporary directory (`TMPDIR`) -- a
+  spooled standard input, a decompressed copy, a table's files joined, each
+  as written, partition values included, and downloads -- is held together to
+  what the disk had free when the first was made: past that the run is
+  refused, by the name of the input or part, before a write fails, and leaves
+  no file. All of that room may be used, so the disk can be nearly full just
+  before a refusal. The runs `sortmerge` spills and the exports are not
+  counted: for them, and where another program fills the disk meanwhile, a
+  full disk is an error when it is met.
 - What compara writes to the temporary directory (`TMPDIR`) is for the user
   who ran it alone: a spooled standard input, a download, a decompressed
   copy, the runs `sortmerge` spills, an export on its way to object storage.

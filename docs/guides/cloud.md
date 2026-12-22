@@ -65,7 +65,8 @@ aws s3 cp s3://bucket/a.ndjson - | compara compare - b.ndjson -k id --json -
   (`COMPARA_READ_TIMEOUT`); a slow one that keeps sending is waited for. A
   server that sends nothing on any request for twice that is an error.
 - **A download has a size cap**: what `TMPDIR`'s disk had free when the
-  first download in flight started, less 1 GB or 5% of the disk (whichever
+  first download in flight started, what the run itself has written there not
+  counted, less 1 GB or 5% of the disk (whichever
   is more, at most half of what is free), shared by the downloads in flight
   together (A and B, the parts of a prefix); and for each download
   `COMPARA_MAX_DOWNLOAD` (`512M`, `8G`, as `--memory` takes) where that is
@@ -74,6 +75,12 @@ aws s3 cp s3://bucket/a.ndjson - | compara compare - b.ndjson -k id --json -
   length, as it passes the cap, so an endless one stops before the disk
   fills; the error names the URL, the size reached, the cap, `TMPDIR` and
   `COMPARA_MAX_DOWNLOAD`. A full `TMPDIR` is said as that.
+- **Every input shares `TMPDIR`'s room**: a download, a spooled standard
+  input, a decompressed copy and a table's files joined, partition values and
+  all, are counted together as they are written, A's and B's. They may take
+  what the disk had free when the first was made, what a download keeps free
+  included; one that would pass it is refused (exit 2) before the write, with
+  the file, the room and `TMPDIR` named, and nothing is left there.
 - **Outputs go up** in one request, or as a multipart upload for a large
   export. `--json -` prints the summary on stdout and the counts on stderr.
   A plain `http(s)://` PUT is sent from the file as the server takes it; a

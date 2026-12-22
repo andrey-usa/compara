@@ -29,7 +29,9 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use super::ledger::{Claim, Claimed, write_failed};
 use super::{Expanded, Temp, human, read_up_to, refusal_or, temp_file};
 use crate::buffered::{Buffered, Flushed};
 use crate::error::{Error, Result};
@@ -1003,6 +1005,9 @@ const HEADER_WINDOW: u64 = 16 << 20;
 pub(crate) struct Combined {
     pub(crate) path: PathBuf,
     pub(crate) file: File,
+    /// The file's claim on the temporary directory's room: every byte that
+    /// is written past what a download took is taken here first.
+    pub(super) claim: Arc<Claim>,
     /// Where the next appended part goes.
     end: u64,
     kind: Option<Kind>,
@@ -1031,6 +1036,7 @@ impl Combined {
         let combined = Combined {
             path: temp.path().to_path_buf(),
             file,
+            claim: temp.claim().clone(),
             end: 0,
             kind: None,
             first: String::new(),
@@ -1099,13 +1105,15 @@ impl Combined {
             return self.placed(name, base, written, false, values);
         }
         let written = match compression(&head[..n]) {
-            None => std::io::copy(&mut input, &mut self.file)
+            None => copy_plain(&mut input, &mut self.file, &self.claim, name)
                 .inspect(|&n| {
                     crate::memory::write_behind(&self.file, base, n, Some((base, n)));
                 })
-                .map_err(|e| Error::new(format!("cannot read {name}: {e}")))?,
+                .map_err(|e| refusal_or(e, |e| Error::new(format!("cannot read {name}: {e}"))))?,
             Some(kind @ ("gzip" | "zstd")) => {
-                copy_buffered(&mut decoder(kind, input, name)?, out, base, name)?
+                let out =
+                    Claimed::new(crate::memory::WriteBehind::at(out, base), &self.claim, name);
+                copy_buffered(&mut decoder(kind, input, name)?, out, name)?
             }
             Some(other) => {
                 return Err(Error::new(format!(
@@ -1150,7 +1158,7 @@ impl Combined {
             &format!("the buffer {name} is read through"),
         )?;
         let mut w = Flushed::new(
-            crate::memory::WriteBehind::at(out, base),
+            Claimed::new(crate::memory::WriteBehind::at(out, base), &self.claim, name),
             1 << 20,
             &format!("the buffer {name} is copied through"),
         )?;
@@ -1319,6 +1327,12 @@ impl Combined {
         Ok(written)
     }
 
+    /// Writes `bytes` at `at` that `name` adds to the file.
+    fn add_at(&self, bytes: &[u8], at: u64, name: &str) -> Result<()> {
+        self.claim.take(bytes.len() as u64, name)?;
+        write_at(&self.file, bytes, at).map_err(|e| e.context(format!("{name}: ")))
+    }
+
     /// Takes in a part that is in place at `base`, `len` bytes, the byte after
     /// it reserved for a newline when `spare`: checks it is what the parts
     /// before it were, and for text blanks out its header and ends its last
@@ -1333,7 +1347,7 @@ impl Combined {
     ) -> Result<()> {
         if len == 0 {
             if spare {
-                write_at(&self.file, b"\n", base)?;
+                self.add_at(b"\n", base, name)?;
             }
             return Ok(());
         }
@@ -1405,7 +1419,7 @@ impl Combined {
                 self.footers
                     .push((base, meta, name.to_string(), values.to_vec()));
                 if spare {
-                    write_at(&self.file, b"\0", base + len)?;
+                    self.add_at(b"\0", base + len, name)?;
                 }
                 return Ok(());
             }
@@ -1495,9 +1509,9 @@ impl Combined {
         let mut last = [0u8; 1];
         read_at(&self.file, &mut last, base + len - 1)?;
         if spare {
-            write_at(&self.file, b"\n", base + len)?;
+            self.add_at(b"\n", base + len, name)?;
         } else if last[0] != b'\n' {
-            write_at(&self.file, b"\n", base + len)?;
+            self.add_at(b"\n", base + len, name)?;
             self.end = self.end.max(base + len + 1);
         }
         Ok(())
@@ -1523,19 +1537,20 @@ impl Combined {
                     names: &self.partitions,
                     values: &values,
                 };
-                let (file, end) = (&self.file, &mut self.end);
+                let (file, claim, end) = (&self.file, &self.claim, &mut self.end);
                 crate::parquet::merge_footers_with(&parts, &names, &partitions, &mut |bytes| {
                     let at = *end;
+                    claim.take(bytes.len() as u64, "a column of partition values")?;
                     write_at(file, bytes, at)?;
                     *end += bytes.len() as u64;
                     Ok(at)
                 })?
             };
             let at = self.end;
-            write_at(&self.file, &meta, at)?;
+            self.add_at(&meta, at, "the joined parquet footer")?;
             let mut close = (meta.len() as u32).to_le_bytes().to_vec();
             close.extend_from_slice(b"PAR1");
-            write_at(&self.file, &close, at + meta.len() as u64)?;
+            self.add_at(&close, at + meta.len() as u64, "the joined parquet footer")?;
             self.end = at + meta.len() as u64 + 8;
         }
         self.file.set_len(self.end)?;
@@ -1971,12 +1986,53 @@ fn decoder(kind: &str, input: File, name: &str) -> Result<Expanded> {
     Expanded::new(kind, input, name).map_err(|e| Error::new(format!("cannot read {name}: {e}")))
 }
 
-/// `input`, a decompressed part, copied to `out` at `at` through a buffer
-/// taken with a check, where a `BufWriter`'s megabyte had no failure path but
-/// the abort; the bytes copied.
-fn copy_buffered(input: &mut dyn Read, out: File, at: u64, name: &str) -> Result<u64> {
+/// The local file `input` copied to `out`, both where they stand, by the
+/// kernel where it can: a stretch at a time, each taken from `claim` first by
+/// the size the file has. The bytes copied.
+fn copy_plain(
+    input: &mut File,
+    out: &mut File,
+    claim: &Arc<Claim>,
+    name: &str,
+) -> std::io::Result<u64> {
+    /// Not the whole file at once: a copy that shares the file's blocks takes
+    /// no room, which shows once a stretch is written.
+    const STRETCH: u64 = 64 << 20;
+    let size = input.metadata()?.len();
+    let mut copied = 0;
+    while copied < size {
+        let n = STRETCH.min(size - copied);
+        claim.take(n, name).map_err(std::io::Error::other)?;
+        let k =
+            std::io::copy(&mut (&mut *input).take(n), out).map_err(|e| write_failed(e, name))?;
+        copied += k;
+        if k < n {
+            claim.give(n - k);
+            return Ok(copied);
+        }
+    }
+    // What was added to the file since its size was read, nothing as a rule.
+    let mut more = [0u8; 512];
+    loop {
+        let n = match input.read(&mut more) {
+            Ok(0) => return Ok(copied),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        claim.take(n as u64, name).map_err(std::io::Error::other)?;
+        out.write_all(&more[..n])
+            .map_err(|e| write_failed(e, name))?;
+        copied += n as u64;
+    }
+}
+
+/// `input`, a decompressed part, copied to `out` through a buffer taken with
+/// a check, where a `BufWriter`'s megabyte had no failure path but the abort;
+/// the bytes copied.
+fn copy_buffered(input: &mut dyn Read, out: impl Write, name: &str) -> Result<u64> {
     let mut w = Flushed::new(
-        crate::memory::WriteBehind::at(out, at),
+        out,
         1 << 20,
         &format!("the buffer {name} is copied through"),
     )?;
@@ -2543,6 +2599,21 @@ mod tests {
                 .unwrap();
             assert_eq!(back, want, "case {case}, capacity {capacity}");
         }
+    }
+
+    /// A part is copied to its end, whatever size it was said to have: one
+    /// under `/proc` says none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_part_longer_than_its_size_is_copied_whole() {
+        let (temp, mut out) = temp_file("probe").unwrap();
+        let from = Path::new("/proc/self/environ");
+        let want = std::fs::read(from).unwrap();
+        let mut input = File::open(from).unwrap();
+        assert_eq!(input.metadata().unwrap().len(), 0);
+        let n = copy_plain(&mut input, &mut out, temp.claim(), "part").unwrap();
+        assert_eq!(n, want.len() as u64);
+        assert!(std::fs::read(temp.path()).unwrap() == want);
     }
 
     #[test]

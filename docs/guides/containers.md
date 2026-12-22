@@ -11,7 +11,7 @@
 - A read-only root filesystem works; standard input, compressed and remote
   inputs and the spilling engine need a writable `TMPDIR`; in Kubernetes an
   `emptyDir` (disk-backed: a `medium: Memory` one counts against the memory
-  limit).
+  limit), with room for both inputs as they are written there, decompressed.
 - `compara env` prints what the process sees: CPUs, memory, the container's
   limit, the heap limit it set, and whether the temporary directory is
   writable.

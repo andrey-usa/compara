@@ -32,6 +32,7 @@ use futures::{StreamExt, TryStreamExt};
 use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, path::Path as ObjectPath};
 
 use super::delta;
+use super::ledger::{ledger, temp_disk};
 use super::many::{self, Combined, read_at, write_at};
 use super::{Source, Temp, Want, human, room_for, temp_file, temp_write_failed};
 use crate::error::{Error, Result};
@@ -202,6 +203,8 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
     let mut cap = Cap::now()?;
     cap.needs(tail.len() as u64, spec)?;
     let (temp, file) = temp_file("download")?;
+    let claim = temp.claim().clone();
+    claim.take_download(tail.len() as u64, spec)?;
     let mut source = Source {
         spec: spec.to_string(),
         path: temp.path().to_path_buf(),
@@ -229,6 +232,7 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
         })?;
         if footer_at < tail_at {
             cap.needs(tail_at - footer_at, spec)?;
+            claim.take_download(tail_at - footer_at, spec)?;
             fetch_ranges(
                 &reader,
                 &file,
@@ -255,7 +259,9 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
     let fetched: u64 = ranges.iter().map(|r| r.end - r.start).sum::<u64>() + tail.len() as u64;
     cap.needs(fetched - tail.len() as u64, spec)?;
     room_for(fetched, spec)?;
+    claim.take_download(fetched - tail.len() as u64, spec)?;
     fetch_ranges(&reader, &file, ranges, etag.as_deref(), size, spec).await?;
+    claim.written();
     file.sync_data().ok();
     let secs = started.elapsed().as_secs_f64();
     if public {
@@ -549,6 +555,7 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
             &parts[..]
         };
         let tails: u64 = parts.iter().map(|p| p.tail.len() as u64).sum();
+        combined.claim.take_download(tails, spec)?;
         let mut bases = Vec::with_capacity(parts.len());
         for p in parts {
             bases.push(combined.reserve(p.size + u64::from(!parquet)));
@@ -597,6 +604,11 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
                 .sum::<u64>()
                 + tails;
             cap.needs(footer_bytes, spec)?;
+            // And the four bytes each part begins with, written above.
+            let first = 4 * parts.len() as u64;
+            combined
+                .claim
+                .take_download(footer_bytes - tails + first, spec)?;
             fetch_jobs(footers, &combined.file, spec).await?;
             let mut wanted = 0;
             for ((p, &base), &at) in parts.iter().zip(&bases).zip(&footer_at) {
@@ -643,7 +655,10 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
         // The tails are taken with the footers where those were fetched.
         cap.needs(fetched - if parquet { tails } else { 0 }, spec)?;
         room_for(fetched, spec)?;
+        let ranges = jobs.iter().map(|j| j.range.end - j.range.start).sum();
+        combined.claim.take_download(ranges, spec)?;
         fetch_jobs(jobs, &combined.file, spec).await?;
+        combined.claim.written();
         for (i, (p, &base)) in parts.iter().zip(&bases).enumerate() {
             combined.placed(&p.name, base, p.size, !parquet, &values_of(i))?;
         }
@@ -685,6 +700,7 @@ async fn append_whole(
                     .map_err(|e| e.into_error(name))?
                     .ranged(name)?;
                 let (temp, file) = temp_file("part")?;
+                temp.claim().take_download(size, name)?;
                 file.set_len(size)?;
                 write_at(&file, &tail, size - tail.len() as u64)?;
                 let rest = size - tail.len() as u64;
@@ -699,6 +715,7 @@ async fn append_whole(
                     )
                     .await?;
                 }
+                temp.claim().written();
                 Ok::<_, Error>((name, temp, values))
             }
         }))
@@ -1821,7 +1838,6 @@ async fn whole(
     heard: &Heard,
 ) -> std::result::Result<Got, FetchError> {
     let other = |e: Error| FetchError::Other(e.to_string());
-    const STEP: u64 = 64 << 20;
     let mut cap = Cap::now().map_err(other)?;
     // What the cap has given this body: its stated length, taken whole up
     // front, then each piece past it.
@@ -1837,8 +1853,9 @@ async fn whole(
         room_for(len, spec).map_err(other)?;
     }
     let (temp, mut file) = temp_file("download").map_err(other)?;
+    let claim = temp.claim().clone();
+    claim.take_download(claimed, "it").map_err(other)?;
     let mut written = 0u64;
-    let mut checked = 0u64;
     let mut response = response;
     let result: std::result::Result<(), FetchError> = async {
         while let Some(chunk) = response.chunk().await.map_err(|e| {
@@ -1850,6 +1867,9 @@ async fn whole(
             if reached > claimed {
                 cap.take(reached - claimed, "download stopped at ", "")
                     .map_err(FetchError::Other)?;
+                claim
+                    .take_downloaded(reached - claimed, "it")
+                    .map_err(other)?;
                 claimed = reached;
             }
             // The disk is shared with everything else that writes there:
@@ -1862,11 +1882,8 @@ async fn whole(
             std::io::Write::write_all(&mut file, &chunk)
                 .map_err(|e| other(temp_write_failed(e)))?;
             written = reached;
-            if written >= checked + STEP {
-                room_for(STEP, spec).map_err(other)?;
-                checked = written;
-            }
         }
+        claim.written();
         Ok(())
     }
     .await;
@@ -1893,13 +1910,13 @@ fn the_end(span: &Range<u64>, size: u64, len: usize) -> std::result::Result<(), 
 
 /// A download's cap, held while it runs: what the downloads in flight in
 /// this run may write to the temporary directory together, the room its
-/// filesystem had when the first of them began less [`reserve`] (one
-/// [`Ledger`] for all, so A and B read at once, or the parts of a prefix,
-/// stay within it together where each alone had been checked against the
-/// same free space), and for each download alone `COMPARA_MAX_DOWNLOAD`. A
-/// body of no stated length had no bound at all: an endless one filled the
-/// disk, and the run and whatever else wrote there then failed on "No space
-/// left on device".
+/// filesystem had when the first of them began, the run's own files not
+/// counted, less the reserve (one [`super::ledger::Ledger`] for all, so A and
+/// B read at once, or the parts of a prefix, stay within it together where
+/// each alone had been checked against the same free space), and for each
+/// download alone `COMPARA_MAX_DOWNLOAD`. A body of no stated length had no bound at all: an
+/// endless one filled the disk, and the run and whatever else wrote there
+/// then failed on "No space left on device".
 struct Cap {
     /// `COMPARA_MAX_DOWNLOAD` as given, and in bytes.
     set: Option<(String, u64)>,
@@ -1907,79 +1924,6 @@ struct Cap {
     took: u64,
     /// Whether its file stays once it ends ([`Cap::keep`]).
     kept: bool,
-}
-
-/// The free space a download leaves on the temporary directory's
-/// filesystem: 1 GiB or 5% of the filesystem, whichever is more, for the
-/// rest of the run (a decompressed copy, `sortmerge`'s runs, the exports)
-/// and for everything else that writes there, 5% being ext4's own reserve
-/// and where disk monitoring commonly warns. At most half the free space,
-/// so that a small or nearly full one (a container's tmpfs) still takes a
-/// file of up to half of what it has.
-fn reserve(free: u64, total: u64) -> u64 {
-    (1u64 << 30).max(total / 20).min(free / 2)
-}
-
-/// What the downloads in flight in this process have taken of the room the
-/// temporary directory had when the first of them began. Measured again
-/// once none is in flight, so that a later run in the same process (a
-/// library caller's) starts from the disk as it is then, files kept and
-/// files removed.
-struct Ledger {
-    in_flight: usize,
-    /// The free bytes and the part of them kept free, where the platform
-    /// says.
-    free: Option<(u64, u64)>,
-    taken: u64,
-}
-
-static LEDGER: std::sync::Mutex<Ledger> = std::sync::Mutex::new(Ledger {
-    in_flight: 0,
-    free: None,
-    taken: 0,
-});
-
-fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
-    // A panic while held leaves counts that are still counts.
-    LEDGER.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The temporary directory's free and total bytes ([`super::disk_space`]),
-/// or in the suite a disk of the test's choosing.
-fn temp_disk() -> Option<(u64, u64)> {
-    #[cfg(test)]
-    if let Some(disk) = *tests::FAKE_DISK.lock().unwrap_or_else(|e| e.into_inner()) {
-        return Some(disk);
-    }
-    super::disk_space(&std::env::temp_dir())
-}
-
-impl Ledger {
-    /// A download begins: the first in flight measures the disk.
-    fn join(&mut self, disk: impl FnOnce() -> Option<(u64, u64)>) {
-        if self.in_flight == 0 {
-            self.free = disk().map(|(free, total)| (free, reserve(free, total)));
-            self.taken = 0;
-        }
-        self.in_flight += 1;
-    }
-
-    /// What the downloads may take together: `u64::MAX` where the platform
-    /// gives no free space.
-    fn room(&self) -> u64 {
-        self.free.map_or(u64::MAX, |(free, kept)| free - kept)
-    }
-
-    /// Takes `n` bytes, if there is room for them.
-    fn take(&mut self, n: u64) -> bool {
-        match self.taken.checked_add(n) {
-            Some(taken) if taken <= self.room() => {
-                self.taken = taken;
-                true
-            }
-            _ => false,
-        }
-    }
 }
 
 /// `COMPARA_MAX_DOWNLOAD` in bytes (`512M`, `8G`, as `--memory` takes), if
@@ -2025,7 +1969,7 @@ impl Cap {
             && reached > *most
         {
             let (said, cap) = sizes(reached, *most);
-            let tmp = tmp_said(ledger().free);
+            let tmp = tmp_said(ledger().download_free());
             return Err(format!(
                 "{before}{said}{after}, over the cap of {cap} set by \
                  COMPARA_MAX_DOWNLOAD={given} ({tmp}); raise COMPARA_MAX_DOWNLOAD, or download \
@@ -2033,11 +1977,11 @@ impl Cap {
             ));
         }
         let mut shared = ledger();
-        if !shared.take(n) {
+        if !shared.take_download(n) {
             // What the other downloads in flight took.
-            let others = shared.taken - self.took;
-            let (said, cap) = sizes(reached, shared.room());
-            let tmp = tmp_said(shared.free);
+            let others = shared.downloaded() - self.took;
+            let (said, cap) = sizes(reached, shared.download_room());
+            let tmp = tmp_said(shared.download_free());
             let with = if others > 0 {
                 format!(
                     " with {} taken by this run's other downloads",
@@ -2063,11 +2007,11 @@ impl Cap {
     }
 
     /// The refusal of a download at `n` bytes where the temporary directory
-    /// now has less free than [`reserve`] kept free when the downloads in
-    /// flight began: writers outside them (another program) took the room
-    /// the cap counted on.
+    /// now has less free than the downloads in flight and this run's other
+    /// files leave ([`super::ledger::Ledger::left_free`]): another program
+    /// took the room the cap counted on.
     fn overrun(&self, n: u64) -> Option<String> {
-        let (_, kept) = ledger().free?;
+        let kept = ledger().left_free()?;
         let dir = std::env::temp_dir();
         let (now, _) = temp_disk()?;
         (now < kept).then(|| {
@@ -2086,11 +2030,7 @@ impl Cap {
 
 impl Drop for Cap {
     fn drop(&mut self) {
-        let mut shared = ledger();
-        shared.in_flight -= 1;
-        if !self.kept {
-            shared.taken -= self.took;
-        }
+        ledger().leave(if self.kept { 0 } else { self.took });
     }
 }
 
@@ -2113,7 +2053,7 @@ fn tmp_said(free: Option<(u64, u64)>) -> String {
     let dir = std::env::temp_dir();
     match free {
         Some((free, kept)) => format!(
-            "TMPDIR {} has {} free, {} of it kept free",
+            "TMPDIR {} had {} free, {} of it kept free",
             dir.display(),
             human(free),
             human(kept)
@@ -3725,6 +3665,7 @@ fn ini_section(text: &str, name: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ledger::tests::{FAKE_DISK, ONE_DISK, held_in, on_a_small_disk, rows};
     use super::*;
 
     /// What `QuietPipe`'s unsafe blocks promise: SIGPIPE blocked on this
@@ -3833,36 +3774,10 @@ mod tests {
         );
     }
 
-    /// The reserve: 1 GiB or 5% of TMPDIR's filesystem kept free, at most
-    /// half of what is free. The ledger: measured by the first download in
-    /// flight, shared by those that join it, and measured again once none is.
+    /// A size and a cap that would read the same are said with their bytes.
     #[test]
-    fn the_download_cap_keeps_a_reserve_shared_by_the_downloads_in_flight() {
+    fn a_size_just_over_the_cap_is_told_from_it() {
         const G: u64 = 1 << 30;
-        assert_eq!(reserve(100 * G, 200 * G), 10 * G);
-        assert_eq!(reserve(100 * G, 10 * G), G);
-        assert_eq!(reserve(64 << 20, 64 << 20), 32 << 20);
-        assert_eq!(reserve(0, 64 << 20), 0);
-        let mut l = Ledger {
-            in_flight: 0,
-            free: None,
-            taken: 0,
-        };
-        l.join(|| Some((100 * G, 200 * G)));
-        assert_eq!(l.room(), 90 * G);
-        assert!(l.take(50 * G));
-        l.join(|| unreachable!("measured while a download is in flight"));
-        assert!(l.take(40 * G));
-        assert!(!l.take(1));
-        assert!(!l.take(u64::MAX));
-        assert_eq!(l.taken, 90 * G);
-        l.in_flight = 0;
-        l.join(|| Some((10 * G, 200 * G)));
-        assert_eq!((l.room(), l.taken), (5 * G, 0));
-        l.in_flight = 0;
-        l.join(|| None);
-        assert_eq!(l.room(), u64::MAX);
-        assert!(l.take(u64::MAX));
         assert_eq!(
             sizes(90 * G + 1, 90 * G),
             (
@@ -3875,12 +3790,6 @@ mod tests {
             ("1.0 GB".to_string(), "90.0 GB".to_string())
         );
     }
-
-    /// A disk of the test's choosing for the download cap ([`temp_disk`]).
-    pub(super) static FAKE_DISK: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
-
-    /// Held by each test that sets [`FAKE_DISK`]: the ledger is the process's.
-    static ONE_DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A server that takes no ranges and answers every request with `body`
     /// bytes of no stated length; its URL.
@@ -3958,7 +3867,7 @@ mod tests {
         let mut other = Cap::now().unwrap();
         other.take(5 * M, "", "").unwrap();
         let got = fetch(&cut_once(20 << 20), &Want::all());
-        let taken = ledger().taken;
+        let taken = ledger().downloaded();
         *FAKE_DISK.lock().unwrap() = None;
         let got = got.unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(got.stored, 20 * M);
@@ -3995,7 +3904,7 @@ mod tests {
                 .collect();
             runs.into_iter().map(|r| r.join().unwrap()).collect()
         });
-        let taken = ledger().taken;
+        let taken = ledger().downloaded();
         *FAKE_DISK.lock().unwrap() = None;
         for e in &errors {
             assert!(
@@ -4007,6 +3916,109 @@ mod tests {
             );
         }
         assert_eq!(taken, 8 * M, "{errors:?}");
+    }
+
+    /// A server that takes no ranges and sends a CSV of `body` bytes, their
+    /// length `stated` or not: 1 MB of it at once, and the rest when told to;
+    /// its URL, and what tells it.
+    fn held_back(body: u64, stated: bool) -> (String, std::sync::mpsc::Sender<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (go, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let length = if stated {
+                format!("Content-Length: {body}\r\n")
+            } else {
+                String::new()
+            };
+            let text = rows(body);
+            let (first, rest) = text.split_at(1 << 20);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\n{length}Connection: close\r\n\r\n"
+            )
+            .and_then(|()| stream.write_all(first));
+            let _ = told.recv();
+            let _ = stream.write_all(rest);
+        });
+        (format!("http://127.0.0.1:{port}/b.csv"), go)
+    }
+
+    /// B downloading (`body` bytes) while A, a directory of `table` bytes,
+    /// is written: A's bytes come once the download has begun. What each
+    /// came to.
+    fn download_beside(
+        dir: &std::path::Path,
+        table: u64,
+        body: u64,
+        stated: bool,
+    ) -> (Result<Source>, Result<Source>) {
+        let a = dir.join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(a.join("1.csv"), rows(table)).unwrap();
+        let (url, go) = held_back(body, stated);
+        std::thread::scope(|s| {
+            let b = s.spawn(move || Source::open(&url, &Want::all()));
+            while held_in(&std::env::temp_dir()) == 0 && !b.is_finished() {
+                std::thread::yield_now();
+            }
+            let a = Source::open(a.to_str().unwrap(), &Want::all());
+            let _ = go.send(());
+            (a, b.join().unwrap())
+        })
+    }
+
+    /// The other input written while one downloads is this run's, and what
+    /// the reserve is kept for: 20 MB of it beside 10 MB downloaded are read
+    /// on a disk of 32 MB. The download had been stopped at its next
+    /// megabyte, with under 16 MB free, for "other writers are filling it".
+    #[test]
+    fn an_input_written_beside_a_download_draws_on_its_reserve() {
+        on_a_small_disk(
+            "source::remote::tests::an_input_written_beside_a_download_draws_on_its_reserve",
+            |dir| {
+                for stated in [true, false] {
+                    let (a, b) = download_beside(dir, 20 << 20, 10 << 20, stated);
+                    a.unwrap();
+                    b.unwrap();
+                    // And begun once the table is there, with 12 MB free.
+                    let a = Source::open(dir.join("a").to_str().unwrap(), &Want::all());
+                    let (url, go) = held_back(10 << 20, stated);
+                    go.send(()).unwrap();
+                    fetch(&url, &Want::all()).unwrap();
+                    a.unwrap();
+                }
+            },
+        );
+    }
+
+    /// Each within the free space and over it together: one of the two is
+    /// refused before the disk is full, for what this run's files hold.
+    #[test]
+    fn an_input_and_a_download_stop_within_the_disk_together() {
+        on_a_small_disk(
+            "source::remote::tests::an_input_and_a_download_stop_within_the_disk_together",
+            |dir| {
+                for stated in [true, false] {
+                    let (a, b) = download_beside(dir, 20 << 20, 14 << 20, stated);
+                    // Its length stated, the download has its room first.
+                    let (refused, read) = if stated { (a, b) } else { (b, a) };
+                    read.unwrap();
+                    let e = refused.err().expect("read past the disk").to_string();
+                    for said in [
+                        "(TMPDIR), which had 32.0 MB free",
+                        "of it taken by this run's temporary files",
+                        "set TMPDIR to a larger disk",
+                    ] {
+                        assert!(e.contains(said), "no {said:?} in: {e}");
+                    }
+                    assert!(!e.contains("other writers"), "{e}");
+                }
+            },
+        );
     }
 
     #[test]

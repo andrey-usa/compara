@@ -38,6 +38,7 @@ use crate::error::{Error, Result};
 use crate::options::Options;
 
 mod delta;
+mod ledger;
 mod many;
 #[cfg(feature = "cloud")]
 mod remote;
@@ -45,6 +46,8 @@ mod remote;
 mod sweep;
 
 pub(crate) use many::line_of;
+
+use ledger::{Claim, Claimed};
 
 /// One side of a comparison, as a local file the engines can map.
 pub struct Source {
@@ -474,6 +477,11 @@ impl Source {
     fn spool<R: Read>(input: &mut R) -> Result<Source> {
         let started = Instant::now();
         let (temp, file) = temp_file("stdin")?;
+        let file = Claimed::new(
+            crate::memory::WriteBehind::new(file),
+            temp.claim(),
+            "standard input",
+        );
         let mut source = Source {
             spec: "-".to_string(),
             path: temp.path().to_path_buf(),
@@ -486,14 +494,18 @@ impl Source {
         // Taken with a check, where a `BufWriter`'s megabyte had no failure
         // path but the abort.
         let mut out = Flushed::new(
-            crate::memory::WriteBehind::new(file),
+            file,
             1 << 20,
             "the buffer standard input is spooled through",
         )?;
         let n = out
             .copy_from(input)
             .and_then(|n| out.flush().map(|_| n))
-            .map_err(|e| Error::new(format!("cannot read standard input: {e}")))?;
+            .map_err(|e| {
+                refusal_or(e, |e| {
+                    Error::new(format!("cannot read standard input: {e}"))
+                })
+            })?;
         source.stored = n;
         source.steps.push(format!(
             "read {} from standard input in {:.1}s",
@@ -630,7 +642,7 @@ impl Source {
 /// Where a decompressed input goes.
 enum Sink {
     Memory(File),
-    Disk(Flushed<crate::memory::WriteBehind>, PathBuf),
+    Disk(Flushed<Claimed<crate::memory::WriteBehind>>, PathBuf),
 }
 
 impl Sink {
@@ -640,9 +652,15 @@ impl Sink {
     fn disk(temps: &mut Vec<Temp>, spec: &str) -> Result<Sink> {
         let (temp, file) = temp_file("plain")?;
         let path = temp.path().to_path_buf();
+        let what = if spec == "-" {
+            "standard input, decompressed,"
+        } else {
+            spec
+        };
+        let file = Claimed::new(crate::memory::WriteBehind::new(file), temp.claim(), what);
         temps.push(temp);
         let out = Flushed::new(
-            crate::memory::WriteBehind::new(file),
+            file,
             1 << 20,
             &format!("the buffer {spec} is expanded to disk through"),
         )?;
@@ -655,7 +673,7 @@ impl Sink {
         use std::io::{Seek, SeekFrom};
         let mut disk = Sink::disk(temps, spec)?;
         memory.seek(SeekFrom::Start(0))?;
-        std::io::copy(memory, &mut disk)?;
+        std::io::copy(memory, &mut disk).map_err(|e| refusal_or(e, Error::from))?;
         Ok(disk)
     }
 }
@@ -916,10 +934,15 @@ fn no_temp(what: &str, e: &std::io::Error) -> Error {
 /// it next -- the input's expansion, the engines -- opens it again by its
 /// name, through [`open_input`], which reads it only while the name is still
 /// this file's.
+///
+/// What is written to it is taken first from its [`Claim`] on the temporary
+/// directory's room, given back once the file is gone.
 pub(crate) struct Temp {
     path: PathBuf,
     #[cfg(unix)]
     _held: File,
+    // After the descriptor: the room is free once that is closed.
+    claim: Arc<Claim>,
 }
 
 impl Temp {
@@ -927,16 +950,24 @@ impl Temp {
         &self.path
     }
 
+    fn claim(&self) -> &Arc<Claim> {
+        &self.claim
+    }
+
     /// The file `file` made at `path`, held and known by its device and
     /// inode from now on: neither is another file's while it is held open.
     #[cfg(unix)]
-    fn held(path: PathBuf, file: File) -> Result<Temp> {
+    fn held(path: PathBuf, file: File, claim: Claim) -> Result<Temp> {
         use std::os::unix::fs::MetadataExt;
         let made = file.metadata().map_err(|e| no_temp("file", &e))?;
         if let Ok(mut written) = WRITTEN.lock() {
             written.push((path.clone(), (made.dev(), made.ino())));
         }
-        Ok(Temp { path, _held: file })
+        Ok(Temp {
+            path,
+            _held: file,
+            claim: Arc::new(claim),
+        })
     }
 }
 
@@ -1017,11 +1048,12 @@ pub fn input_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
 /// makes removes, first, the files that killed runs left there.
 pub(crate) fn temp_file(tag: &str) -> Result<(Temp, File)> {
     sweep_once();
+    let claim = Claim::new();
     #[cfg(unix)]
     {
         let (path, file) = new_temp_file(&format!("{tag}-{}", sweep::LOCKED))?;
         if let Some(lock) = file.try_clone().ok().filter(|l| l.try_lock().is_ok()) {
-            return Ok((Temp::held(path, lock)?, file));
+            return Ok((Temp::held(path, lock, claim)?, file));
         }
         // As for a directory (`TempDir::new`): where the lock cannot be
         // taken, the file is one of an unlocked run's, which a later run
@@ -1030,12 +1062,13 @@ pub(crate) fn temp_file(tag: &str) -> Result<(Temp, File)> {
         let _ = std::fs::remove_file(&path);
         let (path, file) = new_temp_file(tag)?;
         let held = file.try_clone().map_err(|e| no_temp("file", &e))?;
-        Ok((Temp::held(path, held)?, file))
+        Ok((Temp::held(path, held, claim)?, file))
     }
     #[cfg(not(unix))]
     {
         let (path, file) = new_temp_file(tag)?;
-        Ok((Temp { path }, file))
+        let claim = Arc::new(claim);
+        Ok((Temp { path, claim }, file))
     }
 }
 
@@ -1446,8 +1479,8 @@ pub fn disk_space(dir: &Path) -> Option<(u64, u64)> {
 /// download.
 pub(crate) fn room_for(bytes: u64, what: &str) -> Result<()> {
     let dir = std::env::temp_dir();
-    match free_space(&dir) {
-        Some(free) if bytes > free => Err(Error::new(format!(
+    match ledger::temp_disk() {
+        Some((free, _)) if bytes > free => Err(Error::new(format!(
             "{what} needs {} in {}, which has {} free; set TMPDIR to a larger disk (in \
              Kubernetes, an emptyDir with room for it)",
             human(bytes),

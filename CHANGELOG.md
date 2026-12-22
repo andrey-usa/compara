@@ -84,6 +84,14 @@ All notable changes to this project are documented here. The format follows
   reported "at line 1" whatever line of the commit it was on: the error now
   names the commit file, its line and the column in it, and says to compare
   an export of the table.
+- A download from a server that takes no ranges was stopped when the other
+  input was being written to `TMPDIR` at the same time, though both fit: a
+  60 MB download beside a 150 MB table on a disk with 256 MB free ended in
+  "other writers are filling it", where the writer was the run itself, and a
+  download that began after some of the table was written had less room, so
+  the same run was refused or not by which came first. The room a download
+  keeps free is for the run's other files too: they no longer stop it, or
+  take from the room it has.
 - A file downloaded whole, from a server that takes no ranges, failed the
   run at once when its connection dropped part-way. It is now asked for
   again, up to three times, as a part of a ranged download is. A request
@@ -158,6 +166,17 @@ All notable changes to this project are documented here. The format follows
   same file given by itself is refused past 1 GB and 1000 times its size. It
   is now refused as that one is, naming the file, and `COMPARA_MAX_EXPANSION`
   sets the bound for both.
+- What the files of a directory, a glob, a Delta table or an object storage
+  prefix came to together in `TMPDIR` had no bound: 3 MB of gzip in three
+  parts, each within the limit above, wrote 3 GB there, and a path's
+  partition value, added to every row, made 200 MB of a 4 MB file. The disk
+  was filled, and the file that met its end was then said to be unreadable
+  ("cannot read part.gz: No space left on device"); so were a standard input
+  and a decompressed copy too large for it. All of a run's inputs written
+  there, A's and B's, downloads included, now share the room the disk had
+  when the first was made: each is counted as it is written, and one that
+  would pass that room is refused before the write (exit 2), naming the
+  file, the room and `TMPDIR`, with what to do.
 - A page of a Delta table's Parquet checkpoint sized its buffers from what its
   header claims, so a small file could end the run by a signal instead of a
   refusal. It is now held to the limit every other Parquet page is.
