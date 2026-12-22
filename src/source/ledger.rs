@@ -380,11 +380,12 @@ pub(super) mod tests {
     /// Where the files are that a disk of 32 MB holds ([`on_a_small_disk`]).
     static SMALL: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-    /// The bytes of the files in `dir`.
+    /// The bytes of the files in `dir`, asked of each file: on Windows the
+    /// directory's own record of one still being written is behind.
     pub(in super::super) fn held_in(dir: &Path) -> u64 {
         std::fs::read_dir(dir)
             .unwrap()
-            .filter_map(|e| e.ok()?.metadata().ok())
+            .filter_map(|e| std::fs::metadata(e.ok()?.path()).ok())
             .map(|m| m.len())
             .sum()
     }
