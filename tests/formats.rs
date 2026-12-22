@@ -96,6 +96,27 @@ fn every_codec_a_writer_picks_by_default_takes_the_columnar_path() {
     }
 }
 
+/// A text column with no value in a file, or in a row group, has an empty
+/// dictionary and pages that name it. `auto` refused such a file, one all-null
+/// column of it enough, as a page that "wants a dictionary there is none of".
+#[test]
+fn a_text_column_with_no_values_is_read_under_auto() {
+    let (a, b) = (fixture("sparse_a.parquet"), fixture("sparse_b.parquet"));
+    for (a, b, changed) in [(&a, &b, 4), (&b, &a, 4), (&a, &a, 0), (&b, &b, 0)] {
+        for threads in [1, 4] {
+            let mut auto = options(&["id"]);
+            auto.engine = "auto".to_string();
+            auto.threads = Some(threads);
+            let got = run(a, b, &mut auto);
+            assert_eq!(got.meta.engine, "parquet");
+            let counts = &got.counts;
+            assert_eq!((counts.matched, counts.changed), (90, changed));
+            let want = run(a, b, &mut options(&["id"]));
+            assert_eq!(whole(&got), whole(&want), "{threads} threads");
+        }
+    }
+}
+
 /// Text columns on version-1 pages in either delta byte array encoding, which
 /// the columnar path does not read and `turbo` does, are answered under `auto`
 /// by `turbo`, with the CSV pair's answer. They were refused as a broken file,

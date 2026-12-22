@@ -2199,7 +2199,9 @@ fn byte_run<A: Arena>(
                 let here = |i: usize| !optional || defs[i] != 0;
 
                 if h.encoding == ENC_PLAIN_DICTIONARY || h.encoding == ENC_RLE_DICTIONARY {
-                    if dict.is_empty() {
+                    // A page of nulls alone needs none, and a column with no
+                    // value in a row group has an empty one.
+                    if dict.is_empty() && real > 0 {
                         return fail(
                             "a parquet data page wants a dictionary there is none of",
                             path,

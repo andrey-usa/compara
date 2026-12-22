@@ -85,6 +85,10 @@ All notable changes to this project are documented here. The format follows
   ordinary Delta table, whose compacted files are zstd beside the snappy ones
   appended since. Each column chunk is now read by its own codec, in any mix
   of none, Snappy, gzip, zstd and LZ4_RAW, on the columnar path.
+- `auto` refused a Parquet pair with a text column that has no value in a whole
+  file or row group ("a parquet data page wants a dictionary there is none
+  of", exit 2), as pyarrow writes one on version-1 dictionary pages. Such a
+  column is read as the nulls it holds, as `--engine turbo` read it.
 - `auto` on a Parquet file whose footer calls a column uncompressed when its
   pages are not could answer from the compressed bytes. An uncompressed page
   must now be as long as its header says, as `turbo` requires.

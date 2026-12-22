@@ -218,6 +218,22 @@ def main(argv):
     write("a_dict_row_groups.parquet", table_a, compression="snappy",
           use_dictionary=True, row_group_size=64)
 
+    # Text columns with no value in a whole file, or in a row group of it: their
+    # pages say they are dictionary encoded, and their dictionaries are empty.
+    def sparse(changed):
+        rows = range(90)
+        return pa.table({
+            "id": [f"K-{i:04d}" for i in rows],
+            "never": pa.array(["now" if changed and i == 4 else None for i in rows], pa.string()),
+            "late": pa.array([None if i < 30 else f"v{i % 3}" for i in rows], pa.string()),
+            "early": pa.array([f"v{(i + (changed and i % 10 == 7)) % 3}" if i < 30 else None
+                               for i in rows], pa.string()),
+        })
+
+    for name, changed in (("sparse_a.parquet", False), ("sparse_b.parquet", True)):
+        write(name, sparse(changed), compression="snappy", use_dictionary=True,
+              data_page_version="1.0", row_group_size=30)
+
     # The typed columns: every one of these has to become the text a CSV of the
     # same data would hold. `typed.csv` is that text, written from the same
     # values by this script, so a test compares the reader's rendering against a

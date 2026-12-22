@@ -44,6 +44,7 @@ CSV, as newline-delimited JSON, or as any of the Parquet encodings a writer migh
 | `a_delta_v2.parquet` | version-2 data pages with the DELTA_BYTE_ARRAY family, a different decoder |
 | `a_dlba_v1.parquet`, `b_dba_v1.parquet` | version-1 data pages, every column DELTA_LENGTH_BYTE_ARRAY in one and DELTA_BYTE_ARRAY in the other: the columnar path declines them and the row reader answers |
 | `a_dict_row_groups.parquet` | five row groups, so a dictionary has to be carried per column chunk |
+| `sparse_a.parquet`, `sparse_b.parquet` | text columns with no value in the whole file, or in some of its three row groups, on version-1 dictionary pages: their dictionaries are empty |
 | `typed.parquet` + `typed.csv` | every non-string type, against the text it is required to render as |
 | `words_a.parquet`, `words_b.parquet` | a pair of numbers, dates, times and booleans, with nulls, both zeros, NaN and infinities, on dictionary pages: the columnar path compares these a word per value and must give the row-by-row answer |
 | `words_a_plain.parquet`, `words_b_plain.parquet` | the same pair on plain uncompressed pages, with the decimals stored as integers, as DuckDB writes them |
