@@ -34,21 +34,19 @@ All notable changes to this project are documented here. The format follows
 - `turbo` (and `auto` where it runs it) with `--export-dir` under a stated
   budget could hold several times the budget when the rows are long: the
   changed rows are written in blocks, and a block took as many rows whatever
-  their length, so a pair of 20 cells of 500 bytes a row held 68 MB under
-  `--memory 14M`, and rows of 4 MB held 2.9 GB. A block now takes rows by
-  their text, a row longer than a block is counted at what it holds, and a
-  run whose export passes the budget is refused before its rows are
-  formatted, leaving no `changed.csv`. The block counts for 4 MB in the
-  budget where it counted for 8 MB, so an export also answers from a budget
-  4 MB lower.
+  their length. A block now takes rows by their text, a row longer than a
+  block is counted at what it holds, and a run whose export passes the
+  budget is refused before its rows are formatted, leaving no `changed.csv`.
+  The block counts for 4 MB in the budget where it counted for 8 MB, so an
+  export also answers from a budget 4 MB lower.
 - With `--export-dir`, the `--memory` that `turbo` (and `auto` where it runs
   it) names in a refusal before the files are read holds every row changed,
-  and was up to 2.97 times what a pair with 1 row in 100 changed takes
-  (41M for a run that holds 14 MB). The refusal now also names the budget
-  that does where at most 1 row in 100 differs: "give `--memory 40M` or
-  more, or `--memory 25M` where at most 1 row in 100 differs". The first
-  value also counts every thread the run starts, as the check after the
-  files are read does; it could be refused once more, naming 1 MB more.
+  far more than a pair with few changed rows takes. The refusal now also
+  names the budget that does where at most 1 row in 100 differs: "give
+  `--memory 40M` or more, or `--memory 25M` where at most 1 row in 100
+  differs". The first value also counts every thread the run starts, as the
+  check after the files are read does; it could be refused once more, naming
+  a little more.
 - A Delta table whose commit file holds a line that is not JSON was
   reported "at line 1" whatever line of the commit it was on: the error now
   names the commit file, its line and the column in it, and says to compare
@@ -92,11 +90,10 @@ All notable changes to this project are documented here. The format follows
   an error. A full `TMPDIR` is said as that, with what to set, where it was
   the system's bare "No space left on device".
 - A `compara.toml` list written over very many lines, or a very long profile
-  name with many keys under it, was read again from its start on every line:
-  256 KB of blank lines inside a list took 46 seconds, a megabyte more than
-  five minutes. `--profile NAME` reads the `compara.toml` of the working
-  directory, so a checked-out repository could hang the run. Both are now
-  read once; what a file means is unchanged.
+  name with many keys under it, was read again from its start on every line,
+  so a small file could keep the run busy for minutes. `--profile NAME` reads
+  the `compara.toml` of the working directory, so a checked-out repository
+  could hang the run. Both are now read once; what a file means is unchanged.
 
 ## [0.10.0] - 2026-12-21
 
