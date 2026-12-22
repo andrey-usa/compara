@@ -60,6 +60,12 @@ All notable changes to this project are documented here. The format follows
   64 MB under `--memory 44M`. A row is now written in pieces, and the writer
   holds the same whatever the length of a row, with or without a budget. The
   report is the same, byte for byte.
+- Writing a report (`-o`) under a stated budget compressed it on a lane for
+  every core of the machine, which the budget does not count: a pair answered
+  within it on 4 cores and over it on 16 or more. Under a stated budget the
+  report is now compressed on one lane for each 8 MB of it, up to
+  `--threads`, or 8 where that is not given, whatever the machine's cores.
+  The report is the same whatever the lanes.
 - A report refused under `--memory` could be told to give a budget no larger
   than the one refused ("give `--memory 316M` or more" at 320M): where a
   budget has room for a malloc arena a thread, a smaller one that has the

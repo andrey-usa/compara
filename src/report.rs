@@ -16,6 +16,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, RwLock};
 
 use crate::contract::{ColumnStat, CompareResult, Counts, Meta, Section};
 use crate::error::{Error, Result};
+use crate::options::Options;
 
 const TEMPLATE: &str = include_str!("report.html");
 
@@ -411,7 +412,10 @@ pub fn write(
     out: &mut dyn Write,
 ) -> std::result::Result<u64, WriteError> {
     let title = escape_html(&format!("{} → {}", result.meta.a.name, result.meta.b.name));
-    write_html(&title, compress, out, &mut |w| payload_json(result, w))
+    let lanes = lanes_for(&result.meta.options);
+    write_html(&title, compress, lanes, out, &mut |w| {
+        payload_json(result, w)
+    })
 }
 
 /// [`render_packed`]'s report, written to `out` as [`write`] writes.
@@ -422,7 +426,8 @@ pub fn write_packed(
     out: &mut dyn Write,
 ) -> std::result::Result<u64, WriteError> {
     let title = escape_html(&format!("{} → {}", head.meta.a.name, head.meta.b.name));
-    write_html(&title, compress, out, &mut |w| {
+    let lanes = lanes_for(&head.meta.options);
+    write_html(&title, compress, lanes, out, &mut |w| {
         payload_json_packed(head, sections, w)
     })
 }
@@ -449,7 +454,7 @@ pub fn in_memory(
 }
 
 /// The template around a payload `json` writes, written to `out` as the
-/// payload is made.
+/// payload is made, compressed on `lanes` gzip lanes.
 ///
 /// Each slot is looked for in the template, in the order the template has
 /// them, never in text already put in: replacing them one after another found
@@ -458,6 +463,7 @@ pub fn in_memory(
 fn write_html(
     title: &str,
     compress: bool,
+    lanes: usize,
     out: &mut dyn Write,
     json: &mut dyn FnMut(&mut Checked<'_>) -> Result<()>,
 ) -> std::result::Result<u64, WriteError> {
@@ -478,7 +484,7 @@ fn write_html(
     }
     // Made before the writer, whose writes take their turn.
     let lanes = if compress {
-        Some(Lanes::new(gzip_lanes()).map_err(WriteError::Refused)?)
+        Some(Lanes::new(lanes).map_err(WriteError::Refused)?)
     } else {
         None
     };
@@ -756,7 +762,7 @@ struct GzipStream<'s, 'w, 'p, 'e> {
     len: u32,
     lanes: &'e Lanes,
     scope: &'p std::thread::Scope<'p, 'e>,
-    /// The workers to start: every core ([`gzip_lanes`]).
+    /// The workers to start: one a lane.
     want: usize,
     workers: Vec<crate::parallel::Handle<'p, ()>>,
 }
@@ -775,7 +781,7 @@ impl<'s, 'w, 'p, 'e> GzipStream<'s, 'w, 'p, 'e> {
             len: 0,
             lanes,
             scope,
-            want: gzip_lanes(),
+            want: lanes.budget / ROUNDS,
             workers: Vec::new(),
         }
     }
@@ -1202,11 +1208,41 @@ fn write_lock(data: &RwLock<Vec<u8>>) -> std::sync::RwLockWriteGuard<'_, Vec<u8>
 /// (100,000 rows against 10,000 under each engine, four cores).
 const ROUNDS: usize = 2;
 
-/// The report's gzip lanes: every core, whatever `--threads` says.
+/// The report's gzip lanes: every core, whatever `--threads` says, unless a
+/// budget was stated ([`lanes_within`]).
 fn gzip_lanes() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
+}
+
+/// What a stated budget has for each gzip lane. A lane holds its two blocks
+/// and what they are compressed to, a compressor, and a stack: 1.8 MB with an
+/// engine's stack, 3.3 with the runtime's. A quarter to two fifths of the
+/// budget at most, then, once the inputs and their indexes are gone. At 16 MB
+/// a lane, `turbo` took 84% longer under 16 MB and 25% under 32, on 4 cores.
+const LANE_BUDGET: u64 = 8 << 20;
+
+/// The most gzip lanes a stated budget gives a report without `--threads`:
+/// a fixed number, for what a run holds not to follow the machine's cores.
+const LANES_MOST: usize = 8;
+
+/// The gzip lanes of a report of a run with the options `opt`.
+fn lanes_for(opt: &Options) -> usize {
+    match crate::memory::stated(opt.memory) {
+        Some(budget) => lanes_within(budget, opt.threads),
+        None => gzip_lanes(),
+    }
+}
+
+/// The gzip lanes of a report under a stated `budget`, from it and
+/// `--threads` alone: as many as it has room for, one at least. No budget is
+/// refused for them, being held once the inputs are gone, so a lane a core
+/// was as much more held as the machine has cores: on 64, a report of 12 MB
+/// of rows held 84 MB under a budget of 47.
+fn lanes_within(budget: u64, threads: Option<usize>) -> usize {
+    let lanes = usize::try_from(budget / LANE_BUDGET).unwrap_or(usize::MAX);
+    lanes.min(threads.unwrap_or(LANES_MOST)).max(1)
 }
 
 /// A worker's place among the lanes, given up when it ends, by a panic too.
@@ -1685,6 +1721,28 @@ mod gzip_tests {
         }
     }
 
+    /// A stated budget has as many lanes as it has room for, up to
+    /// `--threads`, whatever the machine's cores.
+    #[test]
+    fn a_stated_budget_and_threads_give_the_lanes() {
+        for (megabytes, threads, lanes) in [
+            (2, None, 1),
+            (47, Some(64), 5),
+            (47, Some(4), 4),
+            (4096, Some(1), 1),
+            (4096, Some(64), 64),
+            (4096, None, LANES_MOST),
+        ] {
+            assert_eq!(lanes_within(megabytes << 20, threads), lanes);
+            let opt = Options {
+                memory: Some(megabytes << 20),
+                threads,
+                ..Options::default()
+            };
+            assert_eq!(lanes_for(&opt), lanes);
+        }
+    }
+
     /// base64 of bytes that come a piece at a time is the encoding of them
     /// all, padding at the end only.
     #[test]
@@ -1850,7 +1908,7 @@ mod gzip_tests {
         for compress in [true, false] {
             for left in [0, 100, SINK + 1, 3 * SINK] {
                 let mut out = FailsAfter { left, took: 0 };
-                let got = write_html("t", compress, &mut out, &mut |w| {
+                let got = write_html("t", compress, gzip_lanes(), &mut out, &mut |w| {
                     for part in raw.chunks(4096) {
                         if let Err(e) = w.write_all(part) {
                             return Err(w.refused().unwrap_or_else(|| Error::new(e.to_string())));
