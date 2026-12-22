@@ -36,6 +36,9 @@ pub struct Packed {
     ends: Vec<u32>,
     /// Per row, where its text starts.
     starts: Vec<usize>,
+    /// The most the text's room doubles to ([`Packed::bound_text`]); 0 for
+    /// no bound.
+    text_most: usize,
 }
 
 const ABSENT: u32 = 1 << 31;
@@ -134,13 +137,40 @@ impl Packed {
             && (self.starts.len() < self.starts.capacity() || grow(&mut self.starts, 1))
     }
 
-    /// The text's growth for [`Packed::try_room`]: amortised, and beside
-    /// promised room ([`crate::memory::beside_promises`]).
+    /// The text's growth for [`Packed::try_room`]: amortised, up to a bound
+    /// if the store has one, and beside promised room
+    /// ([`crate::memory::beside_promises`]).
     #[cold]
     #[inline(never)]
     fn grow_text(&mut self, text: usize) -> bool {
-        let to = amortised(self.text.len(), self.text.capacity(), text);
-        beside_promises(to, || self.text.try_reserve(text).is_ok())
+        let len = self.text.len();
+        let to = amortised(len, self.text.capacity(), text);
+        if self.text_most == 0 || to <= self.text_most {
+            return beside_promises(to, || self.text.try_reserve(text).is_ok());
+        }
+        let to = self.text_most.max(len.saturating_add(text));
+        beside_promises(to, || self.text.try_reserve_exact(to - len).is_ok())
+    }
+
+    /// Has the text's room double to `most` bytes at the most, and past that
+    /// grow to what a row needs, no further: for a store kept to `most`, which
+    /// its last row would otherwise double to twice that.
+    pub fn bound_text(&mut self, most: usize) {
+        self.text_most = most;
+    }
+
+    /// Whether `text` more bytes fit the room the text has.
+    #[inline]
+    pub fn text_fits(&self, text: usize) -> bool {
+        self.text.capacity() - self.text.len() >= text
+    }
+
+    /// The bytes of text the longest row holds.
+    pub fn longest_row(&self) -> usize {
+        let ends = self.starts.iter().skip(1).copied();
+        let ends = ends.chain(std::iter::once(self.text.len()));
+        let lengths = self.starts.iter().zip(ends).map(|(from, to)| to - from);
+        lengths.max().unwrap_or(0)
     }
 
     /// The text a row holds on average, so far.

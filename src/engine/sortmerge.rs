@@ -142,6 +142,7 @@ pub(crate) fn compare_after(
     };
     let (a_runs, b_runs) = (a_runs?, b_runs?);
     let (a_rows, b_rows) = (a_runs.rows, b_runs.rows);
+    let longest = [a_runs.longest, b_runs.longest];
     phases.mark("read and sort (2 ways)");
 
     let (ca, cb) = (a_runs.sorted()?, b_runs.sorted()?);
@@ -173,6 +174,7 @@ pub(crate) fn compare_after(
             &resolved.compared,
             a_rows,
             b_rows,
+            longest,
             &mut dup_a,
             &mut dup_b,
             exporting,
@@ -181,8 +183,8 @@ pub(crate) fn compare_after(
     };
     let merged = if opt.thread_budget() > 2 {
         std::thread::scope(|scope| {
-            let ca = Ahead::start(scope, ca, width)?;
-            let cb = Ahead::start(scope, cb, width)?;
+            let ca = Ahead::start(scope, ca, width, Block::of(budget, longest[0]))?;
+            let cb = Ahead::start(scope, cb, width, Block::of(budget, longest[1]))?;
             join(ca, cb)
         })?
     } else {
@@ -311,7 +313,7 @@ fn stream_into(
     // the write buffer are asked for with a refusal: under a heap limit they
     // were what a sort aborted on (`ulimit -d` 8-17 MB, the 200k- and 2M-row
     // pairs).
-    let spill = |batch: &Packed, n: usize, rowbuf: &mut Vec<u8>| -> Result<String> {
+    let spill = |batch: &Packed, n: usize, rowbuf: &mut Vec<u8>| -> Result<Run> {
         let name = format!("run-{n}.bin");
         let order = sorted_order(batch, key_size)?;
         let mut w = create_run(dir.create(&name)?, RUN_BUFFER_MAX, SPILL_BUFFER)?;
@@ -320,7 +322,10 @@ fn stream_into(
         }
         let file = w.into_inner()?;
         crate::memory::write_out(&file);
-        Ok(name)
+        Ok(Run {
+            name,
+            longest: batch.longest_row(),
+        })
     };
 
     // Full batches go to a thread that sorts and writes them while this one
@@ -329,50 +334,54 @@ fn stream_into(
     // be filled again, so after the first two the reading allocates nothing.
     let (to_spill, batches) = mpsc::sync_channel::<Packed>(0);
     let (written, back) = mpsc::channel::<Packed>();
+    let new_batch = || {
+        let mut batch = Packed::new(width);
+        batch.bound_text(budget);
+        batch.reserve_text(text_room);
+        batch
+    };
     std::thread::scope(|scope| {
         let spill = &spill;
-        let spiller = crate::parallel::spawn_scoped(scope, move || -> Result<Vec<String>> {
+        let spiller = crate::parallel::spawn_scoped(scope, move || -> Result<Vec<Run>> {
             let mut spilled = Vec::new();
             let mut rowbuf: Vec<u8> = Vec::new();
             for batch in batches {
-                let name = spill(&batch, spilled.len(), &mut rowbuf)?;
-                crate::alloc::push(&mut spilled, name, RUN_NAMES)?;
+                let run = spill(&batch, spilled.len(), &mut rowbuf)?;
+                crate::alloc::push(&mut spilled, run, RUN_NAMES)?;
                 let _ = written.send(batch);
             }
             Ok(spilled)
         });
         // A thread the OS refuses (a process limit, or a data limit its stack
         // counts against) leaves the batches to be written here, between reads.
-        let mut here: Option<(Vec<String>, Vec<u8>)> =
+        let mut here: Option<(Vec<Run>, Vec<u8>)> =
             spiller.is_err().then(|| (Vec::new(), Vec::new()));
 
         let mut read = || -> Result<(Packed, i64)> {
-            let mut batch = Packed::new(width);
-            batch.reserve_text(text_room);
+            let mut batch = new_batch();
             let mut rows = 0i64;
             let mut sent = false;
             // Batches at the spiller, not back yet.
             let mut out = 0usize;
             // Hands the batch over to be sorted and written, and starts the
-            // next in one that came back, if one has; `false` if the spiller
-            // has failed (it says why when it is joined).
+            // next in the one that comes back; `false` if the spiller has
+            // failed (it says why when it is joined). The one being written
+            // is waited for: this batch is not taken before it is done, and a
+            // third made meanwhile was held for nothing.
             let mut hand_over = |batch: &mut Packed, out: &mut usize| -> Result<bool> {
-                let next = match back.try_recv() {
-                    Ok(b) => {
+                let returned = if *out > 0 { back.recv().ok() } else { None };
+                let next = match returned {
+                    Some(b) => {
                         *out -= 1;
                         b
                     }
-                    Err(_) => {
-                        let mut next = Packed::new(width);
-                        next.reserve_text(text_room);
-                        next
-                    }
+                    None => new_batch(),
                 };
                 let full = std::mem::replace(batch, next);
                 batch.clear();
                 if let Some((spilled, rowbuf)) = here.as_mut() {
-                    let name = spill(&full, spilled.len(), rowbuf)?;
-                    crate::alloc::push(spilled, name, RUN_NAMES)?;
+                    let run = spill(&full, spilled.len(), rowbuf)?;
+                    crate::alloc::push(spilled, run, RUN_NAMES)?;
                     *batch = full;
                     batch.clear();
                 } else if to_spill.send(full).is_err() {
@@ -393,7 +402,20 @@ fn stream_into(
                 // early, rather than aborting the process. An empty one waits
                 // for the batch being written to come back, and only a row no
                 // batch has room for, with both here, is refused.
-                let need = record.as_slice().len() * halves / 2;
+                let mut need = record.as_slice().len() * halves / 2;
+                if !batch.text_fits(need) {
+                    // Few rows come here, so the row's own cells are added up:
+                    // of a long record it may keep little. A row that would
+                    // take the text past the budget starts the next batch;
+                    // added to this one, it doubled its room.
+                    need = kept_text(&index, &record, opt.ignore_case);
+                    if !batch.is_empty() && batch.bytes_text().saturating_add(need) > budget {
+                        sent = true;
+                        if !hand_over(&mut batch, &mut out)? {
+                            return Ok((batch, rows)); // the spiller says why
+                        }
+                    }
+                }
                 while !batch.try_room(need) {
                     if !batch.is_empty() {
                         sent = true;
@@ -427,8 +449,8 @@ fn stream_into(
             if sent && !batch.is_empty() {
                 let rest = std::mem::replace(&mut batch, Packed::new(width));
                 if let Some((spilled, rowbuf)) = here.as_mut() {
-                    let name = spill(&rest, spilled.len(), rowbuf)?;
-                    crate::alloc::push(spilled, name, RUN_NAMES)?;
+                    let run = spill(&rest, spilled.len(), rowbuf)?;
+                    crate::alloc::push(spilled, run, RUN_NAMES)?;
                 } else {
                     let _ = to_spill.send(rest);
                 }
@@ -459,6 +481,7 @@ fn stream_into(
         } else {
             Vec::new()
         };
+        let longest = longest_of(&spilled).max(last.longest_row());
         Ok(Runs {
             width,
             key_size,
@@ -467,9 +490,23 @@ fn stream_into(
             last,
             order,
             rows,
+            longest,
             merge_budget,
         })
     })
+}
+
+/// The most bytes of text a batch takes for the row `record` becomes: its kept
+/// cells, one kept twice counted twice, and half as much again where their
+/// case is folded (see [`room_halves`]).
+fn kept_text(index: &[Option<usize>], record: &csv::StringRecord, ignore_case: bool) -> usize {
+    let cells = index.iter().flatten().filter_map(|&i| record.get(i));
+    let text = cells.fold(0usize, |sum, cell| sum.saturating_add(cell.len()));
+    if ignore_case {
+        text.saturating_add(text / 2)
+    } else {
+        text
+    }
 }
 
 /// How long a row can be against its record, in halves: the room a row asks
@@ -579,6 +616,18 @@ const RUN_NAMES: &str = "the list of sorted runs";
 /// What [`sorted_order`] holds, in a refusal.
 const SORT_ORDER: &str = "the sort order of a batch of rows";
 
+/// A sorted run on disk: its name in the runs' directory, and the bytes of
+/// text its longest row holds, which is what the merge holds at its head.
+struct Run {
+    name: String,
+    longest: usize,
+}
+
+/// The bytes of text the longest row of `runs` holds.
+fn longest_of(runs: &[Run]) -> usize {
+    runs.iter().map(|run| run.longest).max().unwrap_or(0)
+}
+
 /// One file, sorted: the runs spilled to disk, or the one batch it took and
 /// that batch's order.
 struct Runs {
@@ -586,10 +635,12 @@ struct Runs {
     key_size: usize,
     /// The directory the runs are in, held open.
     dir: Arc<WorkDir>,
-    spilled: Vec<String>,
+    spilled: Vec<Run>,
     last: Packed,
     order: Vec<u32>,
     rows: i64,
+    /// The bytes of text its longest row holds.
+    longest: usize,
     /// What the merge may spend on its read buffers: a batch's worth. The
     /// sort holds none once it is done, but the other file may still be
     /// sorting, with two of its own, while this one merges in passes.
@@ -613,74 +664,109 @@ impl Runs {
             &self.spilled,
             self.width,
             self.key_size,
-            run_buffer(self.merge_budget, self.spilled.len()),
+            run_buffer(self.merge_budget, &self.spilled, self.width, 0),
         )?))
     }
 }
 
-/// What a run costs the merge besides its buffer: its reader, its head row
-/// and that row's text, and its place in the heap, with room to spare.
+/// What a run costs the merge besides its buffer and its head row: its
+/// reader and its place in the heap, with room to spare, and the row while it
+/// is short.
 const RUN_OVERHEAD: usize = 512;
 
-/// How many runs one merge reads at once: as many as its budget holds
-/// buffers of [`RUN_BUFFER_MIN`] for (one more is written, in a pass), and as
-/// many as can be open while the other file merges too.
-fn fan_in(budget: usize) -> usize {
-    let by_memory = (budget / (RUN_BUFFER_MIN + RUN_OVERHEAD)).saturating_sub(1);
+/// What a run whose longest row holds `longest` bytes of text costs the merge
+/// besides its buffer: [`RUN_OVERHEAD`], and past what that has room for, its
+/// head row: the text and four bytes a cell.
+fn head_cost(longest: usize, width: usize) -> usize {
+    let row = longest.saturating_add(width.saturating_mul(4));
+    RUN_OVERHEAD.max(row.saturating_add(RUN_OVERHEAD / 2))
+}
+
+/// The most runs one merge reads at once, whatever they hold: as many as can
+/// be open while the other file merges too, one more being written in a pass.
+fn most_open() -> usize {
     // `ulimit -n`, less some for the inputs, the report and the export; where
     // it cannot be asked, macOS's default of 256.
     let files = crate::memory::open_files_limit().unwrap_or(256);
-    let by_files = usize::try_from(files.saturating_sub(64) / 2)
+    usize::try_from(files.saturating_sub(64) / 2)
         .unwrap_or(usize::MAX)
-        .saturating_sub(1);
-    by_memory.min(by_files).max(2)
+        .saturating_sub(1)
+        .max(2)
 }
 
-/// Each run's read buffer when `files` share `budget`: whole pages, from
+/// The read buffer of each of `runs`, and of `more` files beside them, when
+/// they share what `budget` leaves beside the runs' heads: whole pages, from
 /// [`RUN_BUFFER_MIN`] to [`RUN_BUFFER_MAX`].
-fn run_buffer(budget: usize, files: usize) -> usize {
-    (budget / files.max(1)).clamp(RUN_BUFFER_MIN, RUN_BUFFER_MAX) & !(RUN_BUFFER_MIN - 1)
+fn run_buffer(budget: usize, runs: &[Run], width: usize, more: usize) -> usize {
+    // A head within RUN_OVERHEAD is not taken off, as the buffers' least
+    // counts it.
+    let heads = runs.iter().fold(0usize, |sum, run| {
+        sum.saturating_add(head_cost(run.longest, width) - RUN_OVERHEAD)
+    });
+    let files = (runs.len() + more).max(1);
+    (budget.saturating_sub(heads) / files).clamp(RUN_BUFFER_MIN, RUN_BUFFER_MAX)
+        & !(RUN_BUFFER_MIN - 1)
 }
 
-/// Merges runs into one, in order, until no more are left than [`fan_in`]
-/// lets the merge read at once.
+/// Merges runs into one, in order, until those left fit one merge: until
+/// `budget` holds a buffer of [`RUN_BUFFER_MIN`] and a head row for each
+/// ([`head_cost`]), and as many can be open at once. Two always fit.
 ///
 /// A file spills about sixteen runs per heap it is larger than, so under a
 /// heap limit the count grows with the file, not with the limit, and a buffer
 /// per run outgrew the limit it was started under: the 2M-row pair at 30 MB
-/// aborted opening its runs. Only the first runs are merged, and only as many
-/// as bring the count down, so a file a little over the line rewrites a
-/// little of itself, not all of it. The groups are consecutive and the merge
-/// breaks equal keys by run, so a key's rows keep their order in the file.
+/// aborted opening its runs. So did a head per run where the rows are long:
+/// a hundred runs of 40 KB rows held 8 MB of them under an 8 MB budget. Only
+/// the first runs are merged, and only as many as it takes, so a file a little
+/// over the line rewrites a little of itself, not all of it. The groups are
+/// consecutive and the merge breaks equal keys by run, so a key's rows keep
+/// their order in the file.
 fn merge_down(
     dir: &WorkDir,
-    mut runs: Vec<String>,
+    mut runs: Vec<Run>,
     width: usize,
     key_size: usize,
     budget: usize,
-) -> Result<Vec<String>> {
-    let fan_in = fan_in(budget);
+) -> Result<Vec<Run>> {
+    let most = most_open();
+    let cost = |longest: usize| RUN_BUFFER_MIN.saturating_add(head_cost(longest, width));
+    let fits = |held: usize, n: usize| n <= 2 || (held <= budget && n <= most);
+    let mut held = runs
+        .iter()
+        .fold(0usize, |sum, run| sum.saturating_add(cost(run.longest)));
     let mut pass = 0;
-    while runs.len() > fan_in {
-        let excess = runs.len() - fan_in;
-        let mut merged = Vec::new();
-        let (mut at, mut gone) = (0, 0);
-        while gone < excess {
-            // Merging k runs into one takes away k - 1.
-            let k = (excess - gone + 1).min(fan_in).min(runs.len() - at);
-            if k < 2 {
-                break;
+    while !fits(held, runs.len()) {
+        let mut merged: Vec<Run> = Vec::new();
+        let (mut at, mut left) = (0, runs.len());
+        while !fits(held, left) && runs.len() - at >= 2 {
+            // As many as one merge reads within the budget, beside the buffer
+            // it writes through, and no more than bring the rest down to fit.
+            let (mut k, mut group, mut longest) = (0, 0usize, 0usize);
+            while at + k < runs.len() {
+                let next = runs[at + k].longest;
+                let with = group.saturating_add(cost(next));
+                if k >= 2 && (with.saturating_add(RUN_BUFFER_MIN) > budget || k >= most) {
+                    break;
+                }
+                (k, group, longest) = (k + 1, with, longest.max(next));
+                let after = held.saturating_sub(group).saturating_add(cost(longest));
+                if k >= 2 && fits(after, left - (k - 1)) {
+                    break;
+                }
             }
             let name = format!("merge-{pass}-{}.bin", merged.len());
             merge_runs(dir, &runs[at..at + k], &name, width, key_size, budget)?;
             for done in &runs[at..at + k] {
-                let _ = dir.remove(done);
+                let _ = dir.remove(&done.name);
             }
-            merged.push(name);
+            crate::alloc::push(&mut merged, Run { name, longest }, RUN_NAMES)?;
+            held = held.saturating_sub(group).saturating_add(cost(longest));
             at += k;
-            gone += k - 1;
+            left -= k - 1;
         }
-        merged.extend_from_slice(&runs[at..]);
+        // Moved, not copied: a file under a tight limit has thousands.
+        crate::alloc::room(&mut merged, runs.len() - at, RUN_NAMES)?;
+        merged.extend(runs.drain(at..));
         runs = merged;
         pass += 1;
     }
@@ -690,13 +776,13 @@ fn merge_down(
 /// Merges `runs` into one run, `name`, in `dir`.
 fn merge_runs(
     dir: &WorkDir,
-    runs: &[String],
+    runs: &[Run],
     name: &str,
     width: usize,
     key_size: usize,
     budget: usize,
 ) -> Result<()> {
-    let buffer = run_buffer(budget, runs.len() + 1);
+    let buffer = run_buffer(budget, runs, width, 1);
     let mut from = MergeCursor::open(dir, runs, width, key_size, buffer)?;
     let mut to = create_run(dir.create(name)?, buffer, MERGE_BUFFER)?;
     let mut rowbuf = Vec::new();
@@ -785,7 +871,9 @@ trait Cursor {
     fn next(&mut self) -> Result<()>;
 }
 
-/// How many rows a cursor running ahead hands over at a time.
+/// The most rows a cursor running ahead hands over at a time. A block of long
+/// rows is cut by their bytes instead ([`Block`]): at 4,096 rows of 10 KB
+/// each, the read-ahead held 264 MB under an 8 MB budget.
 const AHEAD_ROWS: usize = 4096;
 
 /// The most blocks a read-ahead ever has. It makes a block only when none has
@@ -797,6 +885,26 @@ const AHEAD_ROWS: usize = 4096;
 /// reader aborted in giving a block back ("memory allocation of 2736 bytes
 /// failed", the 2M-row pair at 32 and 35 MB with `-o`, 16 threads).
 const AHEAD_BLOCKS: usize = 4;
+
+/// What a read-ahead's block holds: rows of up to `bytes` in all, or one row
+/// longer than that, of at most `longest` bytes of text.
+#[derive(Clone, Copy)]
+struct Block {
+    bytes: usize,
+    longest: usize,
+}
+
+impl Block {
+    /// The blocks of a file whose longest row holds `longest` bytes of text,
+    /// sorted in batches of `batch` bytes: all of them hold a batch at most,
+    /// as the ends and starts of their rows are in rooms that double.
+    fn of(batch: usize, longest: usize) -> Self {
+        Block {
+            bytes: batch / (2 * AHEAD_BLOCKS),
+            longest,
+        }
+    }
+}
 
 /// A cursor run on a thread of its own, a block of rows ahead of whoever reads
 /// it, so that both files' merges and the join run at once rather than in turn.
@@ -824,6 +932,7 @@ impl Ahead {
         scope: &'s std::thread::Scope<'s, '_>,
         inner: Box<dyn Cursor + Send>,
         width: usize,
+        size: Block,
     ) -> Result<Box<dyn Cursor>> {
         let (to_join, blocks) = mpsc::sync_channel(2);
         let (spent, returned) = mpsc::sync_channel::<Packed>(AHEAD_BLOCKS);
@@ -845,13 +954,20 @@ impl Ahead {
                         out -= 1;
                         b
                     }
-                    Err(_) => Packed::new(width),
+                    Err(_) => {
+                        let mut block = Packed::new(width);
+                        block.bound_text(size.bytes.max(size.longest));
+                        block
+                    }
                 };
                 block.clear();
                 while block.len() < AHEAD_ROWS {
                     let Some((rows, row)) = inner.peek() else {
                         break;
                     };
+                    if !block.is_empty() && block.room_for_row_of(rows, row) > size.bytes {
+                        break; // full; the row starts the next
+                    }
                     if !block.try_push_row_of(rows, row) {
                         if !block.is_empty() {
                             break; // handed over as it is; the next starts empty
@@ -1004,10 +1120,10 @@ struct MergeCursor {
 }
 
 impl MergeCursor {
-    /// The runs `names` in `dir`, each read through `buffer` bytes.
+    /// The runs `runs` in `dir`, each read through `buffer` bytes.
     fn open(
         dir: &WorkDir,
-        names: &[String],
+        runs: &[Run],
         width: usize,
         key_size: usize,
         buffer: usize,
@@ -1020,10 +1136,16 @@ impl MergeCursor {
             scratch: Vec::new(),
             ends: Vec::new(),
         };
+        // The room rows are read back into, sized for the longest: grown by
+        // the rows, it doubled past it. One past a megabyte is read a step at
+        // a time. Where there is no room, the first row says so.
+        let longest = longest_of(runs);
+        let whole = longest.saturating_add(row_lengths_most(width, longest));
+        let _ = c.scratch.try_reserve_exact(whole.min(LONG_ROW_STEP));
         // Taken whole and checked: a thousand runs' heads are 80 KB, and
         // grown by doubling they were the allocation a heap near its limit
         // aborted on.
-        let n = names.len();
+        let n = runs.len();
         let each = std::mem::size_of::<RunReader>() + std::mem::size_of::<Packed>() + 8;
         if c.readers.try_reserve_exact(n).is_err()
             || c.heads.try_reserve_exact(n).is_err()
@@ -1031,9 +1153,11 @@ impl MergeCursor {
         {
             return Err(no_room_to_merge(n * each));
         }
-        for name in names {
-            c.readers.push(open_run(dir.open(name)?, buffer)?);
-            c.heads.push(Packed::new(width));
+        for run in runs {
+            c.readers.push(open_run(dir.open(&run.name)?, buffer)?);
+            let mut head = Packed::new(width);
+            head.bound_text(run.longest);
+            c.heads.push(head);
         }
         for run in 0..c.readers.len() {
             c.pull(run)?;
@@ -1256,10 +1380,12 @@ fn read_long_row<R: BufRead>(r: &mut R, scratch: &mut Vec<u8>, len: usize) -> Re
     while left > 0 {
         let step = left.min(LONG_ROW_STEP);
         let at = scratch.len();
-        if scratch.capacity() - at < step
-            && !crate::memory::beside_promises(at + step, || scratch.try_reserve(step).is_ok())
-        {
-            return Err(no_room_for(RUN_ROW, len));
+        if scratch.capacity() - at < step {
+            // Doubled as it fills, but not past the row.
+            let to = scratch.capacity().saturating_mul(2).min(len).max(at + step);
+            if !crate::memory::beside_promises(to, || scratch.try_reserve_exact(to - at).is_ok()) {
+                return Err(no_room_for(RUN_ROW, len));
+            }
         }
         scratch.resize(at + step, 0);
         r.read_exact(&mut scratch[at..])
@@ -1488,6 +1614,7 @@ fn merge_join(
     compared: &[String],
     a_rows: i64,
     b_rows: i64,
+    longest: [usize; 2],
     dup_a: &mut Dups,
     dup_b: &mut Dups,
     exporting: bool,
@@ -1514,9 +1641,10 @@ fn merge_join(
     // whose every cell changed took.
     // Held packed while the merge runs, as the rows arrive, and decoded into
     // the report's cells only once the merge's buffers are gone.
-    let mut changed = Capped::changed(cap, key_size).within(room);
-    let mut added = Capped::new(cap, exporting, ADDED, width).within(room);
-    let mut removed = Capped::new(cap, exporting, REMOVED, width).within(room);
+    let list = |list: Capped| list.within(room).shown(opt.row_lists);
+    let mut changed = list(Capped::changed(cap, key_size));
+    let mut added = list(Capped::new(cap, exporting, ADDED, width));
+    let mut removed = list(Capped::new(cap, exporting, REMOVED, width));
     // The compared columns of a matched row that differ, reused row to row.
     let mut differing: Vec<u32> = crate::alloc::sized(nc, CHANGED[0])?;
     // The merge visits matched keys in key order, which is the order of the
@@ -1533,6 +1661,8 @@ fn merge_join(
     // Each side's current row, copied out of its cursor: the cursor moves on
     // past the row's duplicates while the row is still being compared.
     let (mut ar, mut br) = (Packed::new(width), Packed::new(width));
+    ar.bound_text(longest[0]);
+    br.bound_text(longest[1]);
     current(a, &mut ar)?;
     current(b, &mut br)?;
 
@@ -1925,6 +2055,9 @@ pub(crate) struct Capped {
     changed: bool,
     cap: usize,
     unbounded: bool,
+    /// Whether a report shows it. Without one it holds no row, not the one
+    /// past a cap of none, which was as long as the pair's longest rows.
+    shown: bool,
     total: i64,
     /// What the list is, in a refusal.
     what: &'static str,
@@ -1979,6 +2112,7 @@ impl Capped {
             changed: false,
             cap,
             unbounded,
+            shown: true,
             total: 0,
             what: what[usize::from(unbounded)],
             room: None,
@@ -1996,6 +2130,12 @@ impl Capped {
     /// The same list, its rows counted in `room`, if any ([`ReportRoom`]).
     pub(crate) fn within(mut self, room: Option<&Arc<ReportRoom>>) -> Self {
         self.room = room.cloned();
+        self
+    }
+
+    /// The same list, `shown` by a report or not.
+    fn shown(mut self, shown: bool) -> Self {
+        self.shown = shown;
         self
     }
 
@@ -2024,7 +2164,7 @@ impl Capped {
     /// section can still report that it was truncated.
     fn count(&mut self) -> bool {
         self.total += 1;
-        self.unbounded || self.rows.len() + self.skipped <= self.cap
+        self.unbounded || self.shown && self.rows.len() + self.skipped <= self.cap
     }
 
     /// An added or removed row: the first row of `row`.

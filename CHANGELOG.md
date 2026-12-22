@@ -39,6 +39,13 @@ All notable changes to this project are documented here. The format follows
   budget is refused before its rows are formatted, leaving no `changed.csv`.
   The block counts for 4 MB in the budget where it counted for 8 MB, so an
   export also answers from a budget 4 MB lower.
+- `sortmerge` (and `auto` where it hands a pair to it, as it does a file
+  whose lines end in a carriage return alone) could hold many times a stated
+  budget when the rows are long, on three threads or more: what it reads
+  ahead of its merge was cut in blocks of a number of rows, whatever their
+  length. The blocks, the rows at the heads of the sorted runs, and the
+  batches the files are sorted in are now sized by the bytes of their rows,
+  under a budget, under a heap limit and without either.
 - With `--export-dir`, the `--memory` that `turbo` (and `auto` where it runs
   it) names in a refusal before the files are read holds every row changed,
   far more than a pair with few changed rows takes. The refusal now also
