@@ -26,7 +26,6 @@ All notable changes to this project are documented here. The format follows
   compressed values under a header that calls them uncompressed; such a file
   is now refused. A page of nulls alone that stores nothing for its values is
   read, where a compressed column of them was refused.
-
 - `auto` and `turbo` on Parquet files under a stated budget (`--memory`,
   `COMPARA_MEMORY`) counted each thread an arena of its own from a budget
   twice what the run holds, where the command line keeps one arena for every
@@ -206,7 +205,9 @@ All notable changes to this project are documented here. The format follows
   there, A's and B's, downloads included, now share the room the disk had
   when the first was made: each is counted as it is written, and one that
   would pass that room is refused before the write (exit 2), naming the
-  file, the room and `TMPDIR`, with what to do.
+  file, the room and `TMPDIR`, with what to do. The room is what `df` calls
+  available: what ext4 keeps for root is left to it, where a run as root
+  could fill that too.
 - A page of a Delta table's Parquet checkpoint sized its buffers from what its
   header claims, so a small file could end the run by a signal instead of a
   refusal. It is now held to the limit every other Parquet page is.

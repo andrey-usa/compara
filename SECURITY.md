@@ -43,12 +43,13 @@ or report a wrong count is a bug we want to hear about.
   what the disk had free when the first was made: past that the run is
   refused, by the name of the input or part, before a write fails, and leaves
   no file. All of that room may be used, so the disk can be nearly full just
-  before a refusal. The runs `sortmerge` spills and the exports are not
-  counted: for them, and where another program fills the disk meanwhile, a
-  full disk is an error when it is met.
+  before a refusal. The runs `sortmerge` spills, the exports and a report
+  made there first are not counted: for them, and where another program fills
+  the disk meanwhile, a full disk is an error when it is met.
 - What compara writes to the temporary directory (`TMPDIR`) is for the user
   who ran it alone: a spooled standard input, a download, a decompressed
-  copy, the runs `sortmerge` spills, an export on its way to object storage.
+  copy, the runs `sortmerge` spills, a report made whole before it goes out,
+  an export on its way to object storage.
   Files are made with mode 0600 and directories 0700, never at a name that
   already exists, and removed when the run ends. A file or directory a
   killed run left there is removed by the next run that makes one, when it
