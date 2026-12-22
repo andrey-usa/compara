@@ -51,10 +51,12 @@ Don't pass `--engine`, and don't run a pair a second time under another
 engine to compare: every engine gives the same answer, and the default
 (`auto`, which runs `turbo`) is the fastest. `auto` moves a CSV or TSV pair
 to `sortmerge` by itself, with a note on standard error, only when `turbo`'s
-indexes don't fit the memory limit (a container's, `ulimit -d` or
-`--memory`) or `turbo` declines the file (lines ending in a carriage return
-alone, a column name over 8 MB). Name `--engine sortmerge` only to skip
-that first attempt when you know the indexes won't fit.
+indexes don't fit the heap limit (a container's or `ulimit -d`) or `turbo`
+declines the file (lines ending in a carriage return alone, a column name
+over 8 MB). `--memory` alone never moves a pair: a budget too small for
+`turbo` is refused with one that does. Name `--engine sortmerge` only to skip
+that first attempt when you know the indexes won't fit, or to compare under
+a budget `turbo` refuses.
 
 ## Safe by default
 

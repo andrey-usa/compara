@@ -17,15 +17,19 @@ running a pair under two engines to compare them, gains nothing: every
 engine gives the same answer. `auto` hands a CSV or TSV pair to
 `sortmerge` by itself, and says so on standard error, in two cases only:
 
-- `turbo`'s indexes do not fit the memory this process may use (a
-  container's limit, `ulimit -d`, or `--memory`), and that limit leaves
-  `sortmerge` at least 10 MB; `sortmerge` spills to the temporary directory
-  and takes a few times as long;
+- `turbo`'s indexes do not fit the heap this process may have (a
+  container's limit or `ulimit -d`), and that limit leaves `sortmerge` at
+  least 10 MB; `sortmerge` spills to the temporary directory and takes a few
+  times as long;
 - `turbo` declines the file for what it is: lines that end in a carriage
   return alone, or a column name longer than 8 MB.
 
+A stated budget (`--memory`, `COMPARA_MEMORY`) does not hand a pair over: one
+that does not hold `turbo`'s indexes is refused, naming one that does.
+
 Name `--engine sortmerge` yourself only to skip `turbo`'s attempt when you
-already know its indexes cannot fit the limit. `sortmerge` and `native`
+already know its indexes cannot fit the limit, or to compare the pair under a
+budget `turbo` refuses. `sortmerge` and `native`
 read CSV and TSV only; Parquet and JSON are read by `turbo` alone.
 Named with no memory limit set, or with one at least twice what the pair
 is estimated to need, `sortmerge` and `native` say so on standard error
