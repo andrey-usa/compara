@@ -1,13 +1,17 @@
 //! Under a stated budget (`--memory`) `turbo` holds the budget it answers
-//! under on wide tables, and refuses the budget it cannot hold with one it
-//! can.
+//! under with keys that repeat and with wide tables, and refuses the budget it
+//! cannot hold with one it can.
 //!
-//! The names of the files' columns were in no count: 20,000 columns were
-//! answered at 14 MB under a budget of 5.
+//! The values of the keys a report lists as repeated, and the names of the
+//! files' columns, were in no count: 200,000 repeated keys a side were
+//! answered at 73 MB under a budget of 33, and 20,000 columns at 14 MB under
+//! one of 5.
 #![cfg(target_os = "linux")]
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+
+use serde_json::Value;
 
 struct Scratch(PathBuf);
 
@@ -138,6 +142,63 @@ fn climbed(case: &str, pair: &[String; 2], args: &[String], env: Option<&str>) -
     }
     (1..=3).for_each(|less| drop(refused(memory - less)));
     over
+}
+
+/// What the report at `path` shows, but for how it was made.
+fn shown(path: &str) -> [Value; 6] {
+    let page = std::fs::read_to_string(path).expect("the report");
+    let open = page.find("id=\"payload\"").expect("the payload");
+    let from = open + page[open..].find('>').expect("its element") + 1;
+    let to = from + page[from..].find("</script>").expect("its end");
+    let payload: Value = serde_json::from_str(page[from..to].trim()).expect("JSON");
+    ["counts", "changed", "added", "removed", "dup_a", "dup_b"].map(|part| payload[part].clone())
+}
+
+/// Every key repeats, long keys, short ones and keys of an absent cell, more
+/// of them than the report lists: on the ordinary join, on the one inside the
+/// sweep and with the parallel insertion.
+#[test]
+fn a_report_of_repeated_keys_holds_the_budget_it_answers_under() {
+    let scratch = Scratch::new("dups");
+    let (report, free) = (scratch.path("r.html"), scratch.path("free.html"));
+    let mut over = Vec::new();
+    for (keys, length) in [(60_000, 8), (20_000, 200)] {
+        let pair = scratch.pair("dups", |last| {
+            let mut text = String::from("id,v\n");
+            for row in 0..2 * keys {
+                // Out of order, and one key in three rows more than the rest.
+                let key = row * 7_919 % keys;
+                text.push_str(&format!("{key:0length$},{row}{last}\n"));
+                if row < keys && key % 1_000 == 3 {
+                    text.push_str(&format!("{key:0length$},{row}\n"));
+                }
+            }
+            text + ",none\n,none\n"
+        });
+        let args = |threads: &str, dest: &str| {
+            ["--threads", threads, "--no-compress", "-o", dest].map(String::from)
+        };
+        let (code, said, _) = watched(compare(&pair, &args("4", &free), None));
+        assert_eq!(code, 1, "{said}");
+        let want = shown(&free);
+        let listed = want[4]["rows"].as_array().expect("rows").len();
+        assert_eq!(listed, 50_000.min(keys + 1));
+        for (threads, env) in [
+            ("1", None),
+            ("4", None),
+            ("4", Some("COMPARA_FUSED_JOIN")),
+            ("4", Some("COMPARA_PARALLEL_INSERT")),
+        ] {
+            let case = format!("{keys} keys of {length} bytes, t{threads} {env:?}");
+            over.extend(climbed(&case, &pair, &args(threads, &report), env));
+            assert!(shown(&report) == want, "{case}: another report");
+        }
+    }
+    assert!(
+        over.is_empty(),
+        "answered over budget:\n{}",
+        over.join("\n")
+    );
 }
 
 /// Wide tables: their columns' names are most of what is held.

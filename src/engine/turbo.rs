@@ -44,6 +44,7 @@ mod thrift;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use field::{ABSENT, Field, MAX_FIELD_LEN, TOO_LONG, count_byte, count_lines, next_of1};
@@ -59,7 +60,7 @@ use text::{
 };
 
 use crate::alloc;
-use crate::columns::{Resolved, Typed, compare_keys, differs, empty_to_null, normalise, resolve};
+use crate::columns::{Resolved, Typed, differs, empty_to_null, normalise, resolve};
 use crate::contract::{Cell, Counts, EngineResult, Section, Val};
 use crate::engine::Stage;
 use crate::engine::room::{self, ReportRoom, TURBO_ROWS_16};
@@ -70,6 +71,7 @@ use crate::least::{self, Gate, Least};
 use crate::options::{Engine, Options};
 use crate::parallel;
 use crate::phases::Phases;
+use crate::rowstore::Packed;
 use crate::sections::{
     ExportDir, changed_headers, csv_record, packed_result, row_headers, write_rows,
 };
@@ -161,6 +163,9 @@ struct Side {
     /// Per field slot, what this file stores (a typed Parquet column renders
     /// one canonical spelling of each value; text is just text).
     typed: Vec<Typed>,
+    /// What both files' repeated keys may hold while the files are indexed,
+    /// under a stated budget.
+    dups: Option<Arc<DupRoom>>,
 }
 
 impl Side {
@@ -686,7 +691,7 @@ fn parallel_insert(threads: usize) -> bool {
 #[derive(Default)]
 struct Region {
     counts: HashMap<i32, u32>,
-    dup_values: Vec<(i32, Vec<Val>)>,
+    dups: DupKeys,
     later: Vec<i32>,
     dup_keys: i64,
     dup_rows: i64,
@@ -1420,11 +1425,11 @@ struct RowIndex {
     /// were first, and these are joined again afterwards and subtracted.
     later: Vec<i32>,
     track_later: bool,
-    /// Each repeated key's values, by its `first_row` position, decoded when
-    /// the insertion found the repeat: the key was just read to prove it, and
-    /// the duplicate section would otherwise read it again, from disk once the
-    /// file is past page cache. Only kept when the report has row lists.
-    dup_key_values: HashMap<u32, Vec<Val>>,
+    /// Each repeated key's values, decoded when the insertion found the
+    /// repeat: the key was just read to prove it, and the duplicate section
+    /// would otherwise read it again, from disk once the file is past page
+    /// cache. Only kept when the report has row lists.
+    dups: DupKeys,
     keep_dup_keys: bool,
     /// Rows the insertion has read back to prove a match: see `PROOF_RELEASE`.
     proofs: usize,
@@ -1614,7 +1619,7 @@ impl RowIndex {
             dup_rows: 0,
             later: Vec::new(),
             track_later: sink.is_some(),
-            dup_key_values: HashMap::new(),
+            dups: DupKeys::new(key_size),
             keep_dup_keys: opt.row_lists,
             proofs: 0,
         };
@@ -1849,6 +1854,7 @@ impl RowIndex {
                             idx.insert(RowIndex::trailing(
                                 rows,
                                 Offsets::width(data.len() as u64),
+                                key_size,
                                 sink.is_some(),
                                 opt.row_lists,
                             )?)
@@ -1901,7 +1907,13 @@ impl RowIndex {
     /// An empty index for about `rows` rows, which [`RowIndex::insert_chunk`]
     /// fills: the table, the position width and the lists sized as `build`
     /// sizes them for that many, and grown if there turn out to be more.
-    fn trailing(rows: usize, width: u8, track_later: bool, keep_dup_keys: bool) -> Result<Self> {
+    fn trailing(
+        rows: usize,
+        width: u8,
+        key_size: usize,
+        track_later: bool,
+        keep_dup_keys: bool,
+    ) -> Result<Self> {
         let cap = table_slots(rows);
         let pos_bits = pos_bits_for(rows)?;
         // A few percent over the estimate, so a close one does not double
@@ -1923,7 +1935,7 @@ impl RowIndex {
             dup_rows: 0,
             later: Vec::new(),
             track_later,
-            dup_key_values: HashMap::new(),
+            dups: DupKeys::new(key_size),
             keep_dup_keys,
             proofs: 0,
         })
@@ -2034,12 +2046,8 @@ impl RowIndex {
                             self.dup_keys += 1;
                             self.dup_rows += 1; // the first occurrence counts once the key repeats
                             if self.keep_dup_keys {
-                                // A key that does not decode is left to the
-                                // section, which reports it.
-                                if let Some(values) = dup_values(side, &probe[..key_size], opt)? {
-                                    alloc::map_room(&mut self.dup_key_values, 1, DUP_VALUES)?;
-                                    self.dup_key_values.insert(key as u32, values);
-                                }
+                                self.dups
+                                    .decode(side, key as u32, &probe[..key_size], opt)?;
                             }
                         }
                         self.dup_rows += 1;
@@ -2208,14 +2216,10 @@ impl RowIndex {
             for (row, n) in region.counts {
                 occurrences[position(row as usize)] = n;
             }
-            alloc::map_room(
-                &mut self.dup_key_values,
-                region.dup_values.len(),
-                DUP_VALUES,
-            )?;
-            for (row, values) in region.dup_values {
-                self.dup_key_values
-                    .insert(position(row as usize) as u32, values);
+            for (i, &row) in region.dups.at.iter().enumerate() {
+                let cells = (0..key_size).map(|c| region.dups.values.cell(i, c));
+                let room = side.dups.as_deref();
+                self.dups.push(position(row as usize) as u32, cells, room)?;
             }
             self.dup_keys += region.dup_keys;
             self.dup_rows += region.dup_rows;
@@ -2253,7 +2257,10 @@ impl RowIndex {
         part: &mut [u32],
         firsts: &[AtomicU64],
     ) -> Result<Region> {
-        let mut out = Region::default();
+        let mut out = Region {
+            dups: DupKeys::new(key_size),
+            ..Region::default()
+        };
         let region_mask = part.len() - 1;
         let full = part.len() / 10 * 9;
         let mut keys = 0usize;
@@ -2341,8 +2348,17 @@ impl RowIndex {
         }
         for candidate in repeated {
             side.keys_at(self.row_at.get(candidate), key_size, &mut probe);
-            if let Some(values) = dup_values(side, &probe[..key_size], opt)? {
-                alloc::push(&mut out.dup_values, (candidate as i32, values), DUP_VALUES)?;
+            // Weighed once they are the index's (`insert_parallel`).
+            let row = &mut out.dups.row;
+            row.clear();
+            if row
+                .push_row(&side.slab, &probe[..key_size], opt, DUP_VALUES)
+                .is_ok()
+            {
+                let row = std::mem::take(row);
+                out.dups
+                    .push(candidate as u32, row.cells(0, key_size), None)?;
+                out.dups.row = row;
             }
         }
         Ok(out)
@@ -3873,25 +3889,6 @@ fn kept_room(opt: &Options) -> usize {
 /// ([`kept_room`]).
 const KEPT_SHARE: u64 = 8;
 
-/// Decodes just one row's key columns.
-///
-/// A report's own rows are decoded whole ([`RowText::push_side`]), which is
-/// what they need and between twice and ten times what the duplicate-key section needs:
-/// that section keeps the key and throws the compared columns away. The index
-/// already has a parser that stops at the key, and there is one of these per
-/// duplicated key rather than per kept row, so the columns it was decoding and
-/// discarding were the largest allocation anywhere in the report path.
-fn key_values(side: &Side, idx: &RowIndex, row: i32, opt: &Options) -> Result<Vec<Val>> {
-    let key_size = opt.key.len();
-    let mut fields = vec![ABSENT; key_size];
-    idx.keys_of(side, row, key_size, &mut fields);
-    let mut out: Vec<Val> = alloc::sized(key_size, "a duplicated key")?;
-    for f in &fields {
-        out.push(value_checked(&side.slab, *f, opt, "a duplicated key")?);
-    }
-    Ok(out)
-}
-
 /// Runs `work` on `threads` threads and returns everything they produced.
 ///
 /// Each worker pulls from a queue `work` closes over until it is empty, so the
@@ -4786,14 +4783,19 @@ fn join(
 }
 
 /// What a join's lists are made beside, for a stated budget's room: `held`
-/// bytes it neither made nor counts, the columns' names among them; whether the fused sweep's copies of
-/// report rows are held (`kept`), counted at the share of the budget they
-/// may take ([`KEPT_SHARE`]) whatever they took, which a heap limit also
-/// bounds; and whether a second join makes the same lists again after it
-/// (`again`: the forced fused join's check).
+/// bytes it neither made nor counts, the columns' names among them; whether
+/// the fused sweep's copies of report rows are held (`kept`), counted at the
+/// share of the budget they may take ([`KEPT_SHARE`]) whatever they took,
+/// which a heap limit also bounds; and whether a second join makes the same
+/// lists again after it (`again`: the forced fused join's check).
 #[derive(Clone, Copy, Default)]
 struct Beside {
     held: u64,
+    /// What the sections of repeated keys held while they were made
+    /// ([`DupSections::making`]), and what their keys held while a fused
+    /// sweep made its picks.
+    making: u64,
+    indexing: u64,
     kept: bool,
     again: bool,
 }
@@ -5024,8 +5026,12 @@ fn join_tail(
     let held = beside.held.saturating_add(own * times);
     let room = ReportRoom::of(
         opt,
-        report_base([(a, ai), (b, bi)], opt, exporting, held)
-            .joined(joined.saturating_sub(picks as u64)),
+        report_base([(a, ai), (b, bi)], opt, exporting, held).joined(
+            joined
+                .saturating_sub(picks as u64)
+                .saturating_add(beside.indexing)
+                .max(beside.making),
+        ),
         if beside.kept { 16 / KEPT_SHARE } else { 0 },
         TURBO_ROWS_16 * times,
         [false, exporting, exporting],
@@ -5756,7 +5762,7 @@ fn fused_join<'x>(
         seen: &seen,
         nc,
         keep_rows: ctx.keep_picks,
-        kept_room: std::sync::Arc::new(KeptRoom {
+        kept_room: Arc::new(KeptRoom {
             left: AtomicUsize::new(kept_room(opt)),
             budget: crate::memory::stated(opt.memory),
         }),
@@ -5941,8 +5947,8 @@ impl RowText {
         Ok(())
     }
 
-    /// Appends row `row` of `side`'s key cells, as [`key_values`] decodes
-    /// them.
+    /// Appends row `row` of `side`'s key cells, and decodes no other: a whole
+    /// row is what [`RowText::push_side`] is for.
     fn push_key(
         &mut self,
         side: &Side,
@@ -6351,6 +6357,7 @@ fn compare_fused(
     release: bool,
     want_packed: bool,
     plan: &Plan,
+    dup_room: Option<Arc<DupRoom>>,
     names: u64,
 ) -> Result<EngineResult> {
     let nc = resolved.compared.len();
@@ -6367,6 +6374,7 @@ fn compare_fused(
     let mut a = a_input.project(wanted, key_size, plan.lanes, plan.rooms[0].as_ref())?;
     b.slab.set_json_text(json_text);
     a.slab.set_json_text(json_text);
+    (a.dups, b.dups) = (dup_room.clone(), dup_room);
     // Past memory, each file's pages are let go of once read
     // (`Slab::release_as_read`). A pair that fits and is only on disk keeps
     // them: the join reads B's rows again, and a released page is a fault
@@ -6415,12 +6423,28 @@ fn compare_fused(
         stop.store(true, Ordering::Relaxed);
         built
     })?;
-    // B's decoded repeated keys go to its duplicate section, which reads
-    // them while the join still holds B's index.
-    let b_decoded = std::mem::take(&mut bi.dup_key_values);
+    // B's repeated keys go to its duplicate section, which reads them while
+    // the join still holds B's index.
+    let b_dups = std::mem::take(&mut bi.dups);
     let mut fused = fused_join(&a, &b, &bi, opt, nc, total)?;
 
     let mut phases = Phases::new("");
+    let kept_16 = if fused.kept.is_some() {
+        16 / KEPT_SHARE
+    } else {
+        0
+    };
+    let keys = [std::mem::take(&mut fused.ai.dups), b_dups];
+    let dups = duplicate_sections([(&a, &fused.ai), (&b, &bi)], keys, opt, names, kept_16)?;
+    phases.mark("duplicate sections");
+    let held = names.saturating_add(dups.held);
+    let beside = Beside {
+        held,
+        making: dups.making,
+        indexing: dups.indexing,
+        kept: fused.kept.is_some(),
+        again: false,
+    };
     let joined = if exporting {
         // Only forced (`fused_active`): the ordinary join supplies the export,
         // and the fused totals must agree with it.
@@ -6434,14 +6458,11 @@ fn compare_fused(
             exporting,
             total,
             Beside {
-                held: names
-                    .saturating_add(fused_held(&fused.seen))
-                    .saturating_add(
-                        ((fused.totals.changed.capacity() + fused.totals.removed.capacity())
-                            * size_of::<Pick>()) as u64,
-                    ),
-                kept: fused.kept.is_some(),
-                again: false,
+                held: held.saturating_add(fused_held(&fused.seen)).saturating_add(
+                    ((fused.totals.changed.capacity() + fused.totals.removed.capacity())
+                        * size_of::<Pick>()) as u64,
+                ),
+                ..beside
             },
         )?;
         let same = fused.totals.matched == check.counts.matched
@@ -6477,9 +6498,8 @@ fn compare_fused(
             // these: counted here too, so the budget a refusal names holds
             // both.
             Beside {
-                kept: fused.kept.is_some(),
                 again: fused_forced(),
-                held: names,
+                ..beside
             },
         )?;
         if fused_forced() {
@@ -6495,11 +6515,10 @@ fn compare_fused(
                 exporting,
                 total,
                 Beside {
-                    held: names
+                    held: held
                         .saturating_add(fused_held(&fused.seen))
                         .saturating_add(joined.held()),
-                    kept: fused.kept.is_some(),
-                    again: false,
+                    ..beside
                 },
             )?;
             if joined.counts != check.counts
@@ -6515,18 +6534,7 @@ fn compare_fused(
     };
     phases.mark("fused join");
 
-    let (dup_a, dup_b) = if opt.row_lists {
-        (
-            {
-                let decoded = std::mem::take(&mut fused.ai.dup_key_values);
-                duplicate_section(&a, &fused.ai, decoded, opt)?
-            },
-            duplicate_section(&b, &bi, b_decoded, opt)?,
-        )
-    } else {
-        (empty_section(opt), empty_section(opt))
-    };
-    phases.mark("duplicate sections");
+    let [dup_a, dup_b] = dups.sections([(&a, &fused.ai), (&b, &bi)], opt)?;
     // As in the classic path: `occurrences` is read only by the duplicate
     // sections, so both arrays go before the report is assembled.
     drop(std::mem::take(&mut fused.ai.occurrences));
@@ -6560,18 +6568,231 @@ fn sort_distinct<T>(rows: &mut [T], cmp: impl Fn(&T, &T) -> std::cmp::Ordering) 
 /// What a repeated key's values are, in a refusal.
 const DUP_VALUES: &str = "a duplicated key's values";
 
-/// A repeated key's values, decoded from its fields into room asked for
-/// with a refusal; `None` for a key that does not decode, which is left to
-/// the section to report.
-fn dup_values(side: &Side, fields: &[Field], opt: &Options) -> Result<Option<Vec<Val>>> {
-    let mut values: Vec<Val> = alloc::sized(fields.len(), DUP_VALUES)?;
-    for f in fields {
-        match value_checked(&side.slab, *f, opt, "a duplicated key") {
-            Ok(v) => values.push(v),
-            Err(_) => return Ok(None),
+/// What both files' repeated keys may hold while the files are indexed under a
+/// stated budget: what the plan leaves of it. Past that no more are held, and
+/// the ones held go, but they go on being counted, so that the refusal names a
+/// budget that holds them ([`duplicate_sections`]).
+struct DupRoom {
+    most: u64,
+    held: AtomicU64,
+}
+
+impl DupRoom {
+    /// Counts `bytes` more, and says whether all counted so far may be held.
+    fn hold(&self, bytes: u64) -> bool {
+        self.held
+            .fetch_add(bytes, Ordering::Relaxed)
+            .saturating_add(bytes)
+            <= self.most
+    }
+}
+
+/// What a file's repeated keys hold in a [`DupKeys`], counted as it grows
+/// whether they are held or not: the same on every run.
+#[derive(Clone, Copy, Default)]
+struct DupCount {
+    keys: usize,
+    /// Their text, the longest one's, and the room the text has.
+    text: usize,
+    longest: usize,
+    text_room: usize,
+    /// The room of the cells' ends, in cells, and of the rows, in rows.
+    ends_room: usize,
+    rows_room: usize,
+}
+
+impl DupCount {
+    /// Counts a key of `cells` cells and `text` bytes of text.
+    fn add(&mut self, cells: usize, text: usize) {
+        self.keys += 1;
+        self.text += text;
+        self.longest = self.longest.max(text);
+        if self.text > self.text_room {
+            // By an eighth, not to twice as much: with long keys the text is
+            // most of what a run with a report holds.
+            self.text_room = (self.text + self.text / 8).max(32 << 10);
+        }
+        let doubled = |room: usize, n: usize| {
+            if n > room {
+                n.max(2 * room).max(4)
+            } else {
+                room
+            }
+        };
+        self.ends_room = doubled(self.ends_room, self.keys * cells);
+        self.rows_room = doubled(self.rows_room, self.keys);
+    }
+
+    fn held(&self) -> u64 {
+        (self.text_room + self.ends_room * 4 + self.rows_room * (8 + 4)) as u64
+    }
+
+    /// What the section made of them holds, `shown` of them at most: as
+    /// `sortmerge` counts its own, a block a row and one a cell, 16 bytes more
+    /// than what is asked for.
+    fn section(&self, cells: usize, shown: usize) -> u64 {
+        let rows = self.keys.min(shown);
+        let row = size_of::<Vec<Cell>>() + 16 + (cells + 1) * (size_of::<Cell>() + 16);
+        rows.saturating_mul(row)
+            .saturating_add(self.text.min(rows.saturating_mul(self.longest))) as u64
+    }
+}
+
+/// A file's repeated keys, packed: a key held as a `Vec` of `String`s in a map
+/// took about 125 bytes beside its text, where here it takes 12 and 4 a cell.
+#[derive(Default)]
+struct DupKeys {
+    /// Each key's position in [`RowIndex::first_row`], in the order their
+    /// repeats were met.
+    at: Vec<u32>,
+    values: Packed,
+    count: DupCount,
+    /// The budget was passed ([`DupRoom`]): the keys are counted, not held.
+    over: bool,
+    /// The key being decoded.
+    row: RowText,
+}
+
+impl DupKeys {
+    fn new(key_size: usize) -> DupKeys {
+        DupKeys {
+            values: Packed::new(key_size),
+            ..DupKeys::default()
         }
     }
-    Ok(Some(values))
+
+    /// Every repeated key of `idx`, read from the file: what the section is
+    /// made from where the insertion did not hold them all.
+    fn read(side: &Side, idx: &RowIndex, opt: &Options) -> Result<DupKeys> {
+        let key_size = opt.key.len();
+        let mut keys = DupKeys::new(key_size);
+        let mut row = RowText::default();
+        for (at, (&first, &n)) in idx.first_row.iter().zip(&idx.occurrences).enumerate() {
+            if n > 1 {
+                row.clear();
+                row.push_key(side, idx, first, key_size, opt)?;
+                keys.push(at as u32, row.cells(0, key_size), None)?;
+            }
+        }
+        Ok(keys)
+    }
+
+    /// Decodes the key at `at` from its fields. One that does not decode is
+    /// left to the section, which reports it.
+    #[cold]
+    #[inline(never)]
+    fn decode(&mut self, side: &Side, at: u32, fields: &[Field], opt: &Options) -> Result<()> {
+        let mut row = std::mem::take(&mut self.row);
+        row.clear();
+        let done = match row.push_row(&side.slab, fields, opt, DUP_VALUES) {
+            Ok(()) => self.push(at, row.cells(0, fields.len()), side.dups.as_deref()),
+            Err(_) => Ok(()),
+        };
+        self.row = row;
+        done
+    }
+
+    /// Counts the key at `at`, and holds it unless that passes `room`.
+    fn push<'a>(
+        &mut self,
+        at: u32,
+        cells: impl Iterator<Item = Option<&'a str>> + Clone,
+        room: Option<&DupRoom>,
+    ) -> Result<()> {
+        let key_size = self.values.width();
+        let held = self.count.held();
+        let text = cells.clone().flatten().map(str::len).sum();
+        self.count.add(key_size, text);
+        if room.is_some_and(|room| !room.hold(self.count.held() - held)) && !self.over {
+            self.over = true;
+            self.at = Vec::new();
+            self.values = Packed::new(key_size);
+        }
+        if self.over {
+            return Ok(());
+        }
+        self.values.bound_text(self.count.text_room);
+        self.values.push_checked(cells, DUP_VALUES)?;
+        alloc::push(&mut self.at, at, DUP_VALUES)
+    }
+}
+
+/// Both files' sections of repeated keys, and what a stated budget counts for
+/// them.
+struct DupSections {
+    /// `None` where the budget does not hold them: the join still counts what
+    /// it lists, and its refusal names a budget for all of it.
+    made: Option<[Section; 2]>,
+    /// What the sections hold, to the end of the run.
+    held: u64,
+    /// The most held while they were made, beside that.
+    making: u64,
+    /// What the keys held while the files were indexed, beside that.
+    indexing: u64,
+}
+
+impl DupSections {
+    /// The sections, made now if they were not: the join was refused then,
+    /// which counts what they were weighed by and more.
+    fn sections(self, sides: [(&Side, &RowIndex); 2], opt: &Options) -> Result<[Section; 2]> {
+        if let Some(made) = self.made {
+            return Ok(made);
+        }
+        let make = |(side, index)| duplicate_section(side, index, DupKeys::default(), opt);
+        Ok([make(sides[0])?, make(sides[1])?])
+    }
+}
+
+/// Makes both files' sections of `dups`, their repeated keys, if a stated
+/// budget holds them: beside `held` bytes that nothing else counts and
+/// `kept_16` sixteenths of the budget. One is made after the other, its
+/// packed keys going once it is.
+fn duplicate_sections(
+    [(a, ai), (b, bi)]: [(&Side, &RowIndex); 2],
+    dups: [DupKeys; 2],
+    opt: &Options,
+    held: u64,
+    kept_16: u64,
+) -> Result<DupSections> {
+    if !opt.row_lists {
+        return Ok(DupSections {
+            made: Some([empty_section(opt), empty_section(opt)]),
+            held: 0,
+            making: 0,
+            indexing: 0,
+        });
+    }
+    let counts = dups.each_ref().map(|keys| keys.count);
+    let packed = counts.map(|count| count.held());
+    let order = counts.map(|count| (count.keys * size_of::<u32>()) as u64);
+    let made = counts.map(|count| count.section(opt.key.len(), opt.max_rows));
+    let sections = made[0].saturating_add(made[1]);
+    let first = packed[0] + packed[1] + order[0] + made[0];
+    let then = packed[1] + order[1] + sections;
+    let making = first.max(then).saturating_sub(sections);
+    let fits = crate::memory::stated(opt.memory).is_none_or(|budget| {
+        let exporting = opt.export_dir.is_some();
+        let base = report_base(
+            [(a, ai), (b, bi)],
+            opt,
+            exporting,
+            held.saturating_add(sections),
+        );
+        let threads = opt.thread_budget() as u64;
+        ReportRoom::floor_need(opt, base.joined(making), threads, kept_16) <= budget
+    });
+    let [da, db] = dups;
+    Ok(DupSections {
+        made: if fits {
+            let first = duplicate_section(a, ai, da, opt)?;
+            Some([first, duplicate_section(b, bi, db, opt)?])
+        } else {
+            None
+        },
+        held: sections,
+        making,
+        indexing: (packed[0] + packed[1]).saturating_sub(sections),
+    })
 }
 
 /// The duplicate-key section a `--summary` run reports instead of building one.
@@ -6586,41 +6807,42 @@ fn empty_section(opt: &Options) -> Section {
 
 /// The duplicate-key section: most duplicated first, then by key.
 ///
-/// `decoded` is the index's `dup_key_values`, taken out of it: they are moved
-/// into the section, not copied, since nothing reads them after it.
+/// `keys` is the index's ([`RowIndex::dups`]), taken out of it. Ordered as row
+/// numbers, and only the rows shown become cells.
 fn duplicate_section(
     side: &Side,
     idx: &RowIndex,
-    mut decoded: HashMap<u32, Vec<Val>>,
+    mut keys: DupKeys,
     opt: &Options,
 ) -> Result<Section> {
     let key_size = opt.key.len();
-    let mut entries: Vec<(Vec<Val>, i64)> = Vec::new();
-    for (at, (row, n)) in idx.first_row.iter().zip(&idx.occurrences).enumerate() {
-        if *n <= 1 {
-            continue;
-        }
-        let key = match decoded.remove(&(at as u32)) {
-            Some(values) => values,
-            None => key_values(side, idx, *row, opt)?,
-        };
-        alloc::push(&mut entries, (key, *n as i64), "a duplicated key")?;
+    if keys.at.len() as i64 != idx.dup_keys {
+        keys = DupKeys::read(side, idx, opt)?;
     }
+    let (at, values) = (&keys.at, &keys.values);
+    let count = |row: u32| idx.occurrences[at[row as usize] as usize];
     // Keys are distinct, so the order is total.
-    sort_distinct(&mut entries, |x, y| {
-        y.1.cmp(&x.1)
-            .then_with(|| compare_keys(&x.0, &y.0, key_size))
-    });
+    let before = |&x: &u32, &y: &u32| {
+        count(y)
+            .cmp(&count(x))
+            .then_with(|| values.key_order(x as usize, values, y as usize, key_size))
+    };
+    let mut order: Vec<u32> = alloc::sized(at.len(), "a duplicated key")?;
+    order.extend(0..at.len() as u32);
+    if order.len() > opt.max_rows {
+        order.select_nth_unstable_by(opt.max_rows, before);
+        order.truncate(opt.max_rows);
+    }
+    sort_distinct(&mut order, before);
 
-    let total = entries.len();
-    entries.truncate(opt.max_rows);
-    let mut rows: Vec<Vec<Cell>> = alloc::sized(entries.len(), "a duplicate-section row")?;
-    for (key, count) in entries {
-        let mut row: Vec<Cell> = alloc::sized(key.len() + 1, "a duplicate-section row")?;
-        for v in key {
-            row.push(Cell::Value(v));
+    let what = "a duplicate-section row";
+    let mut rows: Vec<Vec<Cell>> = alloc::sized(order.len(), what)?;
+    for &key in &order {
+        let mut row: Vec<Cell> = alloc::sized(key_size + 1, what)?;
+        for i in 0..key_size {
+            row.push(Cell::Value(alloc::val(values.cell(key as usize, i), what)?));
         }
-        row.push(Cell::Count(count));
+        row.push(Cell::Count(i64::from(count(key))));
         rows.push(row);
     }
     let mut cols = opt.key.clone();
@@ -6628,7 +6850,7 @@ fn duplicate_section(
     Ok(Section {
         cols,
         rows,
-        truncated: total > opt.max_rows,
+        truncated: at.len() > opt.max_rows,
     })
 }
 
@@ -6985,6 +7207,7 @@ impl Input {
                     },
                     width,
                     typed: alloc::filled(Typed::Text, width, "one type per column")?,
+                    dups: None,
                 })
             }
             Input::Parquet { reader, header } => {
@@ -7005,6 +7228,7 @@ impl Input {
                     rows: Rows::Columnar { fields, rows },
                     width,
                     typed,
+                    dups: None,
                 })
             }
         }
@@ -7024,6 +7248,9 @@ struct Plan {
     /// Per file, A then B: what a text file's key index may hold, under a
     /// stated budget, beside a Parquet file ([`TextRoom`]).
     texts: [Option<TextRoom>; 2],
+    /// What both files' repeated keys may hold while they are indexed, under
+    /// a stated budget ([`DupRoom`]).
+    dups: Option<u64>,
 }
 
 /// What one Parquet file's decode was planned to hold under a stated budget,
@@ -7226,6 +7453,7 @@ fn plan_parquet(
         lanes: per_file,
         rooms: [None, None],
         texts: [None, None],
+        dups: None,
     };
     let Some(budget) = crate::memory::stated(opt.memory) else {
         return Ok(plan);
@@ -7293,6 +7521,7 @@ fn plan_parquet(
         per => 1 + (budget - floor) / per,
     }
     .clamp(1, per_file.max(1) as u64);
+    plan.dups = Some(budget.saturating_sub(at(lanes)));
     let spare = budget.saturating_sub(at(lanes)) / parquet;
     plan.lanes = lanes as usize;
     plan.rooms = needs.map(|n| {
@@ -7530,7 +7759,16 @@ fn plan_one_sided(
             })
         }),
         texts: texts.map(|t| t.map(|most| TextRoom { most, budget, flag })),
+        dups: Some(budget.saturating_sub(named)),
     })
+}
+
+/// What a stated budget leaves two text files: each one's key index, and both
+/// ones' repeated keys, as [`Plan`] has them; nothing without a budget.
+#[derive(Default)]
+struct TextPlan {
+    texts: [Option<TextRoom>; 2],
+    dups: Option<u64>,
 }
 
 /// Weighs two text files against the budget someone stated (`--memory`,
@@ -7568,9 +7806,9 @@ fn plan_text(
     opt: &Options,
     fused: bool,
     names: u64,
-) -> Result<([Option<TextRoom>; 2], bool)> {
+) -> Result<(TextPlan, bool)> {
     let Some(budget) = crate::memory::stated(opt.memory) else {
-        return Ok(([None, None], fused));
+        return Ok((TextPlan::default(), fused));
     };
     let mut planned = [None, None];
     let mut sides = [crate::memory::Input::Text {
@@ -7581,10 +7819,10 @@ fn plan_text(
     let (mut rows, mut indexes, mut read) = (0u64, 0u64, 0u64);
     for (at, input) in inputs.into_iter().enumerate() {
         let Input::Text { slab, header, .. } = input else {
-            return Ok(([None, None], fused));
+            return Ok((TextPlan::default(), fused));
         };
         let Some(side_rows) = text_rows_planned(input, BUDGET_WINDOWS, BUDGET_WINDOW) else {
-            return Ok(([None, None], fused));
+            return Ok((TextPlan::default(), fused));
         };
         let bytes = slab.data().len() as u64;
         let index = index_bytes(side_rows, Offsets::width(bytes));
@@ -7648,7 +7886,11 @@ fn plan_text(
             flag,
         })
     });
-    Ok((texts, fused))
+    // The repeated keys may take that, and the room the lists start in: no
+    // list is made before their sections are.
+    let lists = base.retained.max(room::REPORT_WRITER);
+    let dups = Some(budget.saturating_sub(need).saturating_add(lists));
+    Ok((TextPlan { texts, dups }, fused))
 }
 
 /// What the text sweep holds a thread past the key indexes and the thread's
@@ -7706,13 +7948,19 @@ pub(crate) fn compare_staged(
     // Two text files are weighed against a stated budget here, which may
     // keep them on the ordinary join ([`plan_text`]).
     let names = names_held([&a_input, &b_input], &resolved.compared);
-    let (texts, fused) = plan_text([&a_input, &b_input], opt, fused, names)?;
+    let (text, fused) = plan_text([&a_input, &b_input], opt, fused, names)?;
     let past_memory = past_memory && fused;
     let per_file = if fused { total } else { (total / 2).max(1) };
     let mut plan = plan_parquet([&a_input, &b_input], &wanted, opt, per_file, total, names)?;
-    if texts.iter().any(Option::is_some) {
-        plan.texts = texts;
+    if text.dups.is_some() {
+        (plan.texts, plan.dups) = (text.texts, text.dups);
     }
+    let dup_room = plan.dups.map(|most| {
+        Arc::new(DupRoom {
+            most,
+            held: AtomicU64::new(0),
+        })
+    });
     if fused {
         // Only forced: the size gate never picks it for Parquet. A's rows are
         // joined by the text sweep, which a Parquet file does not have, so the
@@ -7739,6 +7987,7 @@ pub(crate) fn compare_staged(
             past_memory,
             want_packed,
             &plan,
+            dup_room,
             names,
         );
     }
@@ -7764,6 +8013,7 @@ pub(crate) fn compare_staged(
         let mut side =
             input.project(&wanted, key_size, plan.lanes, plan.rooms[side_at].as_ref())?;
         side.slab.set_json_text(json_text);
+        side.dups = dup_room.clone();
         let heap = fits
             .as_ref()
             .map(|f| f as &(dyn Fn(usize) -> Result<()> + Sync));
@@ -7809,26 +8059,16 @@ pub(crate) fn compare_staged(
     // Both sections are empty when the caller asked for no rows: the duplicate
     // tallies the summary prints come off the index, not from here, and this
     // walks every duplicated key to decode one row for each of them.
-    let (dup_a, dup_b) = if opt.row_lists {
-        (
-            {
-                let decoded = std::mem::take(&mut ai.dup_key_values);
-                duplicate_section(&a, &ai, decoded, opt)?
-            },
-            {
-                let decoded = std::mem::take(&mut bi.dup_key_values);
-                duplicate_section(&b, &bi, decoded, opt)?
-            },
-        )
-    } else {
-        (empty_section(opt), empty_section(opt))
-    };
+    let keys = [&mut ai, &mut bi].map(|index| std::mem::take(&mut index.dups));
+    let dups = duplicate_sections([(&a, &ai), (&b, &bi)], keys, opt, names, 0)?;
     phases.mark("duplicate sections");
     // `occurrences` is read only by the duplicate sections above: the join
     // counts distinct keys from `first_row.len()`, so both arrays go now
     // rather than riding through the join and the report.
-    drop(std::mem::take(&mut ai.occurrences));
-    drop(std::mem::take(&mut bi.occurrences));
+    if dups.made.is_some() {
+        drop(std::mem::take(&mut ai.occurrences));
+        drop(std::mem::take(&mut bi.occurrences));
+    }
     let joined = join(
         &a,
         &ai,
@@ -7839,10 +8079,12 @@ pub(crate) fn compare_staged(
         opt.export_dir.is_some(),
         total,
         Beside {
-            held: names,
+            held: names.saturating_add(dups.held),
+            making: dups.making,
             ..Beside::default()
         },
     )?;
+    let [dup_a, dup_b] = dups.sections([(&a, &ai), (&b, &bi)], opt)?;
 
     phases.mark("join");
     let meta = resolved.meta(&opt.key, a_cols, b_cols)?;
@@ -8897,6 +9139,7 @@ mod kept_tests {
 #[cfg(test)]
 mod sort_tests {
     use super::*;
+    use crate::columns::compare_keys;
 
     /// Distinct keys come out in the order the stable sort gives, whichever
     /// way they are sorted: in order already, in runs, reversed, shuffled.
@@ -9132,11 +9375,71 @@ mod check_tests {
 }
 
 #[cfg(test)]
+mod dup_tests {
+    use super::*;
+
+    /// Keys of one to five cells, short, long and absent: what is counted is
+    /// never under what is held, nor over it by more than the text's first
+    /// room.
+    #[test]
+    fn repeated_keys_are_counted_at_the_room_they_take() {
+        for cells in 1..=5 {
+            for length in [0, 3, 200, 9_000] {
+                let mut keys = DupKeys::new(cells);
+                let text = "k".repeat(length);
+                for i in 0..3_000u32 {
+                    let cell = |c| (c + i as usize % 3 != 1).then_some(text.as_str());
+                    keys.push(i, (0..cells).map(cell), None).unwrap();
+                    let held = (keys.values.held() + keys.at.capacity() * 4) as u64;
+                    let counted = keys.count.held();
+                    let case = format!("{cells} cells of {length}, {i}");
+                    assert!(counted >= held, "{case}: {held} held, {counted} counted");
+                    assert!(counted <= held + (32 << 10), "{case}: {held}, {counted}");
+                }
+            }
+        }
+    }
+
+    /// Keys past the room they have are counted as if they were held, and the
+    /// section made without them is the one made of them.
+    #[test]
+    fn keys_not_held_are_counted_and_read_again() {
+        let mut text = String::from("id,v\n");
+        for i in 0..5_000u32 {
+            text.push_str(&format!("{:05},x\n", i * 7 % 2_000));
+        }
+        let (dir, mut side) = stream_tests::side_of(&text, "dups");
+        let mut opt = Options::with_key(["id"]);
+        opt.row_lists = true;
+        opt.max_rows = 100;
+        let index = |side: &Side| {
+            let (mut built, _) = RowIndex::build(side, 1, &opt, 1, "", None, None, None).unwrap();
+            let keys = std::mem::take(&mut built.dups);
+            (built, keys)
+        };
+        let (idx, all) = index(&side);
+        assert_eq!((all.at.len(), all.over), (2_000, false));
+        side.dups = Some(Arc::new(DupRoom {
+            most: 40 << 10,
+            held: AtomicU64::new(0),
+        }));
+        let (_, none) = index(&side);
+        assert_eq!((none.at.len(), none.over), (0, true));
+        assert_eq!(none.count.held(), all.count.held());
+        let of = |keys| duplicate_section(&side, &idx, keys, &opt).unwrap();
+        let (want, got) = (of(all), of(none));
+        assert_eq!((want.rows.len(), want.truncated), (100, true));
+        assert_eq!(want.rows, got.rows);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod stream_tests {
     use super::*;
 
     /// `text` written to a file of its own, opened and projected on `id`.
-    fn side_of(text: &str, name: &str) -> (std::path::PathBuf, Side) {
+    pub(super) fn side_of(text: &str, name: &str) -> (std::path::PathBuf, Side) {
         let dir =
             std::env::temp_dir().join(format!("compara-stream-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -9158,7 +9461,10 @@ mod stream_tests {
         assert_eq!(streamed.occurrences, built.occurrences);
         assert_eq!(streamed.dup_keys, built.dup_keys);
         assert_eq!(streamed.dup_rows, built.dup_rows);
-        assert_eq!(streamed.dup_key_values, built.dup_key_values);
+        assert_eq!(streamed.dups.at, built.dups.at);
+        for i in 0..built.dups.at.len() {
+            assert_eq!(streamed.dups.values.row(i), built.dups.values.row(i));
+        }
         // Every key is found where `build` put it.
         for (pos, &row) in built.first_row.iter().enumerate() {
             let hash = streamed.row_hash[row as usize];

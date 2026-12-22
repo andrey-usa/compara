@@ -252,6 +252,12 @@ All notable changes to this project are documented here. The format follows
   answered at 14 MB under a budget of 5. They are counted now, 0.6 KB a
   compared column with a short name, and such a budget is refused, naming one
   that answers.
+- `auto` and `turbo` did not count a report's list of repeated keys in a stated
+  budget: with 200,000 repeated keys a side, a report was answered at 73 MB
+  under a budget of 33. Every such key is held packed now, 16 bytes beside its
+  text where it took about 125, and counted: the same pair is answered from
+  46 MB, holding 44. Long keys that repeat may need a larger budget than one
+  that answered over itself.
 
 ## [0.10.0] - 2026-12-21
 
