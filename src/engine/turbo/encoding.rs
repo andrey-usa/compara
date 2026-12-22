@@ -220,18 +220,25 @@ pub(super) fn delta_binary_packed(data: &[u8], want: usize) -> Result<(Vec<i64>,
         ));
     }
     let per_miniblock = block_size / miniblocks;
+    // The header holds the first value, so a page of one ends with it: there
+    // is no block, and no list of its miniblocks' widths to look for.
+    if total <= 1 {
+        let mut out = crate::alloc::sized(1, "the values of a delta-encoded page")?;
+        out.extend((total == 1).then_some(first));
+        return Ok((out, at));
+    }
     // Every block lists one width byte per miniblock, and a page holds no more
     // values than its header gives: two bounds on what the header may claim.
     if miniblocks > data.len() - at {
         return Err(truncated());
     }
-    if total > want.max(1) {
+    if total > want {
         return Err(Error::new(
             "a delta-encoded Parquet page holds more values than its page says",
         ));
     }
 
-    let mut out = crate::alloc::sized(total.max(1), "the values of a delta-encoded page")?;
+    let mut out = crate::alloc::sized(total, "the values of a delta-encoded page")?;
     out.push(first);
     let mut value = first;
     let mut widths = crate::alloc::filled(0u8, miniblocks, "a delta-encoded page's widths")?;
@@ -343,6 +350,22 @@ mod tests {
         assert!(err.to_string().contains("65 bits wide"), "{err}");
         let data = [0x03, 0xff, 0xff, 0xff, 0xff, 0xff];
         assert!(Hybrid::new(&data, 33).next().is_err());
+    }
+
+    #[test]
+    fn a_delta_page_of_one_value_may_end_with_its_header() {
+        // Blocks of 128 in 4 miniblocks, one value, 7, and nothing after it.
+        let page = [0x80, 0x01, 0x04, 0x01, 0x0e];
+        assert_eq!(delta_binary_packed(&page, 1).unwrap(), (vec![7], 5));
+        // A block it does not need, one that says there is no value, and two
+        // values where there is no block for the second.
+        let block = [&page[..], &[0, 0, 0, 0, 0]].concat();
+        assert_eq!(delta_binary_packed(&block, 1).unwrap().0, vec![7]);
+        let none = [0x80, 0x01, 0x04, 0x00, 0x0e];
+        assert_eq!(delta_binary_packed(&none, 1).unwrap().0, Vec::<i64>::new());
+        let two = [0x80, 0x01, 0x04, 0x02, 0x0e];
+        assert!(delta_binary_packed(&two, 2).is_err());
+        assert!(delta_binary_packed(&two, 1).is_err());
     }
 
     #[test]

@@ -1215,11 +1215,16 @@ fn decode_values(
     arena: &mut Vec<u8>,
     scratch: &mut Vec<u8>,
 ) -> Result<Vec<Field>> {
+    // A page of nulls alone has no values, and a writer may store nothing for
+    // them: arrow-rs leaves out even the header a delta encoding opens with.
+    if count == 0 {
+        return Ok(Vec::new());
+    }
     match encoding {
         0 => plain(data, count, info, arena, scratch),
         2 | 8 => {
             // Dictionary indices: a bit width, then the hybrid encoding.
-            if dictionary.is_empty() && count > 0 {
+            if dictionary.is_empty() {
                 return Err(Error::new(
                     "a Parquet page is dictionary-encoded but its column chunk has no dictionary",
                 ));
@@ -1239,12 +1244,8 @@ fn decode_values(
         }
         3 if info.physical == Physical::Boolean => {
             // RLE, which in a data page means booleans, behind their length.
-            // A page of nulls alone may have neither.
-            let runs = match length_prefixed(data) {
-                Some(runs) => runs,
-                None if count == 0 => &[],
-                None => return Err(Error::new("a Parquet page is shorter than its booleans")),
-            };
+            let runs = length_prefixed(data)
+                .ok_or_else(|| Error::new("a Parquet page is shorter than its booleans"))?;
             let mut hybrid = Hybrid::new(runs, 1);
             let mut out = alloc::sized(count, "the values of a Parquet page")?;
             for _ in 0..count {

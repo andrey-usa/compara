@@ -1297,6 +1297,36 @@ fn a_delta_checkpoint_s_version_2_page_is_held_to_its_header() {
     }
 }
 
+/// A page of nulls alone in a checkpoint has no paths to read, so its encoding
+/// is not asked: a column the actions leave empty, by a writer that uses the
+/// delta encodings, is as empty as one of plain values. Such a table was
+/// refused for an encoding no value of it is in.
+#[test]
+fn a_delta_checkpoint_s_page_of_nulls_alone_is_read_whatever_its_encoding() {
+    let csv = Scratch::new("one-of-none.csv", b"id,v\n1,2\n");
+    let said = |case: &str, encoding: i64, level: u8| {
+        let page = PageV2 {
+            values: 1,
+            uncompressed: 2,
+            encoding,
+            def_bytes: 2,
+            rep_bytes: 0,
+            compressed: false,
+            body: vec![1 << 1, level],
+        };
+        let table = delta_table(case, &checkpoint(0, 1, 1, &page.bytes()));
+        let args = [Path::new("compare"), &table.0, &csv.0];
+        refused(&args, &["-k", "id"], Duration::from_secs(20))
+            .replace(&*table.0.to_string_lossy(), "the table")
+    };
+    let plain = said("nulls-plain", 0, 0);
+    // DELTA_BYTE_ARRAY, first of no value, then of one.
+    assert_eq!(said("nulls-delta", 7, 0), plain);
+    assert!(plain.contains("has no files"), "{plain}");
+    let one = said("one-delta", 7, 2);
+    assert!(one.contains("this parquet string encoding"), "{one}");
+}
+
 #[test]
 fn a_delta_checkpoint_s_row_count_is_held_to_its_pages() {
     // The footer's row count sized a list before a page was read: a file of

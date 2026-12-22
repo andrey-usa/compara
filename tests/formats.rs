@@ -192,6 +192,39 @@ fn delta_text_pages_are_answered_under_auto() {
     }
 }
 
+/// A page of nulls alone has no values, and arrow-rs stores not one byte for
+/// them, not the header a delta encoding opens with; and a page of one value
+/// is that header alone, by any writer. `turbo` looked for the header in the
+/// first and for a block after it in the second, and refused the file as cut
+/// short. The table's last row is a row group of its own.
+#[test]
+fn a_page_of_nulls_alone_or_of_one_value_is_read_whatever_its_encoding() {
+    let (delta, plain) = (
+        fixture("nulls_delta.parquet"),
+        fixture("nulls_plain.parquet"),
+    );
+    let text = fixture("nulls.csv");
+    for (a, b, path) in [
+        (&delta, &text, "turbo"),
+        (&plain, &text, "turbo"),
+        (&delta, &plain, "turbo"),
+        // Its only delta pages hold nulls alone, so the columnar path reads it.
+        (&plain, &plain, "parquet"),
+    ] {
+        for (engine, path) in [("auto", path), ("turbo", "turbo")] {
+            for threads in [1, 4] {
+                let mut opt = options(&["id"]);
+                opt.engine = engine.to_string();
+                opt.threads = Some(threads);
+                let got = run(a, b, &mut opt);
+                let case = format!("{} against {}, {engine}", a.display(), b.display());
+                assert_eq!(got.meta.engine, path, "{case}");
+                assert_eq!((got.counts.matched, got.counts.changed), (91, 0), "{case}");
+            }
+        }
+    }
+}
+
 /// Either side may be in any format, and the two need not agree: a CSV export
 /// compares against the Parquet a warehouse emits.
 #[test]

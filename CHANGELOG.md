@@ -26,6 +26,14 @@ All notable changes to this project are documented here. The format follows
   compressed values under a header that calls them uncompressed; such a file
   is now refused. A page of nulls alone that stores nothing for its values is
   read, where a compressed column of them was refused.
+- A Parquet page of one value under a delta encoding is read: "a Parquet page
+  ends in the middle of a value" was said of the files of pyarrow, DuckDB
+  (`parquet_version v2`) and the Rust writer (arrow-rs) alike, for a table of
+  one row, or a last page with one value in it.
+- A Parquet page of nulls alone is read whatever encoding it names. arrow-rs
+  with `parquet_2_0` and no dictionaries stores not one byte for the values of
+  such a page, and was refused in the same words. A Delta checkpoint with such
+  a page in a column it is read for was refused for its encoding.
 - `auto` and `turbo` on Parquet files under a stated budget (`--memory`,
   `COMPARA_MEMORY`) counted each thread an arena of its own from a budget
   twice what the run holds, where the command line keeps one arena for every

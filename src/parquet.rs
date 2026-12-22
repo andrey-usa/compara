@@ -2339,10 +2339,16 @@ fn byte_run<A: Arena>(
                 }
                 let here = |i: usize| !optional || defs[i] != 0;
 
-                if h.encoding == ENC_PLAIN_DICTIONARY || h.encoding == ENC_RLE_DICTIONARY {
-                    // A page of nulls alone needs none, and a column with no
-                    // value in a row group has an empty one.
-                    if dict.is_empty() && real > 0 {
+                if real == 0 {
+                    // A page of nulls alone has no values to read, whatever
+                    // its encoding: a writer may store not one byte for them.
+                    if dictionary {
+                        index.extend(std::iter::repeat_n(Column::NULL, n_vals));
+                    } else {
+                        values.extend(std::iter::repeat_n(Slice::null(), n_vals));
+                    }
+                } else if h.encoding == ENC_PLAIN_DICTIONARY || h.encoding == ENC_RLE_DICTIONARY {
+                    if dict.is_empty() {
                         return fail(
                             "a parquet data page wants a dictionary there is none of",
                             path,
@@ -2837,12 +2843,14 @@ fn words_run(
                 }
 
                 got.clear();
-                if h.encoding == ENC_PLAIN {
+                if real == 0 {
+                    // Nulls alone: no values to read, whatever the encoding.
+                } else if h.encoding == ENC_PLAIN {
                     if !plain_words(&body[vat..], real, ty, width, &mut got) {
                         return fail("a parquet page holds fewer values than it says", path);
                     }
                 } else if h.encoding == ENC_PLAIN_DICTIONARY || h.encoding == ENC_RLE_DICTIONARY {
-                    if dict.is_empty() && real > 0 {
+                    if dict.is_empty() {
                         return fail(
                             "a parquet data page wants a dictionary there is none of",
                             path,
@@ -2869,9 +2877,8 @@ fn words_run(
                     // Booleans as runs, which is how Arrow stores them on a
                     // version-2 page.
                     fit(&mut idx, real, "the booleans of a parquet page")?;
-                    if real > 0
-                        && !length_prefixed(&body[vat..])
-                            .is_some_and(|runs| RleReader::new(runs, 1).fill(&mut idx[..real]))
+                    if !length_prefixed(&body[vat..])
+                        .is_some_and(|runs| RleReader::new(runs, 1).fill(&mut idx[..real]))
                     {
                         return fail("a parquet page ran out of booleans", path);
                     }
@@ -3368,6 +3375,8 @@ fn nested_chunk(
                 }
                 done = done.saturating_add(rows);
                 match h.encoding {
+                    // Nulls alone: no values to read, whatever the encoding.
+                    _ if present == 0 => {}
                     ENC_PLAIN => {
                         let mut from = 0;
                         for _ in 0..present {
@@ -3378,7 +3387,7 @@ fn nested_chunk(
                             out.value(&values[value])?;
                         }
                     }
-                    ENC_PLAIN_DICTIONARY | ENC_RLE_DICTIONARY if present > 0 => {
+                    ENC_PLAIN_DICTIONARY | ENC_RLE_DICTIONARY => {
                         let Some((&bits, indices)) = values.split_first() else {
                             return fail("a data page ends early", name);
                         };
@@ -3398,7 +3407,6 @@ fn nested_chunk(
                             left -= n;
                         }
                     }
-                    ENC_PLAIN_DICTIONARY | ENC_RLE_DICTIONARY => {}
                     _ => return unsupported("this parquet string encoding is not read here", name),
                 }
             }

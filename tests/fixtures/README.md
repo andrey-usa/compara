@@ -48,6 +48,7 @@ CSV, as newline-delimited JSON, or as any of the Parquet encodings a writer migh
 | `a_dict_row_groups.parquet` | five row groups, so a dictionary has to be carried per column chunk |
 | `sparse_a.parquet`, `sparse_b.parquet` | text columns with no value in the whole file, or in some of its three row groups, on version-1 dictionary pages: their dictionaries are empty |
 | `sparse_a_v2.parquet` | `sparse_a.parquet`'s table on version-2 pages |
+| `nulls_delta.parquet`, `nulls_plain.parquet`, `nulls.csv` | one table with pages of nulls alone, by arrow-rs, which stores nothing at all for their values, and pages of one value, which a delta encoding keeps in its header: delta encodings in every column in one, and in the other only in the two columns that are empty throughout; and as text (`scripts/make_null_page_fixtures.py`) |
 | `typed.parquet` + `typed.csv` | every non-string type, against the text it is required to render as |
 | `words_a.parquet`, `words_b.parquet` | a pair of numbers, dates, times and booleans, with nulls, both zeros, NaN and infinities, on dictionary pages: the columnar path compares these a word per value and must give the row-by-row answer |
 | `words_a_plain.parquet`, `words_b_plain.parquet` | the same pair on plain uncompressed pages, with the decimals stored as integers, as DuckDB writes them |
