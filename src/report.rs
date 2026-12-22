@@ -455,7 +455,8 @@ pub fn in_memory(
 
 /// [`in_memory`]'s report made in a file of `dir` instead, for a run under a
 /// stated budget, which counts what [`write`] holds and no page. Returns the
-/// file, at its start, and the report's size in bytes.
+/// file, at its start, and the report's size in bytes. The summary bound for
+/// object storage is made in one too.
 pub fn in_file(
     dir: &crate::source::TempDir,
     write: impl FnOnce(&mut dyn Write) -> std::result::Result<u64, WriteError>,
@@ -464,7 +465,11 @@ pub fn in_file(
     let mut page = dir.dir().create("output")?;
     let bytes = write(&mut page).map_err(|e| match e {
         WriteError::Refused(e) => e,
-        WriteError::Write(e) => crate::source::temp_write_failed(e),
+        WriteError::Write(e) if crate::source::no_room(&e) => {
+            let had = crate::source::room_had(dir.path(), &page);
+            crate::source::no_room_in_temp(&e, "the report or summary made there first,", had)
+        }
+        WriteError::Write(e) => Error::from(e),
     })?;
     page.rewind()?;
     Ok((page, bytes))

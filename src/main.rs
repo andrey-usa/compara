@@ -9,7 +9,7 @@
 //! with `--fail-on-dups`). That makes it a drop-in CI or pipeline gate.
 
 use std::fs;
-use std::io::{Seek, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -949,21 +949,22 @@ fn write_json_summary(
     let buf = compara::alloc::sized::<u8>(SUMMARY_ROOM, "the JSON summary")?;
     if to_stdout {
         let mut out = FixedBuffer::new(std::io::stdout().lock(), buf);
-        result.write_summary(&mut out)?;
-        out.write_all(b"\n")?;
-        out.flush()?;
-        return Ok(());
+        return result
+            .write_summary(&mut out)
+            .and_then(|()| out.write_all(b"\n"))
+            .and_then(|()| out.flush())
+            .map_err(|e| Error::new(format!("cannot write the summary to standard output: {e}")));
     }
     if compara::source::is_remote(dest) {
         let dir = compara::source::TempDir::new("out")?;
-        let mut local = dir.dir().create("output")?;
-        {
-            let mut out = FixedBuffer::new(&mut local, buf);
-            result.write_summary(&mut out)?;
-            out.flush()?;
-        }
-        local.rewind()?;
-        compara::source::upload(local, dest)?;
+        let (summary, _) = compara::report::in_file(&dir, |local| {
+            let mut out = FixedBuffer::new(local, buf);
+            let written = result.write_summary(&mut out).and_then(|()| out.flush());
+            written
+                .map(|()| 0)
+                .map_err(compara::report::WriteError::Write)
+        })?;
+        compara::source::upload(summary, dest)?;
         return Ok(());
     }
     let path = Path::new(dest);

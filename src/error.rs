@@ -29,6 +29,10 @@ pub struct Error {
     /// that isn't there, two columns of one name): the user's to fix, said
     /// as it is, not as an engine failing.
     input: bool,
+    /// Set when a write found no room ([`crate::source::no_room`]) and the
+    /// message is the system's: what was being written, and where, is for the
+    /// caller that knows it to say.
+    no_room: bool,
     /// What to do about it, shown after the message. Kept apart so a caller
     /// that does something about it itself can say the first half alone.
     hint: String,
@@ -41,6 +45,7 @@ impl Error {
             unsupported: false,
             out_of_memory: false,
             input: false,
+            no_room: false,
             hint: String::new(),
         }
     }
@@ -105,6 +110,7 @@ impl Error {
             unsupported: false,
             out_of_memory: true,
             input: false,
+            no_room: false,
             hint: String::new(),
         }
     }
@@ -117,6 +123,11 @@ impl Error {
     /// Whether the comparison ran out of the memory it was allowed.
     pub fn is_out_of_memory(&self) -> bool {
         self.out_of_memory
+    }
+
+    /// Whether a write found no room. See [`Error::no_room`].
+    pub(crate) fn is_no_room(&self) -> bool {
+        self.no_room
     }
 
     /// Whether the inputs or the options are what is wrong.
@@ -218,7 +229,10 @@ impl From<std::io::Error> for Error {
         if e.kind() == std::io::ErrorKind::OutOfMemory {
             return crate::alloc::refuse_unsized(crate::alloc::IO_GROWTH);
         }
-        Error::new(e.to_string())
+        Error {
+            no_room: crate::source::no_room(&e),
+            ..Error::new(e.to_string())
+        }
     }
 }
 

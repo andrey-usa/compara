@@ -187,6 +187,13 @@ All notable changes to this project are documented here. The format follows
 - A Parquet file whose footer gives a column one type in its schema and
   another beside its pages could be answered from misread values: `auto` read
   the pages by the second type and `turbo` by the first. Both now refuse it.
+- A disk that fills under `sortmerge`'s spilled runs or an `--export-dir` file
+  is said as that: "No space left on device" was all most runs said, naming
+  neither the file nor the directory. The error now names the file, or
+  `TMPDIR` and what was being written there, the room it had and what to do;
+  so does one under `-o`, `--json` or an output on its way to object storage,
+  and a disk quota or a file size limit is told the same way. As before, such a
+  run ends in exit 2 and leaves no file of its own.
 
 ### Security
 

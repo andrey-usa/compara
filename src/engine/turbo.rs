@@ -5463,7 +5463,7 @@ fn export_changed(
     let mut out = dir
         .file("changed.csv", &both)?
         .into_inner()
-        .map_err(|e| Error::new(format!("cannot write {}: {e}", path.display())))?;
+        .map_err(|e| crate::output::write_failed(&path, e.error()))?;
     let (key_size, nc) = (ctx.key_size, ctx.nc);
 
     // The keys, in pick order: one buffer, and per key column where the

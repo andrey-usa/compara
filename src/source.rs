@@ -1501,6 +1501,32 @@ pub(crate) fn temp_write_failed(e: std::io::Error) -> Error {
     Error::from(e)
 }
 
+/// Whether a write failed for want of room: a full disk, a quota, or the most
+/// one file may hold (`ulimit -f`, 4 GB on FAT32).
+pub(crate) fn no_room(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{FileTooLarge, QuotaExceeded, StorageFull};
+    matches!(e.kind(), StorageFull | QuotaExceeded | FileTooLarge)
+}
+
+/// The room `file`, being written in `dir`, had there: what is free now, and
+/// what it holds. `None` for what is no regular file, or where the platform
+/// does not say.
+pub(crate) fn room_had(dir: &Path, file: &File) -> Option<u64> {
+    let held = file.metadata().ok().filter(|m| m.is_file())?.len();
+    Some(free_space(dir)?.saturating_add(held))
+}
+
+/// The error of a write of `what` to the temporary directory that found no
+/// room ([`no_room`]) after the `had` bytes free there, with what to do.
+pub(crate) fn no_room_in_temp(e: impl std::fmt::Display, what: &str, had: Option<u64>) -> Error {
+    let had = had.map_or(String::new(), |n| format!(", which had {} free", human(n)));
+    Error::new(format!(
+        "no room for {what} in the temporary directory {} (TMPDIR){had} ({e}); set TMPDIR to a \
+         larger disk (in Kubernetes, an emptyDir with room for it)",
+        std::env::temp_dir().display()
+    ))
+}
+
 /// What [`temp_write_failed`] says of a full temporary directory.
 pub(crate) fn temp_full() -> String {
     let dir = std::env::temp_dir();

@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
-use crate::source::WorkDir;
+use crate::source::{WorkDir, human, no_room, no_room_in_temp, room_had};
 
 /// One output being written. `commit` puts it at its name; dropped without a
 /// commit, it leaves nothing behind.
@@ -79,7 +79,32 @@ pub fn incomplete_note() -> String {
 }
 
 fn cannot(dest: &Path, e: &io::Error) -> Error {
-    Error::new(format!("cannot write {}: {e}", dest.display()))
+    match e.get_ref().and_then(|e| e.downcast_ref::<Failed>()) {
+        Some(Failed(said)) => Error::new(said.as_str()),
+        None => Error::new(format!("cannot write {}: {e}", dest.display())),
+    }
+}
+
+/// A write to an [`Output`] that failed, said whole: the file, why, and what
+/// to do ([`Output::failed`]). Its own type, for [`cannot`] to know that the
+/// file is named.
+#[derive(Debug)]
+struct Failed(String);
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Failed {}
+
+/// The directory `dest` is in.
+fn dir_of(dest: &Path) -> &Path {
+    match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
 }
 
 /// Windows' errors for a file another program holds open without sharing it
@@ -175,10 +200,7 @@ pub fn probe(dest: &Path, dir_must_exist: bool) -> Result<()> {
             if !dir_must_exist {
                 return Ok(());
             }
-            let dir = match dest.parent() {
-                Some(p) if !p.as_os_str().is_empty() => p,
-                _ => Path::new("."),
-            };
+            let dir = dir_of(dest);
             if !dir.is_dir() {
                 return Err(Error::new(format!(
                     "cannot write {}: the directory {} does not exist; create it first",
@@ -317,10 +339,7 @@ impl Output {
                 dest.display()
             )));
         }
-        let dir = match dest.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
+        let dir = dir_of(dest);
         for n in 0..16 {
             // A name of its own, not one built from the output's: a file name
             // can be 255 bytes long and the temporary has to fit beside it.
@@ -505,15 +524,43 @@ impl Output {
             .as_mut()
             .ok_or_else(|| io::Error::other("the output is already committed"))
     }
+
+    /// `e`, met writing this output, with the file named and, where it found
+    /// no room, the room there was and what to do. Said here, where every
+    /// engine's export is written: most passed on the system's bare "No space
+    /// left on device", which names no file and no directory.
+    #[cold]
+    fn failed(&self, e: io::Error) -> io::Error {
+        if e.kind() == io::ErrorKind::Interrupted {
+            return e;
+        }
+        let dir = dir_of(&self.dest);
+        let had = self.file.as_ref().and_then(|file| room_had(dir, file));
+        let said = match (&self.staged, had) {
+            (Some((_, _, name)), _) if no_room(&e) => {
+                no_room_in_temp(&e, &format!("{name}, on its way to object storage,"), had)
+                    .to_string()
+            }
+            (None, Some(had)) if no_room(&e) => format!(
+                "cannot write {}: no room for it in {}, which had {} free ({e}); name a place \
+                 that can hold it, or free some there",
+                self.dest.display(),
+                dir.display(),
+                human(had)
+            ),
+            _ => cannot(&self.dest, &e).to_string(),
+        };
+        io::Error::new(e.kind(), Failed(said))
+    }
 }
 
 impl Write for Output {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.open()?.write(buf)
+        self.open()?.write(buf).map_err(|e| self.failed(e))
     }
 
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-        self.open()?.write_all(buf)
+        self.open()?.write_all(buf).map_err(|e| self.failed(e))
     }
 
     fn flush(&mut self) -> io::Result<()> {

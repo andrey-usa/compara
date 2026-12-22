@@ -45,7 +45,8 @@ or report a wrong count is a bug we want to hear about.
   no file. All of that room may be used, so the disk can be nearly full just
   before a refusal. The runs `sortmerge` spills, the exports and a report
   made there first are not counted: for them, and where another program fills
-  the disk meanwhile, a full disk is an error when it is met.
+  the disk meanwhile, a full disk is an error when it is met, which names
+  the directory and leaves no file there.
 - What compara writes to the temporary directory (`TMPDIR`) is for the user
   who ran it alone: a spooled standard input, a download, a decompressed
   copy, the runs `sortmerge` spills, a report made whole before it goes out,

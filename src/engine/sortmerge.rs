@@ -125,6 +125,7 @@ pub(crate) fn compare_after(
     // alone, and goes with what is in it however the run ends.
     let guard = crate::source::TempDir::new("sortmerge")?;
     let work = guard.dir();
+    let room = crate::source::free_space(&std::env::temp_dir());
 
     let mut phases = Phases::new("");
     let paths = [a_path, b_path];
@@ -143,6 +144,13 @@ pub(crate) fn compare_after(
             budget,
             weigh,
         )
+        .map_err(|e| {
+            if e.is_no_room() {
+                no_room_for_runs(&e, paths, room)
+            } else {
+                e
+            }
+        })
     };
     let sort_b = || sort(1);
     let (a_runs, b_runs) = if opt.thread_budget() > 1 {
@@ -732,6 +740,19 @@ fn read_header(path: &Path, opt: &Options) -> Result<Vec<String>> {
         )));
     }
     crate::alloc::names(headers.iter())
+}
+
+/// `e`, a run the sort or a merge pass had no room to write in the temporary
+/// directory, which had `room` bytes free when the sort began. It passed on
+/// the system's words alone, which say neither where nor how much it takes.
+fn no_room_for_runs(e: &Error, paths: [&Path; 2], room: Option<u64>) -> Error {
+    let size = |path| crate::source::input_metadata(path).map_or(0, |m| m.len());
+    let what = format!(
+        "the sorted runs of both files, about as much as the columns compared (the files are \
+         {}),",
+        crate::source::human(paths.into_iter().map(size).sum())
+    );
+    crate::source::no_room_in_temp(e, &what, room)
 }
 
 /// Streams a file into the sorter, projecting and normalising a row at a time.

@@ -377,6 +377,158 @@ fn a_run_that_cannot_write_its_report_leaves_no_export_behind() {
     }
 }
 
+/// Runs `args` in `dir` where no file may hold a byte, with `tmp` in it as
+/// TMPDIR and `sortmerge` spilling past `batch` bytes: a file size limit, its
+/// signal ignored, whose failed write takes the path a full disk's does and
+/// needs no disk of its own, nor root. Checks that the run ends in exit 2 and
+/// leaves TMPDIR empty; returns what it said.
+#[cfg(unix)]
+fn run_with_no_room(dir: &Path, batch: &str, args: &[&str]) -> String {
+    fs::create_dir_all(dir.join("tmp")).unwrap();
+    let out = Command::new("bash")
+        .current_dir(dir)
+        .env("TMPDIR", dir.join("tmp"))
+        .env("COMPARA_SORTMERGE_BATCH_BYTES", batch)
+        .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$@\"", "bash", BIN])
+        .args(args)
+        .output()
+        .expect("bash");
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+    let left = files(&dir.join("tmp"));
+    assert!(left.is_empty(), "{args:?} left {left:?}");
+    err
+}
+
+/// An export file that finds no room is named, with its directory and what to
+/// do, whichever engine writes it and wherever in the file it stops: all but
+/// one path said "No space left on device" and no more.
+#[cfg(unix)]
+#[test]
+fn an_export_that_finds_no_room_names_its_file_and_what_to_do() {
+    let fx = Fixture::new();
+    generate_as(
+        5_000,
+        &fx.path("a.parquet"),
+        &fx.path("b.parquet"),
+        7,
+        Format::Parquet,
+        Compression::None,
+    )
+    .expect("the generator");
+    // A file of many rows, one longer than a writer's buffer: the one stops
+    // while its rows are written, the other as its last ones are.
+    let rows = |from: u32, n: u32| -> String {
+        let row = |i: u32| format!("{i},{:0>200}\n", i * 7);
+        "account_id,v\n".to_string() + &(from..from + n).map(row).collect::<String>()
+    };
+    for (name, from, n) in [
+        ("many_a", 0, 500),
+        ("many_b", 500, 500),
+        ("few_a", 0, 2),
+        ("few_b", 2, 2),
+    ] {
+        fs::write(fx.path(&format!("{name}.csv")), rows(from, n)).unwrap();
+    }
+    let both = "account_id,txn_id";
+    for (a, b, key, engines) in [
+        ("a.csv", "b.csv", both, &["auto", "sortmerge", "native"][..]),
+        ("a.parquet", "b.parquet", both, &["auto", "turbo"]),
+        (
+            "many_a.csv",
+            "many_b.csv",
+            "account_id",
+            &["auto", "native"],
+        ),
+        ("few_a.csv", "few_b.csv", "account_id", &["auto", "native"]),
+    ] {
+        for engine in engines {
+            let args = [
+                "compare",
+                a,
+                b,
+                "-k",
+                key,
+                "--engine",
+                engine,
+                "--export-dir",
+                "ex",
+            ];
+            let err = run_with_no_room(&fx.0, "1000000000", &args);
+            assert_eq!(
+                err.matches("cannot write").count(),
+                1,
+                "{engine} {a}: {err}"
+            );
+            for said in [
+                "cannot write ex/",
+                ".csv: no room for it in ex",
+                "name a place that can hold it",
+            ] {
+                assert!(err.contains(said), "{engine} {a}, no {said:?}: {err}");
+            }
+        }
+    }
+}
+
+/// What a run writes to TMPDIR and finds no room for is said as that, with
+/// the directory and what to do, and TMPDIR is left empty: the runs
+/// `sortmerge` spills, and the outputs bound for object storage or made whole
+/// before standard output gets any.
+#[cfg(unix)]
+#[test]
+fn a_temporary_directory_with_no_room_is_named_with_what_to_do() {
+    let fx = Fixture::new();
+    let tmp = fx.path("tmp");
+    for (more, what) in [
+        (
+            &["--engine", "sortmerge"][..],
+            "the sorted runs of both files",
+        ),
+        (&["-o", "-", "--memory", "2G"], "the report"),
+        (&["-o", "s3://bucket/r.html"], "the report"),
+        (&["--json", "s3://bucket/r.json"], "summary"),
+        (
+            &["--export-dir", "s3://bucket/ex"],
+            ".csv, on its way to object storage",
+        ),
+    ] {
+        let mut args = vec!["compare", "a.csv", "b.csv", "-k", "account_id,txn_id"];
+        args.extend(more);
+        let err = run_with_no_room(&fx.0, "65536", &args);
+        let place = format!("in the temporary directory {} (TMPDIR)", tmp.display());
+        for said in ["no room for ", what, &place, "set TMPDIR to a larger disk"] {
+            assert!(err.contains(said), "{more:?}, no {said:?}: {err}");
+        }
+    }
+}
+
+/// A summary that standard output does not take is said as that. Linux alone
+/// has a device that is always full.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_summary_standard_output_has_no_room_for_says_so() {
+    let fx = Fixture::new();
+    let out = Command::new(BIN)
+        .current_dir(&fx.0)
+        .args(["compare", "a.csv", "b.csv", "-k", "account_id,txn_id"])
+        .args(["--json", "-"])
+        .stdout(
+            fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+        .output()
+        .expect("the binary");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains("cannot write the summary to standard output: No space left on device"),
+        "{err}"
+    );
+}
+
 /// `-o -` puts the report on standard output and the counts on standard
 /// error, as `--json -` does for the summary; both at once is refused.
 #[test]

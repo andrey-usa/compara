@@ -187,7 +187,7 @@ pub fn export_file(path: &Path, header: &[String]) -> Result<csv::Writer<Output>
 /// Flushes an export file and puts it at its name.
 pub fn finish_export(w: csv::Writer<Output>, path: &Path) -> Result<()> {
     w.into_inner()
-        .map_err(|e| Error::new(format!("cannot write {}: {e}", path.display())))?
+        .map_err(|e| crate::output::write_failed(path, e.error()))?
         .commit()
 }
 

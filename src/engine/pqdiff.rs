@@ -1813,7 +1813,7 @@ impl Listed {
         w.flush()?;
         let mut file = w
             .into_inner()
-            .map_err(|e| Error::new(format!("cannot write {}: {e}", path.display())))?;
+            .map_err(|e| crate::output::write_failed(path, e.error()))?;
         // A block's text is held until its turn to be written, on every lane
         // at once: a few megabytes each, that grew by doubling with no
         // refusal, and under a heap limit that was where the export aborted
@@ -1939,7 +1939,7 @@ impl Listed {
                         at = line.wait(at);
                     };
                     file.write_all(&text?)
-                        .map_err(|e| Error::new(format!("cannot write {}: {e}", path.display())))?;
+                        .map_err(|e| crate::output::write_failed(path, &e))?;
                     line.lock().written = b + 1;
                     line.moved.notify_all();
                 }
