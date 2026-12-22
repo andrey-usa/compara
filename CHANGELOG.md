@@ -118,6 +118,14 @@ All notable changes to this project are documented here. The format follows
 - A page of a Delta table's Parquet checkpoint sized its buffers from what its
   header claims, so a small file could end the run by a signal instead of a
   refusal. It is now held to the limit every other Parquet page is.
+- A Delta table whose Parquet checkpoint claimed more rows than it holds
+  ended the run by a signal (2^40 rows in 200 bytes asked for 26 TB). A
+  checkpoint whose columns do not hold the rows its footer says is now
+  refused, naming the table and the file, and so is one whose column chunks
+  overlap. An honest checkpoint may hold any number of rows in few bytes, and
+  is read in memory that grows with its paths rather than its rows: a row used
+  to take 72 bytes, null or not. One too large for the heap limit is refused
+  where it aborted.
 
 ## [0.10.0] - 2026-12-21
 

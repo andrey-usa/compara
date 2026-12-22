@@ -14,9 +14,14 @@
 //! other names), V2 checkpoints, and a log whose start has been cleaned up
 //! with no checkpoint to stand in for it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use crate::alloc;
 use crate::error::{Error, Result};
+
+/// What a refused copy of a path, or their list, says it was for: a table has
+/// as many as it has files, and a checkpoint names them all.
+const PATHS: &str = "the list of a Delta table's files";
 
 /// `table@v12` as the table and version 12; anything else as itself.
 pub(crate) fn split_version(spec: &str) -> (&str, Option<u64>) {
@@ -159,7 +164,11 @@ pub(crate) fn replay(
     read: &mut dyn FnMut(&str) -> Result<Vec<u8>>,
     spec: &str,
 ) -> Result<Vec<String>> {
-    let mut files: BTreeSet<String> = BTreeSet::new();
+    // The checkpoint's files, and what the commits after it last did to a file:
+    // true, added; false, removed. A list and a map for their growth, which
+    // can be refused: a set's or a tree's aborts.
+    let mut files: Vec<String> = Vec::new();
+    let mut since: HashMap<String, bool> = HashMap::new();
     let refuse_dv = || {
         Error::new(format!(
             "{spec}: version {} has deletion vectors -- rows deleted outside their files -- \
@@ -175,26 +184,24 @@ pub(crate) fn replay(
     };
     for name in &plan.checkpoint {
         let bytes = read(name)?;
-        let leaves = crate::parquet::nested_strings(
+        let [paths, vectors, schemas] = crate::parquet::nested_strings(
             &bytes,
-            &[
+            [
                 &["add", "path"],
                 &["add", "deletionVector", "storageType"],
                 &["metaData", "schemaString"],
             ],
             name,
-        )?;
-        for (i, path) in leaves[0].iter().enumerate() {
-            if let Some(path) = path {
-                if leaves[1][i].is_some() {
-                    return Err(refuse_dv());
-                }
-                files.insert(decode_path(path, spec)?);
-            }
+        )
+        .map_err(|e| e.context(format!("{spec}: ")))?;
+        if paths.meets(&vectors) {
+            return Err(refuse_dv());
         }
-        if leaves[2]
-            .iter()
-            .flatten()
+        for path in paths.values() {
+            alloc::push(&mut files, decode_path(&path, spec)?, PATHS)?;
+        }
+        if schemas
+            .values()
             .any(|s| s.contains("delta.columnMapping.physicalName"))
         {
             return Err(refuse_mapping());
@@ -213,14 +220,16 @@ pub(crate) fn replay(
                     return Err(refuse_dv());
                 }
                 if let Some(path) = add.get("path").and_then(|p| p.as_str()) {
-                    files.insert(decode_path(path, spec)?);
+                    alloc::map_room(&mut since, 1, PATHS)?;
+                    since.insert(decode_path(path, spec)?, true);
                 }
             } else if let Some(path) = action
                 .get("remove")
                 .and_then(|r| r.get("path"))
                 .and_then(|p| p.as_str())
             {
-                files.remove(&decode_path(path, spec)?);
+                alloc::map_room(&mut since, 1, PATHS)?;
+                since.insert(decode_path(path, spec)?, false);
             } else if let Some(meta) = action.get("metaData") {
                 let mode = meta
                     .get("configuration")
@@ -237,13 +246,24 @@ pub(crate) fn replay(
             }
         }
     }
+    if !since.is_empty() {
+        files.retain(|f| !since.contains_key(f));
+        alloc::grow(&mut files, since.len(), PATHS)?;
+        files.extend(
+            since
+                .into_iter()
+                .filter_map(|(f, added)| added.then_some(f)),
+        );
+    }
+    files.sort_unstable();
+    files.dedup();
     if files.is_empty() {
         return Err(Error::new(format!(
             "{spec}: version {} of the table has no files",
             plan.version
         )));
     }
-    Ok(files.into_iter().collect())
+    Ok(files)
 }
 
 /// A commit line that is not JSON, placed in its file: each line is parsed on
@@ -271,8 +291,11 @@ fn decode_path(path: &str, spec: &str) -> Result<String> {
              export of the table"
         )));
     }
+    if !path.contains('%') {
+        return alloc::string(path, PATHS);
+    }
     let b = path.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
+    let mut out: Vec<u8> = alloc::sized(b.len(), PATHS)?;
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%'
@@ -286,7 +309,8 @@ fn decode_path(path: &str, spec: &str) -> Result<String> {
             i += 1;
         }
     }
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    Ok(String::from_utf8(out)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 #[cfg(test)]
@@ -410,5 +434,44 @@ mod tests {
                 .to_string()
                 .contains("column mapping")
         );
+    }
+
+    /// The commits after a checkpoint are laid over its files: a file it holds
+    /// removed, one removed and added again, one it holds added again, and one
+    /// added and removed since.
+    #[test]
+    fn commits_after_a_checkpoint_change_its_files() {
+        let checkpoint = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/delta/checkpoint.parquet"
+        );
+        let plan = |commits: &[&str]| Plan {
+            version: 4,
+            checkpoint: names(&["c.checkpoint.parquet"]),
+            commits: names(commits),
+        };
+        let replayed = |commits: &[&str]| {
+            let mut read = |name: &str| -> Result<Vec<u8>> {
+                if name.ends_with(".parquet") {
+                    return Ok(std::fs::read(checkpoint)?);
+                }
+                Ok(name.split(',').fold(Vec::new(), |mut lines, action| {
+                    let (what, path) = action.split_once(' ').unwrap();
+                    lines.extend(format!("{{\"{what}\":{{\"path\":\"{path}\"}}}}\n").bytes());
+                    lines
+                }))
+            };
+            replay(&plan(commits), &mut read, "t").unwrap()
+        };
+        let held = replayed(&[]);
+        assert_eq!(held.len(), 3);
+        assert!(held.is_sorted() && held[0].starts_with("p=0/"));
+        let (a, b, c) = (&held[0], &held[1], &held[2]);
+        let got = replayed(&[
+            &format!("remove {a},remove {b},add p=9/x%20y"),
+            &format!("add {b},add {c},add a"),
+            "remove a",
+        ]);
+        assert_eq!(got, [b.as_str(), c, "p=9/x y"]);
     }
 }

@@ -614,23 +614,37 @@ fn a_delta_checkpoint_nested_past_any_writer_is_refused_on_either_side() {
     }
 }
 
-/// A Delta checkpoint of one row, `add.path`, whose only page is `stored`
-/// bytes of zeros that its header says are of `codec` and hold `values` values
-/// in `uncompressed` bytes.
-fn checkpoint_page(codec: i64, values: i64, uncompressed: i64, stored: usize) -> Vec<u8> {
+/// A plain data page that its header says holds `values` values in
+/// `uncompressed` bytes, and that stores `body`.
+fn data_page(values: i64, uncompressed: i64, body: &[u8]) -> Vec<u8> {
+    page_of(0, 0, values, uncompressed, body)
+}
+
+/// [`data_page`] of `encoding`, or of `kind` 2 a dictionary page.
+fn page_of(kind: i64, encoding: i64, values: i64, uncompressed: i64, body: &[u8]) -> Vec<u8> {
     let zigzag = |n: i64| varint(((n << 1) ^ (n >> 63)) as u64);
-    // PageHeader: type (field 1) a data page, uncompressed and compressed
-    // size (2, 3), DataPageHeader (5): num_values (1), encoding (2) plain.
+    // PageHeader: type (field 1), uncompressed and compressed size (2, 3),
+    // DataPageHeader (5) or DictionaryPageHeader (7): num_values (1),
+    // encoding (2).
     let mut page = vec![0x15];
-    page.extend(zigzag(0));
+    page.extend(zigzag(kind));
     page.push(0x15);
     page.extend(zigzag(uncompressed));
     page.push(0x15);
-    page.extend(zigzag(stored as i64));
-    page.extend([0x2C, 0x15]);
+    page.extend(zigzag(body.len() as i64));
+    page.extend([if kind == 2 { 0x4C } else { 0x2C }, 0x15]);
     page.extend(zigzag(values));
-    page.extend([0x15, 0, 0x00, 0x00]);
-    page.extend(std::iter::repeat_n(0, stored));
+    page.push(0x15);
+    page.extend(zigzag(encoding));
+    page.extend([0x00, 0x00]);
+    page.extend_from_slice(body);
+    page
+}
+
+/// A Delta checkpoint of one column, `add.path`, whose footer lists `groups`
+/// row groups of `rows` rows, every one of them these `pages` of `codec`.
+fn checkpoint(codec: i64, groups: u64, rows: i64, pages: &[u8]) -> Vec<u8> {
+    let zigzag = |n: i64| varint(((n << 1) ^ (n >> 63)) as u64);
     // FileMetaData field 2, three SchemaElements: the root, `add` and `path`,
     // the last two optional.
     let mut meta = vec![0x29, 0x3C, 0x48, 6];
@@ -642,22 +656,47 @@ fn checkpoint_page(codec: i64, values: i64, uncompressed: i64, stored: usize) ->
     meta.extend([0x35, 2, 0x18, 4]);
     meta.extend(b"path");
     meta.push(0x00);
-    // Field 4, one row group of one chunk: its ColumnMetaData (field 3) with
-    // codec (4), num_values (5), total_compressed_size (7) and
-    // data_page_offset (9), just past the file's magic.
-    meta.extend([0x29, 0x1C, 0x19, 0x1C, 0x3C, 0x45]);
-    meta.extend(zigzag(codec));
-    meta.push(0x16);
-    meta.extend(zigzag(1));
-    meta.push(0x26);
-    meta.extend(zigzag(page.len() as i64));
-    meta.push(0x26);
-    meta.extend(zigzag(4));
-    meta.extend([0x00; 4]);
+    // Field 4, the row groups, each of one chunk: its ColumnMetaData (field 3)
+    // with codec (4), num_values (5), total_compressed_size (7) and
+    // data_page_offset (9), just past the file's magic. Then the group's own
+    // num_rows (3).
+    let mut group = vec![0x19, 0x1C, 0x3C, 0x45];
+    group.extend(zigzag(codec));
+    group.push(0x16);
+    group.extend(zigzag(rows));
+    group.push(0x26);
+    group.extend(zigzag(pages.len() as i64));
+    group.push(0x26);
+    group.extend(zigzag(4));
+    group.extend([0x00, 0x00, 0x26]);
+    group.extend(zigzag(rows));
+    group.push(0x00);
+    meta.extend([0x29, 0xFC]);
+    meta.extend(varint(groups));
+    for _ in 0..groups {
+        meta.extend_from_slice(&group);
+    }
+    meta.push(0x00);
     let mut file = b"PAR1".to_vec();
-    file.extend(page);
+    file.extend_from_slice(pages);
     file.extend_from_slice(&with_footer(&meta)[4..]);
     file
+}
+
+/// A Delta table of this test's own that is `checkpoint` and nothing after it.
+fn delta_table(name: &str, checkpoint: &[u8]) -> ScratchDir {
+    let table = ScratchDir(std::env::temp_dir().join(format!(
+        "compara-hostile-{}-delta-{name}",
+        std::process::id()
+    )));
+    let log = table.0.join("_delta_log");
+    std::fs::create_dir_all(&log).expect("make the log");
+    std::fs::write(
+        log.join("00000000000000000000.checkpoint.parquet"),
+        checkpoint,
+    )
+    .expect("write the checkpoint");
+    table
 }
 
 #[test]
@@ -672,17 +711,8 @@ fn a_delta_checkpoint_page_is_held_to_what_any_other_page_is() {
         ("values", 0, most, 1024, "claims 1099511627776 values"),
         ("bytes", 6, 1, most, "claims 1.0 TB"),
     ] {
-        let table = ScratchDir(std::env::temp_dir().join(format!(
-            "compara-hostile-{}-delta-page-{case}",
-            std::process::id()
-        )));
-        let log = table.0.join("_delta_log");
-        std::fs::create_dir_all(&log).expect("make the log");
-        std::fs::write(
-            log.join("00000000000000000000.checkpoint.parquet"),
-            checkpoint_page(codec, values, uncompressed, 1024),
-        )
-        .expect("write the checkpoint");
+        let page = data_page(values, uncompressed, &[0; 1024]);
+        let table = delta_table(&format!("page-{case}"), &checkpoint(codec, 1, 1, &page));
         let err = refused(
             &[Path::new("compare"), &table.0, &csv.0],
             &["-k", "id"],
@@ -694,6 +724,184 @@ fn a_delta_checkpoint_page_is_held_to_what_any_other_page_is() {
         );
         assert!(err.contains(claims), "{case}: {err}");
     }
+}
+
+#[test]
+fn a_delta_checkpoint_s_row_count_is_held_to_its_pages() {
+    // The footer's row count sized a list before a page was read: a file of
+    // 200 bytes that claimed 2^40 rows had 26 TB asked for them, and the run
+    // ended on signal 6. A count off by one, past or short, was not seen.
+    let csv = Scratch::new("one-of-three.csv", b"id,v\n1,2\n");
+    // Two rows, both null: a length of two bytes, then a run of two zeros.
+    let page = data_page(2, 6, &[2, 0, 0, 0, 2 << 1, 0]);
+    for rows in [1 << 40, i64::MAX, 3, 1, -1] {
+        let table = delta_table(&format!("rows{rows}"), &checkpoint(0, 1, rows, &page));
+        for (a, b) in [(&table.0, &csv.0), (&csv.0, &table.0)] {
+            let err = refused(
+                &[Path::new("compare"), a, b],
+                &["-k", "id"],
+                Duration::from_secs(20),
+            );
+            assert!(
+                err.contains(&format!(
+                    "{}: a column of 00000000000000000000.checkpoint.parquet holds 2 values \
+                     where its footer says {rows}",
+                    table.0.display()
+                )) && err.contains("compare an export of the table"),
+                "{rows}: {err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_delta_checkpoint_does_not_read_one_chunk_once_a_row_group() {
+    // Twenty thousand row groups that are all the same 256 KB of paths: 1 MB
+    // of file, and 5 GB of paths read from it.
+    let path = "p".repeat(252);
+    let mut body = vec![3, 0, 0, 0];
+    body.extend(varint(1024 << 1));
+    body.push(2);
+    for _ in 0..1024 {
+        body.extend(252u32.to_le_bytes());
+        body.extend(path.as_bytes());
+    }
+    let page = data_page(1024, body.len() as i64, &body);
+    let table = delta_table("overlap", &checkpoint(0, 20_000, 1024, &page));
+    let csv = Scratch::new("one-of-four.csv", b"id,v\n1,2\n");
+    let err = refused(
+        &[Path::new("compare"), &table.0, &csv.0],
+        &["-k", "id"],
+        Duration::from_secs(20),
+    );
+    assert!(
+        err.contains("column chunks") && err.contains("overlap"),
+        "{err}"
+    );
+}
+
+/// compara under a heap limit of `mb` megabytes, on Linux; without one
+/// elsewhere.
+fn under_heap_limit(mb: usize) -> Command {
+    if !cfg!(target_os = "linux") {
+        return Command::new(BIN);
+    }
+    let mut sh = Command::new("sh");
+    sh.arg("-c")
+        .arg(format!(
+            "ulimit -c 0; ulimit -d {}; exec \"$0\" \"$@\"",
+            mb * 1024
+        ))
+        .arg(BIN)
+        .env_remove("COMPARA_CONTAIN");
+    sh
+}
+
+/// A checkpoint too large for the heap limit is refused for that, wherever in
+/// its reading the limit is met: its columns and the table's list of files
+/// grow with its paths, and what says which rows have one with how often that
+/// changes. Limits from 20 to 40 MB aborted on the first of these.
+#[test]
+fn a_delta_checkpoint_too_large_for_the_heap_limit_is_refused() {
+    // A hundred thousand paths.
+    const FILES: u32 = 100_000;
+    let mut levels = varint(u64::from(FILES) << 1);
+    levels.push(2);
+    let mut body = (levels.len() as u32).to_le_bytes().to_vec();
+    body.extend(levels);
+    for i in 0..FILES {
+        let path = format!("part-{i:05}-{:056x}-c000.parquet", i ^ 77);
+        body.extend((path.len() as u32).to_le_bytes());
+        body.extend(path.as_bytes());
+    }
+    let paths = data_page(i64::from(FILES), body.len() as i64, &body);
+    // Two million rows, every other one null and the rest one path: the levels
+    // packed 2, 0, 2, 0, a dictionary of the path, and one run of its index.
+    const ROWS: usize = 2_000_000;
+    let mut levels = varint((ROWS as u64 / 8) << 1 | 1);
+    levels.extend(std::iter::repeat_n(0b0010_0010, ROWS / 4));
+    let mut body = (levels.len() as u32).to_le_bytes().to_vec();
+    body.extend(levels);
+    body.push(1);
+    body.extend(varint(ROWS as u64));
+    body.push(0);
+    let mut every_other = page_of(2, 0, 1, 10, b"\x06\0\0\0part-x");
+    every_other.extend(page_of(0, 8, ROWS as i64, body.len() as i64, &body));
+
+    let csv = Scratch::new("one-of-five.csv", b"id,v\n1,2\n");
+    for (case, rows, pages) in [
+        ("paths", i64::from(FILES), paths),
+        ("every-other", ROWS as i64, every_other),
+    ] {
+        let table = delta_table(case, &checkpoint(0, 1, rows, &pages));
+        let mut refusals = 0;
+        for mb in (8..=80).step_by(4) {
+            let out = under_heap_limit(mb)
+                .args([Path::new("compare"), &table.0, &csv.0])
+                .args(["-k", "id"])
+                .output()
+                .expect("run compara");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{case}, {mb} MB: {err}");
+            // Read whole, its files are found not to be there.
+            let whole = err.contains("version 0 names part-");
+            assert!(
+                whole || (mb < 80 && err.contains("out of memory")),
+                "{case}, {mb} MB: {err}"
+            );
+            refusals += usize::from(!whole);
+        }
+        assert!(refusals > 0 || !cfg!(target_os = "linux"), "{case}");
+    }
+}
+
+/// A checkpoint is mostly nulls -- a row is one action, and every column of
+/// the other kinds is null in it -- and a run of nulls is a few bytes however
+/// long. So a file of 200 bytes can honestly stand for a billion rows, and
+/// reading it costs what its bytes do: a list of an entry a row was 24 GB.
+#[test]
+fn a_delta_checkpoint_of_a_billion_mostly_null_rows_is_read_in_little_memory() {
+    const NULLS: u64 = (1 << 30) - 3;
+    let paths = ["part-0.csv", "part-1.csv"];
+    // One page, by its header the largest a page may be: a path, the nulls,
+    // the other path, and a null at the end.
+    let mut levels = vec![1 << 1, 2];
+    levels.extend(varint(NULLS << 1));
+    levels.extend([0, 1 << 1, 2, 1 << 1, 0]);
+    let mut body = (levels.len() as u32).to_le_bytes().to_vec();
+    body.extend(levels);
+    for path in paths {
+        body.extend((path.len() as u32).to_le_bytes());
+        body.extend(path.as_bytes());
+    }
+    let page = data_page(1 << 30, body.len() as i64, &body);
+    let file = checkpoint(0, 1, 1 << 30, &page);
+    assert!(file.len() < 200, "{} bytes", file.len());
+    let table = delta_table("nulls", &file);
+    std::fs::write(table.0.join(paths[0]), "id,v\n1,x\n").expect("write a part");
+    std::fs::write(table.0.join(paths[1]), "id,v\n2,y\n").expect("write a part");
+    let csv = Scratch::new("both.csv", b"id,v\n1,x\n2,y\n");
+    // Under a heap limit where there is one, so that an entry a row is a
+    // failure here and not the machine's memory.
+    let started = Instant::now();
+    let out = under_heap_limit(64)
+        .args([Path::new("compare"), &table.0, &csv.0])
+        .args(["-k", "id"])
+        .output()
+        .expect("run compara");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let counts = String::from_utf8_lossy(&out.stdout);
+    assert!(counts.contains("matched 2 (changed 0)"), "{counts}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[test]

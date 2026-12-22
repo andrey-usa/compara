@@ -68,6 +68,16 @@ Its `pad` column holds values that are only whitespace, which generated data nev
 Before 0.7.0 it was a value unless `--empty-is-null` was given too, and the Parquet path once
 read it otherwise than CSV did.
 
+# Delta
+
+`delta/` holds two Parquet files of the shape of a Delta table's checkpoint, one row an action and
+every column of the other actions null in it. `src/parquet.rs` reads them.
+
+| File | What it is there for |
+|---|---|
+| `checkpoint.parquet` | the checkpoint of a table of four appends and a delete, as `deltalake` 1.7 writes it |
+| `mostly_null.parquet` | 5,000,002 rows in 10 KB, null but for `add.path` in the first and the last: a run of nulls is a few bytes however long, so a file's size says nothing of its rows (written by pyarrow, one row group, version-2 pages) |
+
 # Hostile
 
 `hostile/` holds Parquet files that are not meant to be compared at all: each broke a reader once,

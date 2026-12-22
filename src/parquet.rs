@@ -23,7 +23,9 @@
 //! comparing integers -- which is what makes the per-column diff a vector
 //! operation instead of a string compare per row.
 
+use std::borrow::Cow;
 use std::mem::MaybeUninit;
+use std::ops::Range;
 
 use crate::alloc;
 use crate::engine::turbo::codec::{Codec, decompress};
@@ -1557,6 +1559,37 @@ impl<'a> RleReader<'a> {
         self.left > 0
     }
 
+    /// The next stretch of one value repeated: the value, and how many of
+    /// them, `most` at most. An RLE run is one stretch however long it is, so
+    /// a reader that keeps stretches holds and does what the bytes ask of it,
+    /// not what the count does. `None` when the bytes end first, or when a
+    /// value is wider than the 32 bits it is read into.
+    fn stretch(&mut self, most: usize) -> Option<(u32, usize)> {
+        if self.width > 32 || (self.left == 0 && !self.header()) {
+            return None;
+        }
+        let most = most.min(self.left);
+        if !self.packed || self.width == 0 {
+            self.left -= most;
+            return Some((if self.packed { 0 } else { self.value as u32 }, most));
+        }
+        let (d, width, mask) = (self.d, self.width as usize, self.mask);
+        let value = |bit: usize| {
+            // At most seven bits of misalignment and 32 of value: five bytes.
+            let at = d.get(bit / 8..(bit + width).div_ceil(8))?;
+            let word = at.iter().rev().fold(0u64, |w, &b| w << 8 | u64::from(b));
+            Some((word >> (bit % 8) & mask) as u32)
+        };
+        let first = value(self.bit)?;
+        let mut n = 1;
+        while n < most && value(self.bit + n * width) == Some(first) {
+            n += 1;
+        }
+        self.bit += n * width;
+        self.left -= n;
+        Some((first, n))
+    }
+
     /// Fills `out`. Bulk rather than one at a time on purpose: an RLE run
     /// becomes a fill, and a bit-packed run becomes one 64-bit load, one shift
     /// and one mask per value.
@@ -2809,7 +2842,7 @@ struct NestedLeaf {
 /// writer costs a refusal at `MAX_SCHEMA_DEPTH`, not the thread's stack; and
 /// it matches each leaf as it passes, so no leaf's path is copied.
 fn nested_leaves(
-    elements: &[(String, i64, i64)],
+    elements: &[(Cow<str>, i64, i64)],
     paths: &[&[&str]],
     name: &str,
 ) -> Result<Vec<Option<NestedLeaf>>> {
@@ -2872,6 +2905,67 @@ fn nested_leaves(
 /// offset, data offset, stored size.
 type NestedChunk = (i64, i64, i64, i64, i64);
 
+/// What a refused list of the checkpoint reader's says it was for.
+const CHECKPOINT: &str = "a column of a Delta checkpoint";
+
+/// A string leaf of a nested schema, read whole: the values it holds, and the
+/// rows that hold one.
+///
+/// Not an entry a row. A checkpoint is mostly nulls, and a run of nulls, or of
+/// one dictionary value, is a few bytes of the file whatever its length: a
+/// list of rows could be made to outgrow any memory by a file of 200 bytes
+/// that is no less valid for it. What is kept here is what the pages' own
+/// bytes hold: a value where it is stored, a range where a run starts.
+#[derive(Default)]
+pub(crate) struct NestedColumn {
+    /// The values end to end, and where each ends.
+    text: Vec<u8>,
+    ends: Vec<usize>,
+    /// The rows that are not null, in order, no two ranges touching.
+    rows: Vec<Range<usize>>,
+}
+
+impl NestedColumn {
+    /// The values that are not null, in no particular order. One that a
+    /// chunk's dictionary holds is given once for the chunk, however many of
+    /// its rows have it.
+    pub(crate) fn values(&self) -> impl Iterator<Item = Cow<'_, str>> {
+        let starts = std::iter::once(0).chain(self.ends.iter().copied());
+        starts
+            .zip(&self.ends)
+            .map(|(from, &to)| String::from_utf8_lossy(&self.text[from..to]))
+    }
+
+    /// Whether some row has a value both here and in `other`.
+    pub(crate) fn meets(&self, other: &NestedColumn) -> bool {
+        let (mut a, mut b) = (self.rows.iter().peekable(), other.rows.iter().peekable());
+        while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+            if x.end <= y.start {
+                a.next();
+            } else if y.end <= x.start {
+                b.next();
+            } else {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn value(&mut self, value: &[u8]) -> Result<()> {
+        alloc::room(&mut self.text, value.len(), CHECKPOINT)?;
+        self.text.extend_from_slice(value);
+        alloc::push(&mut self.ends, self.text.len(), CHECKPOINT)
+    }
+
+    fn hold(&mut self, rows: Range<usize>) -> Result<()> {
+        match self.rows.last_mut() {
+            Some(last) if last.end == rows.start => last.end = rows.end,
+            _ => alloc::push(&mut self.rows, rows, CHECKPOINT)?,
+        }
+        Ok(())
+    }
+}
+
 /// The bits a level up to `max` takes.
 fn level_width(max: u32) -> u32 {
     32 - max.leading_zeros()
@@ -2879,14 +2973,19 @@ fn level_width(max: u32) -> u32 {
 
 /// The values of the string leaves at `paths` -- each a path of names from
 /// the root, `["add", "path"]` -- in a Parquet file with nested columns, as a
-/// Delta Lake checkpoint is: one per row, `None` where the leaf or a struct
-/// above it is null. A leaf under a repeated field (a list, a map) is
-/// refused; a path that names no leaf is all `None`.
-pub(crate) fn nested_strings(
+/// Delta Lake checkpoint is. A row where the leaf or a struct above it is null
+/// has no value. A leaf under a repeated field (a list, a map) is refused; a
+/// path that names no leaf has no values.
+///
+/// Nothing here is sized from a count in the file: the lists grow as the bytes
+/// read fill them. And the chunks read are together no longer than the file,
+/// which chunks that do not overlap never are, so a footer that names one
+/// chunk a million times does not read it a million times.
+pub(crate) fn nested_strings<const N: usize>(
     data: &[u8],
-    paths: &[&[&str]],
+    paths: [&[&str]; N],
     name: &str,
-) -> Result<Vec<Vec<Option<String>>>> {
+) -> Result<[NestedColumn; N]> {
     if data.len() < 12 || &data[..4] != b"PAR1" || &data[data.len() - 4..] != b"PAR1" {
         return fail("not a parquet file", name);
     }
@@ -2897,10 +2996,10 @@ pub(crate) fn nested_strings(
     }
     let meta = &data[data.len() - 8 - meta_len..data.len() - 8];
     let mut t = Thrift::new(meta, name);
-    // (name, repetition, children) per schema element; per row group, per
-    // leaf: codec, values, dictionary offset, data offset, stored size.
-    let mut elements: Vec<(String, i64, i64)> = Vec::new();
-    let mut groups: Vec<Vec<NestedChunk>> = Vec::new();
+    // (name, repetition, children) per schema element; per row group, its rows
+    // and its chunks, one a leaf.
+    let mut elements: Vec<(Cow<str>, i64, i64)> = Vec::new();
+    let mut groups: Vec<(i64, Vec<NestedChunk>)> = Vec::new();
     let (mut id, mut last) = (0i16, 0i16);
     loop {
         let ty = t.field(&mut id, &mut last)?;
@@ -2912,7 +3011,7 @@ pub(crate) fn nested_strings(
                 let (_, n) = t.list()?;
                 for _ in 0..n {
                     let (mut sid, mut slast) = (0i16, 0i16);
-                    let (mut nm, mut repetition, mut children) = (String::new(), 0i64, 0i64);
+                    let (mut nm, mut repetition, mut children) = (Cow::Borrowed(""), 0i64, 0i64);
                     loop {
                         let st = t.field(&mut sid, &mut slast)?;
                         if st == T_STOP {
@@ -2920,23 +3019,27 @@ pub(crate) fn nested_strings(
                         }
                         match sid {
                             3 => repetition = t.zigzag()?,
-                            4 => nm = String::from_utf8_lossy(t.binary()?).into_owned(),
+                            4 => nm = String::from_utf8_lossy(t.binary()?),
                             5 => children = t.zigzag()?,
                             _ => t.skip(st)?,
                         }
                     }
-                    elements.push((nm, repetition, children));
+                    alloc::push(&mut elements, (nm, repetition, children), CHECKPOINT)?;
                 }
             }
             4 => {
                 let (_, n) = t.list()?;
                 for _ in 0..n {
-                    let mut chunks = Vec::new();
+                    let (mut rows, mut chunks) = (-1i64, Vec::new());
                     let (mut gid, mut glast) = (0i16, 0i16);
                     loop {
                         let gt = t.field(&mut gid, &mut glast)?;
                         if gt == T_STOP {
                             break;
+                        }
+                        if gid == 3 {
+                            rows = t.zigzag()?;
+                            continue;
                         }
                         if gid != 1 {
                             t.skip(gt)?;
@@ -2946,81 +3049,104 @@ pub(crate) fn nested_strings(
                         for _ in 0..m {
                             let mut c = ChunkMeta::default();
                             read_chunk(&mut t, &mut c)?;
-                            chunks.push((
+                            let chunk = (
                                 c.codec,
                                 c.num_values,
                                 c.dictionary_page_offset,
                                 c.data_page_offset,
                                 c.total_compressed_size,
-                            ));
+                            );
+                            alloc::push(&mut chunks, chunk, CHECKPOINT)?;
                         }
                     }
-                    groups.push(chunks);
+                    alloc::push(&mut groups, (rows, chunks), CHECKPOINT)?;
                 }
             }
             _ => t.skip(ty)?,
         }
     }
-    let leaves = nested_leaves(&elements, paths, name)?;
-    let rows: usize = groups
-        .iter()
-        .map(|g| g.first().map_or(0, |c| c.1.max(0) as usize))
-        .sum();
-    let mut out = Vec::with_capacity(paths.len());
-    for leaf in leaves {
-        let Some(leaf) = leaf else {
-            out.push(vec![None; rows]);
-            continue;
-        };
-        if leaf.max_rep > 0 {
-            return unsupported("a repeated nested column is not read here", name);
-        }
-        let mut values = Vec::with_capacity(rows);
-        for g in &groups {
-            let Some(&(codec, count, dict_at, data_at, size)) = g.get(leaf.index) else {
+    let leaves = nested_leaves(&elements, &paths, name)?;
+    if leaves.iter().flatten().any(|leaf| leaf.max_rep > 0) {
+        return unsupported("a repeated nested column is not read here", name);
+    }
+    let mut out = std::array::from_fn(|_| NestedColumn::default());
+    let (mut first_row, mut unread) = (0usize, data.len());
+    for (rows, chunks) in &groups {
+        let mut held = 0;
+        for (leaf, column) in leaves.iter().zip(&mut out) {
+            let Some(leaf) = leaf else {
+                continue;
+            };
+            let Some(&(codec, count, dict_at, data_at, size)) = chunks.get(leaf.index) else {
                 return fail("a row group is missing a column", name);
             };
-            nested_chunk(
-                data,
+            let start = if dict_at > 0 {
+                dict_at.min(data_at)
+            } else {
+                data_at
+            };
+            let start = usize::try_from(start).unwrap_or(usize::MAX).min(data.len());
+            let size = usize::try_from(size).unwrap_or(0).min(data.len() - start);
+            let Some(rest) = unread.checked_sub(size) else {
+                return fail(
+                    "the column chunks of a parquet file overlap: together they are longer than it",
+                    name,
+                );
+            };
+            unread = rest;
+            held = nested_chunk(
+                &data[..start + size],
+                start,
+                // Below zero: every page, to be refused by what they hold.
+                usize::try_from(count).unwrap_or(usize::MAX),
                 codec_of(codec, name)?,
-                count.max(0) as usize,
-                if dict_at > 0 {
-                    dict_at.min(data_at)
-                } else {
-                    data_at
-                } as usize,
-                size.max(0) as usize,
                 leaf.max_def,
                 name,
-                &mut values,
+                first_row,
+                column,
             )?;
+            // Every row of a group has a value or a null in each of its
+            // columns, so an honest file's pages hold the footer's count
+            // exactly, however few bytes they are: `turbo`'s check too.
+            if i64::try_from(held).ok() != Some(*rows) {
+                return Err(Error::new(format!(
+                    "a column of {name} holds {held} values where its footer says {rows}: the \
+                     file is damaged, and the table's log cannot be read here: compare an export \
+                     of the table"
+                )));
+            }
         }
-        out.push(values);
+        first_row = first_row.saturating_add(held);
     }
     Ok(out)
 }
 
-/// One column chunk of a nested string leaf, its values appended to `out`.
+/// One column chunk of a nested string leaf, the pages from `at` to the end of
+/// `data` or to the one with the last of `count` rows: its values and the rows
+/// that hold them, counted from `first_row`, are added to `out`. Returns the
+/// rows the pages hold, the null ones too.
 #[allow(clippy::too_many_arguments)]
 fn nested_chunk(
     data: &[u8],
-    codec: Codec,
+    mut at: usize,
     count: usize,
-    start: usize,
-    size: usize,
+    codec: Codec,
     max_def: u32,
     name: &str,
-    out: &mut Vec<Option<String>>,
-) -> Result<()> {
-    let end = start.saturating_add(size).min(data.len());
-    let mut at = start;
-    let mut dictionary: Vec<String> = Vec::new();
+    first_row: usize,
+    out: &mut NestedColumn,
+) -> Result<usize> {
+    // The dictionary's page, and where each value lies in it and whether a row
+    // has it.
+    let mut dictionary: Vec<u8> = Vec::new();
+    let mut entries: Vec<(Range<usize>, bool)> = Vec::new();
+    let mut page: Vec<u8> = Vec::new();
     let mut done = 0usize;
     let width = level_width(max_def);
-    while done < count && at < end {
+    while done < count && at < data.len() {
         // PageHeader: type 1, uncompressed 2, compressed 3, data page 5,
         // dictionary page 7, data page v2 8.
-        let mut t = Thrift::new(&data[..end], name);
+        let mut t = Thrift::new(data, name);
         t.at = at;
         let (mut kind, mut raw, mut stored) = (0i64, 0i64, 0i64);
         let (mut n, mut encoding, mut def_len, mut rep_len, mut compressed) =
@@ -3062,130 +3188,135 @@ fn nested_chunk(
             return Err(Error::new(format!("{refusal}: {name}")));
         }
         let body_end = body_at.saturating_add(stored.max(0) as usize);
-        if body_end > end {
+        if body_end > data.len() {
             return fail("a parquet page runs past its column chunk", name);
         }
         let body = &data[body_at..body_end];
         at = body_end;
         match kind {
             2 => {
-                let mut page = Vec::new();
-                expand_append(codec, body, raw, &mut page, name)?;
-                let mut p = 0usize;
+                if !dictionary.is_empty() || !entries.is_empty() {
+                    return fail("a parquet column chunk has two dictionary pages", name);
+                }
+                expand_append(codec, body, raw, &mut dictionary, name)?;
+                let mut from = 0;
                 for _ in 0..n.max(0) {
-                    let Some(len) = page.get(p..p + 4) else {
+                    let Some(value) = plain_value(&dictionary, from) else {
                         return fail("a dictionary page ends early", name);
                     };
-                    let len = u32::from_le_bytes(len.try_into().unwrap()) as usize;
-                    let Some(v) = page.get(p + 4..p + 4 + len) else {
-                        return fail("a dictionary page ends early", name);
-                    };
-                    dictionary.push(String::from_utf8_lossy(v).into_owned());
-                    p += 4 + len;
+                    from = value.end;
+                    alloc::push(&mut entries, (value, false), CHECKPOINT)?;
                 }
             }
             0 | 3 => {
-                let values = n.max(0) as usize;
+                let rows = n.max(0) as usize;
+                page.clear();
                 // The levels, then the values: v1 has all of it compressed and
                 // the levels length-prefixed; v2 has the levels first,
                 // uncompressed, with their lengths in the header.
-                let (levels, rest): (Vec<i32>, Vec<u8>) = if kind == 0 {
-                    let mut page = Vec::new();
+                let (levels, values): (&[u8], &[u8]) = if kind == 0 {
                     expand_append(codec, body, raw, &mut page, name)?;
-                    let mut levels = vec![max_def as i32; values];
-                    let mut p = 0usize;
                     if max_def > 0 {
-                        let Some(len) = page.get(0..4) else {
+                        let Some(run) = plain_value(&page, 0) else {
                             return fail("a data page ends early", name);
                         };
-                        let len = u32::from_le_bytes(len.try_into().unwrap()) as usize;
-                        let Some(run) = page.get(4..4 + len) else {
-                            return fail("a data page ends early", name);
-                        };
-                        if !RleReader::new(run, width).fill(&mut levels) {
-                            return fail("the definition levels of a page will not decode", name);
-                        }
-                        p = 4 + len;
+                        (&page[run.clone()], &page[run.end..])
+                    } else {
+                        (&[], &page)
                     }
-                    (levels, page[p..].to_vec())
                 } else {
                     let (rep_len, def_len) = (rep_len.max(0) as usize, def_len.max(0) as usize);
-                    let Some(defs) = body.get(rep_len..rep_len + def_len) else {
+                    let before = rep_len.saturating_add(def_len);
+                    let Some(levels) = body.get(rep_len..before) else {
                         return fail("a data page ends early", name);
                     };
-                    let mut levels = vec![max_def as i32; values];
-                    if max_def > 0 && !RleReader::new(defs, width).fill(&mut levels) {
-                        return fail("the definition levels of a page will not decode", name);
-                    }
-                    let tail = &body[rep_len + def_len..];
-                    let rest = if compressed {
-                        let mut page = Vec::new();
+                    let tail = &body[before..];
+                    if compressed {
                         expand_append(
                             codec,
                             tail,
-                            raw - (rep_len + def_len) as i64,
+                            raw.saturating_sub(before as i64),
                             &mut page,
                             name,
                         )?;
-                        page
+                        (levels, &page)
                     } else {
-                        tail.to_vec()
-                    };
-                    (levels, rest)
+                        (levels, tail)
+                    }
                 };
-                let present = levels.iter().filter(|&&l| l == max_def as i32).count();
-                let mut strings: Vec<Option<String>> = Vec::with_capacity(present);
+                // A leaf that cannot be null has no levels: all of it is there.
+                let mut present = 0usize;
+                if max_def == 0 && rows > 0 {
+                    present = rows;
+                    let from = first_row.saturating_add(done);
+                    out.hold(from..from.saturating_add(rows))?;
+                } else {
+                    let mut runs = RleReader::new(levels, width);
+                    let mut row = 0;
+                    while row < rows {
+                        let Some((level, n)) = runs.stretch(rows - row) else {
+                            return fail("the definition levels of a page will not decode", name);
+                        };
+                        if level == max_def {
+                            present += n;
+                            let from = first_row.saturating_add(done + row);
+                            out.hold(from..from.saturating_add(n))?;
+                        }
+                        row += n;
+                    }
+                }
+                done = done.saturating_add(rows);
                 match encoding {
                     ENC_PLAIN => {
-                        let mut p = 0usize;
+                        let mut from = 0;
                         for _ in 0..present {
-                            let Some(len) = rest.get(p..p + 4) else {
+                            let Some(value) = plain_value(values, from) else {
                                 return fail("a data page ends early", name);
                             };
-                            let len = u32::from_le_bytes(len.try_into().unwrap()) as usize;
-                            let Some(v) = rest.get(p + 4..p + 4 + len) else {
-                                return fail("a data page ends early", name);
-                            };
-                            strings.push(Some(String::from_utf8_lossy(v).into_owned()));
-                            p += 4 + len;
+                            from = value.end;
+                            out.value(&values[value])?;
                         }
                     }
-                    ENC_PLAIN_DICTIONARY | ENC_RLE_DICTIONARY => {
-                        if present > 0 {
-                            let Some(&w) = rest.first() else {
-                                return fail("a data page ends early", name);
-                            };
-                            let mut index = vec![0i32; present];
-                            if !RleReader::new(&rest[1..], u32::from(w)).fill(&mut index) {
+                    ENC_PLAIN_DICTIONARY | ENC_RLE_DICTIONARY if present > 0 => {
+                        let Some((&bits, indices)) = values.split_first() else {
+                            return fail("a data page ends early", name);
+                        };
+                        let mut runs = RleReader::new(indices, u32::from(bits));
+                        let mut left = present;
+                        while left > 0 {
+                            let Some((index, n)) = runs.stretch(left) else {
                                 return fail(
                                     "the dictionary indices of a page will not decode",
                                     name,
                                 );
-                            }
-                            for i in index {
-                                let Some(v) = dictionary.get(i.max(0) as usize) else {
-                                    return fail("a dictionary index past the dictionary", name);
-                                };
-                                strings.push(Some(v.clone()));
-                            }
+                            };
+                            let Some(entry) = entries.get_mut(index as usize) else {
+                                return fail("a dictionary index past the dictionary", name);
+                            };
+                            entry.1 = true;
+                            left -= n;
                         }
                     }
+                    ENC_PLAIN_DICTIONARY | ENC_RLE_DICTIONARY => {}
                     _ => return unsupported("this parquet string encoding is not read here", name),
                 }
-                let mut next = strings.into_iter();
-                for l in levels {
-                    out.push(if l == max_def as i32 {
-                        next.next().flatten()
-                    } else {
-                        None
-                    });
-                }
-                done += values;
             }
             _ => {}
         }
     }
-    Ok(())
+    for (value, _) in entries.into_iter().filter(|(_, used)| *used) {
+        out.value(&dictionary[value])?;
+    }
+    Ok(done)
+}
+
+/// Where the PLAIN value whose four-byte length is at `at` lies in `page`;
+/// `None` when the page ends first.
+fn plain_value(page: &[u8], at: usize) -> Option<Range<usize>> {
+    let from = at.checked_add(4)?;
+    let len = u32::from_le_bytes(page.get(at..from)?.try_into().ok()?) as usize;
+    let to = from.checked_add(len)?;
+    (to <= page.len()).then_some(from..to)
 }
 
 /// True when the file begins with Parquet's `PAR1` magic. Cheap: four bytes.
@@ -3335,7 +3466,122 @@ mod tests {
                 );
                 let want: Vec<i32> = vals.iter().map(|&v| v as i32).collect();
                 assert_eq!(got, want, "width {width} n {n}");
+                assert_eq!(
+                    stretched(&bytes, width, n),
+                    Some(vals),
+                    "width {width} n {n}"
+                );
             }
+        }
+    }
+
+    /// `n` values read as stretches, each written out in full.
+    fn stretched(bytes: &[u8], width: u32, n: usize) -> Option<Vec<u32>> {
+        let mut runs = RleReader::new(bytes, width);
+        let mut out = Vec::new();
+        while out.len() < n {
+            let (value, times) = runs.stretch(n - out.len())?;
+            assert!(times > 0);
+            out.extend(std::iter::repeat_n(value, times));
+        }
+        Some(out)
+    }
+
+    #[test]
+    fn stretches_are_what_a_fill_writes_out() {
+        let mut rng = Rng(5);
+        for round in 0..2000 {
+            // Runs of both kinds, packed ones with repeats in them.
+            let width = 1 + rng.below(8) as u32;
+            let (mut bytes, mut n) = (Vec::new(), 0);
+            for _ in 0..1 + rng.below(6) {
+                let value = |rng: &mut Rng| rng.next() as u32 & ((1 << width) - 1);
+                if rng.below(2) == 0 {
+                    let times = 1 + rng.below(63);
+                    bytes.extend([(times << 1) as u8, value(&mut rng) as u8]);
+                    n += times;
+                } else {
+                    let mut vals = vec![value(&mut rng); 8 * (1 + rng.below(4))];
+                    for _ in 0..rng.below(6) {
+                        let at = rng.below(vals.len());
+                        vals[at] = value(&mut rng);
+                    }
+                    bytes.extend(packed(&vals, width));
+                    n += vals.len();
+                }
+            }
+            n -= rng.below(8).min(n - 1);
+            let mut filled = vec![0i32; n];
+            assert!(RleReader::new(&bytes, width).fill(&mut filled));
+            let filled: Vec<u32> = filled.iter().map(|&v| v as u32).collect();
+            assert_eq!(stretched(&bytes, width, n), Some(filled), "round {round}");
+        }
+        // A run is one stretch however long, and one of no bits has no bytes.
+        let mut long = RleReader::new(&[0x80, 0x80, 0x80, 0x80, 0x20, 1], 1);
+        assert_eq!(long.stretch(1 << 31), Some((1, 1 << 32 >> 1)));
+        assert_eq!(RleReader::new(&[0xFF, 1], 0).stretch(9), Some((0, 9)));
+        // Values past the bytes there are, or wider than 32 bits, are none.
+        assert_eq!(stretched(&[(9 << 1) | 1, 0xFF], 1, 9), None);
+        assert_eq!(RleReader::new(&[2, 0, 0, 0, 0, 0], 33).stretch(1), None);
+    }
+
+    /// A checkpoint of a table of four appends and a delete, and a file of a
+    /// checkpoint's shape that names two files in its first and last rows of
+    /// five million and two: other writers' files, both read whole.
+    #[test]
+    fn checkpoints_other_writers_wrote_are_read_whole() {
+        let read = |name: &str| {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/delta")
+                .join(name);
+            let paths: [&[&str]; 4] = [
+                &["add", "path"],
+                &["add", "deletionVector", "storageType"],
+                &["metaData", "schemaString"],
+                &["remove", "path"],
+            ];
+            nested_strings(&std::fs::read(path).unwrap(), paths, name).unwrap()
+        };
+        let [add, vectors, schema, remove] = read("checkpoint.parquet");
+        assert_eq!(add.rows, [1..3, 5..6]);
+        let kept: Vec<_> = add.values().collect();
+        assert!(kept.iter().all(|p| p.ends_with(".snappy.parquet")));
+        let days = |start: &str| kept.iter().filter(|p| p.starts_with(start)).count();
+        assert_eq!(
+            (kept.len(), days("p=0/part-"), days("p=1/part-")),
+            (3, 1, 2)
+        );
+        assert_eq!((vectors.rows.len(), vectors.values().count()), (0, 0));
+        let rows = |c: &NestedColumn| c.rows.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>();
+        assert_eq!((rows(&schema), rows(&remove)), (vec![(4, 5)], vec![(0, 1)]));
+
+        let [add, vectors, schema, _] = read("mostly_null.parquet");
+        assert_eq!(add.rows, [0..1, 5_000_001..5_000_002]);
+        assert_eq!(add.values().collect::<Vec<_>>(), ["first", "last"]);
+        assert!(!add.meets(&vectors) && schema.values().next().is_none());
+    }
+
+    #[test]
+    fn columns_meet_where_a_row_has_a_value_in_both() {
+        let column = |rows: &[(usize, usize)]| {
+            let mut c = NestedColumn::default();
+            for &(from, to) in rows {
+                c.hold(from..to).unwrap();
+            }
+            c
+        };
+        let a = column(&[(0, 2), (2, 5), (9, 10), (20, 21)]);
+        assert_eq!(a.rows, [0..5, 9..10, 20..21]);
+        for (other, meets) in [
+            (vec![], false),
+            (vec![(5, 9), (10, 20), (21, 99)], false),
+            (vec![(4, 6)], true),
+            (vec![(5, 9), (20, 30)], true),
+            (vec![(0, 99)], true),
+        ] {
+            let b = column(&other);
+            assert_eq!(a.meets(&b), meets, "{other:?}");
+            assert_eq!(b.meets(&a), meets, "{other:?}");
         }
     }
 
@@ -3895,10 +4141,10 @@ mod tests {
 
     /// A schema list: the root, then `groups` optional groups each holding
     /// the next, then an optional leaf named `leaf`.
-    fn chain(groups: usize) -> Vec<(String, i64, i64)> {
-        let mut elements = vec![("schema".to_string(), 0, 1)];
-        elements.extend((0..groups).map(|_| ("g".to_string(), 1, 1)));
-        elements.push(("leaf".to_string(), 1, 0));
+    fn chain(groups: usize) -> Vec<(Cow<'static, str>, i64, i64)> {
+        let mut elements = vec![("schema".into(), 0, 1)];
+        elements.extend((0..groups).map(|_| ("g".into(), 1, 1)));
+        elements.push(("leaf".into(), 1, 0));
         elements
     }
 
@@ -3921,10 +4167,7 @@ mod tests {
     fn a_group_counting_more_children_than_the_schema_lists_is_refused_at_once() {
         // The root claims 2^62 children and the schema lists one: a walk that
         // counted the children rather than the elements would never end.
-        let elements = vec![
-            ("schema".to_string(), 0, 1 << 62),
-            ("leaf".to_string(), 1, 0),
-        ];
+        let elements = vec![("schema".into(), 0, 1 << 62), ("leaf".into(), 1, 0)];
         let err = nested_leaves(&elements, &[&["leaf"]], "t")
             .err()
             .expect("refused");
@@ -3938,7 +4181,7 @@ mod tests {
     fn leaves_are_found_by_their_whole_path_with_their_column_and_levels() {
         // add {path, deletionVector {storageType}, tags (map)}, metaData
         // {schemaString}, in a checkpoint's shape.
-        let e = |n: &str, r: i64, c: i64| (n.to_string(), r, c);
+        let e = |n: &'static str, r: i64, c: i64| (n.into(), r, c);
         let elements = vec![
             e("schema", 0, 2),
             e("add", 1, 3),
