@@ -13,7 +13,7 @@
 | `--threads` | how wide the engines run; the default is every core |
 | `--memory` | memory to plan for (e.g. `8G`); decides how many columns of two Parquet files are read at once (a Parquet pair that needs more than a stated budget is refused; `--engine turbo` decodes every compared column of a Parquet file, and is refused a budget that cannot hold them; two CSV or JSON files whose key indexes and threads need more than a stated budget are refused before they are read, naming a `--memory` that holds them; a report or export whose rows would take the run past a stated budget is refused, naming a `--memory` or a `--max-rows` that holds them, the same on every system) |
 | `--max-rows` | rows embedded per report section (default 50 000) |
-| `-o`, `--out` | write the HTML report here, or to standard output with `-o -`; there is no report without it |
+| `-o`, `--out` | write the HTML report here, or to standard output with `-o -` (under a stated `--memory`, by way of a file in `TMPDIR`); there is no report without it |
 | `--export-dir` | full, uncapped changed/added/removed CSVs |
 | `--json` | write a JSON summary (counts and column stats; schema in `docs/contract.schema.json`) |
 | `--summary` | print the counts and refuse any flag that writes a file (the default without `-o`, `--json` or `--export-dir`) |

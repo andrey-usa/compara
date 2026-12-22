@@ -48,6 +48,17 @@ impl Drop for Scratch {
     }
 }
 
+/// `compara compare` of a pair on `id`, under no limit but what `args` state.
+fn compare([a, b]: [&String; 2], args: &[&str]) -> Command {
+    let mut compara = Command::new(env!("CARGO_BIN_EXE_compara"));
+    compara
+        .args(["compare", a, b, "-k", "id"])
+        .args(args)
+        .env("COMPARA_CONTAIN", "0")
+        .env_remove("COMPARA_MEMORY");
+    compara
+}
+
 /// The exit code, what was said, and the most kilobytes of data mappings
 /// (`VmData`) seen while it ran.
 ///
@@ -56,11 +67,7 @@ impl Drop for Scratch {
 /// (`move_vma`): a size over the last `VmPeak` read was such a moment, and is
 /// left out.
 fn watched([a, b]: &[String; 2], args: &[&str]) -> (i32, String, u64) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_compara"))
-        .args(["compare", a, b, "-k", "id"])
-        .args(args)
-        .env("COMPARA_CONTAIN", "0")
-        .env_remove("COMPARA_MEMORY")
+    let mut child = compare([a, b], args)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -114,7 +121,14 @@ fn named(said: &str) -> Option<u64> {
 
 /// The payload of the report at `path`, as a browser reads it.
 fn payload(path: &str, compressed: bool) -> Value {
-    let page = std::fs::read_to_string(path).expect("the report");
+    shown_in(
+        &std::fs::read_to_string(path).expect("the report"),
+        compressed,
+    )
+}
+
+/// The payload of the report `page`.
+fn shown_in(page: &str, compressed: bool) -> Value {
     let open = page.find("id=\"payload\"").expect("the payload");
     let from = open + page[open..].find('>').expect("its element") + 1;
     let to = from + page[from..].find("</script>").expect("its end");
@@ -312,4 +326,119 @@ fn a_refused_report_names_a_larger_budget() {
             }
         }
     }
+}
+
+/// 2,200 changed rows of 4 KB of text gzip takes little off: a page of 18 MB,
+/// a little over a size a buffer that doubles as it fills stops at, so a run
+/// that keeps the page in memory holds 32 MB for it.
+fn random_text(scratch: &Scratch) -> [String; 2] {
+    scratch.pair("random", |last| {
+        let mut at = 0x9e37_79b9_7f4a_7c15_u64 ^ u64::from(u32::from(last));
+        let mut out = String::from("id,v\n");
+        for r in 0..2_200 {
+            out.push_str(&format!("{r:05},"));
+            for _ in 0..4_096 {
+                at ^= at << 13;
+                at ^= at >> 7;
+                at ^= at << 17;
+                out.push(char::from(b'0' + (at >> 32) as u8 % 64));
+            }
+            out.push('\n');
+        }
+        out.replace([';', '<'], "z")
+    })
+}
+
+/// A report that cannot be taken back once some of it is out -- on standard
+/// output, or at a name written in place -- is made whole first, and what
+/// holds it is not the memory a budget was stated for: such a run answers
+/// under the budget a report in a file does, and holds it.
+#[test]
+fn a_report_made_whole_first_holds_the_budget() {
+    let scratch = Scratch::new("whole");
+    let file = scratch.path("r.html");
+    let pair = random_text(&scratch);
+    let mut over = Vec::new();
+    for (engine, threads) in [
+        ("turbo", "1"),
+        ("turbo", "4"),
+        ("sortmerge", "1"),
+        ("sortmerge", "4"),
+    ] {
+        let to = |dest: &str, memory: u64| {
+            let given = format!("{memory}M");
+            let args = ["--engine", engine, "--threads", threads, "-o", dest];
+            watched(&pair, &[&args[..], &["--memory", &given]].concat())
+        };
+        let mut memory = 8;
+        for tries in 0.. {
+            let (code, said, _) = to(&file, memory);
+            if code == 1 {
+                break;
+            }
+            assert!(tries < 6, "{engine} t{threads} at {memory}M: {said}");
+            memory = named(&said).unwrap_or_else(|| panic!("{engine} t{threads}: {said}"));
+        }
+        for dest in [&file, "-", "/dev/null"] {
+            let case = format!("-o {dest}, {engine} t{threads}, --memory {memory}M");
+            let (code, said, held) = to(dest, memory);
+            assert_eq!(code, 1, "{case}: {said}");
+            let held = least_held(held, memory * 1024, || to(dest, memory));
+            if held > memory * 1024 {
+                over.push(format!("{case}: held {held} KB"));
+            }
+        }
+    }
+    assert!(
+        over.is_empty(),
+        "answered over budget:\n{}",
+        over.join("\n")
+    );
+}
+
+/// The report on standard output under a budget is the one a file gets; its
+/// temporary file goes with the run. Where there can be none, the run is
+/// refused before the files are compared, and one without a budget needs none.
+#[test]
+fn a_budgeted_report_on_standard_output_goes_through_a_temporary_file() {
+    let scratch = Scratch::new("stdout");
+    let file = scratch.path("r.html");
+    let [a, b] = &random_text(&scratch);
+    let temp = scratch.path("tmp");
+    std::fs::create_dir(&temp).expect("a temporary directory");
+    let run = |dest: &str, tmpdir: &str, more: &[&str]| {
+        let out = compare([a, b], &[&["-o", dest], more].concat())
+            .env("TMPDIR", tmpdir)
+            .output()
+            .expect("compara runs");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), out.stdout, said)
+    };
+    let budget = ["--memory", "400M"];
+    let (code, _, said) = run(&file, &temp, &budget);
+    assert_eq!(code, Some(1), "{said}");
+    let want = payload(&file, true);
+    let gone = scratch.path("gone");
+    for (tmpdir, more) in [(&temp, &budget[..]), (&temp, &[]), (&gone, &[])] {
+        let (code, page, said) = run("-", tmpdir, more);
+        assert_eq!(code, Some(1), "{more:?}: {said}");
+        let page = String::from_utf8(page).expect("UTF-8");
+        assert!(page.starts_with("<!doctype html>") && page.trim_end().ends_with("</html>"));
+        let shown = shown_in(&page, true);
+        for part in ["counts", "columns", "changed", "added", "removed"] {
+            assert!(shown[part] == want[part], "{more:?}: {part}");
+        }
+        let kilobytes = format!(
+            "Report: standard output ({:.0} KB)",
+            page.len() as f64 / 1024.0
+        );
+        assert!(said.contains(&kilobytes), "{more:?}: {said}");
+    }
+    let left = std::fs::read_dir(&temp).expect("the directory").count();
+    assert_eq!(left, 0, "files left in TMPDIR");
+
+    let (code, page, said) = run("-", &gone, &budget);
+    assert_eq!(code, Some(2), "{said}");
+    assert!(page.is_empty());
+    assert!(said.contains("TMPDIR") && said.contains("-o -"), "{said}");
 }

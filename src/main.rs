@@ -620,6 +620,18 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
         _ => compara::memory::estimated_need([a_spec, b_spec], engine, threads, outputs),
     };
     let arenas = compara::memory::arenas_for(need, stated);
+    // Made here, before either input is opened to be compared: a run that can
+    // have none is refused at no cost.
+    let spool = (report_to_stdout && stated.is_some())
+        .then(|| {
+            compara::source::TempDir::new("out").map_err(|e| {
+                Error::new(format!(
+                    "-o - under a stated budget makes the report in a temporary file first: {e}, \
+                     or name a file with -o"
+                ))
+            })
+        })
+        .transpose()?;
     if std::env::var_os("COMPARA_PHASES").is_some() {
         eprintln!("{}", arenas.describe());
         if let Some(line) = compara::memory::describe_write_behind() {
@@ -685,19 +697,18 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
             None => compara::report::write(&result, compress, out),
         };
         if report_to_stdout {
-            // Made whole before any of it is written: standard output cannot
-            // take back half a report.
-            let html = compara::report::in_memory(write_to)?;
-            let mut out = std::io::stdout().lock();
-            out.write_all(html.as_bytes())
-                .and_then(|()| out.flush())
-                .map_err(|e| {
-                    Error::new(format!("cannot write the report to standard output: {e}"))
-                })?;
-            written = Some(("standard output".to_string(), html.len() as u64));
+            let bytes = write_whole(spool.as_ref(), write_to, |page| {
+                let mut out = std::io::stdout().lock();
+                std::io::copy(page, &mut out)
+                    .and_then(|_| out.flush())
+                    .map_err(|e| {
+                        Error::new(format!("cannot write the report to standard output: {e}"))
+                    })
+            })?;
+            written = Some(("standard output".to_string(), bytes));
         } else {
             let dest = out_path.to_string_lossy().into_owned();
-            let bytes = write_report(&dest, write_to, &held)?;
+            let bytes = write_report(&dest, write_to, stated.is_some(), &held)?;
             written = Some((dest, bytes));
         }
     }
@@ -863,35 +874,55 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Has `write` make the report whole before `put` puts any of it where it
+/// goes, for what cannot take back half of one: standard output, a name
+/// written in place. It is made in a file of `spool` under a stated budget,
+/// which counts no page, and in memory otherwise. Returns its size in bytes.
+fn write_whole(
+    spool: Option<&compara::source::TempDir>,
+    write: impl FnOnce(&mut dyn Write) -> std::result::Result<u64, compara::report::WriteError>,
+    put: impl FnOnce(&mut dyn std::io::Read) -> Result<()>,
+) -> Result<u64> {
+    let Some(spool) = spool else {
+        let page = compara::report::in_memory(write)?;
+        put(&mut page.as_bytes())?;
+        return Ok(page.len() as u64);
+    };
+    let (mut page, bytes) = compara::report::in_file(spool, write)?;
+    put(&mut page)?;
+    Ok(bytes)
+}
+
 /// The report written to `dest` as it is made, through a file beside it that
 /// is moved onto the name once the report is whole: a refusal or a write error
 /// part way leaves whatever was at the name, never part of a report. A name
 /// that is written in place (a FIFO, a device, a directory that takes no new
-/// file) gets the report made whole first, as every output was before. The
-/// finished report is left with `held`, moved onto its name with the run's
-/// other outputs. Returns the report's size in bytes.
+/// file) gets the report made whole first ([`write_whole`], under a budget if
+/// one is `stated`). The finished report is left with `held`, moved onto its
+/// name with the run's other outputs. Returns the report's size in bytes.
 fn write_report(
     dest: &str,
     write: impl FnOnce(&mut dyn Write) -> std::result::Result<u64, compara::report::WriteError>,
+    stated: bool,
     held: &std::sync::Arc<compara::output::Held>,
 ) -> Result<u64> {
     use compara::report::WriteError;
     if compara::source::is_remote(dest) {
         let dir = compara::source::TempDir::new("out")?;
-        let mut local = dir.dir().create("output")?;
-        let bytes = write(&mut local).map_err(|e| match e {
-            WriteError::Refused(e) => e,
-            WriteError::Write(e) => Error::from(e),
-        })?;
-        local.rewind()?;
-        compara::source::upload(local, dest)?;
+        let (page, bytes) = compara::report::in_file(&dir, write)?;
+        compara::source::upload(page, dest)?;
         return Ok(bytes);
     }
     let path = Path::new(dest);
     let Some(out) = compara::output::Output::create_staged(path)? else {
-        let page = compara::report::in_memory(write)?;
-        write_output(dest, page.as_bytes())?;
-        return Ok(page.len() as u64);
+        let spool = stated
+            .then(|| compara::source::TempDir::new("out"))
+            .transpose()?;
+        return write_whole(spool.as_ref(), write, |page| {
+            let mut out = compara::output::Output::create(path)?;
+            std::io::copy(page, &mut out).map_err(|e| compara::output::write_failed(path, &e))?;
+            out.commit()
+        });
     };
     let mut out = out.held_by(Some(held));
     let bytes = write(&mut out).map_err(|e| match e {
@@ -900,20 +931,6 @@ fn write_report(
     })?;
     out.commit()?;
     Ok(bytes)
-}
-
-/// Writes an output where it was asked for: a local path, or an object
-/// storage or HTTP URL, by way of a temporary file.
-fn write_output(dest: &str, bytes: &[u8]) -> Result<()> {
-    if compara::source::is_remote(dest) {
-        let dir = compara::source::TempDir::new("out")?;
-        let mut local = dir.dir().create("output")?;
-        local.write_all(bytes)?;
-        local.rewind()?;
-        compara::source::upload(local, dest)?;
-        return Ok(());
-    }
-    compara::output::write(Path::new(dest), bytes)
 }
 
 /// Room the JSON summary is written through, in bytes: one fixed buffer,

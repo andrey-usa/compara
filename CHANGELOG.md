@@ -86,6 +86,13 @@ All notable changes to this project are documented here. The format follows
   report is now compressed on one lane for each 8 MB of it, up to
   `--threads`, or 8 where that is not given, whatever the machine's cores.
   The report is the same whatever the lanes.
+- A report on standard output (`-o -`), or at a name written in place (a
+  pipe, a device), is made whole before any of it goes out, and was made in
+  memory, which a stated budget did not count: 2,200 changed rows of 4 KB held
+  69 MB under the 48 that a report in a file answers under and holds. Under a
+  stated budget it is now made in a file in `TMPDIR`, removed with the run;
+  where there can be none, `-o -` is refused before the files are compared.
+  Without a budget nothing changes.
 - A report refused under `--memory` could be told to give a budget no larger
   than the one refused ("give `--memory 316M` or more" at 320M): where a
   budget has room for a malloc arena a thread, a smaller one that has the

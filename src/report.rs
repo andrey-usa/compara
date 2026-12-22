@@ -453,6 +453,23 @@ pub fn in_memory(
     String::from_utf8(page).map_err(|_| Error::new("the report is not UTF-8"))
 }
 
+/// [`in_memory`]'s report made in a file of `dir` instead, for a run under a
+/// stated budget, which counts what [`write`] holds and no page. Returns the
+/// file, at its start, and the report's size in bytes.
+pub fn in_file(
+    dir: &crate::source::TempDir,
+    write: impl FnOnce(&mut dyn Write) -> std::result::Result<u64, WriteError>,
+) -> Result<(std::fs::File, u64)> {
+    use std::io::Seek as _;
+    let mut page = dir.dir().create("output")?;
+    let bytes = write(&mut page).map_err(|e| match e {
+        WriteError::Refused(e) => e,
+        WriteError::Write(e) => crate::source::temp_write_failed(e),
+    })?;
+    page.rewind()?;
+    Ok((page, bytes))
+}
+
 /// The template around a payload `json` writes, written to `out` as the
 /// payload is made, compressed on `lanes` gzip lanes.
 ///
