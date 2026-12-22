@@ -401,7 +401,7 @@ pub(crate) struct FileMeta {
     names: Vec<String>,
     /// 1 where the column may be null.
     optional: Vec<bool>,
-    /// Bytes per value of a FIXED_LEN_BYTE_ARRAY column.
+    /// Bytes per value of a FIXED_LEN_BYTE_ARRAY column, 0 for any other.
     type_length: Vec<usize>,
     /// The physical type the schema gives each column, -1 for none.
     types: Vec<i64>,
@@ -516,8 +516,14 @@ pub(crate) fn read_file_meta(data: &[u8], path: &str) -> Result<FileMeta> {
                     }
                     out.names.push(name);
                     out.optional.push(repetition == 1);
+                    // On any other type it says nothing, and two files are
+                    // not of different types for it: fastparquet writes one.
                     out.type_length
-                        .push(type_length.clamp(0, i32::MAX as i64) as usize);
+                        .push(if physical == TYPE_FIXED_LEN_BYTE_ARRAY {
+                            type_length.clamp(0, i32::MAX as i64) as usize
+                        } else {
+                            0
+                        });
                     out.types.push(physical);
                 }
             }

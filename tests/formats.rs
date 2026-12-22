@@ -139,18 +139,16 @@ fn a_text_column_with_no_values_is_read_under_auto() {
 /// The format packs values in whole groups of eight, and some writers end a
 /// page's last group after its last value: fastparquet until 2026.9.0 in
 /// version-1 pages, Polars 0.19 in version-2 ones. Their files are read, by
-/// either engine, as the same table in plain values and as text.
+/// either engine, as the same table in plain values and as text. fastparquet
+/// gives its integers a `type_length`, Polars gives them none, and the format
+/// has it for fixed-length values alone: `auto` compares one writer's file with
+/// the other's on the columnar path, where that length once kept them off it.
 #[test]
 fn a_last_group_cut_after_its_last_value_is_read() {
-    // fastparquet gives its integers a type length, which Polars does not, so
-    // `auto` takes the columnar path for Polars' file only beside its own like.
-    for (name, whole, own) in [
-        ("cut_fastparquet.parquet", "parquet", "parquet"),
-        ("cut_polars.parquet", "turbo", "parquet"),
-    ] {
+    for name in ["cut_fastparquet.parquet", "cut_polars.parquet"] {
         for (mate, auto_path) in [
-            ("cut_whole.parquet", whole),
-            (name, own),
+            ("cut_whole.parquet", "parquet"),
+            (name, "parquet"),
             ("cut.csv", "turbo"),
         ] {
             for (engine, path) in [("auto", auto_path), ("turbo", "turbo")] {

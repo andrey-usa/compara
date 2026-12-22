@@ -114,7 +114,7 @@ struct ColumnInfo {
     name: String,
     physical: Physical,
     render: Render,
-    /// Bytes per value for `FIXED_LEN_BYTE_ARRAY`.
+    /// Bytes per value for `FIXED_LEN_BYTE_ARRAY`, 0 for any other type.
     type_length: usize,
     /// One when the column is optional, so a definition level below it is a null.
     max_def_level: u8,
@@ -870,7 +870,12 @@ fn leaf_columns(schema: &[SchemaElement]) -> Result<Vec<ColumnInfo>> {
             name: element.name.clone(),
             physical,
             render: render_for(physical, element),
-            type_length: element.type_length.max(0) as usize,
+            type_length: match physical {
+                Physical::FixedLen => element.type_length.max(0) as usize,
+                // It says nothing of any other type, whose kinds are compared
+                // with it all the same: fastparquet gives its integers one.
+                _ => 0,
+            },
             max_def_level: u8::from(element.repetition == 1),
         });
     }

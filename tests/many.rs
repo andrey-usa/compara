@@ -297,6 +297,23 @@ fn files_of_one_side_may_differ_in_page_compression() {
     }
 }
 
+/// The files of one side may be by writers that say different things of the
+/// same type: fastparquet gives its integers a `type_length`, which the format
+/// has for fixed-length values alone, and Polars gives them none. A directory
+/// of both was refused, `id` being "stored as another type" in the second.
+#[test]
+fn files_of_one_side_may_differ_in_what_a_type_length_says_of_an_integer() {
+    let d = scratch("type-length");
+    let (fast, polars) = ("cut_fastparquet.parquet", "cut_polars.parquet");
+    let a = parts(d.0.join("a"), &[fast, polars]);
+    let b = parts(d.0.join("b"), &[polars, fast]);
+    for engine in ["auto", "turbo"] {
+        let got = compare(&a, &b, &["-k", "part,id", "--engine", engine]);
+        assert_eq!(got.0, 0, "{engine}: {}", got.1);
+        assert!(got.2.contains("\"matched\":278"), "{engine}: {}", got.2);
+    }
+}
+
 /// Compressed parts, parts without a last newline, CRLF and a byte-order
 /// mark: one table all the same.
 #[test]

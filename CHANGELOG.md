@@ -34,6 +34,12 @@ All notable changes to this project are documented here. The format follows
   with `parquet_2_0` and no dictionaries stores not one byte for the values of
   such a page, and was refused in the same words. A Delta checkpoint with such
   a page in a column it is read for was refused for its encoding.
+- A `type_length` on a Parquet column that is not of fixed-length values,
+  which means nothing and which fastparquet writes on its integers, is no
+  longer taken for part of the column's type. A directory of parts by
+  fastparquet and by another writer was refused, a column in it being "stored
+  as another type", and a pair by the two went to `turbo` where the columnar
+  path reads both, a million rows of numbers in a sixth of the instructions.
 - `auto` and `turbo` on Parquet files under a stated budget (`--memory`,
   `COMPARA_MEMORY`) counted each thread an arena of its own from a budget
   twice what the run holds, where the command line keeps one arena for every
