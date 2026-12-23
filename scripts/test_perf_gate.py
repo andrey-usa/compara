@@ -8,6 +8,8 @@ import io
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -57,17 +59,19 @@ class Gate(unittest.TestCase):
         self.assertLessEqual(set(grown), set(perf_gate.SPREAD))
         counted = set()
 
-        def count(_counter, binary, files, args, _env, output=None):
+        def count(used, binary, files, args, _env, output=None):
+            self.assertEqual(used, counter)
             row = rows[args[args.index("--engine") + 1], files[0], output]
             if "--memory" in args:
                 row = "export --memory CSV turbo"
             counted.add(row)
             n = 4_000_000_000 if files[0] == "l_a.csv" else 1_000_000_000
-            return {"instructions": round(n * (1 + (grown.get(row, 0) if binary == "head" else 0))), "counter": counter}
+            return round(n * (1 + (grown.get(row, 0) if binary == "head" else 0)))
 
         out = io.StringIO()
         argv = ["perf_gate.py", "--head", "head", "--base", "base", *FILES, *self.parts, *options]
         with mock.patch.object(perf_gate, "count", count), mock.patch.object(perf_gate, "count_output", count), \
+                mock.patch.object(perf_gate, "choose", lambda _: counter), \
                 mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out):
             code = perf_gate.main()
         self.assertEqual(counted, set(perf_gate.SPREAD), "every row counted has a bound, and every bound a row")
@@ -133,6 +137,38 @@ class Gate(unittest.TestCase):
     def test_a_row_since_renamed_is_read_in_the_base(self):
         base = self.costs("base.txt", "report HTML turbo | 3% | why")
         self.assertEqual(self.gate({}, "--costs", self.costs("head.txt"), "--base-costs", base)[0], 0)
+
+    def test_counts_run_side_by_side_and_come_back_in_their_places(self):
+        both = threading.Barrier(2, timeout=60)
+
+        def count(_counter, binary, files, args, _env):
+            both.wait()
+            return f"{binary} {files} {args}"
+
+        asked = {row: (row, "args", None) for row in ("one", "two", "three")}
+        with mock.patch.object(perf_gate, "count", count):
+            counts = perf_gate.count_all("cachegrind", [("head", {}), ("base", {})], asked, 2)
+        self.assertEqual(counts, {row: [f"head {row} args", f"base {row} args"] for row in asked})
+
+    def test_a_count_that_fails_ends_the_gate_before_the_rest(self):
+        begun = []
+
+        def count(_counter, _binary, files, _args, _env):
+            begun.append(files)
+            if files:
+                time.sleep(0.05)  # five seconds for all of them: long enough to be stopped in
+            sys.exit(f"perf_gate: {files} exited 2")
+
+        asked = {n: (n, "args", None) for n in range(50)}
+        with mock.patch.object(perf_gate, "count", count), self.assertRaises(SystemExit) as ended:
+            perf_gate.count_all("cachegrind", [("head", {}), ("base", {})], asked, 1)
+        self.assertEqual(str(ended.exception), "perf_gate: 0 exited 2")
+        self.assertLess(len(begun), 100)
+
+    def test_a_second_pair_for_one_row_is_refused(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as said:
+            self.gate({}, "--report", "l_a.csv", "l_b.csv")
+        self.assertIn("two pairs for one row, report CSV turbo", said.getvalue())
 
     def test_a_count_leaves_out_the_caller_s_variables(self):
         with mock.patch.dict(os.environ, {"PATH": "/bin", "COMPARA_THREADS": "3", "FILLER": "x" * 9999}, clear=True):

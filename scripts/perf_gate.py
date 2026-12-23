@@ -10,7 +10,7 @@
                  [--engines sortmerge,turbo] [--counter auto|perf|cachegrind]
                  [--max-ratio 5.5] [--max-growth 0.05] [--max-spaced 1.1]
                  [--costs FILE --base-costs FILE]
-                 [--require] -- COMPARE OPTIONS (keys, ignores)
+                 [--jobs N] [--require] -- COMPARE OPTIONS (keys, ignores)
 
 For each engine it counts the instructions of `compara compare` (icount.py)
 on two fixed pairs of files, the large one four times the rows of the small:
@@ -77,10 +77,11 @@ The spreads are cachegrind's: under --counter perf, whose spread is not
 measured, and for a row not listed, --max-growth holds. What would move a
 count from run to run is fixed for the run (FIXED): the hash keys, and the
 size from which the C library maps a buffer. The caller's environment is
-left out but for what a run needs (KEPT). sortmerge's batch is made small
-(COMPARA_SORTMERGE_BATCH_BYTES, 4 MiB) so that both sizes take its spill
-and merge path: at its default batch the small file is sorted in memory
-and the large one spilled, a step in cost per row that is not a
+left out but for what a run needs (KEPT). So a count is the same beside
+others as alone, and they run side by side, one a CPU (--jobs). sortmerge's
+batch is made small (COMPARA_SORTMERGE_BATCH_BYTES, 4 MiB) so that both sizes
+take its spill and merge path: at its default batch the small file is sorted
+in memory and the large one spilled, a step in cost per row that is not a
 regression.
 
 Reading a failure: `FAIL: report CSV turbo: +4.26% instructions against the
@@ -117,10 +118,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from buildinfo import rustc_of  # noqa: E402
+from icount import choose  # noqa: E402
 
 # Each row's spread: the widest range, (max - min) / min, of one binary's
 # counts under cachegrind on ci.yml's files (2026-12-23, compara 0.10.0 and
@@ -186,12 +189,10 @@ def count(counter, binary, files, args, env):
     cmd = [sys.executable, os.path.join(HERE, "icount.py"), "--json", "--counter", counter, "--"]
     cmd += [binary, "compare", *files, *args]
     p = subprocess.run(cmd, capture_output=True, text=True, env=environment(env))
-    if p.returncode == 77:
-        return None
     # compare exits 1 when the files differ, which these do.
     if p.returncode not in (0, 1):
         sys.exit(f"perf_gate: {' '.join(cmd)} exited {p.returncode}\n{p.stderr[-1000:]}")
-    return json.loads(p.stdout.strip().splitlines()[-1])
+    return json.loads(p.stdout.strip().splitlines()[-1])["instructions"]
 
 
 def count_output(counter, binary, files, args, env, output):
@@ -204,6 +205,22 @@ def count_output(counter, binary, files, args, env, output):
         return count(counter, binary, files, [*args, *where], env)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+
+
+def count_all(counter, builds, asked, jobs):
+    """Each row's counts, one for each of the builds, `jobs` of them at once."""
+    pool = ThreadPoolExecutor(jobs)
+
+    def begin(files, args, output, binary, env):
+        if output:
+            return pool.submit(count_output, counter, binary, files, args, env, output)
+        return pool.submit(count, counter, binary, files, args, env)
+    try:
+        running = {row: [begin(*what, *build) for build in builds] for row, what in asked.items()}
+        return {row: [n.result() for n in both] for row, both in running.items()}
+    finally:
+        # A count that failed ends the gate, and with it those not begun.
+        pool.shutdown(cancel_futures=True)
 
 
 def parts_format(directory):
@@ -309,6 +326,7 @@ def main():
     ap.add_argument("--costs", metavar="FILE", help="the head's scripts/perf_costs.txt")
     ap.add_argument("--base-costs", metavar="FILE",
                     help="the base's; a base from before there was one has none, and a path to no file says so")
+    ap.add_argument("--jobs", type=int, default=os.cpu_count(), help="how many counts run at once (default: one a CPU)")
     ap.add_argument("--require", action="store_true", help="fail when there is no counter")
     ap.add_argument("--env", action="append", default=[], help="NAME=value for the head only")
     ap.add_argument("compare_args", nargs="*")
@@ -322,86 +340,80 @@ def main():
     growth = Growth(a.max_growth, costs_taken(a.costs, a.base_costs) if a.costs else collections.Counter())
     head_env = dict(e.split("=", 1) for e in a.env)
 
-    counter = a.counter
-    rows, bad = [], growth.bad
-    for eng in a.engines.split(","):
-        extra = [*a.compare_args, "--engine", eng]
-        small = count(counter, a.head, a.small, extra, head_env)
-        if small is None:
-            print(f"SKIPPED: no instruction counter on this machine ({counter})")
-            return 1 if a.require else 0
-        # The first count settles which counter `auto` means for the rest.
-        counter = small["counter"]
-        large = count(counter, a.head, a.large, extra, head_env)
-        h = (small["instructions"], large["instructions"])
-        ratio = h[1] / h[0]
-        line = [eng, f"{h[0]:,}", f"{h[1]:,}", f"{ratio:.2f}x"]
-        if ratio > a.max_ratio:
-            bad.append(f"{eng}: four times the rows cost {ratio:.2f}x the instructions (bound {a.max_ratio}x)")
-        if a.base:
-            b = [count(counter, a.base, files, extra, {})["instructions"] for files in (a.small, a.large)]
-            held = [growth.cells(f"{eng} {size}", h[i], b[i], counter) for i, size in enumerate(("small", "large"))]
-            line += [f"{b[0]:,}", f"{b[1]:,}", held[0][0], held[1][0], held[0][1], held[1][1]]
-        rows.append(line)
+    counter = choose(a.counter)
+    if counter is None:
+        print(f"SKIPPED: no instruction counter on this machine ({a.counter})")
+        return 1 if a.require else 0
+    asked = {}
 
-    json_rows = []
-    if a.json:
-        extra = [*a.compare_args, "--engine", "turbo"]
-        pairs = [("compact", a.json)] + ([("spaced", a.json_spaced)] if a.json_spaced else [])
-        hj = {p: count(counter, a.head, files, extra, head_env)["instructions"] for p, files in pairs}
-        bj = {p: count(counter, a.base, files, extra, {})["instructions"] for p, files in pairs} if a.base else {}
-        for p, _ in pairs:
-            line = [p, f"{hj[p]:,}", f"{hj[p] / hj['compact']:.2f}x"]
-            if a.base:
-                line += [f"{bj[p]:,}", f"{bj[p] / bj['compact']:.2f}x",
-                         *growth.cells(f"NDJSON {p}", hj[p], bj[p], counter)]
-            json_rows.append(line)
-        if "spaced" in hj and hj["spaced"] / hj["compact"] > a.max_spaced:
-            bad.append(f"NDJSON spaced: {hj['spaced'] / hj['compact']:.2f}x the instructions of the same rows "
-                       f"written compactly (bound {a.max_spaced:.2f}x)")
+    def ask(row, files, options, output=None):
+        """Lists a row to be counted."""
+        if row in asked:
+            ap.error(f"two pairs for one row, {row}: give one")
+        asked[row] = (files, options, output)
+        return row
 
-    parquet_rows = []
-    pages = [("dictionary", a.parquet), ("plain", a.parquet_plain)]
-    for kind, files in [(k, f) for k, f in pages if f]:
-        for eng in ("turbo", "auto"):
-            extra = [*a.compare_args, "--engine", eng]
-            h = count(counter, a.head, files, extra, head_env)["instructions"]
-            line = [kind, eng, f"{h:,}"]
-            if a.base:
-                b = count(counter, a.base, files, extra, {})["instructions"]
-                line += [f"{b:,}", *growth.cells(f"Parquet {kind} pages {eng}", h, b, counter)]
-            parquet_rows.append(line)
-
-    output_rows = []
+    engines = a.engines.split(",")
+    for eng in engines:
+        for size, files in (("small", a.small), ("large", a.large)):
+            ask(f"{eng} {size}", files, [*a.compare_args, "--engine", eng])
+    spacings = [(p, files) for p, files in (("compact", a.json), ("spaced", a.json_spaced)) if files]
+    for p, files in spacings:
+        ask(f"NDJSON {p}", files, [*a.compare_args, "--engine", "turbo"])
+    # Each line of the tables below: its first cells, and its row.
+    parquet, outputs, parts = [], [], []
+    for kind, files in (("dictionary", a.parquet), ("plain", a.parquet_plain)):
+        for eng in ("turbo", "auto") if files else ():
+            row = ask(f"Parquet {kind} pages {eng}", files, [*a.compare_args, "--engine", eng])
+            parquet.append(([kind, eng], row))
     out_args = shlex.split(a.output_args) if a.output_args is not None else a.compare_args
     cases = [(out, files, eng, []) for out, pairs in (("report", a.report), ("export", a.export))
              for files in pairs for eng in ("turbo", "auto")]
     if a.export_memory:
         cases.append(("export", a.export[0], "turbo", ["--memory", a.export_memory, "--threads", "4"]))
     for out, files, eng, more in cases:
-        extra = [*out_args, "--engine", eng, *more]
-        kind = out + (f" --memory {a.export_memory}" if more else "")
         fmt = {".csv": "CSV", ".parquet": "Parquet", ".ndjson": "NDJSON"}.get(
             os.path.splitext(files[0])[1].lower(), os.path.basename(files[0]))
-        h = count_output(counter, a.head, files, extra, head_env, out)["instructions"]
-        line = [kind, fmt, eng, f"{h:,}"]
-        if a.base:
-            b = count_output(counter, a.base, files, extra, {}, out)["instructions"]
-            row = f"{out} --memory" if more else out
-            line += [f"{b:,}", *growth.cells(f"{row} {fmt} {eng}", h, b, counter)]
-        output_rows.append(line)
-
-    parts_rows = []
+        row = ask(f"{out}{' --memory' if more else ''} {fmt} {eng}", files, [*out_args, "--engine", eng, *more], out)
+        outputs.append(([out + (f" --memory {a.export_memory}" if more else ""), fmt, eng], row))
     parts_args = shlex.split(a.parts_args) if a.parts_args is not None else a.compare_args
     for dirs in a.parts:
         fmt = parts_format(dirs[0])
-        extra = [*parts_args, "--engine", "auto"]
-        h = count(counter, a.head, dirs, extra, head_env)["instructions"]
-        line = [fmt, f"{h:,}"]
+        parts.append(([fmt], ask(f"parts {fmt}", dirs, [*parts_args, "--engine", "auto"])))
+    builds = [(a.head, head_env)] + ([(a.base, {})] if a.base else [])
+    counts = count_all(counter, builds, asked, a.jobs)
+
+    rows, bad = [], growth.bad
+    for eng in engines:
+        small, large = counts[f"{eng} small"], counts[f"{eng} large"]
+        ratio = large[0] / small[0]
+        line = [eng, f"{small[0]:,}", f"{large[0]:,}", f"{ratio:.2f}x"]
+        if ratio > a.max_ratio:
+            bad.append(f"{eng}: four times the rows cost {ratio:.2f}x the instructions (bound {a.max_ratio}x)")
         if a.base:
-            b = count(counter, a.base, dirs, extra, {})["instructions"]
-            line += [f"{b:,}", *growth.cells(f"parts {fmt}", h, b, counter)]
-        parts_rows.append(line)
+            held = [growth.cells(f"{eng} small", *small, counter), growth.cells(f"{eng} large", *large, counter)]
+            line += [f"{small[1]:,}", f"{large[1]:,}", held[0][0], held[1][0], held[0][1], held[1][1]]
+        rows.append(line)
+
+    json_rows = []
+    for p, _ in spacings:
+        line = [p]
+        for n, compact in zip(counts[f"NDJSON {p}"], counts["NDJSON compact"]):
+            line += [f"{n:,}", f"{n / compact:.2f}x"]
+        if a.base:
+            line += growth.cells(f"NDJSON {p}", *counts[f"NDJSON {p}"], counter)
+        json_rows.append(line)
+    if a.json_spaced:
+        spaced = counts["NDJSON spaced"][0] / counts["NDJSON compact"][0]
+        if spaced > a.max_spaced:
+            bad.append(f"NDJSON spaced: {spaced:.2f}x the instructions of the same rows "
+                       f"written compactly (bound {a.max_spaced:.2f}x)")
+
+    def lines(table):
+        return [[*first, *(f"{n:,}" for n in counts[row]),
+                 *(growth.cells(row, *counts[row], counter) if a.base else [])] for first, row in table]
+
+    parquet_rows, output_rows, parts_rows = lines(parquet), lines(outputs), lines(parts)
 
     cols = ["engine", "small", "large", "ratio"]
     if a.base:
