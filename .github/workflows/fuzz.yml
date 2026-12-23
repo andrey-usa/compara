@@ -9,9 +9,9 @@ name: fuzz
 on:
   push:
     branches: [next]
-    paths: ["fuzz/**", "src/**", "Cargo.lock", ".github/workflows/fuzz.yml"]
+    paths: ["fuzz/**", "tests/damage/**", "src/**", "Cargo.lock", ".github/workflows/fuzz.yml"]
   pull_request:
-    paths: ["fuzz/**", "src/**", "Cargo.lock", ".github/workflows/fuzz.yml"]
+    paths: ["fuzz/**", "tests/damage/**", "src/**", "Cargo.lock", ".github/workflows/fuzz.yml"]
   schedule: [{cron: "0 3 * * *"}]
   workflow_dispatch:
     inputs:
