@@ -2732,10 +2732,12 @@ impl Capped {
         self.end_diffs()
     }
 
-    /// A row given as its cells' text, held whatever the cap and not
-    /// counted: an added or removed row's every cell, or a changed row's key.
+    /// A row given as its cells' text, at most `most` bytes between them, held
+    /// whatever the cap and not counted: an added or removed row's every cell,
+    /// or a changed row's key.
     pub(crate) fn hold_text<'a>(
         &mut self,
+        most: usize,
         cells: impl Iterator<Item = Option<&'a str>> + Clone,
     ) -> Result<()> {
         let bytes = || {
@@ -2747,7 +2749,8 @@ impl Capped {
         if !self.admit(bytes) {
             return Ok(());
         }
-        self.hold_cells(cells)
+        debug_assert!(cells.clone().flatten().map(str::len).sum::<usize>() <= most);
+        self.hold_cells_of(most, cells)
     }
 
     /// A row given as its cells' text, unweighed, read
@@ -2757,6 +2760,17 @@ impl Capped {
         cells: impl Iterator<Item = Option<&'a str>> + Clone,
     ) -> Result<()> {
         let text = cells.clone().flatten().map(str::len).sum::<usize>();
+        self.hold_cells_of(text, cells)
+    }
+
+    /// [`Capped::hold_cells`] of at most `text` bytes of text between them,
+    /// for a caller that has their number: summing it reads every cell once
+    /// more than copying them does.
+    fn hold_cells_of<'a>(
+        &mut self,
+        text: usize,
+        cells: impl Iterator<Item = Option<&'a str>>,
+    ) -> Result<()> {
         if !self.rows.try_room(text) {
             let ends = self.rows.width() * 4;
             return Err(self.refusal(self.rows.bytes() + text + ends + 8));
@@ -3053,7 +3067,7 @@ impl RowList {
     /// The thread's list that holds row `r`, and which of its rows it is: a
     /// shift where the rows are read in an order of their own ([`KeyOrder`]),
     /// a search among the threads where they are read as held.
-    #[inline]
+    #[inline(always)]
     fn place(&self, r: usize) -> (&Capped, usize) {
         let (list, at) = match &self.order {
             Some(order) => order.row(r),
@@ -3547,7 +3561,9 @@ mod tests {
                         Capped::changed(1000, key_size),
                     );
                     for &i in part {
-                        a.hold_text(rows[i].iter().map(Option::as_deref)).unwrap();
+                        let cells = rows[i].iter().map(Option::as_deref);
+                        let text = cells.clone().flatten().map(str::len).sum();
+                        a.hold_text(text, cells).unwrap();
                         let d = diffs(i);
                         c.hold_changed_text(
                             rows[i][..key_size].iter().map(Option::as_deref),

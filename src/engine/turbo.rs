@@ -5052,7 +5052,7 @@ fn join_tail(
         |p, list, text| {
             text.clear();
             text.push_side(a, ai, kept, true, p.row, opt)?;
-            list.hold_text(text.cells(0, a.width))
+            list.hold_text(text.text.len(), text.cells(0, a.width))
         },
     )?;
     let mut added_rows = pack_rows(
@@ -5062,7 +5062,7 @@ fn join_tail(
         |p, list, text| {
             text.clear();
             text.push_side(b, bi, kept, false, p.row, opt)?;
-            list.hold_text(text.cells(0, b.width))
+            list.hold_text(text.text.len(), text.cells(0, b.width))
         },
     )?;
     // A changed row is shown as its key and the cells that differ, and only
