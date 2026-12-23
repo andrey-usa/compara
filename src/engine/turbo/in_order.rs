@@ -294,6 +294,7 @@ mod tests {
 
     #[test]
     fn the_rows_come_in_order_and_no_more_are_held_than_the_most() {
+        const PAST: usize = 10_200;
         for threads in [1, 2, 3, 4, 16] {
             for rows in [0, 1, 2, 511, 512, 513, 20_000] {
                 for bound in [None, Some(100_000), Some(1 << 20)] {
@@ -327,10 +328,14 @@ mod tests {
                         assert!(!run.is_empty());
                         next = run.end;
                         // Room is given back: past half the rows the threads
-                        // still make some, not the taker alone.
-                        if threads > 1 && bound != Some(100_000) && run.contains(&12_000) {
+                        // still make some, not the taker alone. Waited for
+                        // where no run near is longer than its share, so the
+                        // next one has room: among the rows of 300,000 the
+                        // taker's own runs can fill it, and it would wait
+                        // here for a run that waits for it.
+                        if threads > 1 && bound != Some(100_000) && run.contains(&PAST) {
                             let since = std::time::Instant::now();
-                            while theirs.load(Ordering::SeqCst) <= 12_000 {
+                            while theirs.load(Ordering::SeqCst) <= PAST {
                                 assert!(since.elapsed().as_secs() < 20, "the taker makes all");
                                 std::thread::sleep(std::time::Duration::from_micros(100));
                             }
