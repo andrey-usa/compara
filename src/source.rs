@@ -184,7 +184,7 @@ pub fn is_remote(spec: &str) -> bool {
 /// reads them, and how many partition columns their paths add; `None` for a
 /// spec that is none of these. For [`crate::memory::estimated_need`].
 pub fn local_parts(spec: &str) -> Result<Option<(Vec<PathBuf>, usize)>> {
-    let Some((files, _)) = many::local_files(spec)? else {
+    let Some((files, ..)) = many::local_files(spec)? else {
         return Ok(None);
     };
     let partitions = many::table_partitions(files.iter().map(|f| f.0.as_str()))?
@@ -383,8 +383,8 @@ impl Source {
                 Some(source) => source,
                 None => return Ok(None),
             }
-        } else if let Some((files, note)) = many::local_files(spec)? {
-            Source::local_many(spec, files, &note)?
+        } else if let Some((files, note, bytes)) = many::local_files(spec)? {
+            Source::local_many(spec, files, &note, bytes)?
         } else {
             let path = PathBuf::from(spec);
             let meta = std::fs::metadata(&path)
@@ -497,8 +497,14 @@ impl Source {
         e.map_message(|msg| map_part_lines(msg, &path, &parts))
     }
 
-    /// The files of a local directory or glob, in path order, as one.
-    fn local_many(spec: &str, files: Vec<(String, PathBuf)>, note: &str) -> Result<Source> {
+    /// The files of a local directory or glob, in path order, as one: `bytes`
+    /// together, when they were listed.
+    fn local_many(
+        spec: &str,
+        files: Vec<(String, PathBuf)>,
+        note: &str,
+        bytes: u64,
+    ) -> Result<Source> {
         let started = Instant::now();
         let (mut combined, temp) = many::Combined::new()?;
         let partitions = many::table_partitions(files.iter().map(|f| f.0.as_str()))?;
@@ -514,15 +520,10 @@ impl Source {
             held: None,
             parts: Vec::new(),
         };
-        let total: u64 = files
-            .iter()
-            .map(|f| std::fs::metadata(&f.1).map(|m| m.len()).unwrap_or(0))
-            .sum();
-        room_for(total, spec)?;
+        room_for(bytes, spec)?;
         for (i, (_, file)) in files.iter().enumerate() {
-            source.stored += std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
             let values = partitions.as_ref().map_or(&[][..], |p| &p.1[i][..]);
-            combined.append_file(&file.display().to_string(), file, values)?;
+            source.stored += combined.append_file(&file.display().to_string(), file, values)?;
         }
         combined.finish()?;
         source.parts = combined.part_starts();
@@ -810,8 +811,8 @@ mod memfd {
 /// part of a directory, a glob or a prefix are both read through this, a part
 /// by its own size. The refusal is the error of the read that passes the
 /// bound, before its bytes are handed on ([`refusal_or`]).
-struct Expanded {
-    decoder: Box<dyn Read>,
+struct Expanded<'a> {
+    decoder: Box<dyn Read + 'a>,
     /// What messages call the input.
     name: String,
     /// The compressed bytes the decoder has taken.
@@ -821,9 +822,13 @@ struct Expanded {
     floor: u64,
 }
 
-impl Expanded {
+impl<'a> Expanded<'a> {
     /// The `kind` ("gzip" or "zstd") input `name`, read from `input`.
-    fn new(kind: &str, input: Buffered<File>, name: &str) -> std::io::Result<Expanded> {
+    fn new(
+        kind: &str,
+        input: impl std::io::BufRead + 'a,
+        name: &str,
+    ) -> std::io::Result<Expanded<'a>> {
         let read = std::rc::Rc::new(std::cell::Cell::new(0u64));
         let input = Counted(input, read.clone());
         Ok(Expanded {
@@ -840,7 +845,7 @@ impl Expanded {
     }
 }
 
-impl Read for Expanded {
+impl Read for Expanded<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.decoder.read(buf)?;
         self.written += n as u64;

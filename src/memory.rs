@@ -2297,55 +2297,87 @@ pub fn release_free() {
     }
 }
 
-/// [`write_behind`] in a `Write`: every [`WriteBehind::STRETCH`] bytes, the
-/// stretch is handed to the disk and the one before it waited for.
-pub struct WriteBehind {
-    file: std::fs::File,
+/// How much of a file written from its start to its end has been handed to
+/// the disk ([`write_behind`]): every `stretch` bytes, the stretch is, and
+/// the one before it waited for.
+pub struct HandedOver {
+    stretch: u64,
     written: u64,
     started: u64,
     previous: Option<(u64, u64)>,
 }
 
-impl WriteBehind {
-    const STRETCH: u64 = 16 << 20;
-
-    pub fn new(file: std::fs::File) -> Self {
-        Self::at(file, 0)
-    }
-
-    /// For a file whose position is `offset`, as one appended to is.
-    pub fn at(file: std::fs::File, offset: u64) -> Self {
-        WriteBehind {
-            file,
+impl HandedOver {
+    /// Of a file written from `offset` on.
+    pub fn at(offset: u64, stretch: u64) -> Self {
+        HandedOver {
+            stretch,
             written: offset,
             started: offset,
             previous: None,
         }
     }
 
-    fn hand_over(&mut self) {
+    /// `n` bytes more were written to `file`.
+    pub fn wrote(&mut self, file: &std::fs::File, n: u64) {
+        self.written += n;
+        if self.written - self.started >= self.stretch {
+            self.rest(file);
+        }
+    }
+
+    /// `n` bytes more were written to `file`, by the kernel in one go: from a
+    /// stretch on they are waited for with what was handed over before them,
+    /// rather than left in flight beside as many more.
+    pub fn copied(&mut self, file: &std::fs::File, n: u64) {
+        self.written += n;
         let len = self.written - self.started;
-        write_behind(&self.file, self.started, len, self.previous);
-        self.previous = Some((self.started, len));
-        self.started = self.written;
+        if len >= self.stretch {
+            let from = self.previous.take().map_or(self.started, |(at, _)| at);
+            let all = Some((from, self.written - from));
+            write_behind(file, self.started, len, all);
+            self.started = self.written;
+        }
+    }
+
+    /// Hands over what was written since the last stretch, if anything.
+    pub fn rest(&mut self, file: &std::fs::File) {
+        let len = self.written - self.started;
+        if len > 0 {
+            write_behind(file, self.started, len, self.previous);
+            self.previous = Some((self.started, len));
+            self.started = self.written;
+        }
+    }
+}
+
+/// [`write_behind`] in a `Write`, by [`HandedOver`], 16 MB at a time.
+pub struct WriteBehind {
+    file: std::fs::File,
+    handed: HandedOver,
+}
+
+impl WriteBehind {
+    const STRETCH: u64 = 16 << 20;
+
+    pub fn new(file: std::fs::File) -> Self {
+        WriteBehind {
+            file,
+            handed: HandedOver::at(0, Self::STRETCH),
+        }
     }
 }
 
 impl std::io::Write for WriteBehind {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.file.write(buf)?;
-        self.written += n as u64;
-        if self.written - self.started >= Self::STRETCH {
-            self.hand_over();
-        }
+        self.handed.wrote(&self.file, n as u64);
         Ok(n)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.file.flush()?;
-        if self.written > self.started {
-            self.hand_over();
-        }
+        self.handed.rest(&self.file);
         Ok(())
     }
 }

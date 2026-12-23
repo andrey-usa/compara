@@ -31,9 +31,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::ledger::{Claim, Claimed, write_failed};
+use super::ledger::{Claim, write_failed};
 use super::{Expanded, Temp, human, read_up_to, refusal_or, temp_file};
-use crate::buffered::{Buffered, Flushed};
+use crate::buffered::Buffered;
 use crate::error::{Error, Result};
 
 /// Whether `s` holds a glob character.
@@ -438,9 +438,9 @@ pub(crate) fn table_partitions<'a>(
 
 /// The files a local directory or glob names, in path order; `None` for a
 /// spec that is neither, read as one file.
-/// Local parts with what to say about them: the Delta version they are, or
-/// nothing.
-pub(super) type LocalParts = (Vec<(String, PathBuf)>, String);
+/// Local parts with what to say about them, the Delta version they are or
+/// nothing, and the bytes they hold together.
+pub(super) type LocalParts = (Vec<(String, PathBuf)>, String, u64);
 
 pub(super) fn local_files(spec: &str) -> Result<Option<LocalParts>> {
     let (table, version) = super::delta::split_version(spec);
@@ -482,6 +482,7 @@ pub(super) fn local_files(spec: &str) -> Result<Option<LocalParts>> {
     }
     // Sorted out in place: a second list would be as long as the first.
     let mut kept = 0;
+    let mut bytes = 0u64;
     for i in 0..found.len() {
         let (relative, full) = &found[i];
         let keep = match &glob {
@@ -500,6 +501,7 @@ pub(super) fn local_files(spec: &str) -> Result<Option<LocalParts>> {
             Ok(m) if m.len() > 0 => {
                 found.swap(kept, i);
                 kept += 1;
+                bytes = bytes.saturating_add(m.len());
             }
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(Error::new(format!("cannot read {}: {e}", full.display())));
@@ -516,7 +518,7 @@ pub(super) fn local_files(spec: &str) -> Result<Option<LocalParts>> {
     }
     // In place too: a stable sort takes half the list again.
     found.sort_unstable();
-    Ok(Some((found, String::new())))
+    Ok(Some((found, String::new(), bytes)))
 }
 
 /// `name` below `dir`, in a buffer of its length: [`Path::join`]'s may be twice
@@ -550,18 +552,20 @@ fn delta_files(spec: &str, table: &Path, log: &Path, version: Option<u64>) -> Re
     };
     let listed = super::delta::replay(&plan, &mut read, spec)?;
     let mut files = crate::alloc::sized(listed.len(), crate::alloc::FILES)?;
+    let mut bytes = 0u64;
     for relative in listed {
         room.take(table.as_os_str().len() + 1 + relative.len())?;
         let full = joined(table, Path::new(&relative));
-        if !full.is_file() {
+        let Some(m) = std::fs::metadata(&full).ok().filter(|m| m.is_file()) else {
             return Err(Error::new(format!(
                 "{spec}: version {} names {relative}, which is no longer there (vacuumed?)",
                 plan.version
             )));
-        }
+        };
+        bytes = bytes.saturating_add(m.len());
         files.push((relative, full));
     }
-    Ok((files, format!(", Delta version {}", plan.version)))
+    Ok((files, format!(", Delta version {}", plan.version), bytes))
 }
 
 /// The most directories a walk goes down below its root. Partition
@@ -1043,9 +1047,204 @@ fn bare_header(h: &[u8]) -> &[u8] {
     h.strip_suffix(b"\r").unwrap_or(h)
 }
 
+/// How much of a part is read at first, to tell its format and its header.
+const HEAD: usize = 64 << 10;
+
 /// The most of a text part read to find its header: a part with no line
 /// ending in its first 16 MB has the window taken for its header.
 const HEADER_WINDOW: u64 = 16 << 20;
+
+/// The largest part read whole into the [`Tail`]'s buffer, checked and
+/// blanked there: a larger one is copied by the kernel.
+const SMALL_PART: usize = 64 << 10;
+
+/// How much of the joined file is handed to the disk at a time
+/// ([`crate::memory::HandedOver`]): two of these are in flight at most, and
+/// both sides are joined at once.
+const HANDED: u64 = 4 << 20;
+
+/// The joined file as it is appended to: its last bytes are held in a buffer
+/// and written together.
+///
+/// A part of a kilobyte written by itself took nine calls on the joined file
+/// (its position set, its descriptor copied, the copy, the header read back
+/// and blanked, the last byte read back), two buffers of a megabyte cleared
+/// where it was compressed or partitioned, and in a container near its heap
+/// limit a wait for the disk. Here a part that fits is read into the buffer
+/// and nothing else is asked of the joined file until the buffer is full.
+///
+/// Every write is at an offset, so the file's position, which its other
+/// descriptors share, is nobody's but the kernel copy's, which sets it.
+struct Tail {
+    file: File,
+    claim: Arc<Claim>,
+    /// The bytes from `at` on that the file does not have yet, the first
+    /// `len` of `buf`.
+    buf: Box<[u8]>,
+    len: usize,
+    at: u64,
+    handed: crate::memory::HandedOver,
+}
+
+impl Tail {
+    /// Twice the largest part read into it, so that a buffer that has no room
+    /// for one is at least half full when it is written.
+    const SIZE: usize = 2 * SMALL_PART;
+
+    fn new(file: File, claim: Arc<Claim>) -> Result<Tail> {
+        let buf = crate::alloc::filled(0u8, Self::SIZE, "the buffer the parts are joined through")?;
+        Ok(Tail {
+            file,
+            claim,
+            buf: buf.into_boxed_slice(),
+            len: 0,
+            at: 0,
+            handed: crate::memory::HandedOver::at(0, HANDED),
+        })
+    }
+
+    /// Where the next byte appended goes.
+    fn end(&self) -> u64 {
+        self.at + self.len as u64
+    }
+
+    /// `len` bytes at the end left to be written by someone else, before
+    /// anything is appended.
+    #[cfg_attr(not(feature = "cloud"), allow(dead_code))]
+    fn skip(&mut self, len: u64) {
+        debug_assert_eq!(self.len, 0, "bytes held would be written past the room left");
+        self.at += len;
+        self.handed = crate::memory::HandedOver::at(self.at, HANDED);
+    }
+
+    /// Writes what is held, taken first from the claim for `what`.
+    fn write_out(&mut self, what: &str) -> Result<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let n = self.len as u64;
+        self.claim.take(n, what)?;
+        write_at(&self.file, &self.buf[..self.len], self.at)
+            .map_err(|e| e.context(format!("{what}: ")))?;
+        self.at += n;
+        self.len = 0;
+        self.handed.wrote(&self.file, n);
+        Ok(())
+    }
+
+    /// Appends `bytes`, of `what`.
+    #[inline]
+    fn append(&mut self, bytes: &[u8], what: &str) -> Result<()> {
+        let end = self.len + bytes.len();
+        if end > self.buf.len() {
+            return self.append_past(bytes, what);
+        }
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+
+    /// [`Tail::append`] of what does not fit beside what is held.
+    #[cold]
+    #[inline(never)]
+    fn append_past(&mut self, mut bytes: &[u8], what: &str) -> Result<()> {
+        while !bytes.is_empty() {
+            if self.len == self.buf.len() {
+                self.write_out(what)?;
+            }
+            let n = bytes.len().min(self.buf.len() - self.len);
+            self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+            self.len += n;
+            bytes = &bytes[n..];
+        }
+        Ok(())
+    }
+
+    /// All of `from`, `what`, read into the buffer and written as it fills;
+    /// the bytes appended.
+    fn append_from(&mut self, from: &mut dyn Read, what: &str) -> Result<u64> {
+        let mut copied = 0u64;
+        loop {
+            if self.len == self.buf.len() {
+                self.write_out(what)?;
+            }
+            match from.read(&mut self.buf[self.len..]) {
+                Ok(0) => return Ok(copied),
+                Ok(n) => {
+                    self.len += n;
+                    copied += n as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    return Err(refusal_or(e, |e| {
+                        Error::new(format!("cannot read {what}: {e}"))
+                    }));
+                }
+            }
+        }
+    }
+
+    /// `input`, the file of `what`, whole in the buffer after what is held,
+    /// not yet appended: its bytes, or `None`, with `input` at its start
+    /// again, where it is more than [`SMALL_PART`].
+    fn read_small(&mut self, input: &mut File, what: &str) -> Result<Option<usize>> {
+        if self.buf.len() - self.len <= SMALL_PART {
+            self.write_out(what)?;
+        }
+        let n = read_up_to(input, &mut self.buf[self.len..][..SMALL_PART + 1])?;
+        if n > SMALL_PART {
+            input.seek(SeekFrom::Start(0))?;
+            return Ok(None);
+        }
+        Ok(Some(n))
+    }
+
+    /// Appends the local file `input`, `size` bytes when it was opened, by
+    /// the kernel where it can; the bytes appended.
+    fn copy(&mut self, input: &mut File, size: u64, what: &str) -> Result<u64> {
+        self.write_out(what)?;
+        self.file.seek(SeekFrom::Start(self.at))?;
+        let n = copy_plain(input, &mut self.file, size, &self.claim, what)
+            .map_err(|e| refusal_or(e, |e| Error::new(format!("cannot read {what}: {e}"))))?;
+        self.at += n;
+        self.handed.copied(&self.file, n);
+        Ok(n)
+    }
+
+    /// The bytes at `at` of the joined file, held here or not.
+    fn read_at(&self, buf: &mut [u8], at: u64) -> Result<()> {
+        let (before, held) = buf.split_at_mut(self.before(buf.len(), at));
+        if !before.is_empty() {
+            read_at(&self.file, before, at)?;
+        }
+        if !held.is_empty() {
+            let from = (at + before.len() as u64 - self.at) as usize;
+            let there = self.buf[..self.len].get(from..from + held.len());
+            held.copy_from_slice(
+                there.ok_or_else(|| Error::new("unexpected end of a temporary file"))?,
+            );
+        }
+        Ok(())
+    }
+
+    /// Writes `bytes` over those at `at` of the joined file, held here or not.
+    fn write_over(&mut self, bytes: &[u8], at: u64) -> Result<()> {
+        let (before, held) = bytes.split_at(self.before(bytes.len(), at));
+        if !before.is_empty() {
+            write_at(&self.file, before, at)?;
+        }
+        if !held.is_empty() {
+            let from = (at + before.len() as u64 - self.at) as usize;
+            self.buf[..self.len][from..from + held.len()].copy_from_slice(held);
+        }
+        Ok(())
+    }
+
+    /// Of `len` bytes at `at`, how many lie before those held.
+    fn before(&self, len: usize, at: u64) -> usize {
+        self.at.saturating_sub(at).min(len as u64) as usize
+    }
+}
 
 /// The one file the parts become, written in part order.
 pub(crate) struct Combined {
@@ -1054,8 +1253,12 @@ pub(crate) struct Combined {
     /// The file's claim on the temporary directory's room: every byte that
     /// is written past what a download took is taken here first.
     pub(super) claim: Arc<Claim>,
-    /// Where the next appended part goes.
-    end: u64,
+    /// The file's end, where the next appended part goes.
+    tail: Tail,
+    /// The start of the part being taken in, and a small part that is
+    /// expanded or rewritten: kept from part to part.
+    head: Vec<u8>,
+    small: Vec<u8>,
     kind: Option<Kind>,
     first: String,
     header: Option<Vec<u8>>,
@@ -1083,9 +1286,11 @@ impl Combined {
         let (temp, file) = temp_file("combined")?;
         let combined = Combined {
             path: temp.path().to_path_buf(),
+            tail: Tail::new(file.try_clone()?, temp.claim().clone())?,
             file,
             claim: temp.claim().clone(),
-            end: 0,
+            head: Vec::new(),
+            small: Vec::new(),
             kind: None,
             first: String::new(),
             header: None,
@@ -1113,69 +1318,104 @@ impl Combined {
     /// else (a download); where it starts.
     #[cfg_attr(not(feature = "cloud"), allow(dead_code))]
     pub(crate) fn reserve(&mut self, len: u64) -> u64 {
-        let at = self.end;
-        self.end += len;
+        let at = self.tail.end();
+        self.tail.skip(len);
         at
     }
 
     #[cfg_attr(not(feature = "cloud"), allow(dead_code))]
     pub(crate) fn end(&self) -> u64 {
-        self.end
+        self.tail.end()
     }
 
     /// Appends a local part, decompressing a gzip or zstd one; `values` are
-    /// its partition values, one per [`Combined::set_partitions`] name.
-    pub(crate) fn append_file(&mut self, name: &str, path: &Path, values: &[String]) -> Result<()> {
+    /// its partition values, one per [`Combined::set_partitions`] name. The
+    /// bytes the part holds where it is.
+    pub(crate) fn append_file(
+        &mut self,
+        name: &str,
+        path: &Path,
+        values: &[String],
+    ) -> Result<u64> {
         self.room.renew()?;
-        let mut input =
-            super::open_input(path).map_err(|e| Error::new(format!("cannot read {name}: {e}")))?;
+        let cannot = |e: std::io::Error| Error::new(format!("cannot read {name}: {e}"));
+        let mut input = super::open_input(path).map_err(cannot)?;
+        let stored = input.metadata().map_err(cannot)?.len();
+        if stored <= SMALL_PART as u64
+            && let Some(n) = self.tail.read_small(&mut input, name)?
+        {
+            self.append_small(name, n, values)?;
+            return Ok(stored);
+        }
         let mut head = [0u8; 6];
         let n = read_up_to(&mut input, &mut head)?;
         if n == 0 {
-            return Ok(());
+            return Ok(stored);
         }
         input.seek(SeekFrom::Start(0))?;
-        let base = self.end;
-        self.file.seek(SeekFrom::Start(base))?;
-        let out = self.file.try_clone()?;
-        if self.has_partitions() && !head[..n].starts_with(b"PAR1") {
-            // Text with its partition values added to every row as it is
-            // copied: the one case that rewrites a part rather than copying it.
-            let reader: Box<dyn Read> = match compression(&head[..n]) {
+        let base = self.tail.end();
+        let kind = known_compression(&head[..n], name)?;
+        // Text with its partition values added to every row as it is copied:
+        // the one case that rewrites a part rather than copying it.
+        let rewritten = self.has_partitions() && !head[..n].starts_with(b"PAR1");
+        let written = if rewritten {
+            let reader: Box<dyn Read> = match kind {
                 None => Box::new(input),
-                Some(kind @ ("gzip" | "zstd")) => Box::new(decoder(kind, input, name)?),
-                Some(other) => {
-                    return Err(Error::new(format!(
-                        "{name} is {other}-compressed, which is not read here; gzip and zstd are"
-                    )));
-                }
+                Some(kind) => Box::new(decoder(kind, compressed(kind, input, name)?, name)?),
             };
-            let written = self.with_partitions(name, reader, out, base, values)?;
-            self.end = base + written;
-            return self.placed(name, base, written, false, values);
+            // The buffer is taken with a check too: the other side's part is
+            // copied on a thread of its own, and when its line took the heap,
+            // a `BufReader`'s megabyte here aborted the run.
+            let what = format!("the buffer {name} is read through");
+            self.with_partitions(name, Buffered::new(reader, 1 << 20, &what)?, values)?
+        } else if let Some(kind) = kind {
+            let input = compressed(kind, input, name)?;
+            self.tail
+                .append_from(&mut decoder(kind, input, name)?, name)?
+        } else {
+            self.tail.copy(&mut input, stored, name)?
+        };
+        self.placed(name, base, written, false, values)?;
+        Ok(stored)
+    }
+
+    /// [`Combined::append_file`] of a part whose `n` bytes [`Tail::read_small`]
+    /// put after those held.
+    fn append_small(&mut self, name: &str, n: usize, values: &[String]) -> Result<()> {
+        if n == 0 {
+            return Ok(());
         }
-        let written = match compression(&head[..n]) {
-            None => copy_plain(&mut input, &mut self.file, &self.claim, name)
-                .inspect(|&n| {
-                    crate::memory::write_behind(&self.file, base, n, Some((base, n)));
-                })
-                .map_err(|e| refusal_or(e, |e| Error::new(format!("cannot read {name}: {e}"))))?,
-            Some(kind @ ("gzip" | "zstd")) => {
-                let out =
-                    Claimed::new(crate::memory::WriteBehind::at(out, base), &self.claim, name);
-                copy_buffered(&mut decoder(kind, input, name)?, out, name)?
-            }
-            Some(other) => {
-                return Err(Error::new(format!(
-                    "{name} is {other}-compressed, which is not read here; gzip and zstd are"
-                )));
+        let base = self.tail.end();
+        let part = &self.tail.buf[self.tail.len..][..n];
+        let kind = known_compression(part, name)?;
+        let rewritten = self.has_partitions() && !part.starts_with(b"PAR1");
+        if kind.is_none() && !rewritten {
+            self.tail.len += n;
+            return self.placed(name, base, n as u64, false, values);
+        }
+        // Read from a copy: what it becomes goes where it is.
+        let mut small = std::mem::take(&mut self.small);
+        small.clear();
+        crate::alloc::grow(&mut small, n, "the buffer a part is read from")?;
+        small.extend_from_slice(part);
+        let written = match kind {
+            None => self.with_partitions(name, &small[..], values)?,
+            Some(kind) => {
+                let mut expanded = decoder(kind, &small[..], name)?;
+                if rewritten {
+                    let what = format!("the buffer {name} is read through");
+                    let reader = Buffered::new(expanded, SMALL_PART, &what)?;
+                    self.with_partitions(name, reader, values)?
+                } else {
+                    self.tail.append_from(&mut expanded, name)?
+                }
             }
         };
-        self.end = base + written;
+        self.small = small;
         self.placed(name, base, written, false, values)
     }
 
-    /// Copies a text part to `out` at `base`, each row given the partition
+    /// Appends the text part `input` reads, each row given the partition
     /// values as fields of its own -- the header the names -- minding quoted
     /// fields that hold newlines; a JSON row gets them as its last members
     /// (see [`JsonRows`]). The bytes written.
@@ -1192,28 +1432,13 @@ impl Combined {
     fn with_partitions(
         &mut self,
         name: &str,
-        input: Box<dyn Read>,
-        out: File,
-        base: u64,
+        mut input: impl std::io::BufRead,
         values: &[String],
     ) -> Result<u64> {
         let cannot =
             |e: std::io::Error| refusal_or(e, |e| Error::new(format!("cannot read {name}: {e}")));
-        // The buffers are taken with a check too: the other side's part is
-        // copied on a thread of its own, and when its line took the heap, a
-        // `BufReader`'s or `BufWriter`'s megabyte here aborted the run.
-        let mut input = Buffered::new(
-            input,
-            1 << 20,
-            &format!("the buffer {name} is read through"),
-        )?;
-        let mut w = Flushed::new(
-            Claimed::new(crate::memory::WriteBehind::at(out, base), &self.claim, name),
-            1 << 20,
-            &format!("the buffer {name} is copied through"),
-        )?;
         let mut line = Vec::with_capacity(4096);
-        let mut written = 0u64;
+        let base = self.tail.end();
         let mut first = true;
         let mut quoted = false;
         let mut delimiter = b',';
@@ -1234,10 +1459,8 @@ impl Combined {
         let mut closes: Vec<(usize, bool)> = Vec::new();
         // What a JSON row gets before its closing brace.
         let members = json_members(&self.partitions, values);
-        let mut put = |w: &mut dyn Write, bytes: &[u8]| -> std::io::Result<()> {
-            written += bytes.len() as u64;
-            w.write_all(bytes)
-        };
+        let tail = &mut self.tail;
+        let mut put = |bytes: &[u8]| tail.append(bytes, name);
         // A part whose first line ends in a carriage return alone is read by
         // lines that end in either, as the `csv` crate's readers take it. Read
         // to a line feed alone, such a part was one line, held whole with a
@@ -1297,14 +1520,14 @@ impl Combined {
                             None => take.push(i),
                         }
                     }
-                    put(&mut w, body).map_err(cannot)?;
+                    put(body)?;
                     for &i in &take {
-                        put(&mut w, &[delimiter]).map_err(cannot)?;
-                        put(&mut w, &field(&self.partitions[i], delimiter)).map_err(cannot)?;
+                        put(&[delimiter])?;
+                        put(&field(&self.partitions[i], delimiter))?;
                         appended.push(delimiter);
                         appended.extend_from_slice(&field(&values[i], delimiter));
                     }
-                    put(&mut w, ending).map_err(cannot)?;
+                    put(ending)?;
                     continue;
                 }
             }
@@ -1315,17 +1538,17 @@ impl Combined {
                 let mut from = 0;
                 rows.walk(body, &mut closes, &what)?;
                 for &(at, filled) in &closes {
-                    put(&mut w, &body[from..at]).map_err(cannot)?;
+                    put(&body[from..at])?;
                     if !members.is_empty() {
                         if filled {
-                            put(&mut w, b",").map_err(cannot)?;
+                            put(b",")?;
                         }
-                        put(&mut w, &members).map_err(cannot)?;
+                        put(&members)?;
                     }
                     from = at;
                 }
-                put(&mut w, &body[from..]).map_err(cannot)?;
-                put(&mut w, ending).map_err(cannot)?;
+                put(&body[from..])?;
+                put(ending)?;
                 continue;
             }
             quoted ^= quote_open(body);
@@ -1333,7 +1556,7 @@ impl Combined {
             // not a row and gets nothing.
             let row_ends = !quoted && !body.is_empty() && body != b"\r";
             if replace.is_empty() {
-                put(&mut w, body).map_err(cannot)?;
+                put(body)?;
             } else if quoted {
                 // The record goes on past this line.
                 crate::alloc::room(&mut record, body.len() + ending.len(), &what)?;
@@ -1346,35 +1569,33 @@ impl Combined {
                 if row_ends {
                     field_spans(&record, delimiter, &mut spans, &fields)?;
                     put_replaced(
-                        &mut |b| put(&mut w, b),
+                        &mut put,
                         &record,
                         &spans,
                         delimiter,
                         &replace,
                         values,
-                    )
-                    .map_err(cannot)?;
+                    )?;
                 } else {
-                    put(&mut w, &record).map_err(cannot)?;
+                    put(&record)?;
                 }
                 record.clear();
             }
             if row_ends && !appended.is_empty() {
-                put(&mut w, &appended).map_err(cannot)?;
+                put(&appended)?;
             }
-            put(&mut w, ending).map_err(cannot)?;
+            put(ending)?;
         }
         // A quote left open at the end: copied as it is, for the reader to
         // refuse with its line.
-        put(&mut w, &record).map_err(cannot)?;
+        put(&record)?;
         if let Some((line, text)) = rows.unclosed() {
             return Err(Error::input(format!(
                 "{name}: line {line} ({text:?}) opens a row that the part ends inside: a brace \
                  or bracket is missing, or a string is left open; check it with jq empty {name}"
             )));
         }
-        w.flush().map_err(cannot)?;
-        Ok(written)
+        Ok(self.tail.end() - base)
     }
 
     /// Writes `bytes` at `at` that `name` adds to the file.
@@ -1383,10 +1604,7 @@ impl Combined {
         write_at(&self.file, bytes, at).map_err(|e| e.context(format!("{name}: ")))
     }
 
-    /// Takes in a part that is in place at `base`, `len` bytes, the byte after
-    /// it reserved for a newline when `spare`: checks it is what the parts
-    /// before it were, and for text blanks out its header and ends its last
-    /// line. `values` are its partition values.
+    /// [`Combined::take_in`], through the buffer kept from part to part.
     pub(crate) fn placed(
         &mut self,
         name: &str,
@@ -1394,6 +1612,29 @@ impl Combined {
         len: u64,
         spare: bool,
         values: &[String],
+    ) -> Result<()> {
+        let mut head = std::mem::take(&mut self.head);
+        self.take_in(name, base, len, spare, values, &mut head)?;
+        // One that grew to a long header's length is not kept.
+        if head.capacity() <= HEAD {
+            self.head = head;
+        }
+        Ok(())
+    }
+
+    /// Takes in a part that is in place at `base`, `len` bytes, the byte after
+    /// it reserved for a newline when `spare`: checks it is what the parts
+    /// before it were, and for text blanks out its header and ends its last
+    /// line. `values` are its partition values, and `head` is a buffer for the
+    /// part's start.
+    fn take_in(
+        &mut self,
+        name: &str,
+        base: u64,
+        len: u64,
+        spare: bool,
+        values: &[String],
+        head: &mut Vec<u8>,
     ) -> Result<()> {
         if len == 0 {
             if spare {
@@ -1405,9 +1646,12 @@ impl Combined {
         let start = (name.to_string(), base);
         crate::alloc::push(&mut self.starts, start, crate::alloc::FILES)?;
         let what = format!("the header of {name}");
-        let mut head = crate::alloc::filled(0u8, len.min(64 << 10) as usize, &what)?;
-        read_at(&self.file, &mut head, base)?;
-        if let Some(c) = compression(&head) {
+        let window = len.min(HEAD as u64) as usize;
+        head.clear();
+        crate::alloc::grow(head, window, &what)?;
+        head.resize(window, 0);
+        self.tail.read_at(head, base)?;
+        if let Some(c) = compression(head) {
             return Err(Error::new(format!(
                 "{name} is {c}-compressed though its name does not say so; name it .gz or \
                  .zst, or decompress it"
@@ -1418,7 +1662,7 @@ impl Combined {
         } else {
             let start = head
                 .strip_prefix(b"\xEF\xBB\xBF".as_slice())
-                .unwrap_or(&head);
+                .unwrap_or(head);
             match start.iter().find(|b| !b.is_ascii_whitespace()) {
                 Some(b'{') => Kind::Json,
                 Some(b'[') => {
@@ -1452,7 +1696,7 @@ impl Combined {
                 if len < 12 {
                     return Err(Error::new(format!("{name} is a truncated parquet file")));
                 }
-                read_at(&self.file, &mut tail, base + len - 8)?;
+                self.tail.read_at(&mut tail, base + len - 8)?;
                 if &tail[4..] != b"PAR1" {
                     return Err(Error::new(format!("{name} is a truncated parquet file")));
                 }
@@ -1467,7 +1711,7 @@ impl Combined {
                     meta_len as usize,
                     &format!("the parquet footer of {name}"),
                 )?;
-                read_at(&self.file, &mut meta, base + len - 8 - meta_len)?;
+                self.tail.read_at(&mut meta, base + len - 8 - meta_len)?;
                 self.room.take(name.len())?;
                 self.room.take(std::mem::size_of_val(values))?;
                 for value in values {
@@ -1482,7 +1726,7 @@ impl Combined {
             }
             Kind::Json => {}
             Kind::Text => {
-                let mut header_len = first_record(&head);
+                let mut header_len = first_record(head);
                 // A header longer than the first 64 KB: read on for it, the
                 // window doubled at a time up to 16 MB and grown with a
                 // check. Read whole at once, a header of 120 KB took a 16 MB
@@ -1492,10 +1736,10 @@ impl Combined {
                 while header_len.is_none() && head.len() < most {
                     let have = head.len();
                     let to = have.saturating_mul(2).min(most);
-                    crate::alloc::grow(&mut head, to - have, &what)?;
+                    crate::alloc::grow(head, to - have, &what)?;
                     head.resize(to, 0);
-                    read_at(&self.file, &mut head[have..], base + have as u64)?;
-                    header_len = first_record(&head);
+                    self.tail.read_at(&mut head[have..], base + have as u64)?;
+                    header_len = first_record(head);
                 }
                 let header_len = header_len.unwrap_or(head.len().min(len as usize));
                 let header = &head[..header_len];
@@ -1557,19 +1801,18 @@ impl Combined {
                         // long as the header was another allocation of up to
                         // 16 MB, made unchecked.
                         head[..header_len].fill(b'\n');
-                        write_at(&self.file, &head[..header_len], base)?;
+                        self.tail.write_over(&head[..header_len], base)?;
                     }
                 }
             }
         }
         // A part that does not end its last line would run into the next.
         let mut last = [0u8; 1];
-        read_at(&self.file, &mut last, base + len - 1)?;
+        self.tail.read_at(&mut last, base + len - 1)?;
         if spare {
             self.add_at(b"\n", base + len, name)?;
         } else if last[0] != b'\n' {
-            self.add_at(b"\n", base + len, name)?;
-            self.end = self.end.max(base + len + 1);
+            self.tail.append(b"\n", name)?;
         }
         Ok(())
     }
@@ -1596,25 +1839,24 @@ impl Combined {
                     names: &self.partitions,
                     values: &values,
                 };
-                let (file, claim, end) = (&self.file, &self.claim, &mut self.end);
+                let tail = &mut self.tail;
                 crate::parquet::merge_footers_with(&parts, &names, &partitions, &mut |bytes| {
-                    let at = *end;
-                    claim.take(bytes.len() as u64, "a column of partition values")?;
-                    write_at(file, bytes, at)?;
-                    *end += bytes.len() as u64;
+                    let at = tail.end();
+                    tail.append(bytes, "a column of partition values")?;
                     Ok(at)
                 })?
             };
-            let at = self.end;
-            self.add_at(&meta, at, "the joined parquet footer")?;
-            let mut close = (meta.len() as u32).to_le_bytes().to_vec();
-            close.extend_from_slice(b"PAR1");
-            self.add_at(&close, at + meta.len() as u64, "the joined parquet footer")?;
-            self.end = at + meta.len() as u64 + 8;
+            let what = "the joined parquet footer";
+            self.tail.append(&meta, what)?;
+            self.tail
+                .append(&(meta.len() as u32).to_le_bytes(), what)?;
+            self.tail.append(b"PAR1", what)?;
         }
-        self.file.set_len(self.end)?;
-        self.file.flush()?;
-        Ok(self.end)
+        self.tail.write_out("the joined file")?;
+        self.tail.handed.rest(&self.file);
+        let end = self.tail.end();
+        self.file.set_len(end)?;
+        Ok(end)
     }
 
     /// Each part's name and start byte in the joined file, in part order:
@@ -1634,7 +1876,7 @@ impl Combined {
             "{} {} files read as one ({}{partitions})",
             self.parts,
             self.kind.map_or("", |k| k.label()),
-            human(self.end)
+            human(self.tail.end())
         )
     }
 }
@@ -1809,13 +2051,13 @@ fn lossy<'a>(bytes: &'a [u8], what: &str) -> Result<std::borrow::Cow<'a, str>> {
 /// holding the partition's value instead; a short record is given empty
 /// fields up to them.
 fn put_replaced(
-    put: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+    put: &mut dyn FnMut(&[u8]) -> Result<()>,
     record: &[u8],
     spans: &[(usize, usize)],
     delimiter: u8,
     replace: &[(usize, usize)],
     values: &[String],
-) -> std::io::Result<()> {
+) -> Result<()> {
     let width = replace
         .iter()
         .map(|&(at, _)| at + 1)
@@ -2026,23 +2268,44 @@ impl JsonRows {
     }
 }
 
-/// A gzip or zstd part's decoder. The part is read through one buffer taken
-/// with a check, where a `BufReader`'s megabyte (gzip) or the zstd decoder's
-/// own (128 KB) had no failure path but the abort: both sides' parts are
-/// copied at once, and when the other side took the heap, the run ended on
-/// signal 6 rather than in a refusal that says what to raise. zstd's is the
-/// size its decoder takes in at a time, as it was. A part that expands past
-/// what a single input may is refused by its name, as that is ([`Expanded`]).
-fn decoder(kind: &str, input: File, name: &str) -> Result<Expanded> {
+/// The compression `head` says the part `name` has, "gzip" or "zstd", or a
+/// refusal of one that is not read.
+fn known_compression(head: &[u8], name: &str) -> Result<Option<&'static str>> {
+    match compression(head) {
+        None => Ok(None),
+        Some(kind @ ("gzip" | "zstd")) => Ok(Some(kind)),
+        Some(other) => Err(Error::new(format!(
+            "{name} is {other}-compressed, which is not read here; gzip and zstd are"
+        ))),
+    }
+}
+
+/// `input`, a compressed part, through the buffer it is decompressed from,
+/// taken with a check, where a `BufReader`'s megabyte (gzip) or the zstd
+/// decoder's own (128 KB) had no failure path but the abort: both sides'
+/// parts are copied at once, and when the other side took the heap, the run
+/// ended on signal 6 rather than in a refusal that says what to raise. zstd's
+/// is the size its decoder takes in at a time, as it was.
+fn compressed(kind: &str, input: File, name: &str) -> Result<Buffered<File>> {
     let size = match kind {
         "gzip" => 1 << 20,
         _ => zstd::zstd_safe::DCtx::in_size(),
     };
-    let input = Buffered::new(
+    Buffered::new(
         input,
         size,
         &format!("the buffer {name} is decompressed from"),
-    )?;
+    )
+}
+
+/// What decompresses the `kind` part `name` that `input` reads. A part that
+/// expands past what a single input may is refused by its name, as that is
+/// ([`Expanded`]).
+fn decoder<'a>(
+    kind: &str,
+    input: impl std::io::BufRead + 'a,
+    name: &str,
+) -> Result<Expanded<'a>> {
     Expanded::new(kind, input, name).map_err(|e| Error::new(format!("cannot read {name}: {e}")))
 }
 
@@ -2052,13 +2315,13 @@ fn decoder(kind: &str, input: File, name: &str) -> Result<Expanded> {
 fn copy_plain(
     input: &mut File,
     out: &mut File,
+    size: u64,
     claim: &Arc<Claim>,
     name: &str,
 ) -> std::io::Result<u64> {
     /// Not the whole file at once: a copy that shares the file's blocks takes
     /// no room, which shows once a stretch is written.
     const STRETCH: u64 = 64 << 20;
-    let size = input.metadata()?.len();
     let mut copied = 0;
     while copied < size {
         let n = STRETCH.min(size - copied);
@@ -2085,20 +2348,6 @@ fn copy_plain(
             .map_err(|e| write_failed(e, name))?;
         copied += n as u64;
     }
-}
-
-/// `input`, a decompressed part, copied to `out` through a buffer taken with
-/// a check, where a `BufWriter`'s megabyte had no failure path but the abort;
-/// the bytes copied.
-fn copy_buffered(input: &mut dyn Read, out: impl Write, name: &str) -> Result<u64> {
-    let mut w = Flushed::new(
-        out,
-        1 << 20,
-        &format!("the buffer {name} is copied through"),
-    )?;
-    w.copy_from(input)
-        .and_then(|n| w.flush().map(|()| n))
-        .map_err(|e| refusal_or(e, |e| Error::new(format!("cannot read {name}: {e}"))))
 }
 
 /// Writes `bytes` at `at` in `file`, a temporary file: a full temporary
@@ -2672,7 +2921,7 @@ mod tests {
         let want = std::fs::read(from).unwrap();
         let mut input = File::open(from).unwrap();
         assert_eq!(input.metadata().unwrap().len(), 0);
-        let n = copy_plain(&mut input, &mut out, temp.claim(), "part").unwrap();
+        let n = copy_plain(&mut input, &mut out, 0, temp.claim(), "part").unwrap();
         assert_eq!(n, want.len() as u64);
         assert!(std::fs::read(temp.path()).unwrap() == want);
     }
