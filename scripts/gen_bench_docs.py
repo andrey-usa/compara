@@ -218,16 +218,21 @@ def main():
             mine = rs["compara"].get(key)
             for n in done[1:] if done and done[0] == "compara" and mine is not None else []:
                 if rs[n].get(key) is not None and rs[n][key] < mine * (1 - TIE):
-                    losses.append(f"{what_} on {label(inp)}: {NAMES[n]} {fmt(rs[n][key])}, compara {fmt(mine)}")
+                    losses.append((what_, f"{label(inp)}: {NAMES[n]} {fmt(rs[n][key])}, compara {fmt(mine)}"))
         # Wall time is compared in every cache state the run measured, each by its median.
         for st in states[1:]:
             mine = rs["compara"].get("cache", {}).get(st, {}).get("wall_s")
             for n in done[1:] if done and done[0] == "compara" and mine is not None else []:
                 theirs = rs[n].get("cache", {}).get(st, {}).get("wall_s")
                 if theirs is not None and theirs < mine * (1 - TIE):
-                    losses.append(f"wall time from a {st} page cache on {label(inp)}: {NAMES[n]} {theirs:.2f} s, "
-                                  f"compara {mine:.2f} s")
-    loss_line = ("Where another tool did better in this run (by more than 2%): " + "; ".join(losses) + "."
+                    losses.append((f"wall time from a {st} page cache",
+                                   f"{label(inp)}: {NAMES[n]} {theirs:.2f} s, compara {mine:.2f} s"))
+    # Each measure said once with every input it was lost on: the README has a word limit to keep.
+    by_measure = {}
+    for measure, on in losses:
+        by_measure.setdefault(measure, []).append(on)
+    loss_line = ("Where another tool did better in this run (by more than 2%): "
+                 + "; ".join(f"{m} on {'; '.join(on)}" for m, on in by_measure.items()) + "."
                  if losses else "No other tool did better than compara by more than 2% on any measure in this run.")
     if states == ["unstated"]:
         cache_note = ("These runs did not set the page cache before each run, so a run's wall time depends "
@@ -269,8 +274,6 @@ def main():
     most = max(count(i["rows"]) for i in headline)
     top = [inp for inp in headline if count(inp["rows"]) == most] if split else headline
     readme += table(top)
-    if len(top) < len(headline):
-        readme += ["", f"Smaller pairs, every run and the method: [Benchmarks]({SITE}benchmarks/results.html)."]
     if split:
         # The README keeps to the headline: the pairs that repeat keys, and how long the disk alone took,
         # are on the page, so the README stays short enough to read whole.
@@ -278,7 +281,8 @@ def main():
                    f"DuckDB, Polars and qsv have to be told to keep the first row, which costs them time: "
                    f"[that table]({SITE}benchmarks/results.html)."]
     readme += ["", note.replace(floor_note, "") if split else note, "", loss_line, "",
-               f"The method, every run and object storage: [Benchmarks]({SITE}benchmarks/results.html).", ""]
+               ("Smaller pairs, every run" if len(top) < len(headline) else "Every run")
+               + f", the method and object storage: [Benchmarks]({SITE}benchmarks/results.html).", ""]
     if "--readme" in opts:
         p = opts["--readme"]
         text = open(p).read()
@@ -400,7 +404,7 @@ def main():
             "peak private memory, on each input, with unique keys or repeated. Closer than that is a tie. "
             "Peak memory counts the input files compara maps, which the kernel can drop; private memory is "
             "what the tool holds itself.", ""]
-    lose += [f"- {x[0].upper() + x[1:]}." for x in losses] or ["- None in this run."]
+    lose += [f"- {m[0].upper() + m[1:]} on {on}." for m, on in losses] or ["- None in this run."]
     if "--losses" in opts:
         open(opts["--losses"], "w").write("\n".join(lose) + "\n")
     print(f"benchmark docs from run {run}: {len(inputs)} inputs, {len(names)} tools, {len(losses)} losses")
