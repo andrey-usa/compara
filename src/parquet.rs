@@ -308,6 +308,36 @@ impl<'a> Thrift<'a> {
         Ok((h & 0x0F, self.count(count)?))
     }
 
+    /// [`Thrift::field`] of a struct held to `fields`.
+    fn field_of(
+        &mut self,
+        fields: &Fields,
+        seen: &mut u32,
+        id: &mut i16,
+        last: &mut i16,
+    ) -> Result<u8> {
+        let ty = self.field(id, last)?;
+        let held = if ty == T_STOP {
+            fields.whole(*seen)
+        } else {
+            fields.meet(seen, *id, ty)
+        };
+        held.or_else(|what| fail(&what, self.path)).map(|()| ty)
+    }
+
+    /// The count of a list that the format says holds structs.
+    fn structs(&mut self) -> Result<usize> {
+        match self.list()? {
+            (T_STRUCT, n) => Ok(n),
+            // An empty list's element type says nothing.
+            (_, 0) => Ok(0),
+            _ => fail(
+                "a list in the parquet metadata is not of structs",
+                self.path,
+            ),
+        }
+    }
+
     /// Steps over a value without interpreting it, so a struct can be read for
     /// the few fields that matter and the rest skipped.
     fn skip(&mut self, ty: u8) -> Result<()> {
@@ -376,6 +406,178 @@ impl<'a> Thrift<'a> {
     }
 }
 
+/// A struct of the format as every reader here holds a file to it: the fields
+/// they use, each with its Thrift type and its name, and those of them the
+/// format requires. A required field that none of them uses is not listed.
+///
+/// One damaged byte in a field's header gives the field another number or
+/// another type, and what follows is read out of step. Such a footer can still
+/// parse, with a field missing: a row count or a name that was not there was
+/// taken for 0 or for an empty name, and each reader made another table of
+/// the same bytes. A field that is used is therefore of its type, there once,
+/// and there at all where the format requires it.
+pub(crate) struct Fields {
+    what: &'static str,
+    known: &'static [(i16, u8, &'static str)],
+    required: &'static [i16],
+}
+
+impl Fields {
+    /// Counts field `id`, of Thrift type `ty`, into `seen`, a bit a field; a
+    /// field not listed passes, to be skipped.
+    pub(crate) fn meet(&self, seen: &mut u32, id: i16, ty: u8) -> std::result::Result<(), String> {
+        let Some(&(_, want, name)) = self.known.iter().find(|k| k.0 == id) else {
+            return Ok(());
+        };
+        // A boolean's type is its value.
+        let ty = if ty == T_FALSE { T_TRUE } else { ty };
+        if ty != want {
+            return Err(format!(
+                "{} has a {name} of another type than the format's",
+                self.what
+            ));
+        }
+        if *seen & (1 << id) != 0 {
+            return Err(format!("{} has two of {name}", self.what));
+        }
+        *seen |= 1 << id;
+        Ok(())
+    }
+
+    /// Refuses a struct that ended without a field the format requires.
+    pub(crate) fn whole(&self, seen: u32) -> std::result::Result<(), String> {
+        let missing = |k: &&(i16, u8, &str)| self.required.contains(&k.0) && seen & (1 << k.0) == 0;
+        match self.known.iter().find(missing) {
+            None => Ok(()),
+            Some((_, _, name)) => Err(format!("{} has no {name}", self.what)),
+        }
+    }
+}
+
+pub(crate) const FILE_FIELDS: Fields = Fields {
+    what: "the parquet footer",
+    known: &[
+        (2, T_LIST, "schema"),
+        (3, T_I64, "num_rows"),
+        (4, T_LIST, "row_groups"),
+    ],
+    required: &[2, 3, 4],
+};
+pub(crate) const SCHEMA_FIELDS: Fields = Fields {
+    what: "an element of the parquet schema",
+    known: &[
+        (1, T_I32, "type"),
+        (2, T_I32, "type_length"),
+        (3, T_I32, "repetition_type"),
+        (4, T_BINARY, "name"),
+        (5, T_I32, "num_children"),
+        (6, T_I32, "converted_type"),
+        (7, T_I32, "scale"),
+        (10, T_STRUCT, "logicalType"),
+    ],
+    required: &[4],
+};
+/// The union's members that change how a value reads.
+pub(crate) const LOGICAL_FIELDS: Fields = Fields {
+    what: "a logical type of the parquet schema",
+    known: &[
+        (1, T_STRUCT, "STRING"),
+        (5, T_STRUCT, "DECIMAL"),
+        (6, T_STRUCT, "DATE"),
+        (7, T_STRUCT, "TIME"),
+        (8, T_STRUCT, "TIMESTAMP"),
+        (10, T_STRUCT, "INTEGER"),
+        (12, T_STRUCT, "JSON"),
+        (13, T_STRUCT, "BSON"),
+        (14, T_STRUCT, "UUID"),
+    ],
+    required: &[],
+};
+pub(crate) const DECIMAL_FIELDS: Fields = Fields {
+    what: "a DECIMAL of the parquet schema",
+    known: &[(1, T_I32, "scale")],
+    required: &[1],
+};
+pub(crate) const TIME_FIELDS: Fields = Fields {
+    what: "a TIME or TIMESTAMP of the parquet schema",
+    known: &[(1, T_TRUE, "isAdjustedToUTC"), (2, T_STRUCT, "unit")],
+    required: &[1, 2],
+};
+pub(crate) const INTEGER_FIELDS: Fields = Fields {
+    what: "an INTEGER of the parquet schema",
+    known: &[(2, T_TRUE, "isSigned")],
+    required: &[2],
+};
+pub(crate) const GROUP_FIELDS: Fields = Fields {
+    what: "a row group of the parquet footer",
+    known: &[(1, T_LIST, "columns"), (3, T_I64, "num_rows")],
+    required: &[1, 3],
+};
+/// The format lets `meta_data` be left out where it is encrypted, which is
+/// not a file these readers read.
+pub(crate) const CHUNK_FIELDS: Fields = Fields {
+    what: "a column chunk of the parquet footer",
+    known: &[(1, T_BINARY, "file_path"), (3, T_STRUCT, "meta_data")],
+    required: &[3],
+};
+pub(crate) const COLUMN_FIELDS: Fields = Fields {
+    what: "a column chunk of the parquet footer",
+    known: &[
+        (1, T_I32, "type"),
+        (2, T_LIST, "encodings"),
+        (4, T_I32, "codec"),
+        (5, T_I64, "num_values"),
+        (6, T_I64, "total_uncompressed_size"),
+        (7, T_I64, "total_compressed_size"),
+        (9, T_I64, "data_page_offset"),
+        (11, T_I64, "dictionary_page_offset"),
+    ],
+    required: &[1, 2, 4, 5, 6, 7, 9],
+};
+const PAGE_FIELDS: Fields = Fields {
+    what: "a parquet page header",
+    known: &[
+        (1, T_I32, "type"),
+        (2, T_I32, "uncompressed_page_size"),
+        (3, T_I32, "compressed_page_size"),
+        (5, T_STRUCT, "data_page_header"),
+        (7, T_STRUCT, "dictionary_page_header"),
+        (8, T_STRUCT, "data_page_header_v2"),
+    ],
+    required: &[1, 2, 3],
+};
+const DATA_PAGE_FIELDS: Fields = Fields {
+    what: "a parquet data page's header",
+    known: &[
+        (1, T_I32, "num_values"),
+        (2, T_I32, "encoding"),
+        (3, T_I32, "definition_level_encoding"),
+    ],
+    required: &[1, 2, 3],
+};
+/// `is_sorted` is used by nobody, but its type is its value: with another one
+/// what follows it is out of step.
+const DICTIONARY_FIELDS: Fields = Fields {
+    what: "a parquet dictionary page's header",
+    known: &[
+        (1, T_I32, "num_values"),
+        (2, T_I32, "encoding"),
+        (3, T_TRUE, "is_sorted"),
+    ],
+    required: &[1, 2],
+};
+const DATA_PAGE_V2_FIELDS: Fields = Fields {
+    what: "a parquet data page's header",
+    known: &[
+        (1, T_I32, "num_values"),
+        (4, T_I32, "encoding"),
+        (5, T_I32, "definition_levels_byte_length"),
+        (6, T_I32, "repetition_levels_byte_length"),
+        (7, T_TRUE, "is_compressed"),
+    ],
+    required: &[1, 4, 5, 6],
+};
+
 // ---------------------------------------------------------------------------
 // The footer
 // ---------------------------------------------------------------------------
@@ -394,6 +596,7 @@ struct ChunkMeta {
 #[derive(Default, Clone)]
 struct RowGroupMeta {
     columns: Vec<ChunkMeta>,
+    rows: i64,
 }
 
 #[derive(Default)]
@@ -410,9 +613,9 @@ pub(crate) struct FileMeta {
 }
 
 fn read_column_meta(t: &mut Thrift, out: &mut ChunkMeta) -> Result<()> {
-    let (mut id, mut last) = (0i16, 0i16);
+    let (mut id, mut last, mut seen) = (0i16, 0i16, 0u32);
     loop {
-        let ty = t.field(&mut id, &mut last)?;
+        let ty = t.field_of(&COLUMN_FIELDS, &mut seen, &mut id, &mut last)?;
         if ty == T_STOP {
             return Ok(());
         }
@@ -430,9 +633,9 @@ fn read_column_meta(t: &mut Thrift, out: &mut ChunkMeta) -> Result<()> {
 }
 
 fn read_chunk(t: &mut Thrift, out: &mut ChunkMeta) -> Result<()> {
-    let (mut id, mut last) = (0i16, 0i16);
+    let (mut id, mut last, mut seen) = (0i16, 0i16, 0u32);
     loop {
-        let ty = t.field(&mut id, &mut last)?;
+        let ty = t.field_of(&CHUNK_FIELDS, &mut seen, &mut id, &mut last)?;
         if ty == T_STOP {
             return Ok(());
         }
@@ -445,20 +648,21 @@ fn read_chunk(t: &mut Thrift, out: &mut ChunkMeta) -> Result<()> {
 }
 
 fn read_row_group(t: &mut Thrift, out: &mut RowGroupMeta) -> Result<()> {
-    let (mut id, mut last) = (0i16, 0i16);
+    let (mut id, mut last, mut seen) = (0i16, 0i16, 0u32);
     loop {
-        let ty = t.field(&mut id, &mut last)?;
+        let ty = t.field_of(&GROUP_FIELDS, &mut seen, &mut id, &mut last)?;
         if ty == T_STOP {
             return Ok(());
         }
-        if id == 1 {
-            let (_, n) = t.list()?;
-            out.columns = vec![ChunkMeta::default(); n];
-            for c in out.columns.iter_mut() {
-                read_chunk(t, c)?;
+        match id {
+            1 => {
+                out.columns = vec![ChunkMeta::default(); t.structs()?];
+                for c in out.columns.iter_mut() {
+                    read_chunk(t, c)?;
+                }
             }
-        } else {
-            t.skip(ty)?;
+            3 => out.rows = t.zigzag()?,
+            _ => t.skip(ty)?,
         }
     }
 }
@@ -476,24 +680,23 @@ pub(crate) fn read_file_meta(data: &[u8], path: &str) -> Result<FileMeta> {
     let mut t = Thrift::new(&data[start..start + meta_len], path);
 
     let mut out = FileMeta::default();
-    let (mut id, mut last) = (0i16, 0i16);
+    let (mut id, mut last, mut seen) = (0i16, 0i16, 0u32);
     loop {
-        let ty = t.field(&mut id, &mut last)?;
+        let ty = t.field_of(&FILE_FIELDS, &mut seen, &mut id, &mut last)?;
         if ty == T_STOP {
             break;
         }
         match id {
             2 => {
-                let (_, n) = t.list()?;
-                for i in 0..n {
+                for i in 0..t.structs()? {
                     // SchemaElement: type is 1, type_length 2, repetition_type 3,
                     // name 4, num_children 5.
-                    let (mut sid, mut slast) = (0i16, 0i16);
+                    let (mut sid, mut slast, mut held) = (0i16, 0i16, 0u32);
                     let mut name = String::new();
                     let (mut repetition, mut children, mut type_length) = (-1i64, 0i64, 0i64);
                     let mut physical = -1i64;
                     loop {
-                        let st = t.field(&mut sid, &mut slast)?;
+                        let st = t.field_of(&SCHEMA_FIELDS, &mut held, &mut sid, &mut slast)?;
                         if st == T_STOP {
                             break;
                         }
@@ -529,8 +732,7 @@ pub(crate) fn read_file_meta(data: &[u8], path: &str) -> Result<FileMeta> {
             }
             3 => out.rows = t.zigzag()?,
             4 => {
-                let (_, n) = t.list()?;
-                out.groups = vec![RowGroupMeta::default(); n];
+                out.groups = vec![RowGroupMeta::default(); t.structs()?];
                 for g in out.groups.iter_mut() {
                     read_row_group(&mut t, g)?;
                 }
@@ -540,6 +742,16 @@ pub(crate) fn read_file_meta(data: &[u8], path: &str) -> Result<FileMeta> {
     }
     if out.names.is_empty() {
         return fail("the parquet schema has no columns", path);
+    }
+    let held = (out.groups.iter()).fold(0i64, |sum, g| sum.saturating_add(g.rows));
+    if held != out.rows {
+        return fail(
+            &format!(
+                "the parquet footer says {} rows and its row groups hold {held}",
+                out.rows
+            ),
+            path,
+        );
     }
     // The pages are read by the chunk's type here and by the schema's in
     // `turbo`: where the two differ, one of them is damage.
@@ -1214,9 +1426,9 @@ pub(crate) fn read_page_head(data: &[u8], at: usize, path: &str) -> Result<PageH
         values_compressed: true,
         after: 0,
     };
-    let (mut id, mut last) = (0i16, 0i16);
+    let (mut id, mut last, mut seen) = (0i16, 0i16, 0u32);
     loop {
-        let ty = t.field(&mut id, &mut last)?;
+        let ty = t.field_of(&PAGE_FIELDS, &mut seen, &mut id, &mut last)?;
         if ty == T_STOP {
             break;
         }
@@ -1226,9 +1438,14 @@ pub(crate) fn read_page_head(data: &[u8], at: usize, path: &str) -> Result<PageH
             3 => out.compressed = t.zigzag()?,
             // The headers of a version-1 page, a dictionary and a version-2 page.
             5 | 7 | 8 => {
-                let (mut hid, mut hlast) = (0i16, 0i16);
+                let fields = match id {
+                    5 => &DATA_PAGE_FIELDS,
+                    7 => &DICTIONARY_FIELDS,
+                    _ => &DATA_PAGE_V2_FIELDS,
+                };
+                let (mut hid, mut hlast, mut held) = (0i16, 0i16, 0u32);
                 loop {
-                    let ht = t.field(&mut hid, &mut hlast)?;
+                    let ht = t.field_of(fields, &mut held, &mut hid, &mut hlast)?;
                     if ht == T_STOP {
                         break;
                     }
@@ -1238,9 +1455,7 @@ pub(crate) fn read_page_head(data: &[u8], at: usize, path: &str) -> Result<PageH
                         (5, 3) => out.def_encoding = t.zigzag()?,
                         (8, 5) => out.def_bytes = t.zigzag()?,
                         (8, 6) => out.rep_bytes = t.zigzag()?,
-                        (8, 7) if ht == T_TRUE || ht == T_FALSE => {
-                            out.values_compressed = ht == T_TRUE;
-                        }
+                        (8, 7) => out.values_compressed = ht == T_TRUE,
                         _ => t.skip(ht)?,
                     }
                 }
@@ -1249,6 +1464,17 @@ pub(crate) fn read_page_head(data: &[u8], at: usize, path: &str) -> Result<PageH
         }
     }
     out.after = t.at;
+    // A page's count and encoding come from the header of its own kind: read
+    // from another's, or from none, they are another page's or 0.
+    let own = match out.ty {
+        PAGE_DATA => 1 << 5,
+        PAGE_DICTIONARY => 1 << 7,
+        PAGE_DATA_V2 => 1 << 8,
+        _ => 0,
+    };
+    if seen & (1 << 5 | 1 << 7 | 1 << 8) != own {
+        return fail("a parquet page's header is not of the page's type", path);
+    }
     if num_values < 0 {
         return fail("a parquet page has a negative number of values", path);
     }
@@ -3215,20 +3441,19 @@ pub(crate) fn nested_strings<const N: usize>(
     // and its chunks, one a leaf.
     let mut elements: Vec<(Cow<str>, i64, i64)> = Vec::new();
     let mut groups: Vec<(i64, Vec<NestedChunk>)> = Vec::new();
-    let (mut id, mut last) = (0i16, 0i16);
+    let (mut id, mut last, mut seen) = (0i16, 0i16, 0u32);
     loop {
-        let ty = t.field(&mut id, &mut last)?;
+        let ty = t.field_of(&FILE_FIELDS, &mut seen, &mut id, &mut last)?;
         if ty == T_STOP {
             break;
         }
         match id {
             2 => {
-                let (_, n) = t.list()?;
-                for _ in 0..n {
-                    let (mut sid, mut slast) = (0i16, 0i16);
+                for _ in 0..t.structs()? {
+                    let (mut sid, mut slast, mut held) = (0i16, 0i16, 0u32);
                     let (mut nm, mut repetition, mut children) = (Cow::Borrowed(""), 0i64, 0i64);
                     loop {
-                        let st = t.field(&mut sid, &mut slast)?;
+                        let st = t.field_of(&SCHEMA_FIELDS, &mut held, &mut sid, &mut slast)?;
                         if st == T_STOP {
                             break;
                         }
@@ -3243,12 +3468,11 @@ pub(crate) fn nested_strings<const N: usize>(
                 }
             }
             4 => {
-                let (_, n) = t.list()?;
-                for _ in 0..n {
+                for _ in 0..t.structs()? {
                     let (mut rows, mut chunks) = (-1i64, Vec::new());
-                    let (mut gid, mut glast) = (0i16, 0i16);
+                    let (mut gid, mut glast, mut held) = (0i16, 0i16, 0u32);
                     loop {
-                        let gt = t.field(&mut gid, &mut glast)?;
+                        let gt = t.field_of(&GROUP_FIELDS, &mut held, &mut gid, &mut glast)?;
                         if gt == T_STOP {
                             break;
                         }
@@ -3260,8 +3484,7 @@ pub(crate) fn nested_strings<const N: usize>(
                             t.skip(gt)?;
                             continue;
                         }
-                        let (_, m) = t.list()?;
-                        for _ in 0..m {
+                        for _ in 0..t.structs()? {
                             let mut c = ChunkMeta::default();
                             read_chunk(&mut t, &mut c)?;
                             let chunk = (

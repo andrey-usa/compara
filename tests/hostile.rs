@@ -534,14 +534,27 @@ fn a_page_that_claims_more_values_than_its_bytes_hold_is_refused() {
     // 1.5 KB. Both engines sized their per-value buffers from that count, and
     // 2.8 GB was reserved before the page turned out to be short. Refused
     // now as the decompression bomb it is, before anything is allocated.
-    let file = fixture("hostile/page_values_bomb.parquet");
-    refused_reading(&file);
-    let stderr = refused(
-        &[Path::new("compare"), &file, &file],
-        &["-k", "id", "--summary"],
-        Duration::from_secs(20),
-    );
-    assert!(stderr.contains("decompression bomb"), "{stderr}");
+    refused_reading(&fixture("hostile/page_values_bomb.parquet"));
+    // That file's footer is damaged too, and refused for it. The same claim
+    // in a file with nothing else wrong.
+    let page = PageV2 {
+        values: 1_470_000_000,
+        uncompressed: 1500,
+        encoding: 0,
+        def_bytes: 0,
+        rep_bytes: 0,
+        compressed: false,
+        body: vec![0; 1500],
+    };
+    let file = Scratch::new("values-bomb.parquet", &four_rows(6, false, 0, &page));
+    for engine in ["auto", "turbo"] {
+        let stderr = refused(
+            &[Path::new("compare"), &file.0, &file.0],
+            &["-k", "id", "--summary", "--engine", engine],
+            Duration::from_secs(20),
+        );
+        assert!(stderr.contains("decompression bomb"), "{engine}: {stderr}");
+    }
 }
 
 #[test]
@@ -885,7 +898,8 @@ fn nested_schema(groups: usize) -> Vec<u8> {
     meta.push(0x35);
     meta.extend(zigzag(1));
     meta.extend([0x18, 1, b'v', 0x00]);
-    meta.push(0x00);
+    // num_rows (field 3) and the row groups (4): none of either.
+    meta.extend([0x16, 0, 0x19, 0x0C, 0x00]);
     with_footer(&meta)
 }
 
@@ -928,7 +942,7 @@ fn page_of(kind: i64, encoding: i64, values: i64, uncompressed: i64, body: &[u8]
     let zigzag = |n: i64| varint(((n << 1) ^ (n >> 63)) as u64);
     // PageHeader: type (field 1), uncompressed and compressed size (2, 3),
     // DataPageHeader (5) or DictionaryPageHeader (7): num_values (1),
-    // encoding (2).
+    // encoding (2), and a data page's levels' two (3, 4), RLE.
     let mut page = vec![0x15];
     page.extend(zigzag(kind));
     page.push(0x15);
@@ -939,6 +953,9 @@ fn page_of(kind: i64, encoding: i64, values: i64, uncompressed: i64, body: &[u8]
     page.extend(zigzag(values));
     page.push(0x15);
     page.extend(zigzag(encoding));
+    if kind == 0 {
+        page.extend([0x15, 6, 0x15, 6]);
+    }
     page.extend([0x00, 0x00]);
     page.extend_from_slice(body);
     page
@@ -1235,6 +1252,263 @@ fn booleans_as_runs_are_held_to_their_length() {
     refused_by_both(&ints.0, &ints.0, "id");
 }
 
+/// A value of Thrift's compact protocol, for a file whose fields a test takes
+/// out one at a time.
+#[derive(Clone)]
+enum Thrift {
+    I32(i64),
+    I64(i64),
+    Bool(bool),
+    Bytes(&'static [u8]),
+    I32s(Vec<i64>),
+    Structs(Vec<Fields>),
+    Struct(Fields),
+}
+use Thrift::{Bool, Bytes, I32, I32s, I64, Struct, Structs};
+
+/// A Thrift struct: its fields by number.
+type Fields = Vec<(i64, Thrift)>;
+
+fn compact(fields: &Fields) -> Vec<u8> {
+    let list = |element: u8, n: usize| [(n as u8) << 4 | element];
+    let (mut out, mut last) = (Vec::new(), 0);
+    for (id, value) in fields {
+        let (ty, bytes) = match value {
+            Bool(true) => (1, Vec::new()),
+            Bool(false) => (2, Vec::new()),
+            I32(n) => (5, zigzag(*n)),
+            I64(n) => (6, zigzag(*n)),
+            Bytes(b) => (8, [&varint(b.len() as u64), *b].concat()),
+            I32s(l) => {
+                let each = l.iter().flat_map(|&n| zigzag(n));
+                (9, list(5, l.len()).into_iter().chain(each).collect())
+            }
+            Structs(l) => {
+                let each = l.iter().flat_map(compact);
+                (9, list(12, l.len()).into_iter().chain(each).collect())
+            }
+            Struct(s) => (12, compact(s)),
+        };
+        // The number as its distance from the last one, or in full.
+        match id - last {
+            step @ 1..=15 => out.push((step as u8) << 4 | ty),
+            _ => {
+                out.push(ty);
+                out.extend(zigzag(*id));
+            }
+        }
+        out.extend(bytes);
+        last = *id;
+    }
+    out.push(0);
+    out
+}
+
+/// The struct that holds the field at the end of `path`, whose steps are the
+/// fields' numbers, a list's followed by the place in it.
+fn holder<'a>(fields: &'a mut Fields, path: &[i64]) -> &'a mut Fields {
+    let [id, rest @ ..] = path else {
+        unreachable!("an empty path")
+    };
+    if rest.is_empty() {
+        return fields;
+    }
+    let field = fields.iter_mut().find(|f| f.0 == *id).expect("the field");
+    match &mut field.1 {
+        Struct(s) => holder(s, rest),
+        Structs(l) => holder(&mut l[rest[0] as usize], &rest[1..]),
+        _ => unreachable!("a path through a value"),
+    }
+}
+
+/// Every field a reader uses is there, once and of its type, or the file is
+/// refused by the field's name, whichever engine reads it. One damaged byte in
+/// a footer moves what follows out of step, and where that still parsed, a row
+/// count that was gone was read as no rows (`auto`), and a name as an empty
+/// one, each engine with an answer of its own.
+#[test]
+fn a_file_without_a_field_its_readers_use_is_refused() {
+    const TEXT: i64 = 6;
+    const FIXED: i64 = 7;
+    // `id`, the texts 1 to 4 on a dictionary, and `v`, decimals in 2 bytes.
+    let words: Vec<u8> = (b'1'..=b'4').flat_map(|c| [1, 0, 0, 0, c]).collect();
+    let page = |kind: i64, header: (i64, Fields), len: usize| -> Fields {
+        let sizes = [(2, I32(len as i64)), (3, I32(len as i64))];
+        let mut page = vec![(1, I32(kind))];
+        page.extend(sizes);
+        page.push((header.0, Struct(header.1)));
+        page
+    };
+    let dictionary = page(2, (7, vec![(1, I32(4)), (2, I32(0))]), words.len());
+    // Bits of two, 0 to 3, in one group of eight.
+    let indices = [2, 3, 0b1110_0100, 0];
+    let levels = [(3, I32(3)), (4, I32(3))];
+    let data = |encoding: i64| [vec![(1, I32(4)), (2, I32(encoding))], levels.to_vec()].concat();
+    let first = page(0, (5, data(8)), indices.len());
+    let values = [0, 1, 0, 2, 0, 3, 0, 4];
+    let v2 = vec![
+        (1, I32(4)),
+        (2, I32(0)),
+        (3, I32(4)),
+        (4, I32(0)),
+        (5, I32(0)),
+        (6, I32(0)),
+        (7, Bool(false)),
+    ];
+    let second = page(3, (8, v2), values.len());
+    let pages = [dictionary, first, second];
+    let bodies: [&[u8]; 3] = [&words, &indices, &values];
+    // The file of these pages, and of the footer that `change` was made to.
+    let file = |pages: &[Fields; 3], change: &dyn Fn(&mut Fields)| -> Vec<u8> {
+        let mut out = b"PAR1".to_vec();
+        let mut at = Vec::new();
+        for (header, body) in pages.iter().zip(bodies) {
+            at.push(out.len() as i64);
+            out.extend(compact(header));
+            out.extend_from_slice(body);
+        }
+        at.push(out.len() as i64);
+        let chunk = |ty: i64, encodings: Vec<i64>, from: usize, data: usize, to: usize| {
+            let size = at[to] - at[from];
+            let mut meta = vec![
+                (1, I32(ty)),
+                (2, I32s(encodings)),
+                (4, I32(0)),
+                (5, I64(4)),
+                (6, I64(size)),
+                (7, I64(size)),
+                (9, I64(at[data])),
+            ];
+            if data > from {
+                meta.push((11, I64(at[from])));
+            }
+            vec![(2, I64(0)), (3, Struct(meta))]
+        };
+        let decimal = vec![(5, Struct(vec![(1, I32(1)), (2, I32(4))]))];
+        let schema = vec![
+            vec![(4, Bytes(b"schema")), (5, I32(2))],
+            vec![(1, I32(TEXT)), (3, I32(0)), (4, Bytes(b"id"))],
+            vec![
+                (1, I32(FIXED)),
+                (2, I32(2)),
+                (3, I32(0)),
+                (4, Bytes(b"v")),
+                (10, Struct(decimal)),
+            ],
+        ];
+        let columns = vec![
+            chunk(TEXT, vec![0, 3, 8], 0, 1, 2),
+            chunk(FIXED, vec![0, 3], 2, 2, 3),
+        ];
+        let group = vec![(1, Structs(columns)), (2, I64(0)), (3, I64(4))];
+        let mut footer = vec![
+            (1, I32(2)),
+            (2, Structs(schema)),
+            (3, I64(4)),
+            (4, Structs(vec![group])),
+        ];
+        change(&mut footer);
+        out.extend_from_slice(&with_footer(&compact(&footer))[4..]);
+        out
+    };
+    let sound = Scratch::new("fields-sound.parquet", &file(&pages, &|_| ()));
+    for engine in ["auto", "turbo"] {
+        let out = Command::new(BIN)
+            .args(["compare", "-k", "id", "--engine", engine])
+            .args([&sound.0, &sound.0])
+            .output()
+            .expect("run compara");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("matched 4 (changed 0)"), "{engine}: {out:?}");
+    }
+
+    let refused_by_name = |bytes: &[u8], name: &str| {
+        let damaged = Scratch::new("fields-damaged.parquet", bytes);
+        for engine in ["auto", "turbo"] {
+            let said = refused(
+                &[Path::new("compare"), &damaged.0, &sound.0],
+                &["-k", "id", "--engine", engine],
+                Duration::from_secs(20),
+            );
+            assert!(said.contains(name), "{name}, {engine}: {said}");
+        }
+    };
+    // Taken out, or of another type, or there twice.
+    let ways: [fn(&mut Fields, i64); 3] = [
+        |held, id| held.retain(|f| f.0 != id),
+        |held, id| {
+            held.iter_mut()
+                .filter(|f| f.0 == id)
+                .for_each(|f| f.1 = Struct(Vec::new()))
+        },
+        |held, id| {
+            let twice = held.iter().find(|f| f.0 == id).expect("the field").clone();
+            held.push(twice);
+        },
+    ];
+    let column = |id: i64| vec![4, 0, 1, 0, 3, id];
+    for (path, name) in [
+        (vec![2], "schema"),
+        (vec![3], "num_rows"),
+        (vec![4], "row_groups"),
+        (vec![2, 1, 4], "name"),
+        (vec![2, 2, 10, 5, 1], "scale"),
+        (vec![4, 0, 1], "columns"),
+        (vec![4, 0, 3], "num_rows"),
+        (vec![4, 0, 1, 0, 3], "meta_data"),
+        (column(1), "type"),
+        (column(2), "encodings"),
+        (column(4), "codec"),
+        (column(5), "num_values"),
+        (column(6), "total_uncompressed_size"),
+        (column(7), "total_compressed_size"),
+        (column(9), "data_page_offset"),
+    ] {
+        for (way, change) in ways.iter().enumerate() {
+            // An empty struct is a `meta_data` of its type, without its fields.
+            let name = if way == 1 && name == "meta_data" {
+                "type"
+            } else {
+                name
+            };
+            let id = path[path.len() - 1];
+            let bytes = file(&pages, &|footer| change(holder(footer, &path), id));
+            refused_by_name(&bytes, name);
+        }
+    }
+    for (which, path, name) in [
+        (0, vec![1], "type"),
+        (0, vec![2], "uncompressed_page_size"),
+        (1, vec![3], "compressed_page_size"),
+        (0, vec![7, 1], "num_values"),
+        (0, vec![7, 2], "encoding"),
+        (1, vec![5, 1], "num_values"),
+        (1, vec![5, 2], "encoding"),
+        (1, vec![5, 3], "definition_level_encoding"),
+        (2, vec![8, 1], "num_values"),
+        (2, vec![8, 4], "encoding"),
+        (2, vec![8, 5], "definition_levels_byte_length"),
+        (2, vec![8, 6], "repetition_levels_byte_length"),
+    ] {
+        for change in ways {
+            let mut pages = pages.clone();
+            change(holder(&mut pages[which], &path), path[path.len() - 1]);
+            refused_by_name(&file(&pages, &|_| ()), name);
+        }
+    }
+    // A page with no header of its own kind, a length that is no length, and
+    // row counts that disagree.
+    let mut other = pages.clone();
+    other[1].retain(|f| f.0 != 5);
+    refused_by_name(&file(&other, &|_| ()), "not of the page's type");
+    let no_length = file(&pages, &|footer| {
+        holder(footer, &[2, 2, 2]).retain(|f| f.0 != 2);
+    });
+    refused_by_name(&no_length, "gives it no length");
+    let more = file(&pages, &|footer| footer[2].1 = I64(5));
+    refused_by_name(&more, "5 rows");
+}
+
 /// A Delta checkpoint of one column, `add.path`, whose footer lists `groups`
 /// row groups of `rows` rows, every one of them these `pages` of `codec`.
 fn checkpoint(codec: i64, groups: u64, rows: i64, pages: &[u8]) -> Vec<u8> {
@@ -1250,22 +1524,26 @@ fn checkpoint(codec: i64, groups: u64, rows: i64, pages: &[u8]) -> Vec<u8> {
     meta.extend([0x35, 2, 0x18, 4]);
     meta.extend(b"path");
     meta.push(0x00);
-    // Field 4, the row groups, each of one chunk: its ColumnMetaData (field 3)
-    // with codec (4), num_values (5), total_compressed_size (7) and
-    // data_page_offset (9), just past the file's magic. Then the group's own
-    // num_rows (3).
-    let mut group = vec![0x19, 0x1C, 0x3C, 0x45];
+    // num_rows (field 3), then field 4, the row groups, each of one chunk: its
+    // ColumnMetaData (field 3) with type (1), encodings (2), codec (4),
+    // num_values (5), its sizes (6, 7) and data_page_offset (9), just past the
+    // file's magic. Then the group's own num_rows (3).
+    let mut group = vec![0x19, 0x1C, 0x3C, 0x15, 12, 0x19, 0x15, 0, 0x25];
     group.extend(zigzag(codec));
     group.push(0x16);
     group.extend(zigzag(rows));
-    group.push(0x26);
-    group.extend(zigzag(pages.len() as i64));
+    for _ in 0..2 {
+        group.push(0x16);
+        group.extend(zigzag(pages.len() as i64));
+    }
     group.push(0x26);
     group.extend(zigzag(4));
     group.extend([0x00, 0x00, 0x26]);
     group.extend(zigzag(rows));
     group.push(0x00);
-    meta.extend([0x29, 0xFC]);
+    meta.push(0x16);
+    meta.extend(zigzag(rows.saturating_mul(groups as i64)));
+    meta.extend([0x19, 0xFC]);
     meta.extend(varint(groups));
     for _ in 0..groups {
         meta.extend_from_slice(&group);

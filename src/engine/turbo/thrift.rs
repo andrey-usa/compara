@@ -8,6 +8,7 @@
 //! on files it has never seen.
 
 use crate::error::{Error, Result};
+use crate::parquet::Fields;
 
 /// Thrift compact type codes, as they appear in the low nibble of a field header.
 pub(super) mod kind {
@@ -242,18 +243,34 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// [`Reader::read_struct`] of a struct held to `fields`, as the columnar
+    /// path holds it.
+    pub(super) fn read_fields<F>(&mut self, fields: &Fields, mut on_field: F) -> Result<()>
+    where
+        F: FnMut(&mut Self, &FieldHeader) -> Result<bool>,
+    {
+        let mut seen = 0;
+        self.read_struct(|r, f| {
+            fields.meet(&mut seen, f.id, f.kind).map_err(Error::new)?;
+            on_field(r, f)
+        })?;
+        fields.whole(seen).map_err(Error::new)
+    }
+
     /// Reads a list of structs, handing each to `each`.
     pub(super) fn read_list<F>(&mut self, mut each: F) -> Result<()>
     where
         F: FnMut(&mut Self) -> Result<()>,
     {
         let (n, element) = self.list_begin()?;
+        // An empty list's element type says nothing.
+        if n > 0 && element != kind::STRUCT {
+            return Err(Error::new(
+                "a list in the Parquet metadata is not of structs",
+            ));
+        }
         for _ in 0..n {
-            if element == kind::STRUCT {
-                each(self)?;
-            } else {
-                self.skip_nested(element, 1, true)?;
-            }
+            each(self)?;
         }
         Ok(())
     }

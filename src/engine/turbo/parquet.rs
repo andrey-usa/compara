@@ -36,7 +36,11 @@ use super::thrift::{self, kind};
 use crate::alloc;
 use crate::columns::Typed;
 use crate::error::{Error, Result};
-use crate::parquet::{ChunkEnd, PageHead, length_prefixed, read_page_head};
+use crate::parquet::{
+    CHUNK_FIELDS, COLUMN_FIELDS, ChunkEnd, DECIMAL_FIELDS, FILE_FIELDS, GROUP_FIELDS,
+    INTEGER_FIELDS, LOGICAL_FIELDS, PageHead, SCHEMA_FIELDS, TIME_FIELDS, length_prefixed,
+    read_page_head,
+};
 
 const MAGIC: &[u8; 4] = b"PAR1";
 
@@ -639,7 +643,7 @@ fn read_metadata(data: &[u8]) -> Result<(Vec<ColumnInfo>, Vec<RowGroup>, usize)>
     let mut row_groups: Vec<RowGroup> = Vec::new();
     let mut rows = 0usize;
 
-    r.read_struct(|r, f| match f.id {
+    r.read_fields(&FILE_FIELDS, |r, f| match f.id {
         2 => {
             r.read_list(|r| {
                 schema.push(read_schema_element(r)?);
@@ -711,7 +715,7 @@ fn read_schema_element(r: &mut thrift::Reader) -> Result<SchemaElement> {
         logical: None,
     };
     let mut decimal_scale = None;
-    r.read_struct(|r, f| match f.id {
+    r.read_fields(&SCHEMA_FIELDS, |r, f| match f.id {
         1 => {
             out.physical = Some(r.i32()?);
             Ok(true)
@@ -759,7 +763,7 @@ fn read_schema_element(r: &mut thrift::Reader) -> Result<SchemaElement> {
 /// value reads as text.
 fn read_logical_type(r: &mut thrift::Reader) -> Result<Option<Render>> {
     let mut out = None;
-    r.read_struct(|r, f| match f.id {
+    r.read_fields(&LOGICAL_FIELDS, |r, f| match f.id {
         1 | 12 | 13 | 14 => {
             // STRING, JSON, BSON, UUID: all of them are their bytes.
             r.skip(f.kind)?;
@@ -768,7 +772,7 @@ fn read_logical_type(r: &mut thrift::Reader) -> Result<Option<Render>> {
         }
         5 => {
             let mut scale = 0;
-            r.read_struct(|r, g| match g.id {
+            r.read_fields(&DECIMAL_FIELDS, |r, g| match g.id {
                 1 => {
                     scale = r.i32()?;
                     Ok(true)
@@ -795,12 +799,9 @@ fn read_logical_type(r: &mut thrift::Reader) -> Result<Option<Render>> {
         }
         10 => {
             let mut signed = true;
-            r.read_struct(|r, g| match g.id {
+            r.read_fields(&INTEGER_FIELDS, |_, g| match g.id {
                 2 => {
                     signed = matches!(g.kind, kind::TRUE);
-                    if !matches!(g.kind, kind::TRUE | kind::FALSE) {
-                        signed = r.i32()? != 0;
-                    }
                     Ok(true)
                 }
                 _ => Ok(false),
@@ -817,13 +818,10 @@ fn read_logical_type(r: &mut thrift::Reader) -> Result<Option<Render>> {
 fn read_time_type(r: &mut thrift::Reader) -> Result<(bool, Unit)> {
     let mut utc = false;
     let mut unit = Unit::Millis;
-    r.read_struct(|r, f| match f.id {
+    r.read_fields(&TIME_FIELDS, |r, f| match f.id {
         1 => {
             // A compact-protocol bool is in the field header itself.
             utc = matches!(f.kind, kind::TRUE);
-            if !matches!(f.kind, kind::TRUE | kind::FALSE) {
-                utc = r.i32()? != 0;
-            }
             Ok(true)
         }
         2 => {
@@ -863,6 +861,12 @@ fn leaf_columns(schema: &[SchemaElement]) -> Result<Vec<ColumnInfo>> {
             )));
         }
         let physical = Physical::from_id(element.physical.unwrap_or(-1))?;
+        if physical == Physical::FixedLen && element.type_length <= 0 {
+            return Err(Error::new(format!(
+                "{} is of fixed-length values, and the parquet schema gives it no length",
+                element.name
+            )));
+        }
         out.push(ColumnInfo {
             name: element.name.clone(),
             physical,
@@ -928,7 +932,7 @@ fn render_for(physical: Physical, element: &SchemaElement) -> Render {
 fn read_row_group(r: &mut thrift::Reader) -> Result<RowGroup> {
     let mut chunks = Vec::new();
     let mut num_rows = 0usize;
-    r.read_struct(|r, f| match f.id {
+    r.read_fields(&GROUP_FIELDS, |r, f| match f.id {
         1 => {
             r.read_list(|r| {
                 chunks.push(read_column_chunk(r)?);
@@ -957,13 +961,13 @@ fn read_column_chunk(r: &mut thrift::Reader) -> Result<Chunk> {
         encodings: 0,
     };
     let mut external = false;
-    r.read_struct(|r, f| match f.id {
+    r.read_fields(&CHUNK_FIELDS, |r, f| match f.id {
         1 => {
             external = !r.string()?.is_empty();
             Ok(true)
         }
         3 => {
-            r.read_struct(|r, g| match g.id {
+            r.read_fields(&COLUMN_FIELDS, |r, g| match g.id {
                 1 => {
                     chunk.physical = r.i32()?;
                     Ok(true)

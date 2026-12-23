@@ -19,6 +19,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A Parquet file without a field its table is read by is refused, and the
+  field named, by `auto` and `turbo`: one damaged byte in a footer can leave it
+  without its row count, or a column without its name, and the first was read
+  as no rows, the second as an empty name. `auto` answered such a file as an
+  empty table, all of the other side's rows added, with no word of the damage.
+  So is a field stored as another type than the format gives it or stored
+  twice, a page's header without its counts or its encoding, and a row count
+  that is not the row groups' own. A column of fixed-length values without a
+  length is refused too, where its values were read as empty.
 - A version-2 Parquet page is held to its header by every reader: `turbo`
   took a negative length of its levels for none, did not check the size of
   values the header calls uncompressed, nor the length before booleans stored
