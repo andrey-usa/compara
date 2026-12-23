@@ -886,6 +886,46 @@ fn many_small_parts_are_compared_by_turbo_in_the_heap_their_rows_take() {
     assert_eq!((dir.0, &dir.2), (1, &file.2), "{}", dir.1);
 }
 
+/// The footers of a table's Parquet files become one, which grows with the
+/// files: one that does not fit under a heap limit is refused, by name. It grew
+/// unchecked, and 2,000 files of 28 rows ended the run with signal 6 at every
+/// limit from 9 to 18 MB.
+#[cfg(target_os = "linux")]
+#[test]
+fn parquet_files_whose_joined_footer_does_not_fit_are_refused() {
+    let d = scratch("joined-footer");
+    generate(&d.0, "p", "28", "1", &["--format", "parquet"]);
+    for part in 0..1500 {
+        for table in ["plain", "by-day"] {
+            let dir = match table {
+                "plain" => d.0.join(table),
+                _ => d.0.join(table).join(format!("day={part}")),
+            };
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join(format!("{part}.parquet"));
+            std::fs::hard_link(d.0.join("p_a.parquet"), file).unwrap();
+        }
+    }
+    let ends = |table: &str| {
+        let path = d.0.join(table).to_string_lossy().into_owned();
+        let mut footers = 0;
+        for mb in (6..=18).step_by(2).chain([64]) {
+            let (code, err, _) = compare_under(Some(mb << 10), &path, &path, &KEY);
+            let refused = code == 2 && err.contains("out of memory");
+            assert!(
+                code == 0 || (mb < 64 && refused),
+                "{table}, {mb} MB: {code} {err}"
+            );
+            footers += usize::from(err.contains("the joined parquet footer"));
+        }
+        assert!(footers > 0, "{table}");
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| ends("plain"));
+        s.spawn(|| ends("by-day"));
+    });
+}
+
 /// `--exit-zero`: differences are reported and the process still succeeds,
 /// for a scheduled job; an error is still an error.
 #[test]

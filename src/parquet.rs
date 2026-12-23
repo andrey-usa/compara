@@ -822,7 +822,19 @@ struct Out {
     b: Vec<u8>,
 }
 
+/// What a refusal calls the footer the parts' become.
+const JOINED: &str = "the joined parquet footer";
+
 impl Out {
+    /// Room for `n` bytes and the few written beside them: a field's header,
+    /// a number, the ends of what holds them. Everything that adds up with the
+    /// parts or their columns asks here first: the footer of thousands of
+    /// parts is megabytes, and one that grew unchecked ended the run at a heap
+    /// limit.
+    fn room(&mut self, n: usize) -> Result<()> {
+        alloc::room(&mut self.b, n.saturating_add(64), JOINED)
+    }
+
     fn varint(&mut self, mut v: u64) {
         while v >= 0x80 {
             self.b.push(v as u8 | 0x80);
@@ -858,9 +870,10 @@ impl Out {
     /// A field whose value is copied as it was: the header written here, the
     /// value's bytes from `t` (none for a bool, which lives in the header).
     fn copy(&mut self, t: &mut Thrift, id: i16, last: &mut i16, ty: u8) -> Result<()> {
-        self.field(id, last, ty);
         let from = t.at;
         t.skip(ty)?;
+        self.room(t.at - from)?;
+        self.field(id, last, ty);
         self.b.extend_from_slice(&t.d[from..t.at]);
         Ok(())
     }
@@ -872,6 +885,7 @@ impl Out {
             return self.copy(t, id, last, ty);
         }
         let v = t.zigzag()?;
+        self.room(0)?;
         self.field(id, last, T_I64);
         self.zigzag(if v > 0 {
             v.saturating_add(base as i64)
@@ -1029,15 +1043,17 @@ fn merge(
                 _ if p == 0 => {
                     let from = t.at;
                     t.skip(ty)?;
-                    kept.push((id, ty, t.d[from..t.at].to_vec()));
+                    let mut value = alloc::sized(t.at - from, JOINED)?;
+                    value.extend_from_slice(&t.d[from..t.at]);
+                    kept.push((id, ty, value));
                 }
                 _ => t.skip(ty)?,
             }
         }
     }
-    let mut out = Out {
-        b: Vec::with_capacity(groups.b.len() + 4096),
-    };
+    let fields: usize = kept.iter().map(|k| k.2.len() + 8).sum();
+    let mut out = Out { b: Vec::new() };
+    alloc::grow(&mut out.b, groups.b.len() + fields + 64, JOINED)?;
     let mut last = 0i16;
     let mut wrote_groups = false;
     let groups_now = |out: &mut Out, last: &mut i16| {
@@ -1115,13 +1131,16 @@ fn schema_with(t: &mut Thrift, added: &[&str], replaced: &[usize]) -> Result<Vec
         let from = t.at;
         if replaced.contains(&column) {
             let name = element_name(t)?;
+            out.room(name.len())?;
             text_element(&mut out, &name);
         } else {
             t.skip(T_STRUCT)?;
+            out.room(t.at - from)?;
             out.b.extend_from_slice(&t.d[from..t.at]);
         }
     }
     for name in added {
+        out.room(name.len())?;
         text_element(&mut out, name.as_bytes());
     }
     Ok(out.b)
@@ -1217,7 +1236,9 @@ fn constant_chunk(
     both.extend_from_slice(&data);
     let at = place(&both)? as i64;
     let size = both.len() as i64;
-    // ColumnChunk: file_offset, then the metadata.
+    // ColumnChunk: file_offset, then the metadata: ten numbers, their headers
+    // and the name.
+    out.room(128 + name.len())?;
     let mut last = 0i16;
     out.field(2, &mut last, T_I64);
     out.zigzag(at);
@@ -1266,6 +1287,7 @@ fn merge_row_group(
     } else {
         row_group_rows(t)?
     };
+    out.room(0)?;
     let (mut id, mut last, mut olast) = (0i16, 0i16, 0i16);
     loop {
         let ty = t.field(&mut id, &mut last)?;
@@ -1301,6 +1323,7 @@ fn merge_row_group(
 }
 
 fn merge_chunk(t: &mut Thrift, out: &mut Out, base: u64, name: &str) -> Result<()> {
+    out.room(0)?;
     let (mut id, mut last, mut olast) = (0i16, 0i16, 0i16);
     loop {
         let ty = t.field(&mut id, &mut last)?;

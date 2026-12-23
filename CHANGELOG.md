@@ -35,6 +35,8 @@ All notable changes to this project are documented here. The format follows
 - A directory, a pattern or a Delta table of so many files that their list
   does not fit in the memory the process may use is refused with a message that
   says so, where the run was aborted.
+- So is one of so many Parquet files that the footer they are joined under does
+  not fit.
 - A Parquet file without a field its table is read by is refused, and the
   field named, by `auto` and `turbo`: one damaged byte in a footer can leave it
   without its row count, or a column without its name, and the first was read
