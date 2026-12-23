@@ -1112,7 +1112,10 @@ impl Tail {
     /// anything is appended.
     #[cfg_attr(not(feature = "cloud"), allow(dead_code))]
     fn skip(&mut self, len: u64) {
-        debug_assert_eq!(self.len, 0, "bytes held would be written past the room left");
+        debug_assert_eq!(
+            self.len, 0,
+            "bytes held would be written past the room left"
+        );
         self.at += len;
         self.handed = crate::memory::HandedOver::at(self.at, HANDED);
     }
@@ -1412,7 +1415,10 @@ impl Combined {
         let written = match kind {
             None => self.with_partitions(name, &small[..], values)?,
             Some("gzip") => {
-                let mut gz = self.gzip.take().unwrap_or_else(|| Box::new(GzipAgain::new()));
+                let mut gz = self
+                    .gzip
+                    .take()
+                    .unwrap_or_else(|| Box::new(GzipAgain::new()));
                 let expanded = Expanded::again(&mut gz, std::mem::take(&mut small), name);
                 let written = self.append_expanded(name, expanded, rewritten, values)?;
                 small = gz.take_buffer();
@@ -1598,14 +1604,7 @@ impl Combined {
                 record.extend_from_slice(body);
                 if row_ends {
                     field_spans(&record, delimiter, &mut spans, &fields)?;
-                    put_replaced(
-                        &mut put,
-                        &record,
-                        &spans,
-                        delimiter,
-                        &replace,
-                        values,
-                    )?;
+                    put_replaced(&mut put, &record, &spans, delimiter, &replace, values)?;
                 } else {
                     put(&record)?;
                 }
@@ -1878,8 +1877,7 @@ impl Combined {
             };
             let what = "the joined parquet footer";
             self.tail.append(&meta, what)?;
-            self.tail
-                .append(&(meta.len() as u32).to_le_bytes(), what)?;
+            self.tail.append(&(meta.len() as u32).to_le_bytes(), what)?;
             self.tail.append(b"PAR1", what)?;
         }
         self.tail.write_out("the joined file")?;
@@ -2331,11 +2329,7 @@ fn compressed(kind: &str, input: File, name: &str) -> Result<Buffered<File>> {
 /// What decompresses the `kind` part `name` that `input` reads. A part that
 /// expands past what a single input may is refused by its name, as that is
 /// ([`Expanded`]).
-fn decoder<'a>(
-    kind: &str,
-    input: impl std::io::BufRead + 'a,
-    name: &str,
-) -> Result<Expanded<'a>> {
+fn decoder<'a>(kind: &str, input: impl std::io::BufRead + 'a, name: &str) -> Result<Expanded<'a>> {
     Expanded::new(kind, input, name).map_err(|e| Error::new(format!("cannot read {name}: {e}")))
 }
 
@@ -2425,6 +2419,7 @@ pub(crate) fn read_at(file: &File, mut buf: &mut [u8], mut at: u64) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buffered::Flushed;
 
     /// A tiny deterministic generator, so a failing case can be replayed.
     struct Rng(u64);
@@ -2939,6 +2934,123 @@ mod tests {
                 .unwrap();
             assert_eq!(back, want, "case {case}, capacity {capacity}");
         }
+    }
+
+    /// The parts joined, whether through the buffer, by the kernel or part by
+    /// part from a decoder, are the parts one after another, each header after
+    /// the first blanked out and each last line ended: sizes at and around
+    /// what the buffer takes, so that parts are held, split between the buffer
+    /// and the file, and copied past it.
+    #[test]
+    fn parts_joined_through_the_buffer_are_the_parts_one_after_another() {
+        let dir = std::env::temp_dir().join(format!("compara-joined-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rng = Rng(0x7a11);
+        let header = b"id,name\n";
+        let sizes = [
+            header.len(),
+            header.len() + 1,
+            SMALL_PART - 1,
+            SMALL_PART,
+            SMALL_PART + 1,
+            Tail::SIZE - 1,
+            Tail::SIZE,
+            Tail::SIZE + 1,
+        ];
+        for case in 0..60 {
+            let (mut combined, temp) = Combined::new().unwrap();
+            let (mut want, mut starts, mut stored) = (Vec::new(), Vec::new(), 0);
+            for part in 0..1 + rng.below(12) {
+                let size = match rng.below(3) {
+                    0 => sizes[rng.below(sizes.len())],
+                    _ => header.len() + rng.below(3000),
+                };
+                let mut text = header.to_vec();
+                while text.len() < size {
+                    let end = rng.below(9) == 0;
+                    text.push(if end {
+                        b'\n'
+                    } else {
+                        b'a' + (text.len() % 26) as u8
+                    });
+                }
+                let bytes = match rng.below(4) {
+                    0 => {
+                        let mut gz =
+                            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                        gz.write_all(&text).unwrap();
+                        gz.finish().unwrap()
+                    }
+                    1 => zstd::encode_all(&text[..], 1).unwrap(),
+                    _ => text.clone(),
+                };
+                let path = dir.join("part");
+                std::fs::write(&path, &bytes).unwrap();
+                let name = format!("part {part}");
+                assert_eq!(
+                    combined.append_file(&name, &path, &[]).unwrap(),
+                    bytes.len() as u64
+                );
+                stored += bytes.len();
+                starts.push((name, want.len() as u64));
+                if part > 0 {
+                    text[..header.len()].fill(b'\n');
+                }
+                if !text.ends_with(b"\n") {
+                    text.push(b'\n');
+                }
+                want.extend_from_slice(&text);
+                // What is asked back lies in the file, in the buffer or in
+                // both.
+                let from = rng.below(want.len());
+                let mut some = vec![0u8; rng.below(want.len() - from + 1)];
+                combined.tail.read_at(&mut some, from as u64).unwrap();
+                assert!(some == want[from..from + some.len()], "case {case}");
+            }
+            assert!(stored > 0);
+            assert_eq!(combined.finish().unwrap(), want.len() as u64);
+            assert!(std::fs::read(temp.path()).unwrap() == want, "case {case}");
+            assert_eq!(combined.part_starts(), starts, "case {case}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Rows are given their partition values alike whether the part is small,
+    /// read from the buffer, or not, compressed or not.
+    #[test]
+    fn a_small_part_gets_its_partition_values_as_a_large_one_does() {
+        let dir = std::env::temp_dir().join(format!("compara-valued-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("part");
+        for rows in [1, 40, 3000, 20_000] {
+            let (mut text, mut want) = ("id,name\n".to_string(), "id,name,day\n".to_string());
+            for i in 0..rows {
+                text.push_str(&format!("{i},\"a\n{i}\"\n"));
+                want.push_str(&format!("{i},\"a\n{i}\",\"x,1\"\n"));
+            }
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            gz.write_all(text.as_bytes()).unwrap();
+            for bytes in [
+                text.clone().into_bytes(),
+                gz.finish().unwrap(),
+                zstd::encode_all(text.as_bytes(), 1).unwrap(),
+            ] {
+                std::fs::write(&path, &bytes).unwrap();
+                let (mut combined, temp) = Combined::new().unwrap();
+                combined.set_partitions(vec!["day".to_string()]);
+                combined
+                    .append_file("part", &path, &["x,1".to_string()])
+                    .unwrap();
+                combined.finish().unwrap();
+                let got = std::fs::read(temp.path()).unwrap();
+                assert!(
+                    got == want.as_bytes(),
+                    "{rows} rows, {} stored",
+                    bytes.len()
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A part is copied to its end, whatever size it was said to have: one

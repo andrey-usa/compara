@@ -19,6 +19,13 @@ All notable changes to this project are documented here. The format follows
 - `turbo` formats the export's `added.csv` and `removed.csv` on the threads, as
   it does `changed.csv`, and no longer starts them anew for every block of
   rows of the three files. The files are the same.
+- A directory, a pattern or a Delta table of thousands of small files is read
+  faster. Parts of up to 64 KB are joined through one buffer, with 7 to 12
+  system calls a part where there were 25 to 29; a compressed or a partitioned
+  part no longer clears buffers of a megabyte each; and in a container, a
+  directory of more than 128 Parquet parts no longer waits for the disk after
+  every one. Compressed parts of a kilobyte are compared in a tenth of the
+  time, Parquet parts in under half. The answers are the same.
 
 ### Fixed
 

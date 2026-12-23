@@ -1708,6 +1708,71 @@ impl std::fmt::Display for Human {
 
 #[cfg(test)]
 mod tests {
+    /// A gzip decoder kept from input to input reads each as a new
+    /// `MultiGzDecoder` does: one member or several, empty ones, cut short,
+    /// damaged, or followed by what is no member, and after any of those.
+    #[test]
+    fn a_gzip_decoder_kept_reads_as_a_new_one() {
+        let mut seed = 0x6f1eu64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let read = |from: &mut dyn Read, by: usize| {
+            let (mut out, mut buf) = (Vec::new(), vec![0u8; by]);
+            loop {
+                match from.read(&mut buf) {
+                    Ok(0) => return (out, None),
+                    Ok(n) => out.extend_from_slice(&buf[..n]),
+                    Err(e) => return (out, Some(e.to_string())),
+                }
+            }
+        };
+        let mut kept = GzipAgain::new();
+        let (mut whole, mut refused) = (0, 0);
+        for case in 0..2000 {
+            let mut bytes = Vec::new();
+            for _ in 0..1 + next(3) {
+                let length = next(3000) * next(2);
+                let text: Vec<u8> = (0..length).map(|_| next(40) as u8).collect();
+                let level = flate2::Compression::new(next(10) as u32);
+                let mut gz = flate2::write::GzEncoder::new(bytes, level);
+                gz.write_all(&text).unwrap();
+                bytes = gz.finish().unwrap();
+            }
+            match next(6) {
+                0 => bytes.truncate(next(bytes.len())),
+                1 => {
+                    let at = next(bytes.len());
+                    bytes[at] ^= 1 << next(8);
+                }
+                2 => bytes.extend_from_slice(&b"\0\0junk"[next(6)..]),
+                _ => {}
+            }
+            let by = 1 + next(5000);
+            let want = read(&mut flate2::bufread::MultiGzDecoder::new(&bytes[..]), by);
+            let taken = bytes.len() as u64;
+            let mut expanded = Expanded::again(&mut kept, bytes, "part");
+            let got = read(&mut expanded, by);
+            let counted = expanded.read.get();
+            drop(expanded);
+            assert!(got == want, "case {case}: {:?}, {:?}", got.1, want.1);
+            if want.1.is_none() {
+                assert_eq!(counted, taken, "case {case}");
+                whole += 1;
+            } else {
+                refused += 1;
+            }
+            assert_eq!(kept.take_buffer().len() as u64, taken);
+        }
+        assert!(
+            whole > 500 && refused > 500,
+            "{whole} whole, {refused} refused"
+        );
+    }
+
     /// The temporary directory's filesystem is read on every platform the
     /// suite runs on (a download's cap rests on it), and says what a
     /// filesystem can: some free, no more than its size.
