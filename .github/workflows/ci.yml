@@ -44,6 +44,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: python3 -m py_compile scripts/*.py packaging/*.py
+      - run: python3 scripts/test_perf_gate.py
 
   test:
     strategy:
@@ -157,16 +158,19 @@ jobs:
         run: ./target/release/compara-bench --rows 10k --engine turbo --out-dir bench
 
   # The work a comparison takes, held to a base: instructions counted by
-  # valgrind (exact, so a busy runner can't move them) on fixed files at two
+  # valgrind (a busy runner moves them by 0.8% at most) on fixed files at two
   # sizes, for each engine, and on 200k rows of NDJSON written compactly and
   # as Python's json.dumps spaces it, and on 200k rows of Parquet written
   # with dictionary pages and with plain pages, by turbo and by auto; and
   # what writing takes, by turbo and by auto: an -o report of the 200k CSV
   # and Parquet pairs with every row changed (its sections cut at
   # --max-rows), and an --export-dir of 50k-row CSV and Parquet pairs, the
-  # CSV once more under a small stated --memory. Fails on more than 5% over
-  # the base, on a cost that grows faster than the rows, or on spaced NDJSON
-  # costing over 1.1 times the compact (scripts/perf_gate.py). The base is
+  # CSV once more under a small stated --memory. Fails on a row past
+  # its bound over the base (2 to 2.5%: SPREAD in scripts/perf_gate.py, which
+  # also says how to read a failure), on a cost that grows faster than the
+  # rows, or on spaced NDJSON costing over 1.1 times the compact. A cost taken
+  # on purpose is let through by its line in scripts/perf_costs.txt, until the
+  # base has that line too. The base is
   # the pull request's; on a push to next the latest release, so a slowdown
   # shows at the commit that brought it; on a dispatch the tag in perf_base.
   perf-gate:
@@ -246,6 +250,7 @@ jobs:
             --export-memory 24M --output-args "-k account_id,txn_id")
           python3 scripts/perf_gate.py --head gate/head --base gate/base \
             --counter cachegrind --require "${files[@]}" \
+            --costs scripts/perf_costs.txt --base-costs "$RUNNER_TEMP/base/scripts/perf_costs.txt" \
             -- -k account_id,txn_id -i updated_at | tee -a "$GITHUB_STEP_SUMMARY"
           code=${PIPESTATUS[0]}
           # Not a bound: a new rustc is taken or not on its own measure.

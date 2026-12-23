@@ -8,6 +8,7 @@
                  [--output-args ARGS]
                  [--engines sortmerge,turbo] [--counter auto|perf|cachegrind]
                  [--max-ratio 5.5] [--max-growth 0.05] [--max-spaced 1.1]
+                 [--costs FILE --base-costs FILE]
                  [--require] -- COMPARE OPTIONS (keys, ignores)
 
 For each engine it counts the instructions of `compara compare` (icount.py)
@@ -17,13 +18,13 @@ on two fixed pairs of files, the large one four times the rows of the small:
            about 4.0-4.2 times the instructions for a linear or n log n
            engine, 16 for a quadratic one. This catches a cost that grows
            with the file whatever the machine.
-  growth   with --base, the head's count at each size must stay within
-           --max-growth (5%) of the base binary's on the same files, counted
-           the same way. This catches a constant slowdown, such as an extra
-           pass, which the ratio does not see.
+  growth   with --base, the head's count at each size must stay within the
+           row's bound (2 to 2.5%, see SPREAD) of the base binary's on the same files,
+           counted the same way. This catches a constant slowdown, such as an
+           extra pass, which the ratio does not see.
 
 With --json, an NDJSON pair is counted too, by turbo (the engine that reads
-JSON), and held to the same growth bound. --json-spaced gives the same rows
+JSON), and held to its growth bound. --json-spaced gives the same rows
 as Python's json.dumps writes them by default, with `, ` and `: ` between
 tokens; it is held to the growth bound and to one more:
 
@@ -32,14 +33,14 @@ tokens; it is held to the growth bound and to one more:
            member, so they cost little when a spaced row is read as a
            compact one is (about 1.04x); a reader that tells members by
            their bytes only when they are written compactly costs about
-           twice. The bound is that 1.04 and the growth bound's 5% on top.
+           twice. The bound is that 1.04 and about 5% on top.
            It holds whatever the base: against a base that read spaced rows
            at twice the cost, growth alone would let most of that back in.
 
 With --parquet, a Parquet pair written with dictionary pages (compara-gen-data's
 default) is counted by turbo, which decodes the pages itself, and by auto, which
 takes the columnar reader for two Parquet files; --parquet-plain gives the same
-rows written with plain pages (--dict-limit 1). Each is held to the growth
+rows written with plain pages (--dict-limit 1). Each is held to its growth
 bound. A plain page is decoded value by value where a dictionary page is
 decoded once per distinct value, so a cost a reader adds per value shows on
 the plain pair at several times its share of the dictionary pair, and the
@@ -49,7 +50,7 @@ The counts above write nothing: the report and the export are code of
 their own, run after the comparison, and cost more than it does. --report
 counts a pair with `-o FILE` (an HTML report at the default --max-rows) and
 --export with `--export-dir DIR`, each by turbo and by auto, and each held
-to the growth bound; give each once per format (a CSV pair and a Parquet
+to its growth bound; give each once per format (a CSV pair and a Parquet
 pair, say). They are compared with --output-args in place of the compare
 options, so that an ignored column can be left out and every row of
 compara-gen-data's pair differs (its updated_at): every row then goes into
@@ -58,19 +59,35 @@ the export. --export-memory SIZE also counts the first --export pair by
 turbo under `--memory SIZE --threads 4`: a stated budget small enough to
 share one allocator arena between the threads, where the export writes in
 smaller blocks. The threads are fixed so that the budget's plan is the same
-on every machine. Its count varies by a few tenths of a percent, as
-sortmerge's does.
+on every machine.
 
-turbo's counts repeat to about 0.01% between runs (threads and the
-per-process hash keys included), so its bounds hold on a busy shared
-runner. sortmerge's counts vary by a few tenths of a percent: its batch
-spill and merge depend on the run, not only on the bytes, so its bounds
-are looser than the count alone suggests. The hash keys are fixed
-(COMPARA_HASH_SEED) all the same, and sortmerge's batch is made small
+A count repeats to 0.5% or better, on a busy machine too, and that of the
+budgeted export to 0.8% (SPREAD below, row by row). Each row's bound is its
+own spread and 1.5% of room.
+The spreads are cachegrind's: under --counter perf, whose spread is not
+measured, and for a row not listed, --max-growth holds. What would move a
+count from run to run is fixed for the run (FIXED): the hash keys, and the
+size from which the C library maps a buffer. sortmerge's batch is made small
 (COMPARA_SORTMERGE_BATCH_BYTES, 4 MiB) so that both sizes take its spill
 and merge path: at its default batch the small file is sorted in memory
 and the large one spilled, a step in cost per row that is not a
 regression.
+
+Reading a failure: `FAIL: report CSV turbo: +4.26% instructions against the
+base (bound +2.0%)` names the row and what the head's count grew by, which a
+second run repeats to the row's spread. Run the row's compare on both
+binaries under `valgrind --tool=cachegrind --cachegrind-out-file=FILE`, then
+cg_diff the two files and cg_annotate the result: a release build names its
+functions. The
+base of a push to next is the latest release, so the growth is every change's
+since then, not the last commit's alone; --base takes any other build.
+
+A cost taken on purpose is let through by a line in scripts/perf_costs.txt,
+added by the change that brings it: the row, the growth and the reason. The
+bound stays as it is, on top of that growth. --costs reads the head's copy of
+the file and --base-costs the base's: only the lines the base does not have
+count, since a base that has the line has paid the cost already. So a line
+counts until the release that ships it is the base, and then no more.
 
 Prints a Markdown table (for $GITHUB_STEP_SUMMARY), headed by the rustc that
 built each binary (buildinfo.py): a new compiler moves the counts with no
@@ -80,8 +97,11 @@ compiler, and a head and base from two compilers are named as such. Exits
 0, or 1 with --require.
 """
 import argparse
+import collections
 import json
+import math
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -92,7 +112,49 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from buildinfo import rustc_of  # noqa: E402
 
-FIXED = {"COMPARA_HASH_SEED": "1", "COMPARA_SORTMERGE_BATCH_BYTES": str(4 << 20)}
+# Each row's spread: the widest range, (max - min) / min, of one binary's
+# counts under cachegrind on ci.yml's files (2026-12-23, compara 0.10.0 and
+# four trees after it, 10 to 24 counts each on 4 cores, idle and at a load of
+# up to 22). A row's bound is its spread and ROOM, rounded up to half a
+# percent. Measure a row again when what it runs changes, and a new row before
+# it is listed here.
+SPREAD = {
+    "sortmerge small": 0.0046,
+    "sortmerge large": 0.0040,
+    "turbo small": 0.0001,
+    "turbo large": 0.0001,
+    "NDJSON compact": 0.0008,
+    "NDJSON spaced": 0.0008,
+    "Parquet dictionary pages turbo": 0.0002,
+    "Parquet dictionary pages auto": 0.0001,
+    "Parquet plain pages turbo": 0.0005,
+    "Parquet plain pages auto": 0.0001,
+    "report CSV turbo": 0.0016,
+    "report CSV auto": 0.0016,
+    "report Parquet turbo": 0.0016,
+    "report Parquet auto": 0.0024,
+    "export CSV turbo": 0.0022,
+    "export CSV auto": 0.0018,
+    "export Parquet turbo": 0.0015,
+    "export Parquet auto": 0.0003,
+    # One heap for every thread, by the budget: a buffer that grows below the
+    # mapped size is copied or not as the threads' order leaves it.
+    "export --memory CSV turbo": 0.0079,
+}
+# A release's worth of small costs, as the base of a push to next is the
+# latest release: at 0.10.0 the report rows stood 0.95% over 0.9.1, while a
+# change that made a cut section 3.8% dearer has to fail.
+ROOM = 0.015
+
+FIXED = {"COMPARA_HASH_SEED": "1", "COMPARA_SORTMERGE_BATCH_BYTES": str(4 << 20),
+         "GLIBC_TUNABLES": "glibc.malloc.mmap_threshold=131072"}
+# The last: the C library extends a growing buffer in place or copies it, as
+# the order the threads ran in left its arenas, and copies more the busier the
+# machine: 1.2% more instructions on turbo's plain Parquet pages, every one of
+# them memcpy. By default the size from which a buffer is a mapping of its own
+# rises with use; held at its first value, the kernel moves such a buffer's
+# pages instead. The counts leave out those copies, then: a list no longer
+# sized before it is filled shows in time and memory, and little here.
 
 
 def count(counter, binary, files, args, env):
@@ -117,6 +179,64 @@ def count_output(counter, binary, files, args, env, output):
         return count(counter, binary, files, [*args, *where], env)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+
+
+def read_costs(path, rows=None):
+    """The costs listed in a perf_costs.txt, as {(row, growth): how many}; with
+    `rows`, a line of any other row is refused."""
+    costs = collections.Counter()
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            if not line.strip() or line.startswith("#"):
+                continue
+            row, _, rest = (part.strip() for part in line.partition("|"))
+            growth, _, reason = (part.strip() for part in rest.partition("|"))
+            if rows is not None and row not in rows:
+                sys.exit(f"perf_gate: {path}, line {n}: no row {row!r}; the rows are: {', '.join(rows)}")
+            if not re.fullmatch(r"\d{1,3}(\.\d+)?%", growth) or float(growth[:-1]) == 0:
+                sys.exit(f"perf_gate: {path}, line {n}: the growth is {growth!r}; write it as 1.5%")
+            if not reason:
+                sys.exit(f"perf_gate: {path}, line {n}: no reason; write the line as ROW | 1.5% | why it is worth it")
+            costs[row, float(growth[:-1]) / 100] += 1
+    return costs
+
+
+def costs_taken(head, base):
+    """What each row may grow by beside its bound: the costs the head's list
+    has and the base's does not. A line is matched by its row and growth, so
+    a reason reworded later is not a new cost."""
+    costs, paid = read_costs(head, SPREAD), collections.Counter()
+    if os.path.exists(base):
+        # Its rows are the ones its own gate had: a name since changed is no error.
+        paid = read_costs(base)
+    elif costs:
+        print(f"NOTE: no {base}: the base lists no costs, so every one in {head} counts.\n")
+    taken = collections.Counter()
+    for (row, growth), times in (costs - paid).items():
+        taken[row] += growth * times
+    return taken
+
+
+class Growth:
+    """Each row's count held to the base's, and the rows that broke their bound."""
+
+    def __init__(self, default, taken):
+        self.default, self.taken = default, taken
+        self.bad = []
+
+    def bound(self, row, counter):
+        # The spreads are cachegrind's: another counter's are not measured.
+        if counter != "cachegrind" or row not in SPREAD:
+            return self.default
+        return math.ceil((SPREAD[row] + ROOM) * 200) / 200
+
+    def cells(self, row, head, base, counter):
+        """The row's change and bound, for the table."""
+        bound, taken, grew = self.bound(row, counter), self.taken[row], head / base - 1
+        allowed = f"+{bound:.1%}" + (f" and +{taken:.1%} taken" if taken else "")
+        if grew > bound + taken:
+            self.bad.append(f"{row}: {grew:+.2%} instructions against the base (bound {allowed})")
+        return f"{grew:+.2%}", allowed
 
 
 def main():
@@ -144,8 +264,12 @@ def main():
     ap.add_argument("--engines", default="sortmerge,turbo")
     ap.add_argument("--counter", default="auto", choices=["auto", "perf", "cachegrind"])
     ap.add_argument("--max-ratio", type=float, default=5.5)
-    ap.add_argument("--max-growth", type=float, default=0.05)
+    ap.add_argument("--max-growth", type=float, default=0.05,
+                    help="the bound of a row that has none in SPREAD, and of every row under --counter perf")
     ap.add_argument("--max-spaced", type=float, default=1.1)
+    ap.add_argument("--costs", metavar="FILE", help="the head's scripts/perf_costs.txt")
+    ap.add_argument("--base-costs", metavar="FILE",
+                    help="the base's; a base from before there was one has none, and a path to no file says so")
     ap.add_argument("--require", action="store_true", help="fail when there is no counter")
     ap.add_argument("--env", action="append", default=[], help="NAME=value for the head only")
     ap.add_argument("compare_args", nargs="*")
@@ -154,10 +278,13 @@ def main():
         ap.error("--json-spaced is held to the --json pair: give both")
     if a.export_memory and not a.export:
         ap.error("--export-memory counts the first --export pair: give one")
+    if bool(a.costs) != bool(a.base_costs):
+        ap.error("--costs and --base-costs go together: a cost the base has paid is not allowed again")
+    growth = Growth(a.max_growth, costs_taken(a.costs, a.base_costs) if a.costs else collections.Counter())
     head_env = dict(e.split("=", 1) for e in a.env)
 
     counter = a.counter
-    rows, bad = [], []
+    rows, bad = [], growth.bad
     for eng in a.engines.split(","):
         extra = [*a.compare_args, "--engine", eng]
         small = count(counter, a.head, a.small, extra, head_env)
@@ -174,11 +301,8 @@ def main():
             bad.append(f"{eng}: four times the rows cost {ratio:.2f}x the instructions (bound {a.max_ratio}x)")
         if a.base:
             b = [count(counter, a.base, files, extra, {})["instructions"] for files in (a.small, a.large)]
-            growth = [h[0] / b[0] - 1, h[1] / b[1] - 1]
-            line += [f"{b[0]:,}", f"{b[1]:,}", f"{growth[0]:+.2%}", f"{growth[1]:+.2%}"]
-            for size, g in zip(("small", "large"), growth):
-                if g > a.max_growth:
-                    bad.append(f"{eng}, {size}: {g:+.2%} instructions against the base (bound +{a.max_growth:.0%})")
+            held = [growth.cells(f"{eng} {size}", h[i], b[i], counter) for i, size in enumerate(("small", "large"))]
+            line += [f"{b[0]:,}", f"{b[1]:,}", held[0][0], held[1][0], held[0][1], held[1][1]]
         rows.append(line)
 
     json_rows = []
@@ -190,10 +314,8 @@ def main():
         for p, _ in pairs:
             line = [p, f"{hj[p]:,}", f"{hj[p] / hj['compact']:.2f}x"]
             if a.base:
-                g = hj[p] / bj[p] - 1
-                line += [f"{bj[p]:,}", f"{bj[p] / bj['compact']:.2f}x", f"{g:+.2%}"]
-                if g > a.max_growth:
-                    bad.append(f"NDJSON {p}: {g:+.2%} instructions against the base (bound +{a.max_growth:.0%})")
+                line += [f"{bj[p]:,}", f"{bj[p] / bj['compact']:.2f}x",
+                         *growth.cells(f"NDJSON {p}", hj[p], bj[p], counter)]
             json_rows.append(line)
         if "spaced" in hj and hj["spaced"] / hj["compact"] > a.max_spaced:
             bad.append(f"NDJSON spaced: {hj['spaced'] / hj['compact']:.2f}x the instructions of the same rows "
@@ -208,11 +330,7 @@ def main():
             line = [kind, eng, f"{h:,}"]
             if a.base:
                 b = count(counter, a.base, files, extra, {})["instructions"]
-                g = h / b - 1
-                line += [f"{b:,}", f"{g:+.2%}"]
-                if g > a.max_growth:
-                    bad.append(f"Parquet {kind} pages, {eng}: {g:+.2%} instructions against the base "
-                               f"(bound +{a.max_growth:.0%})")
+                line += [f"{b:,}", *growth.cells(f"Parquet {kind} pages {eng}", h, b, counter)]
             parquet_rows.append(line)
 
     output_rows = []
@@ -230,16 +348,13 @@ def main():
         line = [kind, fmt, eng, f"{h:,}"]
         if a.base:
             b = count_output(counter, a.base, files, extra, {}, out)["instructions"]
-            g = h / b - 1
-            line += [f"{b:,}", f"{g:+.2%}"]
-            if g > a.max_growth:
-                bad.append(f"{kind}, {fmt}, {eng}: {g:+.2%} instructions against the base "
-                           f"(bound +{a.max_growth:.0%})")
+            row = f"{out} --memory" if more else out
+            line += [f"{b:,}", *growth.cells(f"{row} {fmt} {eng}", h, b, counter)]
         output_rows.append(line)
 
     cols = ["engine", "small", "large", "ratio"]
     if a.base:
-        cols += ["base small", "base large", "change small", "change large"]
+        cols += ["base small", "base large", "change small", "change large", "bound small", "bound large"]
     built = {"head": rustc_of(a.head) or "unknown"}
     if a.base:
         built["base"] = rustc_of(a.base) or "unknown"
@@ -256,7 +371,7 @@ def main():
     if json_rows:
         cols = ["NDJSON, turbo", "head", "/ compact"]
         if a.base:
-            cols += ["base", "base / compact", "change"]
+            cols += ["base", "base / compact", "change", "bound"]
         print("| " + " | ".join(cols) + " |")
         print("|" + "---|" * len(cols))
         for r in json_rows:
@@ -265,7 +380,7 @@ def main():
     if parquet_rows:
         cols = ["Parquet pages", "engine", "head"]
         if a.base:
-            cols += ["base", "change"]
+            cols += ["base", "change", "bound"]
         print("| " + " | ".join(cols) + " |")
         print("|" + "---|" * len(cols))
         for r in parquet_rows:
@@ -274,7 +389,7 @@ def main():
     if output_rows:
         cols = ["Writing", "pair", "engine", "head"]
         if a.base:
-            cols += ["base", "change"]
+            cols += ["base", "change", "bound"]
         print("| " + " | ".join(cols) + " |")
         print("|" + "---|" * len(cols))
         for r in output_rows:
@@ -282,6 +397,9 @@ def main():
         print()
     for b in bad:
         print(f"FAIL: {b}")
+    if bad:
+        print("How to read a failure, find its cause, or let a cost taken on purpose through: "
+              "scripts/perf_gate.py --help")
     print("perf gate: " + ("FAILED" if bad else "ok"))
     return 1 if bad else 0
 

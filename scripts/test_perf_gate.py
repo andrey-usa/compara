@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Tests of perf_gate.py's verdicts, on counts made up here: no binary runs.
+
+    python3 scripts/test_perf_gate.py
+"""
+import contextlib
+import io
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import perf_gate  # noqa: E402
+
+FILES = """--small s_a.csv s_b.csv --large l_a.csv l_b.csv --json j_a.ndjson j_b.ndjson
+    --json-spaced p_a.ndjson p_b.ndjson --parquet d_a.parquet d_b.parquet --parquet-plain v_a.parquet v_b.parquet
+    --report l_a.csv l_b.csv --report d_a.parquet d_b.parquet --export s_a.csv s_b.csv --export e_a.parquet e_b.parquet
+    --export-memory 24M""".split()
+
+
+class Gate(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+
+    def costs(self, name, *lines):
+        path = os.path.join(self.dir.name, name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("# a comment\n\n" + "".join(line + "\n" for line in lines))
+        return path
+
+    def gate(self, grown, *options, counter="cachegrind"):
+        """The gate's exit code and output when each row costs its base's
+        count times 1 + grown[row]."""
+        rows = {("sortmerge", "s_a.csv", None): "sortmerge small", ("sortmerge", "l_a.csv", None): "sortmerge large",
+                ("turbo", "s_a.csv", None): "turbo small", ("turbo", "l_a.csv", None): "turbo large",
+                ("turbo", "j_a.ndjson", None): "NDJSON compact", ("turbo", "p_a.ndjson", None): "NDJSON spaced"}
+        for eng in ("turbo", "auto"):
+            rows[eng, "d_a.parquet", None] = f"Parquet dictionary pages {eng}"
+            rows[eng, "v_a.parquet", None] = f"Parquet plain pages {eng}"
+            rows[eng, "l_a.csv", "report"] = f"report CSV {eng}"
+            rows[eng, "d_a.parquet", "report"] = f"report Parquet {eng}"
+            rows[eng, "s_a.csv", "export"] = f"export CSV {eng}"
+            rows[eng, "e_a.parquet", "export"] = f"export Parquet {eng}"
+        self.assertLessEqual(set(grown), set(perf_gate.SPREAD))
+        counted = set()
+
+        def count(_counter, binary, files, args, _env, output=None):
+            row = rows[args[args.index("--engine") + 1], files[0], output]
+            if "--memory" in args:
+                row = "export --memory CSV turbo"
+            counted.add(row)
+            n = 4_000_000_000 if files[0] == "l_a.csv" else 1_000_000_000
+            return {"instructions": round(n * (1 + (grown.get(row, 0) if binary == "head" else 0))), "counter": counter}
+
+        out = io.StringIO()
+        argv = ["perf_gate.py", "--head", "head", "--base", "base", *FILES, *options]
+        with mock.patch.object(perf_gate, "count", count), mock.patch.object(perf_gate, "count_output", count), \
+                mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out):
+            code = perf_gate.main()
+        self.assertEqual(counted, set(perf_gate.SPREAD), "every row counted has a bound, and every bound a row")
+        return code, out.getvalue()
+
+    def test_every_bound_holds_its_own_row(self):
+        held = perf_gate.Growth(0.05, {})
+        for row, spread in perf_gate.SPREAD.items():
+            with self.subTest(row):
+                bound = held.bound(row, "cachegrind")
+                self.assertTrue(perf_gate.ROOM + spread <= bound < 0.03, bound)
+                self.assertEqual(self.gate({row: bound - 0.0001})[0], 0)
+                code, out = self.gate({row: bound + 0.0001})
+                self.assertEqual(code, 1)
+                self.assertEqual([line for line in out.splitlines() if line.startswith("FAIL")],
+                                 [f"FAIL: {row}: {bound + 0.0001:+.2%} instructions against the base "
+                                  f"(bound +{bound:.1%})"])
+
+    def test_a_cut_section_as_dear_as_it_was_fails(self):
+        self.assertEqual(self.gate({"report CSV turbo": 0.038})[0], 1)
+
+    def test_the_default_holds_under_another_counter(self):
+        self.assertEqual(self.gate({"report CSV turbo": 0.049}, counter="perf")[0], 0)
+        self.assertEqual(self.gate({"report CSV turbo": 0.051}, counter="perf")[0], 1)
+
+    def test_a_cost_counts_until_the_base_has_paid_it(self):
+        grown = {"report CSV turbo": 0.038}
+        head = self.costs("head.txt", "report CSV turbo | 3% | shows the least keys")
+        taken = self.gate(grown, "--costs", head, "--base-costs", self.costs("none.txt"))
+        self.assertEqual(taken[0], 0, taken[1])
+        self.assertIn("| +3.80% | +2.0% and +3.0% taken |", taken[1])
+        # The base ships the change: the line is spent, whatever its reason says now.
+        paid = self.costs("paid.txt", "report CSV turbo | 3.0% | shows the least keys, as every engine does")
+        self.assertEqual(self.gate(grown, "--costs", head, "--base-costs", paid)[0], 1)
+        # The same cost taken again since is a new one.
+        twice = self.costs("twice.txt", *["report CSV turbo | 3% | why"] * 2)
+        self.assertEqual(self.gate(grown, "--costs", twice, "--base-costs", paid)[0], 0)
+        # It is that row's alone, and no more than it says.
+        self.assertEqual(self.gate({"report CSV auto": 0.038}, "--costs", head, "--base-costs", paid)[0], 1)
+        self.assertEqual(self.gate({"report CSV turbo": 0.051}, "--costs", head, "--base-costs", "/none")[0], 1)
+
+    def test_a_base_from_before_the_list_has_no_costs(self):
+        head = self.costs("head.txt", "report CSV turbo | 3% | why")
+        code, out = self.gate({"report CSV turbo": 0.038}, "--costs", head, "--base-costs", "/none")
+        self.assertEqual(code, 0, out)
+        self.assertIn("NOTE: no /none", out)
+
+    def test_a_line_that_cannot_be_read_is_refused_by_its_number(self):
+        for line, says in (("report csv turbo | 3% | why", "no row 'report csv turbo'"),
+                           ("report CSV turbo | 3 | why", "write it as 1.5%"),
+                           ("report CSV turbo | -3% | why", "write it as 1.5%"),
+                           ("report CSV turbo | 0% | why", "write it as 1.5%"),
+                           ("report CSV turbo | 3% |", "no reason"),
+                           ("report CSV turbo | 3%", "no reason")):
+            with self.subTest(line), self.assertRaises(SystemExit) as refused:
+                perf_gate.costs_taken(self.costs("bad.txt", line), "/none")
+            self.assertIn(says, str(refused.exception))
+            self.assertIn("line 3", str(refused.exception))
+
+    def test_the_list_in_the_tree_reads(self):
+        perf_gate.read_costs(os.path.join(HERE, "perf_costs.txt"), perf_gate.SPREAD)
+
+    def test_a_row_since_renamed_is_read_in_the_base(self):
+        base = self.costs("base.txt", "report HTML turbo | 3% | why")
+        self.assertEqual(self.gate({}, "--costs", self.costs("head.txt"), "--base-costs", base)[0], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

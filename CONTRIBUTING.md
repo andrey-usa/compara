@@ -95,20 +95,32 @@ python3 scripts/perf_gate.py --head target/release/compara --base /path/to/base/
   --parquet 200kpq_a.parquet 200kpq_b.parquet --parquet-plain 200kpp_a.parquet 200kpp_b.parquet \
   --report 200k_a.csv 200k_b.csv --report 200kpq_a.parquet 200kpq_b.parquet \
   --export 50k_a.csv 50k_b.csv --export 50kpq_a.parquet 50kpq_b.parquet \
-  --export-memory 24M --output-args "-k account_id,txn_id" \
+  --export-memory 24M --output-args "-k account_id,txn_id" --counter cachegrind \
+  --costs scripts/perf_costs.txt --base-costs /path/to/base/scripts/perf_costs.txt \
   -- -k account_id,txn_id -i updated_at
 ```
 
-It fails when a count rises more than 5% over the base's, when four times
-the rows cost more than 5.5 times the instructions (linear and n log n work
-sits at 4.0-4.2, quadratic at 16), or when the spaced NDJSON costs more than
-1.1 times the compact in the head (about 1.04 when each spaced row is read
-as a compact one is; about 2 when it is not). A count repeats to a few
-hundredths of a percent where a time on a shared runner varies by two or
-three times, so the bounds can be tight. `scripts/icount.py` counts one
+It fails when a row's count rises past its bound over the base's (2 to 2.5%), when
+four times the rows cost more than 5.5 times the instructions (linear and
+n log n work sits at 4.0-4.2, quadratic at 16), or when the spaced NDJSON
+costs more than 1.1 times the compact in the head (about 1.04 when each spaced
+row is read as a compact one is; about 2 when it is not). A count repeats to
+0.8% or better where a time on a shared runner varies by two or three times,
+so the bounds can be tight: each is the row's own spread, listed in
+`scripts/perf_gate.py`, and 1.5% of room. `scripts/icount.py` counts one
 command: with the processor's counter where the kernel offers one, else with
 valgrind (exact, about 25 times slower); compare counts from one counter only.
-A change that is meant to cost more says so in its description.
+
+A `FAIL` line names the row and its growth. On a pull request the base is the
+branch it goes to; on a push to `next` it is the latest release, so the growth
+is that of every change since. To find the cause, run the row's compare on
+both binaries under `valgrind --tool=cachegrind
+--cachegrind-out-file=FILE`, then `cg_diff` the two files and `cg_annotate`
+the result, which names the functions that grew.
+
+A change that is meant to cost more adds a line to `scripts/perf_costs.txt`:
+the row, the growth, and why it is worth it. The bound does not move, and the
+line stops counting once a release has shipped it.
 
 ### Diagnostics
 
