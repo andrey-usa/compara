@@ -280,13 +280,15 @@ mod tests {
 
     use super::*;
 
-    /// Rows of 0 to 2,000 bytes, and a few of 300,000.
+    /// Rows of 0 to 2,000 bytes, a few of 300,000, forty of those in a row,
+    /// and one alone and three in a row longer than a mebibyte.
     fn length(row: usize) -> usize {
         let mixed = (row as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40;
-        if mixed.is_multiple_of(997) {
-            300_000
-        } else {
-            mixed as usize % 2_001
+        match row {
+            9_000 | 9_100..9_103 => 1_500_000,
+            12_000..12_040 => 300_000,
+            _ if mixed.is_multiple_of(997) => 300_000,
+            _ => mixed as usize % 2_001,
         }
     }
 
@@ -300,16 +302,22 @@ mod tests {
                         text: bound,
                     };
                     let (held_rows, held_text) = (AtomicUsize::new(0), AtomicUsize::new(0));
+                    // The last row another thread made.
+                    let theirs = AtomicUsize::new(0);
                     let taker = std::thread::current().id();
                     let make = |run: Range<usize>| {
                         let text = run.clone().map(length).sum::<usize>();
                         let rows = held_rows.fetch_add(run.len(), Ordering::SeqCst) + run.len();
                         let text = held_text.fetch_add(text, Ordering::SeqCst) + text;
                         assert!(rows <= most.rows, "{rows} rows held");
+                        let here = std::thread::current().id() == taker;
                         if let Some(t) = bound {
                             // Past the most only as one row alone, made here.
-                            let alone = rows == 1 && std::thread::current().id() == taker;
+                            let alone = rows == 1 && here;
                             assert!(text <= t || alone, "{text} bytes in {rows} rows held");
+                        }
+                        if !here {
+                            theirs.fetch_max(run.end, Ordering::SeqCst);
                         }
                         Ok(run)
                     };
@@ -318,6 +326,19 @@ mod tests {
                         assert_eq!(run.start, next);
                         assert!(!run.is_empty());
                         next = run.end;
+                        // Room is given back: past half the rows the threads
+                        // still make some, not the taker alone.
+                        if threads > 1 && bound != Some(100_000) && run.contains(&12_000) {
+                            let since = std::time::Instant::now();
+                            while theirs.load(Ordering::SeqCst) <= 12_000 {
+                                assert!(since.elapsed().as_secs() < 20, "the taker makes all");
+                                std::thread::sleep(std::time::Duration::from_micros(100));
+                            }
+                        }
+                        // Slow here, so that the threads make all there is room for.
+                        if (12_000..12_040).contains(&run.start) {
+                            std::thread::sleep(std::time::Duration::from_micros(500));
+                        }
                         held_rows.fetch_sub(run.len(), Ordering::SeqCst);
                         held_text.fetch_sub(run.map(length).sum(), Ordering::SeqCst);
                         Ok(())
@@ -327,6 +348,38 @@ mod tests {
                     let most_of = (0..rows).map(length).max().unwrap_or(0);
                     assert_eq!(longest, bound.map_or(0, |_| most_of));
                 }
+            }
+        }
+    }
+
+    /// A row longer than the most is made by the thread that takes it, each
+    /// time, also where another thread is there first.
+    #[test]
+    fn rows_longer_than_the_most_are_made_by_the_taker() {
+        let most = Most {
+            rows: 4_096,
+            text: Some(1 << 20),
+        };
+        let taker = std::thread::current().id();
+        for threads in [2, 4, 16] {
+            for _ in 0..20 {
+                let make = |run: Range<usize>| {
+                    assert_eq!(std::thread::current().id(), taker, "row {}", run.start);
+                    assert_eq!(run.len(), 1);
+                    Ok(run)
+                };
+                let made = made_in_order(
+                    8,
+                    most,
+                    threads,
+                    |_| 1_500_000,
+                    make,
+                    |_| {
+                        std::thread::sleep(std::time::Duration::from_micros(50));
+                        Ok(())
+                    },
+                );
+                assert_eq!(made.expect("made"), 1_500_000);
             }
         }
     }
