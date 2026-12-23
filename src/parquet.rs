@@ -282,6 +282,7 @@ impl<'a> Thrift<'a> {
 
     /// Reads a field header. Returns the type, or `T_STOP` at the end of a
     /// struct; `id` is set to the field number.
+    #[inline(always)]
     fn field(&mut self, id: &mut i16, last: &mut i16) -> Result<u8> {
         let h = self.byte()?;
         if h == 0 {
@@ -309,6 +310,7 @@ impl<'a> Thrift<'a> {
     }
 
     /// [`Thrift::field`] of a struct held to `fields`.
+    #[inline(always)]
     fn field_of(
         &mut self,
         fields: &Fields,
@@ -317,12 +319,14 @@ impl<'a> Thrift<'a> {
         last: &mut i16,
     ) -> Result<u8> {
         let ty = self.field(id, last)?;
-        let held = if ty == T_STOP {
-            fields.whole(*seen)
-        } else {
-            fields.meet(seen, *id, ty)
-        };
-        held.or_else(|what| fail(&what, self.path)).map(|()| ty)
+        if ty == T_STOP {
+            if !fields.full(*seen) {
+                return fail(&fields.lacks(*seen), self.path);
+            }
+        } else if !fields.holds(seen, *id, ty) {
+            return fail(&fields.unheld(*id, ty), self.path);
+        }
+        Ok(ty)
     }
 
     /// The count of a list that the format says holds structs.
@@ -418,54 +422,127 @@ impl<'a> Thrift<'a> {
 /// and there at all where the format requires it.
 pub(crate) struct Fields {
     what: &'static str,
-    known: &'static [(i16, u8, &'static str)],
-    required: &'static [i16],
+    known: &'static [Known],
+    /// The type of each field of `known` by its number, and 0, which is no
+    /// type, for a number not listed. A table of many small files is mostly
+    /// footers, and a search of the list for each field was a fifth of its run.
+    types: [u8; 16],
+    /// The fields the format requires, a bit a field.
+    required: u32,
 }
 
+/// A field's number, Thrift type and name.
+type Known = (i16, u8, &'static str);
+
 impl Fields {
-    /// Counts field `id`, of Thrift type `ty`, into `seen`, a bit a field; a
-    /// field not listed passes, to be skipped.
-    pub(crate) fn meet(&self, seen: &mut u32, id: i16, ty: u8) -> std::result::Result<(), String> {
-        let Some(&(_, want, name)) = self.known.iter().find(|k| k.0 == id) else {
-            return Ok(());
+    const fn new(what: &'static str, known: &'static [Known], required: &[i16]) -> Fields {
+        let mut types = [0; 16];
+        let mut i = 0;
+        while i < known.len() {
+            types[known[i].0 as usize] = known[i].1;
+            i += 1;
+        }
+        let mut bits = 0;
+        i = 0;
+        while i < required.len() {
+            // One not listed would have no name to be refused by.
+            assert!(types[required[i] as usize] != 0);
+            bits |= 1 << required[i];
+            i += 1;
+        }
+        Fields {
+            what,
+            known,
+            types,
+            required: bits,
+        }
+    }
+
+    /// Whether field `id`, of Thrift type `ty`, is one the struct may have
+    /// here, counted into `seen`, a bit a field. One not listed is, and is
+    /// skipped.
+    #[inline(always)]
+    fn holds(&self, seen: &mut u32, id: i16, ty: u8) -> bool {
+        let want = match self.types.get(id as u16 as usize) {
+            Some(&want) if want != 0 => want,
+            _ => return true,
         };
-        // A boolean's type is its value.
-        let ty = if ty == T_FALSE { T_TRUE } else { ty };
-        if ty != want {
-            return Err(format!(
-                "{} has a {name} of another type than the format's",
-                self.what
-            ));
+        let bit = 1 << id;
+        let first = *seen & bit == 0;
+        *seen |= bit;
+        first && of_type(ty, want)
+    }
+
+    /// Whether a struct that ended has every field the format requires.
+    #[inline(always)]
+    fn full(&self, seen: u32) -> bool {
+        self.required & !seen == 0
+    }
+
+    /// What is wrong with a field that [`Fields::holds`] does not hold.
+    #[cold]
+    fn unheld(&self, id: i16, ty: u8) -> String {
+        let what = self.what;
+        let name = self.name(|k| k.0 == id);
+        if self.known.iter().any(|k| k.0 == id && of_type(ty, k.1)) {
+            format!("{what} has two of {name}")
+        } else {
+            format!("{what} has a {name} of another type than the format's")
         }
-        if *seen & (1 << id) != 0 {
-            return Err(format!("{} has two of {name}", self.what));
+    }
+
+    /// What is wrong with a struct that is not [`Fields::full`].
+    #[cold]
+    fn lacks(&self, seen: u32) -> String {
+        let missing = self.required & !seen;
+        let name = self.name(|k| missing & (1 << k.0) != 0);
+        format!("{} has no {name}", self.what)
+    }
+
+    /// Counts a field into `seen`, or refuses it.
+    #[inline]
+    pub(crate) fn meet(&self, seen: &mut u32, id: i16, ty: u8) -> std::result::Result<(), String> {
+        if self.holds(seen, id, ty) {
+            Ok(())
+        } else {
+            Err(self.unheld(id, ty))
         }
-        *seen |= 1 << id;
-        Ok(())
     }
 
     /// Refuses a struct that ended without a field the format requires.
+    #[inline]
     pub(crate) fn whole(&self, seen: u32) -> std::result::Result<(), String> {
-        let missing = |k: &&(i16, u8, &str)| self.required.contains(&k.0) && seen & (1 << k.0) == 0;
-        match self.known.iter().find(missing) {
-            None => Ok(()),
-            Some((_, _, name)) => Err(format!("{} has no {name}", self.what)),
+        if self.full(seen) {
+            Ok(())
+        } else {
+            Err(self.lacks(seen))
         }
+    }
+
+    fn name(&self, is: impl Fn(&&Known) -> bool) -> &'static str {
+        self.known.iter().find(is).map_or("", |k| k.2)
     }
 }
 
-pub(crate) const FILE_FIELDS: Fields = Fields {
-    what: "the parquet footer",
-    known: &[
+/// Whether a field of Thrift type `ty` is of the type `want`. A boolean's
+/// type is its value.
+#[inline(always)]
+fn of_type(ty: u8, want: u8) -> bool {
+    ty == want || (ty == T_FALSE && want == T_TRUE)
+}
+
+pub(crate) const FILE_FIELDS: Fields = Fields::new(
+    "the parquet footer",
+    &[
         (2, T_LIST, "schema"),
         (3, T_I64, "num_rows"),
         (4, T_LIST, "row_groups"),
     ],
-    required: &[2, 3, 4],
-};
-pub(crate) const SCHEMA_FIELDS: Fields = Fields {
-    what: "an element of the parquet schema",
-    known: &[
+    &[2, 3, 4],
+);
+pub(crate) const SCHEMA_FIELDS: Fields = Fields::new(
+    "an element of the parquet schema",
+    &[
         (1, T_I32, "type"),
         (2, T_I32, "type_length"),
         (3, T_I32, "repetition_type"),
@@ -475,12 +552,12 @@ pub(crate) const SCHEMA_FIELDS: Fields = Fields {
         (7, T_I32, "scale"),
         (10, T_STRUCT, "logicalType"),
     ],
-    required: &[4],
-};
+    &[4],
+);
 /// The union's members that change how a value reads.
-pub(crate) const LOGICAL_FIELDS: Fields = Fields {
-    what: "a logical type of the parquet schema",
-    known: &[
+pub(crate) const LOGICAL_FIELDS: Fields = Fields::new(
+    "a logical type of the parquet schema",
+    &[
         (1, T_STRUCT, "STRING"),
         (5, T_STRUCT, "DECIMAL"),
         (6, T_STRUCT, "DATE"),
@@ -491,38 +568,38 @@ pub(crate) const LOGICAL_FIELDS: Fields = Fields {
         (13, T_STRUCT, "BSON"),
         (14, T_STRUCT, "UUID"),
     ],
-    required: &[],
-};
-pub(crate) const DECIMAL_FIELDS: Fields = Fields {
-    what: "a DECIMAL of the parquet schema",
-    known: &[(1, T_I32, "scale")],
-    required: &[1],
-};
-pub(crate) const TIME_FIELDS: Fields = Fields {
-    what: "a TIME or TIMESTAMP of the parquet schema",
-    known: &[(1, T_TRUE, "isAdjustedToUTC"), (2, T_STRUCT, "unit")],
-    required: &[1, 2],
-};
-pub(crate) const INTEGER_FIELDS: Fields = Fields {
-    what: "an INTEGER of the parquet schema",
-    known: &[(2, T_TRUE, "isSigned")],
-    required: &[2],
-};
-pub(crate) const GROUP_FIELDS: Fields = Fields {
-    what: "a row group of the parquet footer",
-    known: &[(1, T_LIST, "columns"), (3, T_I64, "num_rows")],
-    required: &[1, 3],
-};
+    &[],
+);
+pub(crate) const DECIMAL_FIELDS: Fields = Fields::new(
+    "a DECIMAL of the parquet schema",
+    &[(1, T_I32, "scale")],
+    &[1],
+);
+pub(crate) const TIME_FIELDS: Fields = Fields::new(
+    "a TIME or TIMESTAMP of the parquet schema",
+    &[(1, T_TRUE, "isAdjustedToUTC"), (2, T_STRUCT, "unit")],
+    &[1, 2],
+);
+pub(crate) const INTEGER_FIELDS: Fields = Fields::new(
+    "an INTEGER of the parquet schema",
+    &[(2, T_TRUE, "isSigned")],
+    &[2],
+);
+pub(crate) const GROUP_FIELDS: Fields = Fields::new(
+    "a row group of the parquet footer",
+    &[(1, T_LIST, "columns"), (3, T_I64, "num_rows")],
+    &[1, 3],
+);
 /// The format lets `meta_data` be left out where it is encrypted, which is
 /// not a file these readers read.
-pub(crate) const CHUNK_FIELDS: Fields = Fields {
-    what: "a column chunk of the parquet footer",
-    known: &[(1, T_BINARY, "file_path"), (3, T_STRUCT, "meta_data")],
-    required: &[3],
-};
-pub(crate) const COLUMN_FIELDS: Fields = Fields {
-    what: "a column chunk of the parquet footer",
-    known: &[
+pub(crate) const CHUNK_FIELDS: Fields = Fields::new(
+    "a column chunk of the parquet footer",
+    &[(1, T_BINARY, "file_path"), (3, T_STRUCT, "meta_data")],
+    &[3],
+);
+pub(crate) const COLUMN_FIELDS: Fields = Fields::new(
+    "a column chunk of the parquet footer",
+    &[
         (1, T_I32, "type"),
         (2, T_LIST, "encodings"),
         (4, T_I32, "codec"),
@@ -532,11 +609,11 @@ pub(crate) const COLUMN_FIELDS: Fields = Fields {
         (9, T_I64, "data_page_offset"),
         (11, T_I64, "dictionary_page_offset"),
     ],
-    required: &[1, 2, 4, 5, 6, 7, 9],
-};
-const PAGE_FIELDS: Fields = Fields {
-    what: "a parquet page header",
-    known: &[
+    &[1, 2, 4, 5, 6, 7, 9],
+);
+const PAGE_FIELDS: Fields = Fields::new(
+    "a parquet page header",
+    &[
         (1, T_I32, "type"),
         (2, T_I32, "uncompressed_page_size"),
         (3, T_I32, "compressed_page_size"),
@@ -544,39 +621,39 @@ const PAGE_FIELDS: Fields = Fields {
         (7, T_STRUCT, "dictionary_page_header"),
         (8, T_STRUCT, "data_page_header_v2"),
     ],
-    required: &[1, 2, 3],
-};
-const DATA_PAGE_FIELDS: Fields = Fields {
-    what: "a parquet data page's header",
-    known: &[
+    &[1, 2, 3],
+);
+const DATA_PAGE_FIELDS: Fields = Fields::new(
+    "a parquet data page's header",
+    &[
         (1, T_I32, "num_values"),
         (2, T_I32, "encoding"),
         (3, T_I32, "definition_level_encoding"),
     ],
-    required: &[1, 2, 3],
-};
+    &[1, 2, 3],
+);
 /// `is_sorted` is used by nobody, but its type is its value: with another one
 /// what follows it is out of step.
-const DICTIONARY_FIELDS: Fields = Fields {
-    what: "a parquet dictionary page's header",
-    known: &[
+const DICTIONARY_FIELDS: Fields = Fields::new(
+    "a parquet dictionary page's header",
+    &[
         (1, T_I32, "num_values"),
         (2, T_I32, "encoding"),
         (3, T_TRUE, "is_sorted"),
     ],
-    required: &[1, 2],
-};
-const DATA_PAGE_V2_FIELDS: Fields = Fields {
-    what: "a parquet data page's header",
-    known: &[
+    &[1, 2],
+);
+const DATA_PAGE_V2_FIELDS: Fields = Fields::new(
+    "a parquet data page's header",
+    &[
         (1, T_I32, "num_values"),
         (4, T_I32, "encoding"),
         (5, T_I32, "definition_levels_byte_length"),
         (6, T_I32, "repetition_levels_byte_length"),
         (7, T_TRUE, "is_compressed"),
     ],
-    required: &[1, 4, 5, 6],
-};
+    &[1, 4, 5, 6],
+);
 
 // ---------------------------------------------------------------------------
 // The footer
@@ -3816,6 +3893,67 @@ mod tests {
             v.push(v[v.len() - offset]);
         }
         v
+    }
+
+    /// The table and the mask a struct's fields are held to, against a search
+    /// of the lists they are made from.
+    #[test]
+    fn a_field_is_held_as_a_search_of_the_list_holds_it() {
+        fn meet(f: &Fields, seen: &mut u32, id: i16, ty: u8) -> std::result::Result<(), String> {
+            let Some(&(_, want, name)) = f.known.iter().find(|k| k.0 == id) else {
+                return Ok(());
+            };
+            let ty = if ty == T_FALSE { T_TRUE } else { ty };
+            if ty != want {
+                return Err(format!(
+                    "{} has a {name} of another type than the format's",
+                    f.what
+                ));
+            }
+            if *seen & (1 << id) != 0 {
+                return Err(format!("{} has two of {name}", f.what));
+            }
+            *seen |= 1 << id;
+            Ok(())
+        }
+        let all: [(&Fields, &[i16]); 13] = [
+            (&FILE_FIELDS, &[2, 3, 4]),
+            (&SCHEMA_FIELDS, &[4]),
+            (&LOGICAL_FIELDS, &[]),
+            (&DECIMAL_FIELDS, &[1]),
+            (&TIME_FIELDS, &[1, 2]),
+            (&INTEGER_FIELDS, &[2]),
+            (&GROUP_FIELDS, &[1, 3]),
+            (&CHUNK_FIELDS, &[3]),
+            (&COLUMN_FIELDS, &[1, 2, 4, 5, 6, 7, 9]),
+            (&PAGE_FIELDS, &[1, 2, 3]),
+            (&DATA_PAGE_FIELDS, &[1, 2, 3]),
+            (&DICTIONARY_FIELDS, &[1, 2]),
+            (&DATA_PAGE_V2_FIELDS, &[1, 4, 5, 6]),
+        ];
+        for (f, required) in all {
+            for id in (-40..=40).chain([i16::MIN, i16::MIN + 1, 257, i16::MAX]) {
+                for ty in 0..=u8::MAX {
+                    for before in [0, u32::MAX] {
+                        let (mut seen, mut want_seen) = (before, before);
+                        let want = meet(f, &mut want_seen, id, ty);
+                        assert_eq!(f.meet(&mut seen, id, ty), want, "{id} {ty} {before}");
+                        // After a refusal nothing more is read.
+                        if want.is_ok() {
+                            assert_eq!(seen, want_seen, "{id} {ty} {before}");
+                        }
+                    }
+                }
+            }
+            for seen in 0..1 << 16 {
+                let missing = |k: &&Known| required.contains(&k.0) && seen & (1 << k.0) == 0;
+                let want = match f.known.iter().find(missing) {
+                    None => Ok(()),
+                    Some((_, _, name)) => Err(format!("{} has no {name}", f.what)),
+                };
+                assert_eq!(f.whole(seen), want, "{seen:b}");
+            }
+        }
     }
 
     #[test]
