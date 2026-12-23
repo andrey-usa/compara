@@ -1,7 +1,8 @@
 //! `turbo`'s added.csv and removed.csv, whose rows the threads format
 //! together, are the files one `csv::Writer` makes of the same rows: every
 //! row, in key order, quoted alike, at any number of threads, under a stated
-//! budget and without one.
+//! budget and without one, whatever the keys and the order the files have them
+//! in.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -136,6 +137,110 @@ fn added_and_removed_rows_are_written_as_one_writer_writes_them() {
         exports(&dir, ["a.csv", "none.csv"], a, &[], &args);
         exports(&dir, ["none.csv", "b.csv"], &[], b, &args);
         exports(&dir, ["a.csv", "a.csv"], &[], &[], &args);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Keys of two columns: a region of a few, or none, that thousands of rows
+/// share, and an account whose start its region's share, equal for the first
+/// bytes past it, of any length, or none.
+fn two_keys(i: usize) -> [String; 2] {
+    let region = ["north", "", "south", "south-east", "n"][i % 5];
+    let mixed = (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40;
+    let account = match i % 7 {
+        0 if i < 35 => String::new(),
+        0..=3 => format!("https://example.com/{region}/accounts/{mixed:09}"),
+        4 => format!("{mixed}"),
+        5 => format!("{}{mixed:x}", "0".repeat(i % 60)),
+        _ => format!("same-same-same-{}", i / 7),
+    };
+    [region.to_string(), account]
+}
+
+/// A report's data.
+fn payload(html: &str) -> serde_json::Value {
+    let open = "<script id=\"payload\" type=\"application/json\">";
+    let from = html.find(open).expect("a plain payload") + open.len();
+    let to = from + html[from..].find("</script>").expect("its end");
+    serde_json::from_str(&html[from..to]).expect("JSON")
+}
+
+#[test]
+fn rows_are_in_the_order_of_their_whole_keys() {
+    let dir = std::env::temp_dir().join(format!("compara-export-keys-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a temp directory");
+    let header = ["region", "account", "n"];
+    let mut rows: Vec<[String; 3]> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for i in 0..30_000 {
+        let [region, account] = two_keys(i);
+        if seen.insert([region.clone(), account.clone()]) {
+            rows.push([region, account, i.to_string()]);
+        }
+    }
+    // An empty cell is no value, and sorts after every one.
+    let key = |row: &[String; 3]| {
+        let cell = |i: usize| (row[i].is_empty(), row[i].clone());
+        (cell(0), cell(1))
+    };
+    let file = |rows: &[[String; 3]]| {
+        let mut out = csv::Writer::from_writer(Vec::new());
+        out.write_record(header).expect("a header");
+        rows.iter()
+            .for_each(|row| out.write_record(row).expect("a row"));
+        out.into_inner().expect("written")
+    };
+    let mut sorted = rows.clone();
+    sorted.sort_by_key(key);
+    let want = file(&sorted);
+    let mut reversed = sorted.clone();
+    reversed.reverse();
+    std::fs::write(dir.join("none.csv"), file(&[])).expect("a file");
+    for (given, rows) in [
+        ("made", &rows),
+        ("sorted", &sorted),
+        ("reversed", &reversed),
+    ] {
+        std::fs::write(dir.join("rows.csv"), file(rows)).expect("a file");
+        for threads in ["1", "4", "16"] {
+            for (pair, name) in [
+                (["rows.csv", "none.csv"], "removed"),
+                (["none.csv", "rows.csv"], "added"),
+            ] {
+                let out = dir.join("out");
+                let _ = std::fs::remove_dir_all(&out);
+                let html = dir.join("out.html");
+                let ran = Command::new(env!("CARGO_BIN_EXE_compara"))
+                    .arg("compare")
+                    .args(pair.map(|side| dir.join(side)))
+                    .args(["-k", "region,account", "--engine", "turbo"])
+                    .args(["--threads", threads, "--max-rows", "20000", "--export-dir"])
+                    .arg(&out)
+                    .args(["--no-compress", "-o"])
+                    .arg(&html)
+                    .env("COMPARA_CONTAIN", "0")
+                    .env_remove("COMPARA_MEMORY")
+                    .output()
+                    .expect("compara runs");
+                let said = String::from_utf8_lossy(&ran.stderr);
+                assert_eq!(ran.status.code(), Some(1), "{given} {threads}: {said}");
+                let got = std::fs::read(out.join(format!("{name}.csv"))).expect("the file");
+                assert!(
+                    got == want,
+                    "{name}.csv, {given}, {threads} threads, differs"
+                );
+                // The report lists the first of the same rows.
+                let report = payload(&std::fs::read_to_string(&html).expect("the report"));
+                let listed = report[name]["rows"].as_array().expect("rows");
+                assert_eq!(listed.len(), sorted.len().min(20_000));
+                for (got, want) in listed.iter().zip(&sorted) {
+                    let cells = got.as_array().expect("a row").iter();
+                    let got: Vec<&str> = cells.map(|c| c.as_str().unwrap_or("")).collect();
+                    assert_eq!(got, want, "{name}, {given}, {threads} threads");
+                }
+            }
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

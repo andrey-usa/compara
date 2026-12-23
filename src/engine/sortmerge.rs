@@ -32,6 +32,7 @@ use std::sync::{Arc, mpsc};
 use crate::buffered::{Buffered, Flushed};
 use crate::columns::{differs_text, resolve};
 use crate::contract::{Cell, CellDiff, ColumnStat, Counts, EngineResult, Section, Val};
+use crate::engine::key_order::KeyOrder;
 use crate::engine::room::{self, CELLS_ROWS_16, HELD_ROWS_16, ReportRoom, diff_bytes, row_bytes};
 use crate::error::{Error, Result};
 use crate::options::Options;
@@ -2533,6 +2534,9 @@ pub(crate) struct Capped {
     slot: usize,
     /// Rows counted but not held, once the room's budget was passed.
     skipped: usize,
+    /// The order the rows are read in, once they are put in one that is not
+    /// the one they are held in ([`Capped::read_in`]).
+    order: Option<KeyOrder>,
 }
 
 /// The report's row lists, in a refusal. A list held for `--export-dir`
@@ -2563,8 +2567,14 @@ impl Capped {
     fn held(&self) -> u64 {
         let bytes = self.rows.bytes()
             + self.diffs.bytes()
-            + (self.columns.len() + self.diff_ends.len()) * size_of::<u32>();
+            + (self.columns.len() + self.diff_ends.len()) * size_of::<u32>()
+            + self.order.as_ref().map_or(0, KeyOrder::held);
         bytes as u64
+    }
+
+    /// Where the list's row `r` is held.
+    fn place(&self, r: usize) -> usize {
+        self.order.as_ref().map_or(r, |order| order.row(r))
     }
 
     /// A list of added or removed rows, `width` cells wide.
@@ -2589,6 +2599,7 @@ impl Capped {
                 0
             },
             skipped: 0,
+            order: None,
         }
     }
 
@@ -2826,23 +2837,35 @@ impl Capped {
         self.rows.len()
     }
 
-    /// Cell `i` of held row `r`: for an added or removed row, any of its
-    /// cells; for a changed row, its key's.
-    pub(crate) fn cell(&self, r: usize, i: usize) -> Option<&str> {
-        self.rows.cell(r, i)
+    /// The list's row `r`: its cells, those of its key for a changed row, and
+    /// their text end to end.
+    pub(crate) fn row(&self, r: usize) -> (impl Iterator<Item = Option<&str>>, &str) {
+        let at = self.place(r);
+        let cells = (0..self.rows.width()).map(move |i| self.rows.cell(at, i));
+        (cells, self.rows.text_of(at))
     }
 
-    /// The text of held row `r`'s cells, end to end, as [`Capped::cell`] has
-    /// them.
-    pub(crate) fn text_of(&self, r: usize) -> &str {
-        self.rows.text_of(r)
+    /// Brings the list's rows `run` into the cache, if they are read out of the
+    /// order they are held in. Formatting a row waits for its text and its
+    /// ends before the next row's are asked for; read here with nothing done
+    /// between them, many rows' are on their way at once.
+    pub(crate) fn fetch(&self, run: std::ops::Range<usize>) {
+        if self.order.is_some() {
+            let read = run.map(|r| self.rows.touch(self.place(r)));
+            std::hint::black_box(read.fold(0, usize::wrapping_add));
+        }
+    }
+
+    /// The bytes of text of the list's row `r`.
+    pub(crate) fn text_len(&self, r: usize) -> usize {
+        self.rows.text_of(self.place(r)).len()
     }
 
     /// `more`'s rows held after this list's, in their order: the lists of
     /// parts of one list, made apart and put end to end.
     pub(crate) fn append(&mut self, more: &Capped) -> Result<()> {
         let width = self.rows.width();
-        for r in 0..more.rows.len() {
+        for r in (0..more.rows.len()).map(|r| more.place(r)) {
             self.keep(&more.rows, r)?;
             if self.changed {
                 for d in more.diff_range(r) {
@@ -2857,72 +2880,25 @@ impl Capped {
         Ok(())
     }
 
-    /// The same list, its rows in the order of their keys' first `key_size`
-    /// cells ([`Packed::key_order`]), the held row's place breaking ties.
-    /// Rows already in that order are left as they are; otherwise the rows
-    /// are copied in their new order, and this list's go when it returns.
-    pub(crate) fn in_key_order(self, key_size: usize) -> Result<Capped> {
-        let n = self.rows.len();
-        let rows = &self.rows;
-        // Each row's first key cell, for the compare to decide on most of the
-        // time without finding where each cell starts and ends; without the
-        // room for them, the compare finds them every time.
-        let mut firsts: Vec<Option<&[u8]>> = Vec::new();
-        if key_size > 0 && firsts.try_reserve_exact(n).is_ok() {
-            firsts.extend((0..n).map(|r| rows.cell_bytes(r, 0)));
-        }
-        let before = |x: usize, y: usize| {
-            let first = match (firsts.get(x), firsts.get(y)) {
-                (Some(Some(p)), Some(Some(q))) => p.cmp(q),
-                (Some(None), Some(Some(_))) => Ordering::Greater,
-                (Some(Some(_)), Some(None)) => Ordering::Less,
-                _ => Ordering::Equal,
-            };
-            first.then_with(|| rows.key_order(x, rows, y, key_size).then(x.cmp(&y)))
-        };
-        if (1..n).all(|r| before(r - 1, r).is_lt()) {
-            return Ok(self);
-        }
-        let mut order: Vec<u32> = Vec::new();
-        order
-            .try_reserve_exact(n)
-            .map_err(|_| self.refusal(n.saturating_mul(size_of::<u32>())))?;
-        order.extend((0..n).map(|r| r as u32));
-        // Unstable is enough with the place as the last key: no two compare
-        // equal. It asks for no scratch copy.
-        order.sort_unstable_by(|&x, &y| before(x as usize, y as usize));
-        let mut out = Capped {
-            rows: Packed::new(self.rows.width()),
-            diffs: Packed::new(2),
-            columns: Vec::new(),
-            diff_ends: Vec::new(),
-            room: self.room.clone(),
-            ..self
-        };
-        // Sized once for all of the old list's rows, as far as the allocator
-        // will: growing by doubling, the copy could ask for twice its size.
-        out.rows.reserve(n, self.rows.bytes_per_row() + 1);
-        if self.changed {
-            out.diffs
-                .reserve(self.diffs.len(), self.diffs.bytes_per_row() + 1);
-            let _ = out.columns.try_reserve_exact(self.columns.len());
-            let _ = out.diff_ends.try_reserve_exact(n);
-        }
-        for r in order {
-            let r = r as usize;
-            out.keep(&self.rows, r)?;
-            if self.changed {
-                for d in self.diff_range(r) {
-                    let column = self.columns[d];
-                    out.hold_diff(column, self.diffs.cell(d, 0), self.diffs.cell(d, 1))?;
-                }
-                out.end_diffs()?;
-            }
-        }
-        Ok(out)
+    /// The order of the rows by their first `key_size` cells ([`KeyOrder`]),
+    /// the held row's place breaking ties; `None` where they are held in it.
+    pub(crate) fn key_order(&self, key_size: usize) -> Result<Option<KeyOrder>> {
+        KeyOrder::of(
+            self.rows.len(),
+            key_size,
+            |r, i| self.rows.cell_bytes(r, i),
+            |bytes| self.refusal(bytes),
+        )
     }
 
-    /// Where held changed row `r`'s differing cells are in `diffs`.
+    /// Has the rows read in `order`, which is of this list's rows
+    /// ([`Capped::key_order`]). They stay where they are held: no row is
+    /// copied, and none is held after this.
+    pub(crate) fn read_in(&mut self, order: Option<KeyOrder>) {
+        self.order = order;
+    }
+
+    /// Where the changed row held at `r` has its differing cells in `diffs`.
     fn diff_range(&self, r: usize) -> std::ops::Range<usize> {
         let from = if r == 0 {
             0
@@ -2934,6 +2910,7 @@ impl Capped {
 
     /// The first `rows.width()` cells of row `at` of `row`, held.
     fn keep(&mut self, row: &Packed, at: usize) -> Result<()> {
+        debug_assert!(self.order.is_none(), "a row held after the order was made");
         let n = self.rows.width();
         if self.rows.try_push_prefix_of(row, at, n) {
             return Ok(());
@@ -2977,19 +2954,18 @@ impl Capped {
             .map_err(|_| self.refusal(n.saturating_mul(size_of::<Vec<Cell>>())))?;
         let width = self.rows.width();
         let changed = self.changed;
-        let mut from = 0usize;
-        for r in 0..n {
+        for r in (0..n).map(|r| self.place(r)) {
             let mut row = self.row_of(width + usize::from(changed))?;
             for i in 0..width {
                 row.push(Cell::Value(self.text(self.rows.cell(r, i))?));
             }
             if changed {
-                let to = self.diff_ends[r] as usize;
+                let diffs = self.diff_range(r);
                 let mut cells: Vec<CellDiff> = Vec::new();
                 cells
-                    .try_reserve_exact(to - from)
-                    .map_err(|_| self.refusal((to - from).saturating_mul(size_of::<CellDiff>())))?;
-                for d in from..to {
+                    .try_reserve_exact(diffs.len())
+                    .map_err(|_| self.refusal(diffs.len().saturating_mul(size_of::<CellDiff>())))?;
+                for d in diffs {
                     cells.push(CellDiff {
                         column: self.columns[d] as usize,
                         a: self.text(self.diffs.cell(d, 0))?,
@@ -2997,7 +2973,6 @@ impl Capped {
                     });
                 }
                 row.push(Cell::Diffs(cells));
-                from = to;
             }
             held.push(row);
         }
@@ -3021,6 +2996,7 @@ impl Capped {
     /// than the buffer's slack asks for it a piece at a time
     /// ([`crate::report::Pieces`]).
     fn write_row(&self, r: usize, out: &mut Checked<'_>) -> std::io::Result<()> {
+        let r = self.place(r);
         let width = self.rows.width();
         let diffs = if self.changed {
             self.diff_range(r)
@@ -3474,12 +3450,10 @@ mod tests {
                 }
                 let mut want = order.clone();
                 want.sort_by(|&x, &y| crate::columns::compare_keys(&rows[x], &rows[y], key_size));
-                let added = added.in_key_order(key_size).unwrap().into_cells().unwrap();
-                let changed = changed
-                    .in_key_order(key_size)
-                    .unwrap()
-                    .into_cells()
-                    .unwrap();
+                for list in [&mut added, &mut changed] {
+                    list.read_in(list.key_order(key_size).unwrap());
+                }
+                let (added, changed) = (added.into_cells().unwrap(), changed.into_cells().unwrap());
                 let want_added: Vec<Vec<Cell>> = want
                     .iter()
                     .map(|&i| rows[i].iter().cloned().map(Cell::Value).collect())

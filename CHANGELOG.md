@@ -20,12 +20,15 @@ All notable changes to this project are documented here. The format follows
   it does `changed.csv`, and no longer starts them anew for every block of
   rows of the three files. The files are the same.
 - A directory, a pattern or a Delta table of thousands of small files is read
-  faster. Parts of up to 64 KB are joined through one buffer, with 7 to 12
-  system calls a part where there were 25 to 29; a compressed or a partitioned
-  part no longer clears buffers of a megabyte each; and in a container, a
-  directory of more than 128 Parquet parts no longer waits for the disk after
-  every one. Compressed parts of a kilobyte are compared in a tenth of the
-  time, Parquet parts in under half. The answers are the same.
+  faster. Parts of up to 64 KB are joined through one buffer and written
+  together, where each took system calls of its own; a compressed or a
+  partitioned part no longer clears buffers of a megabyte each; and in a
+  container, a directory of more than 128 Parquet parts no longer waits for
+  the disk after every one. The answers are the same.
+- `turbo` orders the added and removed rows of an export or a report by a word
+  a row, most rows' keys compared once, and reads the rows through that order
+  where it copied every one into a second list: less time and less memory for
+  a pair with many of them. The files and the report are the same.
 
 ### Fixed
 

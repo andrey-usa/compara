@@ -179,6 +179,16 @@ impl Packed {
         &self.text[self.starts[row]..end.unwrap_or(self.text.len())]
     }
 
+    /// Reads a byte of each cache line row `row` is held in, and returns their
+    /// sum, for the caller to use.
+    pub fn touch(&self, row: usize) -> usize {
+        const LINE: usize = 64;
+        let text = self.text_of(row).as_bytes().iter().step_by(LINE);
+        let ends = &self.ends[row * self.width..][..self.width];
+        let ends = ends.iter().step_by(LINE / size_of::<u32>());
+        text.map(|&b| b as usize).sum::<usize>() + ends.map(|&e| e as usize).sum::<usize>()
+    }
+
     /// The text a row holds on average, so far.
     pub fn bytes_per_row(&self) -> usize {
         self.text.len() / self.len().max(1)

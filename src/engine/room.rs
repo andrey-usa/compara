@@ -63,8 +63,9 @@ pub(crate) struct ReportRoom {
 
 /// What a byte the report's lists hold counts in a budget, in sixteenths,
 /// for the engine that fills them: the lists, the room a list doubled into,
-/// and, for `turbo`, the lists of its threads appended into one and that
-/// one's copy into key order. Measured past the run's [`Base`], its threads
+/// and, for `turbo`, the lists of its threads appended into one, and the
+/// order it is read in, eight bytes a row. Measured, with a copy of that one in
+/// key order in place of the order's words, past the run's [`Base`], its threads
 /// and [`REPORT_WRITER`], on gen-data's 50,000-, 200,000- and 1M-row pairs
 /// (mostly the same, and every cell changed; the default cap and 1M): up to
 /// 3.19 times under `turbo` (Parquet at 4 threads, which ranged 2.6 to 3.2
