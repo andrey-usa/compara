@@ -248,6 +248,27 @@ def main(argv):
     write("sparse_a_v2.parquet", sparse(False), compression="snappy", use_dictionary=True,
           data_page_version="2.0", row_group_size=30)
 
+    # One small table to be damaged (tests/damaged.rs): pages and footers of a
+    # few dozen bytes, stored as they are, with nothing in them that no reader
+    # looks at -- no statistics, no Arrow schema.
+    def one_in(k, values):
+        return [None if i % k == 1 else v for i, v in enumerate(values)]
+
+    rows = range(48)
+    tiny = pa.table({
+        "id": [f"r{i:02}" for i in rows],
+        "label": one_in(5, [("red", "green", "blue", "grey", "white")[i * i % 7 % 5] for i in rows]),
+        "qty": pa.array(one_in(7, [(7, 40, 1000, -3, 12, 99)[i * i % 11 % 6] for i in rows]),
+                        pa.int32()),
+        "price": one_in(6, [(0.5, 1.25, -2.0, 8.75)[i * i % 13 % 4] for i in rows]),
+        "flag": one_in(9, [i * i % 5 == 1 for i in rows]),
+    })
+    for version in ("1.0", "2.0"):
+        for how, dictionary in (("dict", ["label", "qty", "price"]), ("plain", False)):
+            write(f"tiny_{how}_v{version[0]}.parquet", tiny, compression="none",
+                  use_dictionary=dictionary, data_page_version=version,
+                  write_statistics=False, store_schema=False)
+
     # The typed columns: every one of these has to become the text a CSV of the
     # same data would hold. `typed.csv` is that text, written from the same
     # values by this script, so a test compares the reader's rendering against a
