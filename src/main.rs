@@ -8,6 +8,10 @@
 //! Exit codes: 0 identical, 1 differences found, 2 error, 3 duplicate keys (only
 //! with `--fail-on-dups`). That makes it a drop-in CI or pipeline gate.
 
+// They panic where standard output takes no more, a full disk: `say!` fails
+// the command instead.
+#![deny(clippy::print_stdout)]
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -176,7 +180,7 @@ const SIG_IGN: usize = 1;
 ///
 /// A closed pipe ends the process quietly, as it ends `cat`: `compara head
 /// big.csv | head -1` is not an error. Rust ignores SIGPIPE, so a write to a
-/// closed pipe would fail -- and `println!` would panic -- instead.
+/// closed pipe would fail, and be told as an error, instead.
 ///
 /// A write past a file size limit (`ulimit -f`) fails as one to a full disk
 /// does, and is told as that: by default its signal ends the process there,
@@ -194,6 +198,46 @@ fn set_signals() {
             signal(SIGXFSZ, SIG_IGN);
         }
     }
+}
+
+/// A line on standard output, as `println!` takes it, or the command's error.
+/// All that a command prints there goes through here or [`print_text`], for
+/// one that is full (a disk, a file size limit) to end the command as any
+/// other output that cannot be written does.
+macro_rules! say {
+    ($($line:tt)*) => {
+        print_line(format_args!("{}\n", format_args!($($line)*)))
+    };
+}
+
+/// Writes `line`, which ends in a line feed: standard output holds nothing of
+/// it back, so its failure is seen here.
+fn print_line(line: std::fmt::Arguments) -> Result<()> {
+    let written = std::io::stdout().lock().write_fmt(line);
+    written.map_err(|e| stdout_failed("", &e))
+}
+
+/// Writes `text`, flushed: a last line with no line feed would be written
+/// when the process ends, where nothing sees it fail.
+fn print_text(text: &str) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|e| stdout_failed("", &e))
+}
+
+/// The error of a write to standard output of `what` ("the report ", or
+/// nothing).
+fn stdout_failed(what: &str, e: &std::io::Error) -> Error {
+    use std::io::ErrorKind::{FileTooLarge, QuotaExceeded, StorageFull};
+    let make_room = match e.kind() {
+        StorageFull | QuotaExceeded => "free some room where it goes, or ",
+        FileTooLarge => "raise the file size limit (`ulimit -f`), or ",
+        _ => "",
+    };
+    Error::new(format!(
+        "cannot write {what}to standard output: {e}; {make_room}send it somewhere else"
+    ))
 }
 
 fn main() -> ExitCode {
@@ -218,46 +262,14 @@ fn run(args: &[String]) -> u8 {
         eprint!("{USAGE}");
         return 2;
     };
-    match command.as_str() {
-        "-h" | "--help" | "help" => {
-            print!("{USAGE}");
-            0
-        }
-        "-V" | "--version" | "version" => {
-            println!("compara {}", env!("CARGO_PKG_VERSION"));
-            0
-        }
-        "compare" => match cmd_compare(&args[1..]) {
-            Ok(status) => status,
-            Err(e) => {
-                // An output written in place that the failure cut short is
-                // named, since what is left there can look complete.
-                eprintln!("error: {e}{}", compara::output::incomplete_note());
-                2
-            }
-        },
-        "columns" => match cmd_columns(&args[1..]) {
-            Ok(status) => status,
-            Err(e) => {
-                eprintln!("error: {e}");
-                2
-            }
-        },
-        "env" => {
-            print_env();
-            0
-        }
-        "skill" => {
-            print!("{SKILL_MD}");
-            0
-        }
-        "head" => match cmd_head(&args[1..]) {
-            Ok(status) => status,
-            Err(e) => {
-                eprintln!("error: {e}");
-                2
-            }
-        },
+    let done = match command.as_str() {
+        "-h" | "--help" | "help" => print_text(USAGE).map(|()| 0),
+        "-V" | "--version" | "version" => say!("compara {}", env!("CARGO_PKG_VERSION")).map(|()| 0),
+        "compare" => cmd_compare(&args[1..]),
+        "columns" => cmd_columns(&args[1..]),
+        "env" => print_env().map(|()| 0),
+        "skill" => print_text(SKILL_MD).map(|()| 0),
+        "head" => cmd_head(&args[1..]),
         other => {
             // The one line that matters, not 60 lines of usage it scrolls
             // away under. Named as every message names a URL: without its
@@ -272,9 +284,20 @@ fn run(args: &[String]) -> u8 {
                 "error: unknown command {shown:?}{hint}; the commands are compare, columns, \
                  head, env, skill and version (compara --help)"
             );
-            2
+            return 2;
         }
-    }
+    };
+    done.unwrap_or_else(|e| {
+        // An output written in place that the failure cut short is named,
+        // since what is left there can look complete. Not `eprintln!`, which
+        // panics: standard error can be the same full file (`> log 2>&1`).
+        let _ = writeln!(
+            std::io::stderr(),
+            "error: {e}{}",
+            compara::output::incomplete_note()
+        );
+        2
+    })
 }
 
 /// A small GNU-style argument reader: `--name value`, `--name=value`, `-n value`
@@ -442,7 +465,7 @@ impl Args {
 fn cmd_compare(argv: &[String]) -> Result<u8> {
     let args = Args::parse(argv)?;
     if args.flag("help") || args.flag("h") {
-        print!("{USAGE}");
+        print_text(USAGE)?;
         return Ok(0);
     }
     if args.positional.len() < 2 {
@@ -692,9 +715,7 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
                 let mut out = std::io::stdout().lock();
                 std::io::copy(page, &mut out)
                     .and_then(|_| out.flush())
-                    .map_err(|e| {
-                        Error::new(format!("cannot write the report to standard output: {e}"))
-                    })
+                    .map_err(|e| stdout_failed("the report ", &e))
             })?;
             written = Some(("standard output".to_string(), bytes));
         } else {
@@ -740,11 +761,20 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
             *bytes as f64 / 1024.0
         )
     });
+    let writes_files = written.is_some()
+        || ["json", "export-dir"]
+            .iter()
+            .any(|n| args.get(n, None).is_some());
     for text in std::iter::once(line).chain(report_line) {
         if json_to_stdout || report_to_stdout {
             eprintln!("{text}");
         } else {
-            println!("{text}");
+            // The run's files are on their names by now, where a run that
+            // fails before this leaves none.
+            say!("{text}").map_err(|e| match writes_files {
+                true => e.with_hint("; the files asked for are written"),
+                false => e,
+            })?;
         }
     }
     // A column only one file has is not compared, and nothing above says
@@ -946,7 +976,7 @@ fn write_json_summary(
             .write_summary(&mut out)
             .and_then(|()| out.write_all(b"\n"))
             .and_then(|()| out.flush())
-            .map_err(|e| Error::new(format!("cannot write the summary to standard output: {e}")));
+            .map_err(|e| stdout_failed("the summary ", &e));
     }
     if compara::source::is_remote(dest) {
         let dir = compara::source::TempDir::new("out")?;
@@ -1016,47 +1046,47 @@ impl<W: Write> Write for FixedBuffer<W> {
 
 /// `compara env`: what this process sees of the machine, for whoever is
 /// working out why a container run behaved as it did.
-fn print_env() {
+fn print_env() -> Result<()> {
     let mb = |b: u64| format!("{} MB", b >> 20);
-    println!("compara {}", env!("CARGO_PKG_VERSION"));
-    println!(
+    say!("compara {}", env!("CARGO_PKG_VERSION"))?;
+    say!(
         "cloud inputs: {}",
         if cfg!(feature = "cloud") {
             "s3://, gs://, az://, http(s):// (credentials from the environment)"
         } else {
             "no (built without the `cloud` feature)"
         }
-    );
+    )?;
     for (scheme, source) in compara::source::credential_sources() {
-        println!("  {scheme}:// credentials: {source}");
+        say!("  {scheme}:// credentials: {source}")?;
     }
-    println!(
+    say!(
         "cpus: {}",
         std::thread::available_parallelism().map_or(1, |n| n.get())
-    );
+    )?;
     match compara::memory::probe() {
-        Some(m) => println!(
+        Some(m) => say!(
             "memory: {} limit, {} available",
             mb(m.limit),
             mb(m.available)
         ),
-        None => println!("memory: unknown"),
-    }
+        None => say!("memory: unknown"),
+    }?;
     match compara::memory::container_limit() {
-        Some(l) => println!("container memory limit: {}", mb(l)),
-        None => println!("container memory limit: none"),
-    }
+        Some(l) => say!("container memory limit: {}", mb(l)),
+        None => say!("container memory limit: none"),
+    }?;
     match compara::memory::contained() {
-        Some(c) => println!(
+        Some(c) => say!(
             "heap limit: {} (from the container's; out of memory is refused, not killed)",
             mb(c)
         ),
-        None => println!("heap limit: none set"),
-    }
+        None => say!("heap limit: none set"),
+    }?;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     match compara::memory::heap_limit() {
-        None => println!("malloc arenas: one a thread (no heap limit)"),
-        Some(limit) => println!(
+        None => say!("malloc arenas: one a thread (no heap limit)"),
+        Some(limit) => say!(
             "malloc arenas: one a thread for a comparison whose estimated need is at most 1/{} \
              of the heap limit, else one shared by every thread (standard input, URLs, \
              directories of more than {} parts that are not all uncompressed text, and \
@@ -1068,24 +1098,24 @@ fn print_env() {
             comma(compara::memory::most_rows_for_arenas(limit, threads) as i64),
             compara::memory::ENV_ROW_BYTES,
         ),
-    }
+    }?;
     if compara::memory::contained().is_some() {
-        println!(
+        say!(
             "write-behind: files written are handed to the disk as they go, but for a \
              comparison given an arena a thread, whose first bytes written, up to half of the \
              heap limit past {}x its estimated need, are left to the page cache",
             compara::memory::ROOM_FOR_ARENAS,
-        );
+        )?;
     }
     if let Ok(v) = std::env::var("COMPARA_MEMORY") {
-        println!("COMPARA_MEMORY: {v}");
+        say!("COMPARA_MEMORY: {v}")?;
     }
     let tmp = std::env::temp_dir();
     let writable = compara::source::temp_dir_writable();
     let free = compara::source::free_space(&tmp)
         .map(|b| format!(", {} free", compara::source::human(b)))
         .unwrap_or_default();
-    println!(
+    say!(
         "temp dir: {} ({}{free})",
         tmp.display(),
         if writable {
@@ -1093,7 +1123,7 @@ fn print_env() {
         } else {
             "NOT writable: set TMPDIR"
         }
-    );
+    )
 }
 
 /// Groups a count with thousands separators, matching the other implementations.
@@ -1156,7 +1186,7 @@ fn report_peak_rss() {
 fn cmd_columns(argv: &[String]) -> Result<u8> {
     let args = Args::parse(argv)?;
     if args.flag("help") || args.flag("h") {
-        print!("{USAGE}");
+        print_text(USAGE)?;
         return Ok(0);
     }
     let first = one_file(&args, "columns")?;
@@ -1167,7 +1197,7 @@ fn cmd_columns(argv: &[String]) -> Result<u8> {
     delimiter_note(&source, &opt);
     let shape = compara::engine::shape(source.path(), &opt).map_err(|e| as_given(e, &[&source]))?;
     for name in &shape.columns {
-        println!("{name}");
+        say!("{name}")?;
     }
     // To stderr so the names on stdout stay pipeable on their own.
     match shape.rows {
@@ -1207,7 +1237,7 @@ fn one_file<'a>(args: &'a Args, command: &str) -> Result<&'a String> {
 fn cmd_head(argv: &[String]) -> Result<u8> {
     let args = Args::parse(argv)?;
     if args.flag("help") || args.flag("h") {
-        print!("{USAGE}");
+        print_text(USAGE)?;
         return Ok(0);
     }
     let first = one_file(&args, "head")?;
@@ -1225,13 +1255,13 @@ fn cmd_head(argv: &[String]) -> Result<u8> {
     let (columns, rows) =
         compara::engine::head(source.path(), want, &opt).map_err(|e| as_given(e, &[&source]))?;
     if args.flag("csv") {
-        println!("{}", csv_line(&columns));
+        say!("{}", csv_line(&columns))?;
         for row in &rows {
-            println!("{}", csv_line(row));
+            say!("{}", csv_line(row))?;
         }
         return Ok(0);
     }
-    print_table(&columns, &rows);
+    print_table(&columns, &rows)?;
     Ok(0)
 }
 
@@ -1307,7 +1337,7 @@ fn csv_line(cells: &[String]) -> String {
 }
 
 /// An aligned table, capped so one wide column cannot push the rest off screen.
-fn print_table(columns: &[String], rows: &[Vec<String>]) {
+fn print_table(columns: &[String], rows: &[Vec<String>]) -> Result<()> {
     const CAP: usize = 32;
     let clip = |s: &str| -> String {
         // One row is one line: a line break or a tab inside a value is shown
@@ -1361,18 +1391,19 @@ fn print_table(columns: &[String], rows: &[Vec<String>]) {
             .to_string()
     };
 
-    println!("{}", line(&head));
-    println!(
+    say!("{}", line(&head))?;
+    say!(
         "{}",
         width
             .iter()
             .map(|w| "-".repeat(*w))
             .collect::<Vec<_>>()
             .join("  ")
-    );
+    )?;
     for row in &body {
-        println!("{}", line(row));
+        say!("{}", line(row))?;
     }
+    Ok(())
 }
 
 /// `1234567` as `1,234,567`, the way the compare summary already writes counts.

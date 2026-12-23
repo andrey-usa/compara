@@ -553,6 +553,80 @@ fn standard_input_that_finds_no_room_names_where_it_is_kept_and_what_to_do() {
     assert!(!err.contains("does not gzip-decompress"), "{err}");
 }
 
+/// Every command says in one line that standard output takes nothing, and
+/// ends in exit 2 as it does for any output it cannot write: it was told as
+/// an internal error, exit 101. Linux alone has a device that is always full.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_standard_output_is_said_by_every_command() {
+    let fx = Fixture::new();
+    let full = || {
+        fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap()
+    };
+    let compare = "compare a.csv b.csv -k account_id,txn_id";
+    let with_files = format!("{compare} -o r.html --json r.json");
+    for line in [
+        "--help",
+        "version",
+        "env",
+        "skill",
+        "compare --help",
+        "columns --help",
+        "head --help",
+        "columns a.csv",
+        "head a.csv",
+        "head a.csv --csv",
+        compare,
+        &with_files,
+    ] {
+        let mut command = Command::new(BIN);
+        command.current_dir(&fx.0).args(line.split(' '));
+        let out = command.stdout(full()).output().expect("the binary");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{line}: {err}");
+        assert_eq!(err.lines().count(), 1, "{line}: {err}");
+        assert!(
+            err.starts_with("error: cannot write to standard output: No space left on device")
+                && err.contains("send it somewhere else"),
+            "{line}: {err}"
+        );
+        // The files of a comparison are on their names by then.
+        assert_eq!(
+            err.contains("the files asked for are written"),
+            line == with_files,
+            "{line}: {err}"
+        );
+        // `> log 2>&1` on a full disk: nothing can be said, the exit code is.
+        let status = command.stderr(full()).status().expect("the binary");
+        assert_eq!(status.code(), Some(2), "{line}");
+    }
+    assert_eq!(files(&fx.0), ["r.html", "r.json"]);
+}
+
+/// A closed pipe ends a command quietly, on its signal: `head big.csv | head
+/// -1` is no error.
+#[cfg(unix)]
+#[test]
+fn a_closed_pipe_ends_a_command_quietly() {
+    let fx = Fixture::new();
+    for command in ["head a.csv -n 20000", "head a.csv -n 20000 --csv"] {
+        let line = format!("\"$0\" {command} | head -1 > first; echo ${{PIPESTATUS[0]}}");
+        let out = Command::new("bash")
+            .current_dir(&fx.0)
+            .args(["-c", &line, BIN])
+            .output()
+            .expect("bash");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{command}");
+        // 128 and SIGPIPE's number.
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "141");
+        let first = fs::read_to_string(fx.path("first")).unwrap();
+        assert!(first.starts_with("account_id"), "{command}: {first:?}");
+    }
+}
+
 /// A summary that standard output does not take is said as that. Linux alone
 /// has a device that is always full.
 #[cfg(target_os = "linux")]

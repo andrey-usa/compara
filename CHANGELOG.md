@@ -226,6 +226,10 @@ All notable changes to this project are documented here. The format follows
   and leaves no file of its own. So does one stopped by a file size limit
   (`ulimit -f`), which the system ended with no message, the file it was
   writing left half done.
+- A standard output that cannot be written, on a full disk or past a file size
+  limit, is told as that by every command, in exit 2 with what to do:
+  "internal: failed printing to stdout" was said, in exit 101, of all but
+  `-o -` and `--json -`.
 - Standard input that a file size limit or a disk quota stops on its way to
   `TMPDIR` is told as that, with the directory and what to do, where it was
   "cannot read standard input"; so are a download, a part of a directory and
