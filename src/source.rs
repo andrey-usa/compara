@@ -656,6 +656,20 @@ impl Source {
                 Error::new(format!("{} does not {kind}-decompress: {e}", self.spec))
             })
         };
+        // On disk, a write that finds no room says so itself ([`Claimed`]). A
+        // file in memory is held to the file size limit too.
+        let unwritten = |e: std::io::Error| {
+            refusal_or(e, |e| {
+                let todo = match e.kind() {
+                    std::io::ErrorKind::FileTooLarge => format!("; {RAISE_FILE_LIMIT}"),
+                    _ => String::new(),
+                };
+                Error::new(format!(
+                    "cannot write what {} {kind}-decompresses to: {e}{todo}",
+                    self.spec
+                ))
+            })
+        };
         let mut expanded = Expanded::new(kind, input, &self.spec).map_err(bad)?;
         let mut buf = crate::alloc::filled(
             0u8,
@@ -675,10 +689,10 @@ impl Source {
             {
                 out = Sink::spill(file, &mut self.temps, &self.spec)?;
             }
-            out.write_all(&buf[..k]).map_err(bad)?;
+            out.write_all(&buf[..k]).map_err(unwritten)?;
             written += k as u64;
         }
-        out.flush().map_err(bad)?;
+        out.flush().map_err(unwritten)?;
         // A downloaded or spooled compressed file is not needed once it is
         // expanded; a local one is the caller's and stays.
         if let Some(i) = self.temps.iter().position(|t| t.path() == self.path) {
@@ -1635,12 +1649,12 @@ pub(crate) fn room_for(bytes: u64, what: &str) -> Result<()> {
     }
 }
 
-/// A write to a temporary file that failed: where the temporary directory is
-/// full, said so and where, with what to do, rather than the system's bare
-/// "No space left on device".
+/// A write to a temporary file that failed: where the temporary directory has
+/// no room for it ([`no_room`]), said so and where, with what to do, rather
+/// than the system's bare "No space left on device".
 pub(crate) fn temp_write_failed(e: std::io::Error) -> Error {
-    if e.kind() == std::io::ErrorKind::StorageFull {
-        return Error::new(temp_full());
+    if no_room(&e) {
+        return Error::new(temp_full(&e));
     }
     Error::from(e)
 }
@@ -1671,15 +1685,25 @@ pub(crate) fn no_room_in_temp(e: impl std::fmt::Display, what: &str, had: Option
     ))
 }
 
-/// What [`temp_write_failed`] says of a full temporary directory.
-pub(crate) fn temp_full() -> String {
+/// What is said of a write `e` to the temporary directory that found no room.
+/// A limit on one file's size is not the disk's to lift, so it is told apart.
+pub(crate) fn temp_full(e: &std::io::Error) -> String {
     let dir = std::env::temp_dir();
+    let dir = dir.display();
+    if e.kind() == std::io::ErrorKind::FileTooLarge {
+        return format!(
+            "no room in the temporary directory {dir} (TMPDIR) for a file this large ({e}); \
+             {RAISE_FILE_LIMIT}, or set TMPDIR to a disk that takes larger files"
+        );
+    }
     format!(
-        "no space left in the temporary directory {} (TMPDIR); set TMPDIR to a larger disk \
-         (in Kubernetes, an emptyDir with room for it)",
-        dir.display()
+        "no space left in the temporary directory {dir} (TMPDIR); set TMPDIR to a larger disk \
+         (in Kubernetes, an emptyDir with room for it)"
     )
 }
+
+/// What to do about a write past the most one file may hold.
+const RAISE_FILE_LIMIT: &str = "raise the file size limit (`ulimit -f`)";
 
 pub fn human(bytes: u64) -> String {
     Human(bytes).to_string()
@@ -2254,6 +2278,14 @@ mod tests {
         );
         let e = temp_write_failed(std::io::Error::other("other")).to_string();
         assert_eq!(e, "other");
+        let e = temp_write_failed(std::io::ErrorKind::QuotaExceeded.into()).to_string();
+        assert!(
+            e.contains("no space left in the temporary directory"),
+            "{e}"
+        );
+        // A larger disk does not lift a limit on one file's size.
+        let e = temp_write_failed(std::io::ErrorKind::FileTooLarge.into()).to_string();
+        assert!(e.contains("(TMPDIR)") && e.contains("ulimit -f"), "{e}");
     }
 
     #[test]

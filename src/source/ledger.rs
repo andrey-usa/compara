@@ -314,12 +314,14 @@ fn no_room(what: &str, needs: &str, free: u64, taken: u64) -> Error {
     ))
 }
 
-/// A failed write to a temporary file of what `what` names: a full disk,
-/// which something other than this run's files then filled, is said as that,
-/// and not as `what` being unreadable.
+/// A failed write to a temporary file of what `what` names: no room for it, on
+/// a disk something other than this run's files then filled or past the most
+/// one file may hold, is said as that, and not as `what` being unreadable.
 pub(super) fn write_failed(e: std::io::Error, what: &str) -> std::io::Error {
-    if e.kind() == std::io::ErrorKind::StorageFull {
-        return std::io::Error::other(Error::new(format!("{what}: {}", temp_full())));
+    if super::no_room(&e) {
+        // One `what` is "standard input, decompressed,".
+        let what = what.trim_end_matches(',');
+        return std::io::Error::other(Error::new(format!("{what}: {}", temp_full(&e))));
     }
     e
 }
@@ -747,6 +749,9 @@ pub(super) mod tests {
             e.starts_with("part.gz: no space left in the temporary directory"),
             "{e}"
         );
+        let e = write_failed(std::io::ErrorKind::FileTooLarge.into(), "it, decompressed,");
+        let e = super::super::refusal_or(e, Error::from).to_string();
+        assert!(e.starts_with("it, decompressed: no room in the"), "{e}");
         let took = |c: &Claim| {
             let l = ledger();
             l.files.iter().find(|f| f.id == c.0).map(|f| f.took)

@@ -502,6 +502,57 @@ fn a_temporary_directory_with_no_room_is_named_with_what_to_do() {
     }
 }
 
+/// What standard input holds is kept in TMPDIR. A file size limit that stops
+/// it there is said as that, with what to do, and not as an input that cannot
+/// be read; so is one that stops what a compressed input expands to, which is
+/// held in memory first on Linux.
+#[cfg(unix)]
+#[test]
+fn standard_input_that_finds_no_room_names_where_it_is_kept_and_what_to_do() {
+    use std::io::Write;
+    let fx = Fixture::new();
+    fs::create_dir_all(fx.path("tmp")).unwrap();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    gz.write_all(&"id,v\n1,1\n".repeat(100_000).into_bytes())
+        .unwrap();
+    fs::write(fx.path("small.csv.gz"), gz.finish().unwrap()).unwrap();
+    // 128 KB at most in one file, in the blocks of 512 or 1,024 bytes a shell
+    // counts in: more than small.csv.gz, less than a.csv and what the other
+    // expands to.
+    let limited = |args: &str, input: &str| {
+        let line = format!("ulimit -f 128; exec \"$0\" {args} < {input}");
+        let out = Command::new("bash")
+            .current_dir(&fx.0)
+            .env("TMPDIR", fx.path("tmp"))
+            .args(["-c", &line, BIN])
+            .output()
+            .expect("bash");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(2), "{args}: {err}");
+        assert_eq!(err.lines().count(), 1, "{args}: {err}");
+        let left = files(&fx.path("tmp"));
+        assert!(left.is_empty(), "{args} left {left:?}");
+        err
+    };
+    let place = format!(
+        "error: standard input: no room in the temporary directory {} (TMPDIR)",
+        fx.path("tmp").display()
+    );
+    for args in [
+        "compare - b.csv -k account_id,txn_id",
+        "columns -",
+        "head -",
+    ] {
+        let err = limited(args, "a.csv");
+        for said in [&place, "ulimit -f", "set TMPDIR to a disk"] {
+            assert!(err.contains(said), "{args}, no {said:?}: {err}");
+        }
+    }
+    let err = limited("columns -", "small.csv.gz");
+    assert!(err.contains("ulimit -f"), "{err}");
+    assert!(!err.contains("does not gzip-decompress"), "{err}");
+}
+
 /// A summary that standard output does not take is said as that. Linux alone
 /// has a device that is always full.
 #[cfg(target_os = "linux")]

@@ -226,6 +226,10 @@ All notable changes to this project are documented here. The format follows
   and leaves no file of its own. So does one stopped by a file size limit
   (`ulimit -f`), which the system ended with no message, the file it was
   writing left half done.
+- Standard input that a file size limit or a disk quota stops on its way to
+  `TMPDIR` is told as that, with the directory and what to do, where it was
+  "cannot read standard input"; so are a download, a part of a directory and
+  what a compressed file expands to, which was said not to decompress.
 - A run refused for one side, a file that is not there or one `TMPDIR` has no
   room for, waited for the other side's download to end before it said so. The
   download now stops, and what it had written goes, as soon as the first
