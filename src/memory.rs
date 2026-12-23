@@ -190,21 +190,34 @@ pub fn open_files_limit() -> Option<u64> {
 /// own reallocations do not pass through here and are not waited for.
 ///
 /// A reallocation already under way is waited for up to [`MOVE_WAIT`]; past
-/// it the count is read as it is, as it was before.
+/// it the count is read as it is, as it was before. One that waits for the
+/// readings under way goes before this reading, which holds off for it up to
+/// [`TURN_WAIT`].
 pub fn data_in_use() -> Option<u64> {
-    use std::sync::atomic::Ordering::SeqCst;
     if !MOVES_COUNTED {
         return rlimit::data_in_use();
     }
+    let _read = reading();
+    rlimit::data_in_use()
+}
+
+/// Starts a reading of [`data_in_use`]: lets the reallocations that wait for
+/// one go first, then waits for those under way.
+fn reading() -> Read {
+    // Before the reading is announced, so that what waits for readings to end
+    // is not kept waiting by this one. It decides who goes first and nothing
+    // else: a reallocation missed here, or not waited for any longer, is seen
+    // below or sees this reading, as any other.
+    wait_while(&WAITING, TURN_WAIT);
     // Announced before looking for reallocations under way, and a
     // reallocation counts itself before looking for readings (SeqCst, both
     // sides): of a reading and a reallocation that start at once, at least
     // one sees the other. A reallocation that sees a reading waits for it;
     // one this reading sees under way is waited for here.
-    READING.fetch_add(1, SeqCst);
-    let _read = Read;
-    wait_while(&MOVING);
-    rlimit::data_in_use()
+    READING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let read = Read;
+    wait_while(&MOVING, MOVE_WAIT);
+    read
 }
 
 /// How long a reading waits for the reallocations under way to end, and a
@@ -215,6 +228,17 @@ pub fn data_in_use() -> Option<u64> {
 /// with three busy threads a core, a few checks in 100,000 of
 /// `tests/moves.rs` still read a block twice.
 const MOVE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long a reading holds off for the reallocations that wait for readings
+/// to end ([`WAITING`]). One that waits looks again as soon as it runs, so
+/// this too is for a thread the scheduler has not run. It is shorter than
+/// [`MOVE_WAIT`] because less hangs on it: a reading that starts after it
+/// costs that thread another wait, not a wrong count.
+///
+/// Without a turn, a loop of readings hardly left a waiting reallocation a
+/// moment between two of them: beside busy threads (`tests/moves.rs`), half
+/// to four in five of the waits went to the end of [`MOVE_WAIT`].
+const TURN_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Whether reallocations and readings wait for each other: only where the
 /// kernel's count can be read ([`rlimit::data_in_use`]).
@@ -230,6 +254,10 @@ static READING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 /// Reallocations of [`MOVED_FROM`] or more under way ([`moving`]).
 static MOVING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Reallocations that found a reading under way and wait for it to end:
+/// the next readings let them go first ([`reading`]).
+static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// A reading under way, counted in [`READING`] until dropped.
 struct Read;
 
@@ -241,15 +269,15 @@ impl Drop for Read {
     }
 }
 
-/// Waits until `count` is 0, or [`MOVE_WAIT`] is up: spins a little, as what
-/// is waited for takes microseconds, then gives up its turns.
-fn wait_while(count: &std::sync::atomic::AtomicUsize) {
+/// Waits until `count` is 0, or `most` is up: spins a little, as what is
+/// waited for takes microseconds, then gives up its turns.
+fn wait_while(count: &std::sync::atomic::AtomicUsize, most: std::time::Duration) {
     use std::sync::atomic::Ordering::SeqCst;
     let mut since = None;
     let mut turns = 0u32;
     while count.load(SeqCst) != 0 {
         let since = *since.get_or_insert_with(std::time::Instant::now);
-        if since.elapsed() >= MOVE_WAIT {
+        if since.elapsed() >= most {
             return;
         }
         if turns < 64 {
@@ -291,7 +319,8 @@ impl Drop for Moving {
 /// the block twice. A smaller block passes with nothing counted.
 ///
 /// A reading that does not end within [`MOVE_WAIT`] is not waited for
-/// longer.
+/// longer, and the readings that start meanwhile let this one go first
+/// ([`TURN_WAIT`]).
 #[inline]
 pub fn moving(size: usize) -> Moving {
     if !MOVES_COUNTED || size < MOVED_FROM {
@@ -304,20 +333,40 @@ pub fn moving(size: usize) -> Moving {
 #[inline(never)]
 fn moving_large() -> Moving {
     use std::sync::atomic::Ordering::SeqCst;
-    let mut since = None;
+    MOVING.fetch_add(1, SeqCst);
+    // Acquire: what the C library does next comes after this look.
+    if READING.load(SeqCst) == 0 {
+        return Moving(true);
+    }
+    // The readings that start from here on let this one go first. Counted as
+    // waiting until it is under way again, so that they then wait for it.
+    let _turn = Waiting::new();
+    let since = std::time::Instant::now();
     loop {
-        MOVING.fetch_add(1, SeqCst);
-        // Acquire: what the C library does next comes after this look.
-        if READING.load(SeqCst) == 0 {
-            return Moving(true);
-        }
-        let since = *since.get_or_insert_with(std::time::Instant::now);
-        if since.elapsed() >= MOVE_WAIT {
-            return Moving(true);
-        }
         // Back off, so the reading's wait for this one ends, and wait for it.
         MOVING.fetch_sub(1, SeqCst);
-        wait_while(&READING);
+        wait_while(&READING, MOVE_WAIT.saturating_sub(since.elapsed()));
+        MOVING.fetch_add(1, SeqCst);
+        if READING.load(SeqCst) == 0 || since.elapsed() >= MOVE_WAIT {
+            return Moving(true);
+        }
+    }
+}
+
+/// A reallocation waiting for readings to end, counted in [`WAITING`] until
+/// dropped.
+struct Waiting;
+
+impl Waiting {
+    fn new() -> Self {
+        WAITING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Waiting
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        WAITING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -3983,28 +4032,152 @@ mod tests {
         assert!(data_in_use().is_some_and(|b| b > 0));
     }
 
+    /// Held by the tests that count readings and reallocations as under way,
+    /// or as waiting, so that none finds another's.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64", not(miri)))]
+    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// How long `wait` takes, with `held` let go of after 5 s so that a wait
+    /// without an end of its own fails here rather than hanging.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64", not(miri)))]
+    fn waited_for<T: Send>(held: T, wait: impl FnOnce()) -> std::time::Duration {
+        let (done, is_done) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _ = is_done.recv_timeout(std::time::Duration::from_secs(5));
+                drop(held);
+            });
+            let since = std::time::Instant::now();
+            wait();
+            let waited = since.elapsed();
+            drop(done);
+            waited
+        })
+    }
+
     /// A reading waits for a large reallocation under way, and for no
     /// longer than [`MOVE_WAIT`]: a thread stopped inside one, or one that
-    /// never ends, costs a reading that long, not a hang. A small one is not
-    /// counted, and is not waited for.
+    /// never ends, costs a reading that long, not a hang. So does a reading
+    /// for a reallocation, and a reallocation that waits for one is let go
+    /// first for no longer than [`TURN_WAIT`]. A small one is not counted,
+    /// and is not waited for.
     #[cfg(all(target_os = "linux", target_pointer_width = "64", not(miri)))]
     #[test]
-    fn a_reading_waits_for_a_reallocation_a_bounded_time() {
+    fn readings_and_reallocations_wait_for_each_other_a_bounded_time() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _alone = GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let small = moving(MOVED_FROM - 1);
-        assert_eq!(MOVING.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(MOVING.load(SeqCst), 0);
         drop(small);
-        let large = moving(MOVED_FROM);
-        let since = std::time::Instant::now();
-        assert!(data_in_use().is_some());
-        let waited = since.elapsed();
-        drop(large);
+        let read = || assert!(data_in_use().is_some());
+        let most = std::time::Duration::from_secs(5);
+        let waited = waited_for(moving(MOVED_FROM), read);
         assert!(
-            waited >= MOVE_WAIT,
+            waited >= MOVE_WAIT && waited < most,
             "read during a reallocation after {waited:?}"
         );
+        let waited = waited_for(reading(), || drop(moving(MOVED_FROM)));
         assert!(
-            waited < std::time::Duration::from_secs(5),
-            "waited {waited:?}"
+            waited >= MOVE_WAIT && waited < most,
+            "reallocated during a reading after {waited:?}"
+        );
+        let waited = waited_for(Waiting::new(), read);
+        assert!(
+            waited >= TURN_WAIT && waited < most,
+            "read before a waiting reallocation after {waited:?}"
+        );
+        assert_eq!((MOVING.load(SeqCst), WAITING.load(SeqCst)), (0, 0));
+    }
+
+    /// A reallocation that waits for a reading to end does not count as under
+    /// way meanwhile: the next reading, once it has held off for it, is taken
+    /// beside the first, not at the end of [`MOVE_WAIT`].
+    #[cfg(all(target_os = "linux", target_pointer_width = "64", not(miri)))]
+    #[test]
+    fn a_waiting_reallocation_does_not_hold_up_a_reading() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _alone = GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The best of a few: a busy machine may add to any one of them.
+        let least = (0..5)
+            .map(|_| {
+                let first = reading();
+                std::thread::scope(|scope| {
+                    scope.spawn(|| drop(moving(MOVED_FROM)));
+                    let started = std::time::Instant::now();
+                    while WAITING.load(SeqCst) == 0 && started.elapsed() < MOVE_WAIT {
+                        std::thread::yield_now();
+                    }
+                    let since = std::time::Instant::now();
+                    drop(reading());
+                    let waited = since.elapsed();
+                    drop(first);
+                    waited
+                })
+            })
+            .min();
+        assert!(
+            least.is_some_and(|w| w < MOVE_WAIT / 2),
+            "the second reading waited {least:?} for a waiting reallocation"
+        );
+    }
+
+    /// A reallocation that waits for a reading to end goes before the next
+    /// one. Two threads take readings in turn, each held until the other's
+    /// has started, so that one is always under way unless the next lets the
+    /// reallocation go first: it then never starts, and the one under way
+    /// ends after 5 ms.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64", not(miri)))]
+    #[test]
+    fn a_waiting_reallocation_goes_before_the_next_reading() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        const MOVES: usize = 10;
+        let _alone = GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (started, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let mut late = 0;
+        std::thread::scope(|scope| {
+            for first in 0..2 {
+                let (started, stop) = (&started, &stop);
+                scope.spawn(move || {
+                    let mut n = first;
+                    while !stop.load(SeqCst) {
+                        if started.load(SeqCst) != n {
+                            std::thread::yield_now();
+                            continue;
+                        }
+                        let read = reading();
+                        started.store(n + 1, SeqCst);
+                        let since = std::time::Instant::now();
+                        while started.load(SeqCst) == n + 1
+                            && since.elapsed() < std::time::Duration::from_millis(5)
+                        {
+                            std::thread::yield_now();
+                        }
+                        drop(read);
+                        n += 2;
+                    }
+                });
+            }
+            while started.load(SeqCst) < 2 {
+                std::thread::yield_now();
+            }
+            for _ in 0..MOVES {
+                let since = std::time::Instant::now();
+                drop(moving(MOVED_FROM));
+                late += usize::from(since.elapsed() >= MOVE_WAIT);
+            }
+            stop.store(true, SeqCst);
+        });
+        // On a busy machine the scheduler may keep one of the three threads
+        // off for longer than a wait lasts.
+        assert!(
+            late <= MOVES / 2,
+            "{late} of {MOVES} reallocations waited {MOVE_WAIT:?} for readings"
         );
     }
 }
