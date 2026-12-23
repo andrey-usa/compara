@@ -2,7 +2,9 @@ name: fuzz
 
 # The fuzz targets: 30 minutes each every night, on the work branch; five on
 # a pull request or a dispatch; two on a push that touches the code. A run
-# starts from the corpus the last one left, so the nights add up. A crash
+# starts from the corpus the last one left, so the nights add up: first the
+# inputs in it that add no coverage are dropped, as each is read again before
+# a new one is tried, and that is not part of the time given. A crash
 # fails the job: its last lines are in the log, the input is in the
 # artifact, and the error on the run says what to run.
 
@@ -28,7 +30,7 @@ concurrency:
 jobs:
   fuzz:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -126,23 +128,33 @@ jobs:
             case "$EVENT" in schedule) DURATION=1800;; push) DURATION=120;; *) DURATION=300;; esac
           fi
           case "$DURATION" in ''|*[!0-9]*) echo "duration must be a number of seconds: $DURATION" >&2; exit 2;; esac
-          log="fuzz-$TARGET.log"
+          log="fuzz-$TARGET.log"; : > "$log"
           # The installed cargo-fuzz is a static (musl) build and would build
           # the target for musl too, which the sanitizer cannot link: name
           # the host.
           host=$(rustc "+$TOOLCHAIN" -vV | sed -n 's/^host: //p')
+          limits=(-rss_limit_mb=2048 -timeout=10 -max_len=65536 -artifact_prefix="$PWD/artifacts/")
+          failing() { ls artifacts | grep -E '^(crash|oom|timeout|leak|slow-unit)-' || true; }
           code=0
-          cargo "+$TOOLCHAIN" fuzz run --fuzz-dir . --target "$host" "$TARGET" "corpus/$TARGET" -- \
-            -max_total_time="$DURATION" -rss_limit_mb=2048 -timeout=10 -max_len=65536 \
-            -artifact_prefix="$PWD/artifacts/" > "$log" 2>&1 || code=$?
+          # An input of the corpus that fails does not end this pass: it is
+          # left out of the smaller corpus and written to artifacts/.
+          cargo "+$TOOLCHAIN" fuzz cmin --fuzz-dir . --target "$host" "$TARGET" "corpus/$TARGET" -- \
+            "${limits[@]}" > "$log" 2>&1 || code=$?
+          echo "corpus: $(find "corpus/$TARGET" -type f | wc -l) inputs that add coverage"
+          [ -z "$(failing)" ] || code=1
+          [ "$code" != 0 ] ||
+            cargo "+$TOOLCHAIN" fuzz run --fuzz-dir . --target "$host" "$TARGET" "corpus/$TARGET" -- \
+              -max_total_time="$DURATION" "${limits[@]}" >> "$log" 2>&1 || code=$?
           # What the run did, without the line libFuzzer prints per input.
           grep -v -E '^#[0-9]+[[:space:]]+(NEW|REDUCE|pulse|RELOAD)' "$log" | tail -60 > artifacts/run-summary.txt || true
           cp "$log" artifacts/ || true
           cat artifacts/run-summary.txt
           if [ "$code" != 0 ]; then
             what=$(grep -m1 -E '^SUMMARY: |^error(\[E[0-9]+\])?: ' "$log" || echo "exit $code")
-            input=$(ls artifacts | grep -m1 -E '^(crash|oom|timeout|leak|slow-unit)-' || true)
+            input=$(failing | head -1)
             if [ -n "$input" ]; then
+              # In the corpus, they fail every run until the code is fixed.
+              failing | while read -r f; do cp "artifacts/$f" "corpus/$TARGET/"; done
               next="Input: fuzz/artifacts/$input in the artifact fuzz-$TARGET. Run it: cargo +$TOOLCHAIN fuzz run --fuzz-dir fuzz $TARGET <the file>; then keep it as a test."
             else
               next="No input was written: the target did not build or run. The last lines are in this job's log."
