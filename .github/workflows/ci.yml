@@ -165,7 +165,8 @@ jobs:
   # what writing takes, by turbo and by auto: an -o report of the 200k CSV
   # and Parquet pairs with every row changed (its sections cut at
   # --max-rows), and an --export-dir of 50k-row CSV and Parquet pairs, the
-  # CSV once more under a small stated --memory. Fails on a row past
+  # CSV once more under a small stated --memory; and two tables of 400 files
+  # of 28 rows, gzip CSV and Parquet, by auto. Fails on a row past
   # its bound over the base (2 to 2.5%: SPREAD in scripts/perf_gate.py, which
   # also says how to read a failure), on a cost that grows faster than the
   # rows, or on spaced NDJSON costing over 1.1 times the compact. A cost taken
@@ -239,6 +240,18 @@ jobs:
           # The export writes every changed row and costs about three times
           # the report of the same pair, so it is counted on 50k rows.
           ./target/release/compara-gen-data --rows 50k --format parquet --out-dir gate --prefix 50kpq
+          # Tables of 400 small files a side, each file a partition of its own.
+          ./target/release/compara-gen-data --rows 28 --out-dir gate --prefix part
+          ./target/release/compara-gen-data --rows 28 --format parquet --out-dir gate --prefix part
+          gzip -n gate/part_a.csv gate/part_b.csv
+          for s in a b; do
+            for f in csv.gz parquet; do
+              for n in $(seq 400); do
+                mkdir -p "gate/parts-$f/$s/part=$n"
+                cp "gate/part_$s.$f" "gate/parts-$f/$s/part=$n/0.$f"
+              done
+            done
+          done
       - name: Gate
         run: |
           files=(--small gate/50k_a.csv gate/50k_b.csv --large gate/200k_a.csv gate/200k_b.csv
@@ -247,7 +260,9 @@ jobs:
             --parquet-plain gate/200kpp_a.parquet gate/200kpp_b.parquet
             --report gate/200k_a.csv gate/200k_b.csv --report gate/200kpq_a.parquet gate/200kpq_b.parquet
             --export gate/50k_a.csv gate/50k_b.csv --export gate/50kpq_a.parquet gate/50kpq_b.parquet
-            --export-memory 24M --output-args "-k account_id,txn_id")
+            --export-memory 24M --output-args "-k account_id,txn_id"
+            --parts gate/parts-csv.gz/a gate/parts-csv.gz/b --parts gate/parts-parquet/a gate/parts-parquet/b
+            --parts-args "-k part,account_id,txn_id -i updated_at")
           python3 scripts/perf_gate.py --head gate/head --base gate/base \
             --counter cachegrind --require "${files[@]}" \
             --costs scripts/perf_costs.txt --base-costs "$RUNNER_TEMP/base/scripts/perf_costs.txt" \

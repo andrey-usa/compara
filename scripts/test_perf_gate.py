@@ -25,6 +25,13 @@ class Gate(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
+        self.parts = []
+        for f in ("csv.gz", "parquet"):
+            sides = [os.path.join(self.dir.name, f, side) for side in "ab"]
+            for side in sides:
+                os.makedirs(os.path.join(side, "part=1"))
+                open(os.path.join(side, "part=1", f"0.{f}"), "w", encoding="utf-8").close()
+            self.parts += ["--parts", *sides]
 
     def costs(self, name, *lines):
         path = os.path.join(self.dir.name, name)
@@ -45,6 +52,8 @@ class Gate(unittest.TestCase):
             rows[eng, "d_a.parquet", "report"] = f"report Parquet {eng}"
             rows[eng, "s_a.csv", "export"] = f"export CSV {eng}"
             rows[eng, "e_a.parquet", "export"] = f"export Parquet {eng}"
+        rows["auto", self.parts[1], None] = "parts gzip CSV"
+        rows["auto", self.parts[4], None] = "parts Parquet"
         self.assertLessEqual(set(grown), set(perf_gate.SPREAD))
         counted = set()
 
@@ -57,7 +66,7 @@ class Gate(unittest.TestCase):
             return {"instructions": round(n * (1 + (grown.get(row, 0) if binary == "head" else 0))), "counter": counter}
 
         out = io.StringIO()
-        argv = ["perf_gate.py", "--head", "head", "--base", "base", *FILES, *options]
+        argv = ["perf_gate.py", "--head", "head", "--base", "base", *FILES, *self.parts, *options]
         with mock.patch.object(perf_gate, "count", count), mock.patch.object(perf_gate, "count_output", count), \
                 mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out):
             code = perf_gate.main()

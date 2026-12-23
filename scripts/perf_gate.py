@@ -6,6 +6,7 @@
                  [--parquet A B] [--parquet-plain A B]
                  [--report A B]... [--export A B]... [--export-memory SIZE]
                  [--output-args ARGS]
+                 [--parts DIR_A DIR_B]... [--parts-args ARGS]
                  [--engines sortmerge,turbo] [--counter auto|perf|cachegrind]
                  [--max-ratio 5.5] [--max-growth 0.05] [--max-spaced 1.1]
                  [--costs FILE --base-costs FILE]
@@ -60,6 +61,14 @@ turbo under `--memory SIZE --threads 4`: a stated budget small enough to
 share one allocator arena between the threads, where the export writes in
 smaller blocks. The threads are fixed so that the budget's plan is the same
 on every machine.
+
+--parts gives two directories of many small files, each read as one table,
+counted by auto; give it once per format. What a file costs whatever its
+size -- a buffer cleared for it, a decoder made for it, a look through the
+environment -- is lost in the rows of the files above, and is most of the
+run on these. They are compared with --parts-args in place of the compare
+options, so that the key can take in the directories' partition column. The
+calls a file costs the kernel are not counted.
 
 A count repeats to 0.5% or better, on a busy machine too, and that of the
 budgeted export to 0.8% (SPREAD below, row by row). Each row's bound is its
@@ -140,6 +149,9 @@ SPREAD = {
     # One heap for every thread, by the budget: a buffer that grows below the
     # mapped size is copied or not as the threads' order leaves it.
     "export --memory CSV turbo": 0.0079,
+    # On the tree that added them, 16 counts each.
+    "parts gzip CSV": 0.0011,
+    "parts Parquet": 0.0034,
 }
 # A release's worth of small costs, as the base of a push to next is the
 # latest release: at 0.10.0 the report rows stood 0.95% over 0.9.1, while a
@@ -179,6 +191,16 @@ def count_output(counter, binary, files, args, env, output):
         return count(counter, binary, files, [*args, *where], env)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+
+
+def parts_format(directory):
+    """What a directory of --parts holds, by the ending of its first file."""
+    names = {".csv": "CSV", ".csv.gz": "gzip CSV", ".parquet": "Parquet"}
+    for _, dirs, files in os.walk(directory):
+        dirs.sort()
+        for f in sorted(files):
+            return names.get(f[f.index("."):] if "." in f else "", f)
+    sys.exit(f"perf_gate: --parts {directory}: no file in it")
 
 
 def read_costs(path, rows=None):
@@ -261,6 +283,10 @@ def main():
     ap.add_argument("--output-args", metavar="ARGS",
                     help="the compare options of --report and --export, as one string "
                          "(default: the compare options)")
+    ap.add_argument("--parts", nargs=2, action="append", default=[], metavar=("DIR_A", "DIR_B"),
+                    help="two directories of small files, counted by auto; once per format")
+    ap.add_argument("--parts-args", metavar="ARGS",
+                    help="the compare options of --parts, as one string (default: the compare options)")
     ap.add_argument("--engines", default="sortmerge,turbo")
     ap.add_argument("--counter", default="auto", choices=["auto", "perf", "cachegrind"])
     ap.add_argument("--max-ratio", type=float, default=5.5)
@@ -352,6 +378,18 @@ def main():
             line += [f"{b:,}", *growth.cells(f"{row} {fmt} {eng}", h, b, counter)]
         output_rows.append(line)
 
+    parts_rows = []
+    parts_args = shlex.split(a.parts_args) if a.parts_args is not None else a.compare_args
+    for dirs in a.parts:
+        fmt = parts_format(dirs[0])
+        extra = [*parts_args, "--engine", "auto"]
+        h = count(counter, a.head, dirs, extra, head_env)["instructions"]
+        line = [fmt, f"{h:,}"]
+        if a.base:
+            b = count(counter, a.base, dirs, extra, {})["instructions"]
+            line += [f"{b:,}", *growth.cells(f"parts {fmt}", h, b, counter)]
+        parts_rows.append(line)
+
     cols = ["engine", "small", "large", "ratio"]
     if a.base:
         cols += ["base small", "base large", "change small", "change large", "bound small", "bound large"]
@@ -393,6 +431,15 @@ def main():
         print("| " + " | ".join(cols) + " |")
         print("|" + "---|" * len(cols))
         for r in output_rows:
+            print("| " + " | ".join(r) + " |")
+        print()
+    if parts_rows:
+        cols = ["Small files, auto", "head"]
+        if a.base:
+            cols += ["base", "change", "bound"]
+        print("| " + " | ".join(cols) + " |")
+        print("|" + "---|" * len(cols))
+        for r in parts_rows:
             print("| " + " | ".join(r) + " |")
         print()
     for b in bad:
