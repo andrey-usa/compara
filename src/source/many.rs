@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::ledger::{Claim, write_failed};
-use super::{Expanded, Temp, human, read_up_to, refusal_or, temp_file};
+use super::{Expanded, GzipAgain, Temp, human, read_up_to, refusal_or, temp_file};
 use crate::buffered::Buffered;
 use crate::error::{Error, Result};
 
@@ -1259,6 +1259,8 @@ pub(crate) struct Combined {
     /// expanded or rewritten: kept from part to part.
     head: Vec<u8>,
     small: Vec<u8>,
+    /// The decoder of the small gzip parts, once there is one.
+    gzip: Option<Box<GzipAgain>>,
     kind: Option<Kind>,
     first: String,
     header: Option<Vec<u8>>,
@@ -1280,6 +1282,12 @@ pub(crate) struct Combined {
 }
 
 impl Combined {
+    /// How many parts pass between two askings for room for the small
+    /// allocations a part makes and drops, a few of a name's length: each
+    /// asking is four system calls, as many as reading a small part, and what
+    /// this many could take is a sliver of the reserve it keeps whole.
+    const RENEWED: usize = 16;
+
     /// A new one, and the temporary file it writes: the caller keeps that
     /// for as long as the file is read, which is past this.
     pub(crate) fn new() -> Result<(Combined, Temp)> {
@@ -1291,6 +1299,7 @@ impl Combined {
             claim: temp.claim().clone(),
             head: Vec::new(),
             small: Vec::new(),
+            gzip: None,
             kind: None,
             first: String::new(),
             header: None,
@@ -1337,7 +1346,9 @@ impl Combined {
         path: &Path,
         values: &[String],
     ) -> Result<u64> {
-        self.room.renew()?;
+        if self.parts.is_multiple_of(Self::RENEWED) {
+            self.room.renew()?;
+        }
         let cannot = |e: std::io::Error| Error::new(format!("cannot read {name}: {e}"));
         let mut input = super::open_input(path).map_err(cannot)?;
         let stored = input.metadata().map_err(cannot)?.len();
@@ -1400,19 +1411,38 @@ impl Combined {
         small.extend_from_slice(part);
         let written = match kind {
             None => self.with_partitions(name, &small[..], values)?,
+            Some("gzip") => {
+                let mut gz = self.gzip.take().unwrap_or_else(|| Box::new(GzipAgain::new()));
+                let expanded = Expanded::again(&mut gz, std::mem::take(&mut small), name);
+                let written = self.append_expanded(name, expanded, rewritten, values)?;
+                small = gz.take_buffer();
+                self.gzip = Some(gz);
+                written
+            }
             Some(kind) => {
-                let mut expanded = decoder(kind, &small[..], name)?;
-                if rewritten {
-                    let what = format!("the buffer {name} is read through");
-                    let reader = Buffered::new(expanded, SMALL_PART, &what)?;
-                    self.with_partitions(name, reader, values)?
-                } else {
-                    self.tail.append_from(&mut expanded, name)?
-                }
+                let expanded = decoder(kind, &small[..], name)?;
+                self.append_expanded(name, expanded, rewritten, values)?
             }
         };
         self.small = small;
         self.placed(name, base, written, false, values)
+    }
+
+    /// Appends what the small part `name` expands to, `rewritten` where its
+    /// rows get their partition values.
+    fn append_expanded(
+        &mut self,
+        name: &str,
+        mut part: Expanded,
+        rewritten: bool,
+        values: &[String],
+    ) -> Result<u64> {
+        if !rewritten {
+            return self.tail.append_from(&mut part, name);
+        }
+        let what = format!("the buffer {name} is read through");
+        let reader = Buffered::new(part, SMALL_PART, &what)?;
+        self.with_partitions(name, reader, values)
     }
 
     /// Appends the text part `input` reads, each row given the partition

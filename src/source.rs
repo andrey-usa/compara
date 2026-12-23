@@ -818,7 +818,9 @@ struct Expanded<'a> {
     /// The compressed bytes the decoder has taken.
     read: std::rc::Rc<std::cell::Cell<u64>>,
     written: u64,
-    ratio: u64,
+    /// [`max_expansion`], asked for once `written` is past `floor`: a table
+    /// of thousands of small parts is as many of these.
+    ratio: Option<u64>,
     floor: u64,
 }
 
@@ -839,9 +841,71 @@ impl<'a> Expanded<'a> {
             name: name.to_string(),
             read,
             written: 0,
-            ratio: max_expansion(),
+            ratio: None,
             floor: expansion_floor(),
         })
+    }
+
+    /// The gzip input `name`, `bytes` in memory, read through `gz`.
+    fn again(gz: &'a mut GzipAgain, bytes: Vec<u8>, name: &str) -> Expanded<'a> {
+        gz.start(bytes);
+        Expanded {
+            read: gz.read.clone(),
+            decoder: Box::new(gz),
+            name: name.to_string(),
+            written: 0,
+            ratio: None,
+            floor: expansion_floor(),
+        }
+    }
+}
+
+/// A gzip input held in memory, read as `MultiGzDecoder` reads one, by a
+/// decoder that is kept for the next: a new one makes and clears its 43 KB of
+/// window and tables, more work than expanding a part of a kilobyte.
+struct GzipAgain {
+    decoder: flate2::bufread::GzDecoder<Counted<Held>>,
+    read: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+/// Bytes in memory, read from their start.
+type Held = std::io::Cursor<Vec<u8>>;
+
+impl GzipAgain {
+    fn new() -> GzipAgain {
+        let read = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        GzipAgain {
+            decoder: flate2::bufread::GzDecoder::new(Counted(Held::default(), read.clone())),
+            read,
+        }
+    }
+
+    /// Reads `bytes` next, from their start.
+    fn start(&mut self, bytes: Vec<u8>) {
+        let input = Counted(Held::new(bytes), self.read.clone());
+        self.decoder.reset(input);
+        self.read.set(0);
+    }
+
+    /// The buffer it read from, for the next input's bytes.
+    fn take_buffer(&mut self) -> Vec<u8> {
+        std::mem::take(self.decoder.get_mut().0.get_mut())
+    }
+}
+
+impl Read for GzipAgain {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::BufRead;
+        loop {
+            let n = self.decoder.read(buf)?;
+            if n > 0 || buf.is_empty() || self.decoder.get_mut().fill_buf()?.is_empty() {
+                return Ok(n);
+            }
+            // One member is over and more bytes follow: another member, or
+            // what the decoder refuses as none.
+            let rest = std::mem::take(&mut self.decoder.get_mut().0);
+            self.decoder.reset(Counted(rest, self.read.clone()));
+        }
     }
 }
 
@@ -849,8 +913,12 @@ impl Read for Expanded<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.decoder.read(buf)?;
         self.written += n as u64;
-        let (written, read, ratio) = (self.written, self.read.get(), self.ratio);
-        if ratio > 0 && written > self.floor && written / read.max(1) > ratio {
+        if self.written <= self.floor {
+            return Ok(n);
+        }
+        let ratio = *self.ratio.get_or_insert_with(max_expansion);
+        let (written, read) = (self.written, self.read.get());
+        if ratio > 0 && written / read.max(1) > ratio {
             return Err(std::io::Error::other(Error::new(format!(
                 "{} expands to more than {ratio} times its size ({} from {} so far): a \
                  decompression bomb? COMPARA_MAX_EXPANSION=<times> (0: no limit) lets it",
@@ -913,6 +981,11 @@ fn expansion_floor() -> u64 {
 /// billion values had 2.8 GB reserved for them (found by fuzzing). Real
 /// writers put thousands to a few million values in a page.
 pub(crate) fn page_bomb(values: u64, uncompressed: u64, stored: u64) -> Option<String> {
+    // Asked of every page, and the most small ones hold is far under the
+    // floor: the environment is looked through only past it.
+    if values.max(uncompressed) <= EXPANSION_FLOOR {
+        return None;
+    }
     let ratio = max_expansion();
     let past = |n: u64| ratio > 0 && n > EXPANSION_FLOOR && n / stored.max(1) > ratio;
     let what = if past(values) {
