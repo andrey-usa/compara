@@ -63,15 +63,16 @@ pub(crate) struct ReportRoom {
 
 /// What a byte the report's lists hold counts in a budget, in sixteenths,
 /// for the engine that fills them: the lists, the room a list doubled into,
-/// and, for `turbo`, the lists of its threads appended into one, and the
-/// order it is read in, eight bytes a row. Measured, with a copy of that one in
-/// key order in place of the order's words, past the run's [`Base`], its threads
-/// and [`REPORT_WRITER`], on gen-data's 50,000-, 200,000- and 1M-row pairs
-/// (mostly the same, and every cell changed; the default cap and 1M): up to
-/// 3.19 times under `turbo` (Parquet at 4 threads, which ranged 2.6 to 3.2
-/// run to run; CSV 2.93 at 16 threads), 1.50 under `native` and 1.41 under
-/// `sortmerge`.
-pub(crate) const TURBO_ROWS_16: u64 = 56;
+/// and, for `turbo`, the order they are read in, eight bytes a row, or the
+/// block a list doubled out of, half as much as it holds: while the kernel
+/// moves one it counts both, now and then. Measured past the run's [`Base`],
+/// its threads and [`REPORT_WRITER`]. Under `turbo`, with 65,000 to 530,000
+/// rows a list, their number just past a power of two, where a thread's list
+/// has just doubled: up to 2.95 times with every row in one list, 2.46 in two
+/// and 1.4 to 2.2 on gen-data's 200,000- and 1M-row pairs with no key in both.
+/// On its 50,000-, 200,000- and 1M-row pairs, mostly the same and every cell
+/// changed, 1.50 under `native` and 1.41 under `sortmerge`.
+pub(crate) const TURBO_ROWS_16: u64 = 48;
 pub(crate) const HELD_ROWS_16: u64 = 28;
 
 /// The rows of a list, each as long as its longest, counted at all of the

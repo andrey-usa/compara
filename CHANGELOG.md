@@ -28,7 +28,10 @@ All notable changes to this project are documented here. The format follows
 - `turbo` orders the added and removed rows of an export or a report by a word
   a row, most rows' keys compared once, and reads the rows through that order
   where it copied every one into a second list: less time and less memory for
-  a pair with many of them. The files and the report are the same.
+  a pair with many of them. The lists its threads fill stay apart, where they
+  were copied into one, and a budget (`--memory`) weighs a listed row a
+  seventh lighter, so it answers from smaller ones. The files and the report
+  are the same.
 
 ### Fixed
 
