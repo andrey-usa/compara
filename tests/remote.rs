@@ -2126,6 +2126,95 @@ fn head_within(url: &str, env: &[(&str, &str)], limit: std::time::Duration) -> (
     (out.status.code().unwrap_or(-1), err)
 }
 
+/// Compares `a` and `b`, one of them `-`, given a bzip2 file's first bytes,
+/// which compara refuses once standard input ends: when `began` says the
+/// other side's download is under way. Its exit code (-2 if it had to be
+/// killed, 20 s later) and stderr, with nothing left in the TMPDIR it is
+/// given, `tmp`.
+fn refused_beside(
+    [a, b]: [&str; 2],
+    env: &[(&str, &str)],
+    tmp: &Path,
+    began: impl Fn() -> bool,
+) -> (i32, String) {
+    std::fs::create_dir_all(tmp).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_compara"))
+        .args(["compare", a, b, "-k", "id"])
+        .envs(env.iter().copied())
+        .envs(["TMPDIR", "TMP", "TEMP"].map(|name| (name, tmp)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"BZh91AY&SY").unwrap();
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(10));
+    let started = std::time::Instant::now();
+    while !began() {
+        assert!(started.elapsed().as_secs() < 60, "no download began");
+        pause();
+    }
+    drop(stdin);
+    let refused = std::time::Instant::now();
+    let mut killed = false;
+    while child.try_wait().unwrap().is_none() {
+        if refused.elapsed().as_secs() >= 20 {
+            let _ = child.kill();
+            killed = true;
+            break;
+        }
+        pause();
+    }
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    if killed {
+        return (-2, err);
+    }
+    let left: Vec<_> = std::fs::read_dir(tmp).unwrap().flatten().collect();
+    assert!(left.is_empty(), "left {left:?}: {err}");
+    (out.status.code().unwrap_or(-1), err)
+}
+
+/// Once one side is refused, the other's download stops, and the refusal is
+/// said then: the run had waited for every byte of it first. Whichever side
+/// it is, and however it is read: a body sent whole, or in ranges on several
+/// threads. Both servers fall silent part way, for longer than the test
+/// waits, so a run that does not stop its download fails here.
+#[test]
+fn a_download_stops_once_the_other_side_is_refused() {
+    let f = fixture("20k", &[]);
+    let tmp = f.0.join("tmp");
+    let check = |a_first: bool, url: &str, env: &[(&str, &str)], began: &dyn Fn() -> bool| {
+        let sides = if a_first { ["-", url] } else { [url, "-"] };
+        let (code, err) = refused_beside(sides, env, &tmp, began);
+        assert_eq!(code, 2, "{sides:?}: {err}");
+        assert!(err.contains("error: - is bzip2-compressed"), "{err}");
+    };
+    for a_first in [true, false] {
+        let (url, sent) = raw_server(
+            "HTTP/1.1 200 OK\r\nContent-Length: 67108864\r\nConnection: close\r\n\r\n",
+            1 << 20,
+            false,
+            std::time::Duration::from_secs(120),
+        );
+        let began = || sent.load(std::sync::atomic::Ordering::SeqCst) > 0;
+        check(a_first, &url, &[], &began);
+
+        // The end of the object is answered; every part of the rest stalls.
+        let stalls = ["--fault", "stall", "--fault-at", "1", "--fault-every", "1"];
+        let mut flags = stalls.to_vec();
+        flags.extend(["--fault-max", "0", "--timing"]);
+        let Some(server) = Server::start(&f.0, &flags) else {
+            eprintln!("skipping: no python to run the object server");
+            return;
+        };
+        let began = || server.timing(0).contains(" stalled ");
+        let url = format!("{}/bkt/t_a.csv", server.url);
+        check(a_first, &url, &[("COMPARA_FETCH_PART", "65536")], &began);
+    }
+}
+
 /// A body of no stated length from a server that takes no ranges is
 /// stopped at the download's cap (COMPARA_MAX_DOWNLOAD here): exit 2, the
 /// error naming the URL without its credentials, the size reached, the cap,

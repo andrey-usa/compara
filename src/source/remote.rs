@@ -53,15 +53,48 @@ const GAP: u64 = 256 << 10;
 /// is never cut off.
 const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-pub(super) fn fetch(spec: &str, want: &Want) -> Result<Source> {
+/// `spec` downloaded, or `None` if `stop` was given first: the transfer ends
+/// where it is and its files go, as at an error.
+pub(super) fn fetch(spec: &str, want: &Want, stop: &Stop) -> Result<Option<Source>> {
+    use futures::future::{Either, select};
     let _quiet = QuietPipe::new();
-    runtime("download")?.block_on(fetch_async(spec, want))
+    runtime("download")?.block_on(async {
+        let work = std::pin::pin!(fetch_async(spec, want));
+        match select(stop.told.clone(), work).await {
+            Either::Left(_) => Ok(None),
+            Either::Right((fetched, _)) => fetched.map(Some),
+        }
+    })
+}
+
+/// Tells the downloads under way that what they are for is refused already.
+pub(super) struct Stop {
+    give: std::sync::Mutex<Option<futures::channel::oneshot::Sender<()>>>,
+    told: Signal<()>,
+}
+
+impl Stop {
+    pub(super) fn new() -> Stop {
+        use futures::FutureExt;
+        let (give, told) = futures::channel::oneshot::channel();
+        Stop {
+            give: std::sync::Mutex::new(Some(give)),
+            told: told.shared(),
+        }
+    }
+
+    pub(super) fn now(&self) {
+        let mut give = self.give.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(give) = give.take() {
+            let _ = give.send(());
+        }
+    }
 }
 
 /// The runtime a transfer runs on: the calling thread's own, which drives the
 /// requests in flight; a large read spreads its parts over more threads, each
 /// with a runtime of its own ([`fetch_jobs`]), and A and B are read at once
-/// on two threads where the system gives two (`cmd_compare`).
+/// on two threads where the system gives two ([`Source::open_both`]).
 ///
 /// Not a multi-thread runtime: tokio starts its threads itself and panics,
 /// exit 101, when the system refuses one (a thread wants a stack, and under a
@@ -2322,13 +2355,18 @@ type Signal<T> = futures::future::Shared<futures::channel::oneshot::Receiver<T>>
 impl Lanes {
     /// The first failure is the transfer's; every lane stops at once.
     fn fail(&self, e: Error) {
+        self.error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert(e);
+        self.halt();
+    }
+
+    /// No lane takes a part any more, and none waits for one it has.
+    fn halt(&self) {
         use std::sync::PoisonError;
         self.failed
             .store(true, std::sync::atomic::Ordering::Release);
-        self.error
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert(e);
         if let Some(stop) = self
             .stop
             .lock()
@@ -2370,6 +2408,26 @@ impl Lanes {
             futures::future::select(std::pin::pin!(work), stop).await
         {
             self.fail(e);
+        }
+    }
+}
+
+/// The threads the lanes of one transfer run on, stopped and waited for when
+/// it is over, however it ends: at its last part, or given up part way
+/// ([`Stop`]).
+struct Crew {
+    lanes: Arc<Lanes>,
+    end: Option<futures::channel::oneshot::Sender<()>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Crew {
+    fn drop(&mut self) {
+        self.lanes.halt();
+        // Dropped, it ends the wait of the lanes that are through.
+        self.end = None;
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
         }
     }
 }
@@ -2495,6 +2553,11 @@ async fn fetch_jobs(jobs: Vec<Job<'_>>, file: &File, label: &str) -> Result<()> 
         heard: Heard::new(),
     });
     let mut others = Vec::new();
+    let mut crew = Crew {
+        lanes: shared.clone(),
+        end: Some(end_tx),
+        threads: Vec::new(),
+    };
     if lanes > 1 {
         for _ in 0..lanes {
             let (sent, result) = futures::channel::oneshot::channel::<()>();
@@ -2519,7 +2582,10 @@ async fn fetch_jobs(jobs: Vec<Job<'_>>, file: &File, label: &str) -> Result<()> 
                 }
             });
             match spawned {
-                Ok(thread) => others.push((thread, result)),
+                Ok(thread) => {
+                    crew.threads.push(thread);
+                    others.push(result);
+                }
                 Err(_) => break,
             }
         }
@@ -2543,7 +2609,7 @@ async fn fetch_jobs(jobs: Vec<Job<'_>>, file: &File, label: &str) -> Result<()> 
                 }
             }
             drop(writes);
-            for (_, result) in &mut others {
+            for result in &mut others {
                 if result.await.is_err() {
                     // The lane's thread ended without saying it was through:
                     // a panic, which its parts must not pass as fetched.
@@ -2595,10 +2661,7 @@ async fn fetch_jobs(jobs: Vec<Job<'_>>, file: &File, label: &str) -> Result<()> 
         std::pin::pin!(futures::future::join(ticker, quiet)),
     )
     .await;
-    let _ = end_tx.send(());
-    for (thread, _) in others {
-        let _ = thread.join();
-    }
+    drop(crew);
     if let Some(e) = shared
         .error
         .lock()
@@ -3668,6 +3731,11 @@ mod tests {
     use super::super::ledger::tests::{FAKE_DISK, ONE_DISK, held_in, on_a_small_disk, rows};
     use super::*;
 
+    /// [`fetch`] with nothing to stop it.
+    fn fetched(url: &str) -> Result<Source> {
+        fetch(url, &Want::all(), &Stop::new()).map(|got| got.expect("not stopped"))
+    }
+
     /// What `QuietPipe`'s unsafe blocks promise: SIGPIPE blocked on this
     /// thread while it lives, a SIGPIPE raised meanwhile taken back, and the
     /// thread's mask as it was once it is dropped; a mask that blocked it
@@ -3866,7 +3934,7 @@ mod tests {
         *FAKE_DISK.lock().unwrap() = Some((64 * M, 64 * M));
         let mut other = Cap::now().unwrap();
         other.take(5 * M, "", "").unwrap();
-        let got = fetch(&cut_once(20 << 20), &Want::all());
+        let got = fetched(&cut_once(20 << 20));
         let taken = ledger().downloaded();
         *FAKE_DISK.lock().unwrap() = None;
         let got = got.unwrap_or_else(|e| panic!("{e}"));
@@ -3895,7 +3963,7 @@ mod tests {
                     let start = &start;
                     s.spawn(move || {
                         start.wait();
-                        match fetch(url, &Want::all()) {
+                        match fetched(url) {
                             Ok(_) => "read whole".to_string(),
                             Err(e) => e.to_string(),
                         }
@@ -3988,7 +4056,7 @@ mod tests {
                     let a = Source::open(dir.join("a").to_str().unwrap(), &Want::all());
                     let (url, go) = held_back(10 << 20, stated);
                     go.send(()).unwrap();
-                    fetch(&url, &Want::all()).unwrap();
+                    fetched(&url).unwrap();
                     a.unwrap();
                 }
             },

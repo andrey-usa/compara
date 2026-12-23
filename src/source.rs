@@ -36,6 +36,7 @@ use std::time::Instant;
 use crate::buffered::{Buffered, Flushed};
 use crate::error::{Error, Result};
 use crate::options::Options;
+use crate::parallel;
 
 mod delta;
 mod ledger;
@@ -48,6 +49,21 @@ mod sweep;
 pub(crate) use many::line_of;
 
 use ledger::{Claim, Claimed};
+#[cfg(feature = "cloud")]
+use remote::Stop;
+
+/// Without the `cloud` feature there is no download to stop.
+#[cfg(not(feature = "cloud"))]
+struct Stop;
+
+#[cfg(not(feature = "cloud"))]
+impl Stop {
+    fn new() -> Stop {
+        Stop
+    }
+
+    fn now(&self) {}
+}
 
 /// One side of a comparison, as a local file the engines can map.
 pub struct Source {
@@ -309,13 +325,64 @@ fn map_part_lines(msg: &str, path: &Path, parts: &[(String, u64)]) -> Option<Str
     Some(out)
 }
 
+/// A download is stopped only for the other side's refusal, which is then
+/// the error: this one says a bug.
+fn never_stopped() -> Error {
+    Error::new("a download was stopped though nothing was refused")
+}
+
 impl Source {
     /// Opens `spec` -- a path, `-` or a URL -- as a local file.
     pub fn open(spec: &str, want: &Want) -> Result<Source> {
+        Source::open_unless(spec, want, &Stop::new())?.ok_or_else(never_stopped)
+    }
+
+    /// Opens both sides of a comparison at once: a download is network-bound,
+    /// and the two share nothing until the engine runs.
+    ///
+    /// Once one is refused, a download of the other stops: the run is over,
+    /// and it said why only when gigabytes nobody would read were in. The
+    /// error is A's where both are refused for reasons of their own.
+    pub fn open_both(a: &str, b: &str, want: &Want) -> Result<(Source, Source)> {
+        let stop = Stop::new();
+        let open = |spec: &str| {
+            let opened = Source::open_unless(spec, want, &stop);
+            if opened.is_err() {
+                stop.now();
+            }
+            opened
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            // A thread wants a stack, and under a small memory limit there may
+            // be none to give: then B is read after A, on this one, if A is
+            // not refused. Opening B may run a transfer, so its thread keeps
+            // the runtime's stack.
+            let other = parallel::spawn_scoped_for(scope, parallel::Work::Input, || open(b)).ok();
+            let a = open(a);
+            let b = match other {
+                Some(h) => h
+                    .join()
+                    .unwrap_or_else(|_| Err(Error::new("reading B panicked"))),
+                None if a.is_err() => Ok(None),
+                None => open(b),
+            };
+            (a, b)
+        });
+        match (a?, b?) {
+            (Some(a), Some(b)) => Ok((a, b)),
+            _ => Err(never_stopped()),
+        }
+    }
+
+    /// [`Source::open`], or `None` if it was a download that `stop` ended.
+    fn open_unless(spec: &str, want: &Want, stop: &Stop) -> Result<Option<Source>> {
         let source = if spec == "-" {
             Source::stdin()?
         } else if is_remote(spec) {
-            Source::remote(spec, want)?
+            match Source::remote(spec, want, stop)? {
+                Some(source) => source,
+                None => return Ok(None),
+            }
         } else if let Some((files, note)) = many::local_files(spec)? {
             Source::local_many(spec, files, &note)?
         } else {
@@ -341,7 +408,7 @@ impl Source {
                 parts: Vec::new(),
             }
         };
-        source.ready()
+        source.ready().map(Some)
     }
 
     /// What every input goes through once it is a local file: named as
@@ -516,12 +583,12 @@ impl Source {
     }
 
     #[cfg(feature = "cloud")]
-    fn remote(spec: &str, want: &Want) -> Result<Source> {
-        remote::fetch(spec, want)
+    fn remote(spec: &str, want: &Want, stop: &Stop) -> Result<Option<Source>> {
+        remote::fetch(spec, want, stop)
     }
 
     #[cfg(not(feature = "cloud"))]
-    fn remote(spec: &str, _want: &Want) -> Result<Source> {
+    fn remote(spec: &str, _want: &Want, _stop: &Stop) -> Result<Option<Source>> {
         Err(Error::new(format!(
             "{spec}: this build reads local files only (it was built without the `cloud` \
              feature); download the file first, or use a release build"

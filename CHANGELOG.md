@@ -194,6 +194,10 @@ All notable changes to this project are documented here. The format follows
   so does one under `-o`, `--json` or an output on its way to object storage,
   and a disk quota or a file size limit is told the same way. As before, such a
   run ends in exit 2 and leaves no file of its own.
+- A run refused for one side, a file that is not there or one `TMPDIR` has no
+  room for, waited for the other side's download to end before it said so. The
+  download now stops, and what it had written goes, as soon as the first
+  refusal is known. For the library: `Source::open_both` opens a pair this way.
 
 ### Security
 

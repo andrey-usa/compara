@@ -637,27 +637,7 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
         }
     }
 
-    // Both sides are fetched at once: a download is network-bound, and the
-    // two do not share anything until the engine runs.
-    let want = Want::for_options(&opt);
-    let (a, b) = std::thread::scope(|scope| {
-        // A thread wants a stack, and under a small memory limit there may be
-        // none to give: then B is read after A, on this one. Opening B may
-        // run a transfer, so its thread keeps the runtime's stack.
-        let b = compara::parallel::spawn_scoped_for(scope, compara::parallel::Work::Input, || {
-            Source::open(b_spec, &want)
-        })
-        .ok();
-        let a = Source::open(a_spec, &want);
-        let b = match b {
-            Some(h) => h
-                .join()
-                .unwrap_or_else(|_| Err(Error::new("reading B panicked"))),
-            None => Source::open(b_spec, &want),
-        };
-        (a, b)
-    });
-    let (a, b) = (a?, b?);
+    let (a, b) = Source::open_both(a_spec, b_spec, &Want::for_options(&opt))?;
     for source in [&a, &b] {
         delimiter_note(source, &opt);
     }
