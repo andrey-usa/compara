@@ -402,24 +402,38 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// A table's partition columns, and each part's values of them.
+pub(crate) type TablePartitions = (Vec<String>, Vec<Vec<String>>);
+
 /// The partition columns of a table of parts, given each part's path below
 /// the root: the names every part's path has, in the same order, and each
 /// part's values. Parts that do not agree have no partition columns.
-pub(crate) fn table_partitions(relative: &[String]) -> Option<(Vec<String>, Vec<Vec<String>>)> {
-    let all: Vec<Vec<(String, String)>> = relative.iter().map(|r| partitions_of(r)).collect();
-    let names: Vec<String> = all.first()?.iter().map(|(k, _)| k.clone()).collect();
-    if names.is_empty()
-        || all
-            .iter()
-            .any(|p| p.len() != names.len() || p.iter().zip(&names).any(|((k, _), n)| k != n))
-    {
-        return None;
+pub(crate) fn table_partitions<'a>(
+    relative: impl ExactSizeIterator<Item = &'a str>,
+) -> Result<Option<TablePartitions>> {
+    let count = relative.len();
+    let mut names: Vec<String> = Vec::new();
+    let mut values: Vec<Vec<String>> = Vec::new();
+    let mut room = crate::alloc::Small::new(crate::alloc::FILES);
+    for (i, path) in relative.enumerate() {
+        let part = partitions_of(path);
+        if i == 0 {
+            names = part.iter().map(|(k, _)| k.clone()).collect();
+            if names.is_empty() {
+                return Ok(None);
+            }
+            values = crate::alloc::sized(count, crate::alloc::FILES)?;
+        }
+        if part.len() != names.len() || part.iter().zip(&names).any(|((k, _), n)| k != n) {
+            return Ok(None);
+        }
+        room.take(part.len() * size_of::<String>())?;
+        for (_, value) in &part {
+            room.take(value.len())?;
+        }
+        values.push(part.into_iter().map(|(_, v)| v).collect());
     }
-    let values = all
-        .into_iter()
-        .map(|p| p.into_iter().map(|(_, v)| v).collect())
-        .collect();
-    Some((names, values))
+    Ok((!names.is_empty()).then_some((names, values)))
 }
 
 /// The files a local directory or glob names, in path order; `None` for a
@@ -466,13 +480,15 @@ pub(super) fn local_files(spec: &str) -> Result<Option<LocalParts>> {
     {
         return Err(refuse_table(spec, &found));
     }
-    let mut files: Vec<(String, PathBuf)> = Vec::with_capacity(found.len());
-    for (relative, full) in found {
+    // Sorted out in place: a second list would be as long as the first.
+    let mut kept = 0;
+    for i in 0..found.len() {
+        let (relative, full) = &found[i];
         let keep = match &glob {
             // Matched against the spec as written, so `./x/*.csv` and
             // `x/*.csv` both work.
             Some(g) => g.matches(&format!("{base}{relative}")),
-            None => !hidden(&relative),
+            None => !hidden(relative),
         };
         if !keep {
             continue;
@@ -480,50 +496,72 @@ pub(super) fn local_files(spec: &str) -> Result<Option<LocalParts>> {
         // An empty file is passed over, as is one gone since the listing; one
         // that cannot be looked at (a path too long for the system) is not
         // left out without a word.
-        match std::fs::metadata(&full) {
-            Ok(m) if m.len() > 0 => files.push((relative, full)),
+        match std::fs::metadata(full) {
+            Ok(m) if m.len() > 0 => {
+                found.swap(kept, i);
+                kept += 1;
+            }
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(Error::new(format!("cannot read {}: {e}", full.display())));
             }
             _ => {}
         }
     }
-    if files.is_empty() {
+    found.truncate(kept);
+    if found.is_empty() {
         return Err(Error::new(match pattern {
             Some(_) => format!("no files match {spec}"),
             None => format!("no files in {spec}"),
         }));
     }
-    files.sort();
-    Ok(Some((files, String::new())))
+    // In place too: a stable sort takes half the list again.
+    found.sort_unstable();
+    Ok(Some((found, String::new())))
+}
+
+/// `name` below `dir`, in a buffer of its length: [`Path::join`]'s may be twice
+/// as long, and a list of files keeps every one.
+fn joined(dir: &Path, name: &Path) -> PathBuf {
+    let mut path = PathBuf::with_capacity(dir.as_os_str().len() + 1 + name.as_os_str().len());
+    path.push(dir);
+    path.push(name);
+    path
 }
 
 /// The files of one version of a local Delta table, in path order.
 fn delta_files(spec: &str, table: &Path, log: &Path, version: Option<u64>) -> Result<LocalParts> {
-    let names: Vec<String> = std::fs::read_dir(log)
-        .map_err(|e| Error::new(format!("cannot list {}: {e}", log.display())))?
-        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
-        .collect();
+    let mut names: Vec<String> = Vec::new();
+    let mut room = crate::alloc::Small::new(crate::alloc::FILES);
+    let entries = std::fs::read_dir(log)
+        .map_err(|e| Error::new(format!("cannot list {}: {e}", log.display())))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        room.take(name.len())?;
+        crate::alloc::push(
+            &mut names,
+            name.to_string_lossy().into_owned(),
+            crate::alloc::FILES,
+        )?;
+    }
     let plan = super::delta::plan(&names, version, spec)?;
     let mut read = |name: &str| -> Result<Vec<u8>> {
         std::fs::read(log.join(name))
             .map_err(|e| Error::from(e).context(format!("{spec}: cannot read the log ({name}): ")))
     };
-    let files = super::delta::replay(&plan, &mut read, spec)?;
-    let files: Result<Vec<(String, PathBuf)>> = files
-        .into_iter()
-        .map(|relative| {
-            let full = table.join(&relative);
-            if !full.is_file() {
-                return Err(Error::new(format!(
-                    "{spec}: version {} names {relative}, which is no longer there (vacuumed?)",
-                    plan.version
-                )));
-            }
-            Ok((relative, full))
-        })
-        .collect();
-    Ok((files?, format!(", Delta version {}", plan.version)))
+    let listed = super::delta::replay(&plan, &mut read, spec)?;
+    let mut files = crate::alloc::sized(listed.len(), crate::alloc::FILES)?;
+    for relative in listed {
+        room.take(table.as_os_str().len() + 1 + relative.len())?;
+        let full = joined(table, Path::new(&relative));
+        if !full.is_file() {
+            return Err(Error::new(format!(
+                "{spec}: version {} names {relative}, which is no longer there (vacuumed?)",
+                plan.version
+            )));
+        }
+        files.push((relative, full));
+    }
+    Ok((files, format!(", Delta version {}", plan.version)))
 }
 
 /// The most directories a walk goes down below its root. Partition
@@ -599,6 +637,7 @@ fn walk(
     let mut linked: HashMap<DirId, (usize, String)> = HashMap::new();
     // Entries listed in directories the walk reached through links, so far.
     let mut link_listed: usize = 0;
+    let mut room = crate::alloc::Small::new(crate::alloc::FILES);
     while let Some((dir, relative, depth, via_link)) = dirs.pop() {
         let entries = std::fs::read_dir(&dir)
             .map_err(|e| Error::new(format!("cannot list {}: {e}", dir.display())))?;
@@ -606,13 +645,19 @@ fn walk(
         for entry in entries {
             let entry = entry?;
             listed += 1;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let rel = if relative.is_empty() {
-                name
-            } else {
-                format!("{relative}/{name}")
-            };
-            let path = entry.path();
+            // Its path, and its path below the root, kept for a file or for a
+            // directory still to be listed.
+            let length = entry.file_name().len();
+            room.take(dir.as_os_str().len() + 1 + length)?;
+            room.take(relative.len() + 1 + length)?;
+            let name = entry.file_name();
+            let mut rel = String::with_capacity(relative.len() + 1 + length);
+            if !relative.is_empty() {
+                rel.push_str(&relative);
+                rel.push('/');
+            }
+            rel.push_str(&name.to_string_lossy());
+            let path = joined(&dir, Path::new(&name));
             // The entry's own type comes with the listing; only a link costs
             // a look at what it names, and one that names nothing is passed
             // over.
@@ -631,7 +676,7 @@ fn walk(
                 continue;
             };
             if !is_dir {
-                out.push((rel, path));
+                crate::alloc::push(out, (rel, path), crate::alloc::FILES)?;
                 continue;
             }
             // Prune by the pattern: descend only where a prefix of its
@@ -680,7 +725,8 @@ fn walk(
                     rel.split('/').next().unwrap_or_default()
                 )));
             }
-            dirs.push((path, rel, depth + 1, via_link));
+            let dir = (path, rel, depth + 1, via_link);
+            crate::alloc::push(&mut dirs, dir, crate::alloc::FILES)?;
         }
         // A directory reached through links lists its entries once more for
         // every path that reaches it; cap the total, not just the paths to one.
@@ -1026,6 +1072,8 @@ pub(crate) struct Combined {
     /// Whether the text parts end their lines in a carriage return alone, as
     /// the first one's header does.
     cr: Option<bool>,
+    /// What the lists of parts here take, a name or two a part.
+    room: crate::alloc::Small,
 }
 
 impl Combined {
@@ -1046,6 +1094,7 @@ impl Combined {
             parts: 0,
             partitions: Vec::new(),
             cr: None,
+            room: crate::alloc::Small::new(crate::alloc::FILES),
         };
         Ok((combined, temp))
     }
@@ -1077,6 +1126,7 @@ impl Combined {
     /// Appends a local part, decompressing a gzip or zstd one; `values` are
     /// its partition values, one per [`Combined::set_partitions`] name.
     pub(crate) fn append_file(&mut self, name: &str, path: &Path, values: &[String]) -> Result<()> {
+        self.room.renew()?;
         let mut input =
             super::open_input(path).map_err(|e| Error::new(format!("cannot read {name}: {e}")))?;
         let mut head = [0u8; 6];
@@ -1351,7 +1401,9 @@ impl Combined {
             }
             return Ok(());
         }
-        self.starts.push((name.to_string(), base));
+        self.room.take(name.len())?;
+        let start = (name.to_string(), base);
+        crate::alloc::push(&mut self.starts, start, crate::alloc::FILES)?;
         let what = format!("the header of {name}");
         let mut head = crate::alloc::filled(0u8, len.min(64 << 10) as usize, &what)?;
         read_at(&self.file, &mut head, base)?;
@@ -1416,8 +1468,13 @@ impl Combined {
                     &format!("the parquet footer of {name}"),
                 )?;
                 read_at(&self.file, &mut meta, base + len - 8 - meta_len)?;
-                self.footers
-                    .push((base, meta, name.to_string(), values.to_vec()));
+                self.room.take(name.len())?;
+                self.room.take(std::mem::size_of_val(values))?;
+                for value in values {
+                    self.room.take(value.len())?;
+                }
+                let footer = (base, meta, name.to_string(), values.to_vec());
+                crate::alloc::push(&mut self.footers, footer, crate::alloc::FILES)?;
                 if spare {
                     self.add_at(b"\0", base + len, name)?;
                 }
@@ -1523,16 +1580,18 @@ impl Combined {
             return Err(Error::new("every file is empty"));
         }
         if self.kind == Some(Kind::Parquet) {
-            let footers = std::mem::take(&mut self.footers);
-            let parts: Vec<(u64, &[u8])> = footers
-                .iter()
-                .map(|(b, m, ..)| (*b, m.as_slice()))
-                .collect();
-            let names: Vec<&str> = footers.iter().map(|f| f.2.as_str()).collect();
+            let mut footers = std::mem::take(&mut self.footers);
+            let count = footers.len();
+            // The values taken, not copied: a few strings a part.
+            let mut values: Vec<Vec<String>> = crate::alloc::sized(count, crate::alloc::FILES)?;
+            values.extend(footers.iter_mut().map(|f| std::mem::take(&mut f.3)));
+            let mut parts: Vec<(u64, &[u8])> = crate::alloc::sized(count, crate::alloc::FILES)?;
+            parts.extend(footers.iter().map(|(b, m, ..)| (*b, m.as_slice())));
+            let mut names: Vec<&str> = crate::alloc::sized(count, crate::alloc::FILES)?;
+            names.extend(footers.iter().map(|f| f.2.as_str()));
             let meta = if self.partitions.is_empty() {
                 crate::parquet::merge_footers(&parts, &names)?
             } else {
-                let values: Vec<Vec<String>> = footers.iter().map(|f| f.3.clone()).collect();
                 let partitions = crate::parquet::Partitions {
                     names: &self.partitions,
                     values: &values,
@@ -1558,9 +1617,10 @@ impl Combined {
         Ok(self.end)
     }
 
-    /// Each part's name and start byte in the joined file, in part order.
-    pub(crate) fn part_starts(&self) -> &[(String, u64)] {
-        &self.starts
+    /// Each part's name and start byte in the joined file, in part order:
+    /// taken, not copied, a name of each part.
+    pub(crate) fn part_starts(&mut self) -> Vec<(String, u64)> {
+        std::mem::take(&mut self.starts)
     }
 
     /// One line for stderr: how many parts became how much.
@@ -2374,13 +2434,14 @@ mod tests {
         );
         assert_eq!(partitions_of("part-0.parquet"), vec![]);
         assert_eq!(partitions_of("d=__HIVE_DEFAULT_PARTITION__/x.csv")[0].1, "");
-        let rel = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let (names, values) =
-            table_partitions(&rel(&["d=1/a.csv", "d=2/b.csv"])).expect("partitioned");
+        let partitions = |v: &[&str]| table_partitions(v.iter().copied()).unwrap();
+        let (names, values) = partitions(&["d=1/a.csv", "d=2/b.csv"]).expect("partitioned");
         assert_eq!(names, vec!["d".to_string()]);
         assert_eq!(values, vec![vec!["1".to_string()], vec!["2".to_string()]]);
-        assert!(table_partitions(&rel(&["d=1/a.csv", "e=2/b.csv"])).is_none());
-        assert!(table_partitions(&rel(&["d=1/a.csv", "b.csv"])).is_none());
+        assert!(partitions(&["d=1/a.csv", "e=2/b.csv"]).is_none());
+        assert!(partitions(&["d=1/a.csv", "b.csv"]).is_none());
+        assert!(partitions(&["a.csv", "d=1/b.csv"]).is_none());
+        assert!(partitions(&[]).is_none());
     }
 
     #[test]

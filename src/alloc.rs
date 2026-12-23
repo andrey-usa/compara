@@ -119,6 +119,16 @@ pub fn hold_reserve() {
     }
 }
 
+/// Whether all of the reserve is there, once what is missing was asked for;
+/// without a heap limit, nothing has to be.
+fn reserve_whole() -> bool {
+    let whole = || RESERVE.iter().all(|s| !s.load(Ordering::Acquire).is_null());
+    crate::memory::heap_limit().is_none() || whole() || {
+        hold_reserve();
+        whole()
+    }
+}
+
 /// Puts `new` in `slot` if the slot is empty. When another call filled the
 /// slot first, the slot keeps its block and `new` is handed back for the
 /// caller to free. The block `compare_exchange` reports on failure is the one
@@ -455,6 +465,70 @@ pub fn push<T>(v: &mut Vec<T>, value: T, what: &str) -> Result<()> {
     }
     v.push(value);
     Ok(())
+}
+
+/// What a refused list of a side's files says it was for: a directory, a glob
+/// or a Delta table is a name and a path or two for each.
+pub(crate) const FILES: &str = "the list of the files";
+
+/// Room for small allocations that add up, asked for a block at a time.
+///
+/// A list of files is a few short strings a file. Checked one by one, each
+/// would meet the limit as an unchecked one does, by spending the reserve, and
+/// the next allocation that is not checked would find it gone and abort. A
+/// block is too large for the reserve: where there is none to be had the list
+/// is refused with the reserve whole, and where there is, it is given back for
+/// the strings to be made in.
+pub(crate) struct Small {
+    what: &'static str,
+    taken: usize,
+    left: usize,
+}
+
+impl Small {
+    const BLOCK: usize = 256 << 10;
+
+    pub(crate) fn new(what: &'static str) -> Small {
+        Small {
+            what,
+            taken: 0,
+            left: 0,
+        }
+    }
+
+    /// A block asked for again, before work that makes and drops small
+    /// allocations of its own: what was taken since the last one may be gone.
+    pub(crate) fn renew(&mut self) -> Result<()> {
+        self.left = 0;
+        self.take(0)
+    }
+
+    /// Room for an allocation of `bytes`, about to be made.
+    pub(crate) fn take(&mut self, bytes: usize) -> Result<()> {
+        // A block is its length rounded up, and a few words of the C
+        // library's beside it.
+        let bytes = bytes.next_multiple_of(16).saturating_add(16);
+        self.taken = self.taken.saturating_add(bytes);
+        if self.left < bytes {
+            let block = bytes.max(Self::BLOCK);
+            let there = crate::memory::beside_promises(block, || {
+                let mut room: Vec<u8> = Vec::new();
+                let there = room.try_reserve_exact(block).is_ok();
+                // An allocation nothing looks at may be compiled away.
+                std::hint::black_box(&room);
+                there
+            });
+            // What an allocation did spend of the reserve is put back first:
+            // the other side's buffers can take the room it gives back, and a
+            // chunk lost now and then is all of it in a few thousand files.
+            if !there || !reserve_whole() {
+                return Err(refuse(self.what, self.taken));
+            }
+            self.left = block;
+        }
+        self.left -= bytes;
+        Ok(())
+    }
 }
 
 /// `s.to_string()` that returns instead of aborting.

@@ -1796,6 +1796,64 @@ fn a_delta_checkpoint_too_large_for_the_heap_limit_is_refused() {
     }
 }
 
+/// A side of so many files that their names do not fit the heap limit is
+/// refused for that, named as a directory, by a pattern or as a Delta table:
+/// the names are kept several times over, each a small allocation that ended
+/// the run when it failed. Linux alone: it has the limit, and room for a path
+/// this long, where macOS stops at 1,024 bytes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_list_of_files_too_long_for_the_heap_limit_is_refused() {
+    // Few files with long paths: a file costs the time, its path the memory.
+    const FILES: usize = 600;
+    let below: Vec<String> = (0..12)
+        .map(|i| format!("k{i}={}", "x".repeat(200)))
+        .collect();
+    let below = below.join("/");
+    let table = ScratchDir(
+        std::env::temp_dir().join(format!("compara-hostile-{}-files", std::process::id())),
+    );
+    let parts = table.0.join("data").join(&below);
+    std::fs::create_dir_all(&parts).expect("make the directories");
+    let mut commit = String::new();
+    for i in 0..FILES {
+        let part = format!("part-{i:05}.csv");
+        std::fs::write(parts.join(&part), format!("id,v\n{i},1\n")).expect("write a part");
+        commit.push_str(&format!(
+            "{{\"add\":{{\"path\":\"data/{below}/{part}\"}}}}\n"
+        ));
+    }
+    let csv = Scratch::new("none-of-them.csv", b"id,v\nx,1\n");
+    let lists = |spec: &Path, how: &str| {
+        let mut refusals = 0;
+        for mb in (6..=30).step_by(4).chain([128]) {
+            let out = under_heap_limit(mb)
+                .args([Path::new("compare"), spec, &csv.0])
+                .args(["-k", "id", "--summary"])
+                .output()
+                .expect("run compara");
+            let err = String::from_utf8_lossy(&out.stderr);
+            let read = out.status.code() == Some(1) || out.status.code() == Some(0);
+            assert!(
+                read || (mb < 128 && out.status.code() == Some(2) && err.contains("out of memory")),
+                "{how}, {mb} MB: {:?} {err}",
+                out.status
+            );
+            refusals += usize::from(err.contains("the list of the files"));
+        }
+        assert!(refusals > 0, "{how}");
+    };
+    let log = table.0.join("_delta_log");
+    std::fs::create_dir(&log).expect("make the log");
+    std::fs::write(log.join(format!("{:020}.json", 0)), commit).expect("write the commit");
+    let data = table.0.join("data");
+    std::thread::scope(|s| {
+        s.spawn(|| lists(&data, "directory"));
+        s.spawn(|| lists(&data.join("k0=*/**/*.csv"), "pattern"));
+        s.spawn(|| lists(&table.0, "Delta table"));
+    });
+}
+
 /// A checkpoint is mostly nulls -- a row is one action, and every column of
 /// the other kinds is null in it -- and a run of nulls is a few bytes however
 /// long. So a file of 200 bytes can honestly stand for a billion rows, and

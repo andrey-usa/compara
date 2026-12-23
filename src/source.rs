@@ -187,8 +187,8 @@ pub fn local_parts(spec: &str) -> Result<Option<(Vec<PathBuf>, usize)>> {
     let Some((files, _)) = many::local_files(spec)? else {
         return Ok(None);
     };
-    let relative: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
-    let partitions = many::table_partitions(&relative).map_or(0, |(names, _)| names.len());
+    let partitions = many::table_partitions(files.iter().map(|f| f.0.as_str()))?
+        .map_or(0, |(names, _)| names.len());
     Ok(Some((files.into_iter().map(|f| f.1).collect(), partitions)))
 }
 
@@ -501,8 +501,7 @@ impl Source {
     fn local_many(spec: &str, files: Vec<(String, PathBuf)>, note: &str) -> Result<Source> {
         let started = Instant::now();
         let (mut combined, temp) = many::Combined::new()?;
-        let relative: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
-        let partitions = many::table_partitions(&relative);
+        let partitions = many::table_partitions(files.iter().map(|f| f.0.as_str()))?;
         if let Some((names, _)) = &partitions {
             combined.set_partitions(names.clone());
         }
@@ -526,7 +525,7 @@ impl Source {
             combined.append_file(&file.display().to_string(), file, values)?;
         }
         combined.finish()?;
-        source.parts = combined.part_starts().to_vec();
+        source.parts = combined.part_starts();
         source.steps.push(format!(
             "{}{note} in {:.1}s",
             combined.note(),

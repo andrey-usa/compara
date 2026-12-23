@@ -509,7 +509,7 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
     let label = |m: &object_store::ObjectMeta| format!("{root}{}", m.location.as_ref());
 
     let relative_names: Vec<String> = objects.iter().map(relative).collect();
-    let partitions = many::table_partitions(&relative_names);
+    let partitions = many::table_partitions(relative_names.iter().map(String::as_str))?;
     if let Some((names, _)) = &partitions {
         combined.set_partitions(names.clone());
     }
