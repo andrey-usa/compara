@@ -383,15 +383,23 @@ pub(crate) fn partitions_of(relative: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The byte that an escape at the start of `b` stands for: a `%` and two hex
+/// digits. Read as bytes, since a `%` that escapes nothing can stand before a
+/// character of several.
+pub(super) fn percent_escape(b: &[u8]) -> Option<u8> {
+    let &[b'%', high, low, ..] = b else {
+        return None;
+    };
+    let digit = |c: u8| (c as char).to_digit(16);
+    Some((digit(high)? << 4 | digit(low)?) as u8)
+}
+
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
-        {
+        if let Some(v) = percent_escape(&b[i..]) {
             out.push(v);
             i += 3;
         } else {
@@ -2708,6 +2716,11 @@ mod tests {
         );
         assert_eq!(partitions_of("part-0.parquet"), vec![]);
         assert_eq!(partitions_of("d=__HIVE_DEFAULT_PARTITION__/x.csv")[0].1, "");
+        // A `%` that escapes nothing is itself, whatever follows it.
+        for v in ["5%\u{20ac}", "5%a\u{e9}", "5%+1", "5%4", "5%"] {
+            assert_eq!(partitions_of(&format!("d={v}/x.csv"))[0].1, v);
+        }
+        assert_eq!(partitions_of("5%\u{20ac}=1/x.csv")[0].0, "5%\u{20ac}");
         let partitions = |v: &[&str]| table_partitions(v.iter().copied()).unwrap();
         let (names, values) = partitions(&["d=1/a.csv", "d=2/b.csv"]).expect("partitioned");
         assert_eq!(names, vec!["d".to_string()]);

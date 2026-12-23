@@ -227,6 +227,10 @@ All notable changes to this project are documented here. The format follows
   room for, waited for the other side's download to end before it said so. The
   download now stops, and what it had written goes, as soon as the first
   refusal is known. For the library: `Source::open_both` opens a pair this way.
+- A partition directory or a path in a Delta table's log with a `%` that
+  escapes nothing, before a character of several bytes (`rate=5%€`), ended the
+  run in an internal error, and `%+1` was read as an escape. Such a `%` is now
+  read as itself.
 
 ### Security
 

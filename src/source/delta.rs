@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use super::many::percent_escape;
 use crate::alloc;
 use crate::error::{Error, Result};
 
@@ -298,10 +299,7 @@ fn decode_path(path: &str, spec: &str) -> Result<String> {
     let mut out: Vec<u8> = alloc::sized(b.len(), PATHS)?;
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let Ok(v) = u8::from_str_radix(&path[i + 1..i + 3], 16)
-        {
+        if let Some(v) = percent_escape(&b[i..]) {
             out.push(v);
             i += 3;
         } else {
@@ -319,6 +317,25 @@ mod tests {
 
     fn names(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Found by fuzzing: a `%` that escapes nothing, before a character of
+    /// several bytes, ended the run in an internal error.
+    #[test]
+    fn a_path_is_decoded_by_its_bytes() {
+        for (path, want) in [
+            ("a%20b.csv", "a b.csv"),
+            ("caf%C3%A9.csv", "caf\u{e9}.csv"),
+            ("x%a\u{e9}.csv", "x%a\u{e9}.csv"),
+            ("x%\u{20ac}.csv", "x%\u{20ac}.csv"),
+            ("x%2\u{fffd}", "x%2\u{fffd}"),
+            ("x%+1.csv", "x%+1.csv"),
+            ("x%41", "xA"),
+            ("x%4", "x%4"),
+            ("x%", "x%"),
+        ] {
+            assert_eq!(decode_path(path, "t").unwrap(), want, "{path}");
+        }
     }
 
     #[test]
