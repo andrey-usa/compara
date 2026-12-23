@@ -68,7 +68,7 @@ use crate::contract::{Cell, Counts, EngineResult, Section, Val};
 use crate::engine::Stage;
 use crate::engine::key_order::KeyOrder;
 use crate::engine::room::{self, ReportRoom, TURBO_ROWS_16};
-use crate::engine::sortmerge::{ADDED, Capped as ReportList, PackedReport, REMOVED};
+use crate::engine::sortmerge::{ADDED, Capped as ReportList, PackedReport, REMOVED, RowList};
 use crate::error::{Error, Result};
 use crate::keyhash;
 use crate::least::{self, Gate, Least};
@@ -5076,7 +5076,7 @@ fn join_tail(
     // A row the sweep kept is decoded from its copy; anything else is read
     // from the file, which past page cache means from disk ([`RowText`]).
     let mut changed_rows = if exporting {
-        ReportList::changed(cap, key_size)
+        ReportList::changed(cap, key_size).into()
     } else {
         pack_rows(
             keep_changed,
@@ -5115,7 +5115,8 @@ fn join_tail(
             opt,
             threads,
             room,
-        )?;
+        )?
+        .into();
         // Before a file is written from the lists, which hold no more rows
         // once the budget is passed.
         if let Some(room) = room {
@@ -5220,11 +5221,12 @@ fn report_base(
     }
 }
 
-/// Decodes `items`' rows into one packed list across `threads` threads, in
-/// `items`' order: each thread fills a list of its own (`new`) with a run of
-/// them (`each`), and the runs are put end to end. The lists are uneven --
-/// fifty thousand rows against ten -- so each is split, not dealt out whole.
-fn pack_rows<T, N, F>(items: &[T], threads: usize, new: N, each: F) -> Result<ReportList>
+/// Decodes `items`' rows into one list across `threads` threads, in `items`'
+/// order: each thread fills a packed list of its own (`new`) with a run of
+/// them (`each`), and those stay apart, one after another ([`RowList`]). The
+/// lists are uneven -- fifty thousand rows against ten -- so each is split,
+/// not dealt out whole.
+fn pack_rows<T, N, F>(items: &[T], threads: usize, new: N, each: F) -> Result<RowList>
 where
     T: Sync,
     N: Fn() -> ReportList + Sync,
@@ -5240,27 +5242,22 @@ where
     };
     let parts = threads.clamp(1, items.len().div_ceil(1 << 12).max(1));
     if parts <= 1 {
-        return one(items);
+        return Ok(one(items)?.into());
     }
     let chunk = items.len().div_ceil(parts);
     let slices: Vec<&[T]> = items.chunks(chunk).collect();
-    let lists = in_parallel(slices.len(), |p| one(slices[p]))?;
-    let mut lists = lists.into_iter();
-    let mut all = lists.next().unwrap_or_else(|| Ok(new()))?;
+    let made = in_parallel(slices.len(), |p| one(slices[p]))?;
+    let mut lists = alloc::sized(made.len(), "the list of the threads' rows")?;
     // The first refusal is the one reported.
-    for list in lists {
-        all.append(&list?)?;
+    for list in made {
+        lists.push(list?);
     }
-    Ok(all)
+    RowList::of(lists)
 }
 
 /// Has each list's rows read in the order of their keys, a thread for each
 /// list where more than one is long and `threads` allows it.
-fn put_in_key_order(
-    mut lists: [&mut ReportList; 3],
-    key_size: usize,
-    threads: usize,
-) -> Result<()> {
+fn put_in_key_order(mut lists: [&mut RowList; 3], key_size: usize, threads: usize) -> Result<()> {
     // The longest first, which this thread takes.
     lists.sort_unstable_by_key(|list| std::cmp::Reverse(list.len()));
     let long = lists.iter().filter(|list| list.len() > 1 << 12).count();
@@ -5421,16 +5418,16 @@ fn export_changed(
     // Past the budget already, the run is refused once its rows are counted
     // ([`ReportRoom::check`]): the report's are, and no row is formatted.
     let over = room.is_some_and(|room| room.over());
-    let key_at = |pick: usize, col: usize| {
+    let key_at = |_: usize, pick: usize, col: usize| {
         let at = pick * key_size + col;
         let end = ends[at];
         let start = at.checked_sub(1).map_or(0, |b| ends[b] & !ABSENT_KEY);
         (end & ABSENT_KEY == 0).then(|| &bytes[start as usize..end as usize])
     };
-    let order = KeyOrder::of(picks.len(), key_size, key_at, |bytes| {
+    let order = KeyOrder::of(&[0, picks.len()], key_size, key_at, |bytes| {
         alloc::refuse("the changed-row order", bytes)
     })?;
-    let pick_of = |pos: usize| picks[order.as_ref().map_or(pos, |order| order.row(pos))];
+    let pick_of = |pos: usize| picks[order.as_ref().map_or(pos, |order| order.row(pos).1)];
 
     // The report's share of the rows, and none without a report: an export
     // alone held fifty thousand changed rows nothing read.
@@ -5484,7 +5481,7 @@ fn export_changed(
     Ok(shown_rows)
 }
 
-/// The rows of a list brought into the cache at once ([`ReportList::fetch`]):
+/// The rows of a list brought into the cache at once ([`RowList::fetch`]):
 /// enough that their misses overlap, few enough that they are still there
 /// when they are formatted.
 const FETCH_ROWS: usize = 64;
@@ -5501,12 +5498,12 @@ fn export_list(
     dir: &ExportDir,
     name: &str,
     header: &[String],
-    list: &ReportList,
+    list: &RowList,
     threads: usize,
 ) -> Result<()> {
     let mut out = ExportFile::open(dir, name, header)?;
     // A comma or a line feed for each cell beside its text.
-    let text = |r: usize| list.text_len(r) + header.len();
+    let text = |r: usize| list.text(r).len() + header.len();
     let part = |run: Range<usize>| -> Result<Vec<u8>> {
         let mut rows = Vec::new();
         // What `csv_record` asks past a row's last byte, too, and for a row
@@ -5514,15 +5511,15 @@ fn export_list(
         // bytes would be there twice more.
         let mut bytes = run.clone().map(text).sum::<usize>() + 2;
         if run.len() == 1 {
-            let quotes = list.row(run.start).1.bytes().filter(|&b| b == b'"');
+            let quotes = list.text(run.start).bytes().filter(|&b| b == b'"');
             bytes += quotes.count() + 2 * header.len();
         }
         alloc::room(&mut rows, bytes, "exported rows")?;
+        let mut few = alloc::sized(run.len().min(FETCH_ROWS), "exported rows")?;
         for from in run.clone().step_by(FETCH_ROWS) {
-            let few = from..run.end.min(from + FETCH_ROWS);
-            list.fetch(few.clone());
-            for r in few {
-                let (cells, text) = list.row(r);
+            list.fetch(from..run.end.min(from + FETCH_ROWS), &mut few);
+            for &(held, at) in &few {
+                let (cells, text) = held.row(at);
                 csv_record(&mut rows, text, cells, "an exported row")?;
             }
         }

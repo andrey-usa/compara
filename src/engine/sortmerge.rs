@@ -2255,9 +2255,9 @@ impl Merged {
             removed,
             exporting,
         } = self;
-        let changed = changed.into_cells()?;
-        let added = added.into_cells()?;
-        let removed = removed.into_cells()?;
+        let changed = RowList::from(changed).into_cells()?;
+        let added = RowList::from(added).into_cells()?;
+        let removed = RowList::from(removed).into_cells()?;
         Ok(Joined {
             counts,
             columns,
@@ -2311,7 +2311,7 @@ impl PackedReport {
     pub(crate) fn held(&self) -> u64 {
         [&self.changed, &self.added, &self.removed]
             .iter()
-            .map(|list| list.cap.held())
+            .map(|list| list.rows.held())
             .sum()
     }
 
@@ -2325,10 +2325,11 @@ impl PackedReport {
     pub(crate) fn new(
         counts: Counts,
         columns: Vec<ColumnStat>,
-        [changed, added, removed]: [Capped; 3],
+        lists: [impl Into<RowList>; 3],
         key: &[String],
         compared: &[String],
     ) -> Result<PackedReport> {
+        let [changed, added, removed] = lists.map(Into::into);
         let rows = row_headers(key, compared)?;
         let both = changed_headers(key, compared)?;
         Ok(PackedReport {
@@ -2353,11 +2354,11 @@ impl PackedReport {
             ..
         } = self;
         let section = |list: PackedList| -> Result<Section> {
-            let PackedList { cap, cols } = list;
-            let max = cap.cap;
+            let PackedList { rows, cols } = list;
+            let max = rows.cap();
             // The cap and one more, which says it was reached: a list held
             // for an export holds every row.
-            let rows = cap.into_first_cells(max.saturating_add(1))?;
+            let rows = rows.into_first_cells(max.saturating_add(1))?;
             Ok(Section::capped(cols, rows, max))
         };
         Ok((section(changed)?, section(added)?, section(removed)?))
@@ -2410,13 +2411,13 @@ impl PackedReport {
 /// One list of the report, its rows still packed.
 #[derive(Debug)]
 pub struct PackedList {
-    cap: Capped,
+    rows: RowList,
     cols: Vec<String>,
 }
 
 impl PackedList {
-    fn new(cap: Capped, cols: Vec<String>) -> Self {
-        PackedList { cap, cols }
+    fn new(rows: RowList, cols: Vec<String>) -> Self {
+        PackedList { rows, cols }
     }
 }
 
@@ -2436,10 +2437,10 @@ impl PackedList {
 
 impl PackedRow for PackedList {
     /// The rows the report shows: the list holds one past its cap, which says
-    /// only that the cap was reached ([`Capped::truncated`]), and is not shown,
+    /// only that the cap was reached ([`RowList::truncated`]), and is not shown,
     /// as [`Section::capped`] does not show it.
     fn len(&self) -> usize {
-        self.cap.rows.len().min(self.cap.cap)
+        self.rows.len().min(self.rows.cap())
     }
 
     fn cols(&self) -> &[String] {
@@ -2447,11 +2448,11 @@ impl PackedRow for PackedList {
     }
 
     fn truncated(&self) -> bool {
-        self.cap.truncated()
+        self.rows.truncated()
     }
 
     fn write_row(&self, i: usize, out: &mut Checked<'_>) -> std::io::Result<()> {
-        self.cap.write_row(i, out)
+        self.rows.write_row(i, out)
     }
 }
 
@@ -2498,7 +2499,7 @@ fn skip_key(
 /// The rows are held packed, as the merge reads them: an added or removed row
 /// whole, a changed row as its key and the two sides of each compared cell
 /// that differs. They become the report's cells, a `String` a cell, only
-/// once the merge is done ([`Capped::into_cells`]). Built as cells while the
+/// once the merge is done ([`RowList::into_cells`]). Built as cells while the
 /// merge ran, a pair whose every key repeats held about 280 bytes a row beside
 /// the merge's buffers, against about 50 packed, and with a report, under a
 /// heap limit, was refused below 40 MB where without one it answered from 10.
@@ -2534,9 +2535,33 @@ pub(crate) struct Capped {
     slot: usize,
     /// Rows counted but not held, once the room's budget was passed.
     skipped: usize,
+}
+
+/// A report's or an export's list of rows as it is read: what each thread
+/// held of it, one after another and kept apart, so that no row is copied to
+/// put them together, and the order the rows are read in.
+#[derive(Debug)]
+pub(crate) struct RowList {
+    /// The threads' lists, at least one, in the order of their rows.
+    lists: Vec<Capped>,
+    /// Where each list's rows start among them all, and how many those are.
+    starts: Vec<usize>,
     /// The order the rows are read in, once they are put in one that is not
-    /// the one they are held in ([`Capped::read_in`]).
+    /// the one they are held in ([`RowList::read_in`]).
     order: Option<KeyOrder>,
+    /// How many rows the list had in all, held or not.
+    total: i64,
+}
+
+impl From<Capped> for RowList {
+    fn from(list: Capped) -> Self {
+        RowList {
+            starts: vec![0, list.len()],
+            total: list.total,
+            lists: vec![list],
+            order: None,
+        }
+    }
 }
 
 /// The report's row lists, in a refusal. A list held for `--export-dir`
@@ -2567,14 +2592,8 @@ impl Capped {
     fn held(&self) -> u64 {
         let bytes = self.rows.bytes()
             + self.diffs.bytes()
-            + (self.columns.len() + self.diff_ends.len()) * size_of::<u32>()
-            + self.order.as_ref().map_or(0, KeyOrder::held);
+            + (self.columns.len() + self.diff_ends.len()) * size_of::<u32>();
         bytes as u64
-    }
-
-    /// Where the list's row `r` is held.
-    fn place(&self, r: usize) -> usize {
-        self.order.as_ref().map_or(r, |order| order.row(r))
     }
 
     /// A list of added or removed rows, `width` cells wide.
@@ -2599,7 +2618,6 @@ impl Capped {
                 0
             },
             skipped: 0,
-            order: None,
         }
     }
 
@@ -2837,35 +2855,11 @@ impl Capped {
         self.rows.len()
     }
 
-    /// The list's row `r`: its cells, those of its key for a changed row, and
-    /// their text end to end.
-    pub(crate) fn row(&self, r: usize) -> (impl Iterator<Item = Option<&str>>, &str) {
-        let at = self.place(r);
-        let cells = (0..self.rows.width()).map(move |i| self.rows.cell(at, i));
-        (cells, self.rows.text_of(at))
-    }
-
-    /// Brings the list's rows `run` into the cache, if they are read out of the
-    /// order they are held in. Formatting a row waits for its text and its
-    /// ends before the next row's are asked for; read here with nothing done
-    /// between them, many rows' are on their way at once.
-    pub(crate) fn fetch(&self, run: std::ops::Range<usize>) {
-        if self.order.is_some() {
-            let read = run.map(|r| self.rows.touch(self.place(r)));
-            std::hint::black_box(read.fold(0, usize::wrapping_add));
-        }
-    }
-
-    /// The bytes of text of the list's row `r`.
-    pub(crate) fn text_len(&self, r: usize) -> usize {
-        self.rows.text_of(self.place(r)).len()
-    }
-
     /// `more`'s rows held after this list's, in their order: the lists of
     /// parts of one list, made apart and put end to end.
     pub(crate) fn append(&mut self, more: &Capped) -> Result<()> {
         let width = self.rows.width();
-        for r in (0..more.rows.len()).map(|r| more.place(r)) {
+        for r in 0..more.rows.len() {
             self.keep(&more.rows, r)?;
             if self.changed {
                 for d in more.diff_range(r) {
@@ -2880,24 +2874,6 @@ impl Capped {
         Ok(())
     }
 
-    /// The order of the rows by their first `key_size` cells ([`KeyOrder`]),
-    /// the held row's place breaking ties; `None` where they are held in it.
-    pub(crate) fn key_order(&self, key_size: usize) -> Result<Option<KeyOrder>> {
-        KeyOrder::of(
-            self.rows.len(),
-            key_size,
-            |r, i| self.rows.cell_bytes(r, i),
-            |bytes| self.refusal(bytes),
-        )
-    }
-
-    /// Has the rows read in `order`, which is of this list's rows
-    /// ([`Capped::key_order`]). They stay where they are held: no row is
-    /// copied, and none is held after this.
-    pub(crate) fn read_in(&mut self, order: Option<KeyOrder>) {
-        self.order = order;
-    }
-
     /// Where the changed row held at `r` has its differing cells in `diffs`.
     fn diff_range(&self, r: usize) -> std::ops::Range<usize> {
         let from = if r == 0 {
@@ -2908,9 +2884,15 @@ impl Capped {
         from..self.diff_ends[r] as usize
     }
 
+    /// The row held at `at`: its cells, those of its key for a changed row,
+    /// and their text end to end.
+    pub(crate) fn row(&self, at: usize) -> (impl Iterator<Item = Option<&str>>, &str) {
+        let cells = (0..self.rows.width()).map(move |i| self.rows.cell(at, i));
+        (cells, self.rows.text_of(at))
+    }
+
     /// The first `rows.width()` cells of row `at` of `row`, held.
     fn keep(&mut self, row: &Packed, at: usize) -> Result<()> {
-        debug_assert!(self.order.is_none(), "a row held after the order was made");
         let n = self.rows.width();
         if self.rows.try_push_prefix_of(row, at, n) {
             return Ok(());
@@ -2939,55 +2921,37 @@ impl Capped {
         Ok(row)
     }
 
-    /// The rows as the report's cells: an added or removed row's every cell,
-    /// a changed row's key and then its differing cells, both sides. The
-    /// packed rows go when this returns.
-    fn into_cells(self) -> Result<Vec<Vec<Cell>>> {
-        self.into_first_cells(usize::MAX)
-    }
-
-    /// [`Capped::into_cells`] for the first `most` rows held.
-    fn into_first_cells(self, most: usize) -> Result<Vec<Vec<Cell>>> {
-        let n = self.rows.len().min(most);
-        let mut held: Vec<Vec<Cell>> = Vec::new();
-        held.try_reserve_exact(n)
-            .map_err(|_| self.refusal(n.saturating_mul(size_of::<Vec<Cell>>())))?;
+    /// The row held at `r` as the report's cells: an added or removed row's
+    /// every cell, a changed row's key and then its differing cells, both
+    /// sides.
+    fn cells(&self, r: usize) -> Result<Vec<Cell>> {
         let width = self.rows.width();
-        let changed = self.changed;
-        for r in (0..n).map(|r| self.place(r)) {
-            let mut row = self.row_of(width + usize::from(changed))?;
-            for i in 0..width {
-                row.push(Cell::Value(self.text(self.rows.cell(r, i))?));
-            }
-            if changed {
-                let diffs = self.diff_range(r);
-                let mut cells: Vec<CellDiff> = Vec::new();
-                cells
-                    .try_reserve_exact(diffs.len())
-                    .map_err(|_| self.refusal(diffs.len().saturating_mul(size_of::<CellDiff>())))?;
-                for d in diffs {
-                    cells.push(CellDiff {
-                        column: self.columns[d] as usize,
-                        a: self.text(self.diffs.cell(d, 0))?,
-                        b: self.text(self.diffs.cell(d, 1))?,
-                    });
-                }
-                row.push(Cell::Diffs(cells));
-            }
-            held.push(row);
+        let mut row = self.row_of(width + usize::from(self.changed))?;
+        for i in 0..width {
+            row.push(Cell::Value(self.text(self.rows.cell(r, i))?));
         }
-        Ok(held)
+        if self.changed {
+            let diffs = self.diff_range(r);
+            let mut cells: Vec<CellDiff> = Vec::new();
+            cells
+                .try_reserve_exact(diffs.len())
+                .map_err(|_| self.refusal(diffs.len().saturating_mul(size_of::<CellDiff>())))?;
+            for d in diffs {
+                cells.push(CellDiff {
+                    column: self.columns[d] as usize,
+                    a: self.text(self.diffs.cell(d, 0))?,
+                    b: self.text(self.diffs.cell(d, 1))?,
+                });
+            }
+            row.push(Cell::Diffs(cells));
+        }
+        Ok(row)
     }
 
-    /// Whether the list held more rows than the report shows.
-    fn truncated(&self) -> bool {
-        self.total > self.cap as i64
-    }
-
-    /// One row as the payload writes it, straight from the packed rows: an
-    /// added or removed row's every cell, a changed row's key and then its
-    /// differing cells with both sides. The same JSON [`Capped::into_cells`]
-    /// gives, without the cells.
+    /// The row held at `r` as the payload writes it, straight from the packed
+    /// rows: an added or removed row's every cell, a changed row's key and
+    /// then its differing cells with both sides. The same JSON
+    /// [`Capped::cells`] gives, without the cells.
     ///
     /// The room for the row is asked for once, at the most its JSON can be
     /// (a byte escaped is at most six), and the row written straight into
@@ -2996,7 +2960,6 @@ impl Capped {
     /// than the buffer's slack asks for it a piece at a time
     /// ([`crate::report::Pieces`]).
     fn write_row(&self, r: usize, out: &mut Checked<'_>) -> std::io::Result<()> {
-        let r = self.place(r);
         let width = self.rows.width();
         let diffs = if self.changed {
             self.diff_range(r)
@@ -3037,6 +3000,144 @@ impl Capped {
         }
         to.room(1)?.push(b']');
         Ok(())
+    }
+}
+
+impl RowList {
+    /// The list `lists` are the parts of, at least one, in the order of their
+    /// rows. They stay as they are: no row is copied.
+    pub(crate) fn of(lists: Vec<Capped>) -> Result<Self> {
+        let mut starts = crate::alloc::sized(lists.len() + 1, "the starts of a report's lists")?;
+        starts.push(0);
+        let (mut rows, mut total) = (0, 0);
+        for list in &lists {
+            rows += list.len();
+            total += list.total;
+            starts.push(rows);
+        }
+        Ok(RowList {
+            lists,
+            starts,
+            order: None,
+            total,
+        })
+    }
+
+    /// The bytes the list holds.
+    fn held(&self) -> u64 {
+        let order = self.order.as_ref().map_or(0, KeyOrder::held);
+        self.lists.iter().map(Capped::held).sum::<u64>() + order as u64
+    }
+
+    /// How many rows are held.
+    pub(crate) fn len(&self) -> usize {
+        self.starts[self.lists.len()]
+    }
+
+    /// The rows a report shows of it (`--max-rows`).
+    fn cap(&self) -> usize {
+        self.lists[0].cap
+    }
+
+    /// How many rows the list had in all, for a list whose rows were held
+    /// rather than pushed: the report says it was truncated by this.
+    pub(crate) fn set_total(&mut self, total: i64) {
+        self.total = total;
+    }
+
+    /// Whether the list held more rows than the report shows.
+    fn truncated(&self) -> bool {
+        self.total > self.cap() as i64
+    }
+
+    /// The thread's list that holds row `r`, and which of its rows it is: a
+    /// shift where the rows are read in an order of their own ([`KeyOrder`]),
+    /// a search among the threads where they are read as held.
+    #[inline]
+    fn place(&self, r: usize) -> (&Capped, usize) {
+        let (list, at) = match &self.order {
+            Some(order) => order.row(r),
+            None => {
+                let list = self.starts[1..].partition_point(|&start| start <= r);
+                (list, r - self.starts[list])
+            }
+        };
+        (&self.lists[list], at)
+    }
+
+    /// Finds the rows `run` and leaves in `found` where each is held, for
+    /// [`Capped::row`], and brings them into the cache, if they are read out
+    /// of the order they are held in. Formatting a row waits for its text and
+    /// its ends before the next row's are asked for; read here with nothing
+    /// done between them, many rows' are on their way at once.
+    pub(crate) fn fetch<'l>(
+        &'l self,
+        run: std::ops::Range<usize>,
+        found: &mut Vec<(&'l Capped, usize)>,
+    ) {
+        found.clear();
+        found.extend(run.map(|r| self.place(r)));
+        if self.order.is_some() {
+            let read = found.iter().map(|&(list, at)| list.rows.touch(at));
+            std::hint::black_box(read.fold(0, usize::wrapping_add));
+        }
+    }
+
+    /// The text of row `r`'s cells, those of its key for a changed row, end to
+    /// end.
+    pub(crate) fn text(&self, r: usize) -> &str {
+        let (list, at) = self.place(r);
+        list.rows.text_of(at)
+    }
+
+    /// The order of the rows by their first `key_size` cells ([`KeyOrder`]),
+    /// the held row's place breaking ties; `None` where they are held in it.
+    pub(crate) fn key_order(&self, key_size: usize) -> Result<Option<KeyOrder>> {
+        let refusal = |bytes| self.lists[0].refusal(bytes);
+        // One thread's list is read without asking which it is, four times a
+        // row or more.
+        if let [Capped { rows, .. }] = &self.lists[..] {
+            return KeyOrder::of(
+                &self.starts,
+                key_size,
+                |_, r, i| rows.cell_bytes(r, i),
+                refusal,
+            );
+        }
+        let cell = |list: usize, r, i| self.lists[list].rows.cell_bytes(r, i);
+        KeyOrder::of(&self.starts, key_size, cell, refusal)
+    }
+
+    /// Has the rows read in `order`, which is of this list's rows
+    /// ([`RowList::key_order`]). They stay where they are held: no row is
+    /// copied.
+    pub(crate) fn read_in(&mut self, order: Option<KeyOrder>) {
+        self.order = order;
+    }
+
+    /// Row `r` as the payload writes it ([`Capped::write_row`]).
+    fn write_row(&self, r: usize, out: &mut Checked<'_>) -> std::io::Result<()> {
+        let (list, at) = self.place(r);
+        list.write_row(at, out)
+    }
+
+    /// The rows as the report's cells ([`Capped::cells`]). The packed rows go
+    /// when this returns.
+    fn into_cells(self) -> Result<Vec<Vec<Cell>>> {
+        self.into_first_cells(usize::MAX)
+    }
+
+    /// [`RowList::into_cells`] for the first `most` rows.
+    fn into_first_cells(self, most: usize) -> Result<Vec<Vec<Cell>>> {
+        let n = self.len().min(most);
+        let mut held: Vec<Vec<Cell>> = Vec::new();
+        held.try_reserve_exact(n)
+            .map_err(|_| self.lists[0].refusal(n.saturating_mul(size_of::<Vec<Cell>>())))?;
+        for r in 0..n {
+            let (list, at) = self.place(r);
+            held.push(list.cells(at)?);
+        }
+        Ok(held)
     }
 }
 
@@ -3384,9 +3485,9 @@ mod tests {
                 changed.push_changed(&a, &b, key_size, &differing).unwrap();
                 want_changed.push(want);
             }
-            assert_eq!(added.into_cells().unwrap(), want_added);
+            assert_eq!(RowList::from(added).into_cells().unwrap(), want_added);
             assert_eq!(
-                changed.into_cells().unwrap(),
+                RowList::from(changed).into_cells().unwrap(),
                 want_changed,
                 "tolerance {tolerance}"
             );
@@ -3394,9 +3495,10 @@ mod tests {
     }
 
     /// A list held from rows picked elsewhere (`native`, `turbo`): made in
-    /// parts and put end to end, then put in key order, it is the list of
-    /// cells the rows give, sorted by key as the report sorts them (absent
-    /// last), whatever order the parts came in and however they were split.
+    /// parts, kept apart or put end to end, then read in key order, it is the
+    /// list of cells the rows give, sorted by key as the report sorts them
+    /// (absent last), whatever order the parts came in and however they were
+    /// split; as cells, as the payload writes it and as the export reads it.
     #[test]
     fn held_parts_in_key_order_are_the_cells_sorted_by_key() {
         let pool = [None, Some("a"), Some("b"), Some("é"), Some("ab")];
@@ -3419,9 +3521,15 @@ mod tests {
         };
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         for split in [1, 2, 3, 7, rows.len()] {
-            for shuffle in [false, true] {
+            for given in ["as made", "shuffled", "in key order"] {
                 let mut order: Vec<usize> = (0..rows.len()).collect();
-                if shuffle {
+                let by_key = |&x: &usize, &y: &usize| {
+                    crate::columns::compare_keys(&rows[x], &rows[y], key_size)
+                };
+                if given == "in key order" {
+                    order.sort_by(by_key);
+                }
+                if given == "shuffled" {
                     for i in (1..order.len()).rev() {
                         seed ^= seed << 13;
                         seed ^= seed >> 7;
@@ -3429,9 +3537,11 @@ mod tests {
                         order.swap(i, (seed % (i as u64 + 1)) as usize);
                     }
                 }
-                let mut added = Capped::new(1000, false, ADDED, 4);
-                let mut changed = Capped::changed(1000, key_size);
-                for part in order.chunks(split) {
+                let (mut added, mut changed) = (Vec::new(), Vec::new());
+                // Two parts more than the rows fill, the first and the last,
+                // which hold none.
+                let none = || [&[][..]].into_iter();
+                for part in none().chain(order.chunks(split)).chain(none()) {
                     let (mut a, mut c) = (
                         Capped::new(1000, false, ADDED, 4),
                         Capped::changed(1000, key_size),
@@ -3445,15 +3555,11 @@ mod tests {
                         )
                         .unwrap();
                     }
-                    added.append(&a).unwrap();
-                    changed.append(&c).unwrap();
+                    added.push(a);
+                    changed.push(c);
                 }
                 let mut want = order.clone();
-                want.sort_by(|&x, &y| crate::columns::compare_keys(&rows[x], &rows[y], key_size));
-                for list in [&mut added, &mut changed] {
-                    list.read_in(list.key_order(key_size).unwrap());
-                }
-                let (added, changed) = (added.into_cells().unwrap(), changed.into_cells().unwrap());
+                want.sort_by(by_key);
                 let want_added: Vec<Vec<Cell>> = want
                     .iter()
                     .map(|&i| rows[i].iter().cloned().map(Cell::Value).collect())
@@ -3470,8 +3576,54 @@ mod tests {
                         row
                     })
                     .collect();
-                assert_eq!(added, want_added, "split {split} shuffle {shuffle}");
-                assert_eq!(changed, want_changed, "split {split} shuffle {shuffle}");
+                let one = |parts: &[Capped], mut all: Capped| {
+                    for part in parts {
+                        all.append(part).unwrap();
+                    }
+                    RowList::from(all)
+                };
+                let appended = one(&added, Capped::new(1000, false, ADDED, 4));
+                let held: u64 = added.iter().map(Capped::held).sum();
+                assert_eq!(appended.held(), held);
+                let lists = [
+                    (one(&added, Capped::new(1000, false, ADDED, 4)), &want_added),
+                    (
+                        one(&changed, Capped::changed(1000, key_size)),
+                        &want_changed,
+                    ),
+                    (RowList::of(added).unwrap(), &want_added),
+                    (RowList::of(changed).unwrap(), &want_changed),
+                ];
+                for (n, (mut list, want)) in lists.into_iter().enumerate() {
+                    let what = format!("split {split} {given} list {n}");
+                    list.read_in(list.key_order(key_size).unwrap());
+                    assert_eq!(list.len(), want.len(), "{what}");
+                    let mut found = Vec::new();
+                    list.fetch(0..want.len(), &mut found);
+                    for (r, row) in want.iter().enumerate() {
+                        let values: Vec<Option<&str>> = row
+                            .iter()
+                            .filter_map(|cell| match cell {
+                                Cell::Value(v) => Some(v.as_deref()),
+                                _ => None,
+                            })
+                            .collect();
+                        let text: String = values.iter().copied().flatten().collect();
+                        let (held, at) = found[r];
+                        let (cells, whole) = held.row(at);
+                        assert_eq!(cells.collect::<Vec<_>>(), values, "{what} row {r}");
+                        assert_eq!(whole, text, "{what} row {r}");
+                        assert_eq!(list.text(r), text, "{what} row {r}");
+                    }
+                    let list = PackedList::new(list, Vec::new());
+                    let json = String::from_utf8(list.json().unwrap()).unwrap();
+                    let rows: Vec<String> = want
+                        .iter()
+                        .map(|row| serde_json::to_string(row).unwrap())
+                        .collect();
+                    assert_eq!(json, rows.concat(), "{what}");
+                    assert_eq!(&list.rows.into_cells().unwrap(), want, "{what}");
+                }
             }
         }
     }
@@ -3488,7 +3640,7 @@ mod tests {
                 for _ in 0..pushed {
                     list.push_row(&row).unwrap();
                 }
-                let list = PackedList::new(list, vec!["c".to_string()]);
+                let list = PackedList::new(list.into(), vec!["c".to_string()]);
                 assert_eq!(list.len(), pushed.min(cap), "cap {cap}, {pushed} rows");
                 assert_eq!(list.truncated(), pushed > cap, "cap {cap}, {pushed} rows");
             }
@@ -3508,13 +3660,26 @@ mod tests {
             }
             assert_eq!(list.total, 1500);
             assert_eq!(list.rows.len(), cap + 1, "cap {cap}");
-            assert_eq!(list.into_cells().unwrap().len(), cap + 1, "cap {cap}");
+            let cells = RowList::from(list).into_cells().unwrap();
+            assert_eq!(cells.len(), cap + 1, "cap {cap}");
         }
         let mut list = Capped::new(3, true, ADDED, 1);
         for _ in 0..1500 {
             list.push_row(&row).unwrap();
         }
         assert_eq!((list.total, list.rows.len()), (1500, 1500));
+
+        // The threads' lists count together, as they hold together.
+        let part = |rows: usize| {
+            let mut list = Capped::new(3, false, ADDED, 1);
+            (0..rows).for_each(|_| list.push_row(&row).unwrap());
+            list
+        };
+        let list = RowList::of(vec![part(1), part(0), part(2)]).unwrap();
+        assert_eq!((list.total, list.len(), list.truncated()), (3, 3, false));
+        assert_eq!(list.held(), part(3).held());
+        let list = RowList::of(vec![part(1), part(3)]).unwrap();
+        assert_eq!((list.total, list.len(), list.truncated()), (4, 4, true));
     }
 
     /// The room the sort asks for a lower-cased row: no character's lower

@@ -15,26 +15,40 @@ const DEEPEST: usize = 16;
 
 /// Rows in the order of their keys: per row, a word with its place among them
 /// in the low `index` bits.
+/// A place is the list a row is held in and, in the low `shift` bits, the row
+/// it is there, so that finding a row's list is a shift and not a search.
 #[derive(Debug)]
 pub(crate) struct KeyOrder {
     words: Vec<u64>,
     /// The mask of a word's index bits.
     index: u64,
+    shift: u32,
 }
 
-/// What [`KeyOrder::of`] orders the rows by: the key cell of a row and a
-/// column, which of a word's bits are its row, and how many columns.
+/// What [`KeyOrder::of`] orders the rows by: the key cell of a list's row and
+/// a column, which of a word's bits are its place and which of those its row,
+/// and how many columns.
 struct Keys<F> {
     at: F,
     index: u64,
+    shift: u32,
     key_size: usize,
 }
 
+/// The list and the row of the place `at`.
+#[inline]
+fn list_and_row(at: usize, shift: u32) -> (usize, usize) {
+    (at >> shift, at & ((1 << shift) - 1))
+}
+
 impl KeyOrder {
-    /// Orders `rows` rows by their keys, `key_at(row, column)`, an absent key
-    /// last, rows with equal keys in row order: `compare_keys`' order. `None`
-    /// where they are in it already, as a file's rows often are: that takes a
-    /// comparison a row, and stops at the first row out of order.
+    /// Orders the rows of lists read one after another, the first row of list
+    /// `l` being row `starts[l]` of them all and the last of `starts` how many
+    /// there are, by their keys, `key_at(list, row, column)`: an absent key
+    /// last, rows with equal keys in the order they are read, which is
+    /// `compare_keys`' order. `None` where they are in it already, as a file's
+    /// rows often are: that takes a comparison a row, and stops at the first
+    /// row out of order.
     ///
     /// Each row's word carries the eight bytes of its first key that follow
     /// what every first key starts with (gen-data's `ACC-00`), as much of them
@@ -49,33 +63,47 @@ impl KeyOrder {
     /// It holds eight bytes a row, all it asks the allocator for: `refusal`
     /// says what to return when there is no room for them.
     pub(crate) fn of<'k>(
-        rows: usize,
+        starts: &[usize],
         key_size: usize,
-        key_at: impl Fn(usize, usize) -> Option<&'k [u8]>,
+        key_at: impl Fn(usize, usize, usize) -> Option<&'k [u8]>,
         refusal: impl FnOnce(usize) -> Error,
     ) -> Result<Option<KeyOrder>> {
-        let bits = (u64::BITS - (rows as u64).saturating_sub(1).leading_zeros()).max(1);
-        let index = (1u64 << bits) - 1;
+        let bits_of = |n: usize| usize::BITS - n.saturating_sub(1).leading_zeros();
+        let lens = || starts.windows(2).map(|s| s[1] - s[0]);
+        let (lists, rows) = (lens().count(), lens().sum::<usize>());
+        let shift = bits_of(lens().max().unwrap_or(0)).max(1);
+        let index = (1u64 << (shift + bits_of(lists))) - 1;
         let keys = Keys {
             at: key_at,
             index,
+            shift,
             key_size,
         };
-        if (1..rows).all(|row| keys.compare(row - 1, row, 0).is_lt()) {
+        let places = || {
+            lens()
+                .enumerate()
+                .flat_map(|(list, rows)| (list << shift..).take(rows))
+        };
+        if places().is_sorted_by(|&p, &q| keys.compare(p, q, 0).is_lt()) {
             return Ok(None);
         }
         let mut words: Vec<u64> = Vec::new();
         words
             .try_reserve_exact(rows)
             .map_err(|_| refusal(rows.saturating_mul(size_of::<u64>())))?;
-        words.extend(0..rows as u64);
+        words.extend(places().map(|place| place as u64));
         keys.order(&mut words, 0, DEEPEST);
-        Ok(Some(KeyOrder { words, index }))
+        Ok(Some(KeyOrder {
+            words,
+            index,
+            shift,
+        }))
     }
 
-    /// The row at `pos` in the order.
-    pub(crate) fn row(&self, pos: usize) -> usize {
-        (self.words[pos] & self.index) as usize
+    /// The row at `pos` in the order: its list, and which of its rows it is.
+    #[inline]
+    pub(crate) fn row(&self, pos: usize) -> (usize, usize) {
+        list_and_row((self.words[pos] & self.index) as usize, self.shift)
     }
 
     /// The bytes it holds.
@@ -84,9 +112,16 @@ impl KeyOrder {
     }
 }
 
-impl<'k, F: Fn(usize, usize) -> Option<&'k [u8]>> Keys<F> {
-    /// Orders the rows of `run`, which are in row order and whose keys are
-    /// equal in the columns before `col`.
+impl<'k, F: Fn(usize, usize, usize) -> Option<&'k [u8]>> Keys<F> {
+    /// The key cell of the row at `place` in column `col`.
+    #[inline]
+    fn cell(&self, place: usize, col: usize) -> Option<&'k [u8]> {
+        let (list, row) = list_and_row(place, self.shift);
+        (self.at)(list, row, col)
+    }
+
+    /// Orders the rows of `run`, which are in the order of their places and
+    /// whose keys are equal in the columns before `col`.
     fn order(&self, run: &mut [u64], mut col: usize, deeper: usize) {
         if run.len() < 2 {
             return;
@@ -99,11 +134,11 @@ impl<'k, F: Fn(usize, usize) -> Option<&'k [u8]>> Keys<F> {
             if col == self.key_size {
                 return;
             }
-            let first = (self.at)(row(run[0]), col);
+            let first = self.cell(row(run[0]), col);
             let mut shared = first;
             let mut same = true;
             for &word in &run[1..] {
-                let cell = (self.at)(row(word), col);
+                let cell = self.cell(row(word), col);
                 same = same && cell == first;
                 shared = match (shared, cell) {
                     (Some(s), Some(c)) => {
@@ -119,7 +154,7 @@ impl<'k, F: Fn(usize, usize) -> Option<&'k [u8]>> Keys<F> {
             col += 1;
         };
         for word in run.iter_mut() {
-            let lead = match (self.at)(row(*word), col) {
+            let lead = match self.cell(row(*word), col) {
                 // Past every present cell's word, and tied with the greatest,
                 // which the keys then order.
                 None => u64::MAX,
@@ -151,11 +186,11 @@ impl<'k, F: Fn(usize, usize) -> Option<&'k [u8]>> Keys<F> {
         }
     }
 
-    /// Row `p` against row `q` by their key cells from `col` on, an absent
-    /// cell last, then by row.
+    /// The row at place `p` against the one at `q` by their key cells from
+    /// `col` on, an absent cell last, then by place.
     fn compare(&self, p: usize, q: usize, col: usize) -> Ordering {
         for col in col..self.key_size {
-            let ord = match ((self.at)(p, col), (self.at)(q, col)) {
+            let ord = match (self.cell(p, col), self.cell(q, col)) {
                 (None, None) => continue,
                 (None, Some(_)) => Ordering::Greater,
                 (Some(_), None) => Ordering::Less,
@@ -201,13 +236,31 @@ mod tests {
                 _ => {}
             }
             let width = keys.first().map_or(1, Vec::len);
-            let at = |r: usize, c: usize| keys[r][c].as_deref();
-            let refusal = |_| Error::new("no room");
-            let order = KeyOrder::of(keys.len(), width, at, refusal).unwrap();
-            let place = |pos| order.as_ref().map_or(pos, |order| order.row(pos));
-            let rows: Vec<usize> = (0..keys.len()).map(place).collect();
-            assert_eq!(rows, by_keys(&keys), "{what}, {given}");
-            assert_eq!(order.is_none(), rows.is_sorted(), "{what}, {given}");
+            let n = keys.len();
+            let want = by_keys(&keys);
+            // In one list, and in lists as long as each other, with none in
+            // the first or the last, and of one row beside many.
+            for starts in [
+                vec![0, n],
+                vec![0, n.div_ceil(3), (2 * n).div_ceil(3), n],
+                vec![0, 0, n / 2, n / 2, n - n.min(1), n, n],
+            ] {
+                let at = |l: usize, r: usize, c: usize| {
+                    assert!(r < starts[l + 1] - starts[l], "row {r} of list {l}");
+                    keys[starts[l] + r][c].as_deref()
+                };
+                let refusal = |_| Error::new("no room");
+                let order = KeyOrder::of(&starts, width, at, refusal).unwrap();
+                let row = |pos| {
+                    order.as_ref().map_or(pos, |order| {
+                        let (list, row) = order.row(pos);
+                        starts[list] + row
+                    })
+                };
+                let rows: Vec<usize> = (0..n).map(row).collect();
+                assert_eq!(rows, want, "{what}, {given}, {starts:?}");
+                assert_eq!(order.is_none(), rows.is_sorted(), "{what}, {given}");
+            }
         }
     }
 
