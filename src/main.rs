@@ -162,29 +162,42 @@ fn quiet_panics() {
     }));
 }
 
-/// A closed pipe ends the process quietly, as it ends `cat`: `compara head
-/// big.csv | head -1` is not an error. Rust ignores SIGPIPE, so a write to a
-/// closed pipe would fail -- and `println!` would panic -- instead.
 #[cfg(unix)]
 const SIGPIPE: std::ffi::c_int = 13;
 #[cfg(unix)]
+const SIGXFSZ: std::ffi::c_int = 25;
+#[cfg(unix)]
 const SIG_DFL: usize = 0;
+#[cfg(unix)]
+const SIG_IGN: usize = 1;
 
-fn default_sigpipe() {
+/// Has two signals end a run as its user expects. The program's alone to
+/// choose: a library leaves its caller's as they are.
+///
+/// A closed pipe ends the process quietly, as it ends `cat`: `compara head
+/// big.csv | head -1` is not an error. Rust ignores SIGPIPE, so a write to a
+/// closed pipe would fail -- and `println!` would panic -- instead.
+///
+/// A write past a file size limit (`ulimit -f`) fails as one to a full disk
+/// does, and is told as that: by default its signal ends the process there,
+/// with no message and the file it was writing left half done.
+fn set_signals() {
     #[cfg(unix)]
     {
         unsafe extern "C" {
             fn signal(signum: std::ffi::c_int, handler: usize) -> usize;
         }
-        // SAFETY: restores the default disposition of one signal.
+        // SAFETY: sets the disposition of two signals to one of the C
+        // library's own; no handler of this program is installed.
         unsafe {
             signal(SIGPIPE, SIG_DFL);
+            signal(SIGXFSZ, SIG_IGN);
         }
     }
 }
 
 fn main() -> ExitCode {
-    default_sigpipe();
+    set_signals();
     quiet_panics();
     compara::alloc::hold_reserve();
     // Inside a container, out of memory is a refusal, not an OOM kill.
@@ -1377,13 +1390,14 @@ fn thousands(n: i64) -> String {
 
 #[cfg(all(test, unix))]
 mod tests {
-    /// The signal and disposition `default_sigpipe` passes are the C
-    /// library's, and its `signal` takes and returns a handler as wide as
-    /// the library's.
+    /// The signals and dispositions `set_signals` passes are the C library's,
+    /// and its `signal` takes and returns a handler as wide as the library's.
     #[test]
     fn the_signal_declaration_is_the_c_library_s() {
         assert_eq!(super::SIGPIPE, libc::SIGPIPE);
+        assert_eq!(super::SIGXFSZ, libc::SIGXFSZ);
         assert_eq!(super::SIG_DFL, libc::SIG_DFL);
+        assert_eq!(super::SIG_IGN, libc::SIG_IGN);
         assert_eq!(size_of::<usize>(), size_of::<libc::sighandler_t>());
     }
 }

@@ -207,8 +207,10 @@ All notable changes to this project are documented here. The format follows
   neither the file nor the directory. The error now names the file, or
   `TMPDIR` and what was being written there, the room it had and what to do;
   so does one under `-o`, `--json` or an output on its way to object storage,
-  and a disk quota or a file size limit is told the same way. As before, such a
-  run ends in exit 2 and leaves no file of its own.
+  and a disk quota is told the same way. As before, such a run ends in exit 2
+  and leaves no file of its own. So does one stopped by a file size limit
+  (`ulimit -f`), which the system ended with no message, the file it was
+  writing left half done.
 - A run refused for one side, a file that is not there or one `TMPDIR` has no
   room for, waited for the other side's download to end before it said so. The
   download now stops, and what it had written goes, as soon as the first

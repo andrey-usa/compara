@@ -256,8 +256,8 @@ fn outputs_replace_what_was_there_and_leave_nothing_beside_it() {
 /// A report that cannot be written whole leaves the file at its name as it
 /// was, and nothing beside it: the report is written as it is made, into a
 /// file beside the name that is moved onto it only once the report is whole.
-/// Here the disk takes half of it (a file size limit, its signal ignored so
-/// the write fails as a full disk's does).
+/// Here the disk takes half of it (a file size limit, past which a write fails
+/// as a full disk's does).
 #[cfg(unix)]
 #[test]
 fn a_report_the_disk_takes_only_part_of_leaves_the_file_there_as_it_was() {
@@ -283,7 +283,7 @@ fn a_report_the_disk_takes_only_part_of_leaves_the_file_there_as_it_was() {
                 None => fs::remove_file(fx.path("r.html")).unwrap(),
             }
             let script = format!(
-                "trap '' XFSZ; ulimit -f {}; exec {BIN} {}",
+                "ulimit -f {}; exec {BIN} {}",
                 whole / 2 / 1024,
                 args.join(" ")
             );
@@ -335,11 +335,10 @@ fn a_run_that_cannot_write_its_report_leaves_no_export_behind() {
                 }
             }
             // The export files and the summary are a few hundred bytes, the
-            // report some kilobytes: a file size limit between them (its
-            // signal ignored, so the write fails as a full disk's does) stops
-            // the run at the report.
+            // report some kilobytes: a file size limit between them, past which
+            // a write fails as a full disk's does, stops the run at the report.
             let script = format!(
-                "trap '' XFSZ; ulimit -f 8; exec {BIN} compare a.csv b.csv -k id --engine {engine} \
+                "ulimit -f 8; exec {BIN} compare a.csv b.csv -k id --engine {engine} \
                  --export-dir ex --json r.json -o r.html"
             );
             let out = Command::new("bash")
@@ -378,9 +377,9 @@ fn a_run_that_cannot_write_its_report_leaves_no_export_behind() {
 }
 
 /// Runs `args` in `dir` where no file may hold a byte, with `tmp` in it as
-/// TMPDIR and `sortmerge` spilling past `batch` bytes: a file size limit, its
-/// signal ignored, whose failed write takes the path a full disk's does and
-/// needs no disk of its own, nor root. Checks that the run ends in exit 2 and
+/// TMPDIR and `sortmerge` spilling past `batch` bytes: a file size limit, set
+/// as a shell sets one, whose failed write takes the path a full disk's does
+/// and needs no disk of its own, nor root. Checks that the run ends in exit 2 and
 /// leaves TMPDIR empty; returns what it said.
 #[cfg(unix)]
 fn run_with_no_room(dir: &Path, batch: &str, args: &[&str]) -> String {
@@ -389,7 +388,7 @@ fn run_with_no_room(dir: &Path, batch: &str, args: &[&str]) -> String {
         .current_dir(dir)
         .env("TMPDIR", dir.join("tmp"))
         .env("COMPARA_SORTMERGE_BATCH_BYTES", batch)
-        .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$@\"", "bash", BIN])
+        .args(["-c", "ulimit -f 0; exec \"$@\"", "bash", BIN])
         .args(args)
         .output()
         .expect("bash");
