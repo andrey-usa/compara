@@ -225,7 +225,7 @@ All notable changes to this project are documented here. The format follows
   and a disk quota is told the same way. As before, such a run ends in exit 2
   and leaves no file of its own. So does one stopped by a file size limit
   (`ulimit -f`), which the system ended with no message, the file it was
-  writing left half done.
+  writing left half done; it is told to raise that limit.
 - A standard output that cannot be written, on a full disk or past a file size
   limit, is told as that by every command, in exit 2 with what to do:
   "internal: failed printing to stdout" was said, in exit 101, of all but

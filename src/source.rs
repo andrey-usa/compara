@@ -660,13 +660,10 @@ impl Source {
         // file in memory is held to the file size limit too.
         let unwritten = |e: std::io::Error| {
             refusal_or(e, |e| {
-                let todo = match e.kind() {
-                    std::io::ErrorKind::FileTooLarge => format!("; {RAISE_FILE_LIMIT}"),
-                    _ => String::new(),
-                };
                 Error::new(format!(
-                    "cannot write what {} {kind}-decompresses to: {e}{todo}",
-                    self.spec
+                    "cannot write what {} {kind}-decompresses to: {e}{}",
+                    self.spec,
+                    make_room(e.kind(), Place::Memory)
                 ))
             })
         };
@@ -1666,6 +1663,49 @@ pub(crate) fn no_room(e: &std::io::Error) -> bool {
     matches!(e.kind(), StorageFull | QuotaExceeded | FileTooLarge)
 }
 
+/// Where a write that found no room was going, for [`make_room`].
+#[derive(Clone, Copy)]
+pub enum Place {
+    /// The temporary directory.
+    Temp,
+    /// A file at a name the user gave.
+    Named,
+    Stdout,
+    /// A file held in memory, which a file size limit holds for too.
+    Memory,
+}
+
+/// What to do about a write to `place` that failed as `kind`, put after what
+/// the message says of it; nothing for a failure that is not for want of room
+/// ([`no_room`]). Every such message ends in this: a larger disk does not lift
+/// a limit on one file's size, nor does free room.
+pub fn make_room(kind: std::io::ErrorKind, place: Place) -> &'static str {
+    use std::io::ErrorKind::{FileTooLarge, QuotaExceeded, StorageFull};
+    match (kind, place) {
+        (FileTooLarge, Place::Temp) => {
+            "; raise the file size limit (`ulimit -f`), or set TMPDIR to a disk that takes \
+             larger files"
+        }
+        (FileTooLarge, Place::Named) => {
+            "; raise the file size limit (`ulimit -f`), or name a place that takes larger files"
+        }
+        (FileTooLarge, Place::Stdout) => {
+            "; raise the file size limit (`ulimit -f`), or send it somewhere else"
+        }
+        (FileTooLarge, Place::Memory) => "; raise the file size limit (`ulimit -f`)",
+        (StorageFull | QuotaExceeded, Place::Temp) => {
+            "; set TMPDIR to a larger disk (in Kubernetes, an emptyDir with room for it)"
+        }
+        (StorageFull | QuotaExceeded, Place::Named) => {
+            "; name a place that can hold it, or free some there"
+        }
+        (StorageFull | QuotaExceeded, Place::Stdout) => {
+            "; free some room where it goes, or send it somewhere else"
+        }
+        _ => "",
+    }
+}
+
 /// The room `file`, being written in `dir`, had there: what is free now, and
 /// what it holds. `None` for what is no regular file, or where the platform
 /// does not say.
@@ -1674,36 +1714,38 @@ pub(crate) fn room_had(dir: &Path, file: &File) -> Option<u64> {
     Some(free_space(dir)?.saturating_add(held))
 }
 
-/// The error of a write of `what` to the temporary directory that found no
-/// room ([`no_room`]) after the `had` bytes free there, with what to do.
-pub(crate) fn no_room_in_temp(e: impl std::fmt::Display, what: &str, had: Option<u64>) -> Error {
-    let had = had.map_or(String::new(), |n| format!(", which had {} free", human(n)));
+/// The error `e`, of `kind`, of a write of `what` to the temporary directory
+/// that found no room ([`no_room`]) after the `had` bytes free there, with
+/// what to do. Those are not said of a file size limit, which they do not
+/// explain.
+pub(crate) fn no_room_in_temp(
+    e: impl std::fmt::Display,
+    kind: std::io::ErrorKind,
+    what: &str,
+    had: Option<u64>,
+) -> Error {
+    let had = had
+        .filter(|_| kind != std::io::ErrorKind::FileTooLarge)
+        .map_or(String::new(), |n| format!(", which had {} free", human(n)));
     Error::new(format!(
-        "no room for {what} in the temporary directory {} (TMPDIR){had} ({e}); set TMPDIR to a \
-         larger disk (in Kubernetes, an emptyDir with room for it)",
-        std::env::temp_dir().display()
+        "no room for {what} in the temporary directory {} (TMPDIR){had} ({e}){}",
+        std::env::temp_dir().display(),
+        make_room(kind, Place::Temp)
     ))
 }
 
 /// What is said of a write `e` to the temporary directory that found no room.
-/// A limit on one file's size is not the disk's to lift, so it is told apart.
 pub(crate) fn temp_full(e: &std::io::Error) -> String {
     let dir = std::env::temp_dir();
     let dir = dir.display();
+    let todo = make_room(e.kind(), Place::Temp);
     if e.kind() == std::io::ErrorKind::FileTooLarge {
         return format!(
-            "no room in the temporary directory {dir} (TMPDIR) for a file this large ({e}); \
-             {RAISE_FILE_LIMIT}, or set TMPDIR to a disk that takes larger files"
+            "no room in the temporary directory {dir} (TMPDIR) for a file this large ({e}){todo}"
         );
     }
-    format!(
-        "no space left in the temporary directory {dir} (TMPDIR); set TMPDIR to a larger disk \
-         (in Kubernetes, an emptyDir with room for it)"
-    )
+    format!("no space left in the temporary directory {dir} (TMPDIR){todo}")
 }
-
-/// What to do about a write past the most one file may hold.
-const RAISE_FILE_LIMIT: &str = "raise the file size limit (`ulimit -f`)";
 
 pub fn human(bytes: u64) -> String {
     Human(bytes).to_string()
@@ -2283,7 +2325,18 @@ mod tests {
             e.contains("no space left in the temporary directory"),
             "{e}"
         );
+        let had = Some(5 << 30);
+        let e = no_room_in_temp("full", std::io::ErrorKind::StorageFull, "it", had).to_string();
+        assert!(
+            e.contains("which had 5.0 GB free (full); set TMPDIR to a larger disk"),
+            "{e}"
+        );
         // A larger disk does not lift a limit on one file's size.
+        let e = no_room_in_temp("cut", std::io::ErrorKind::FileTooLarge, "it", had).to_string();
+        assert!(
+            e.contains("(TMPDIR) (cut); raise the file size limit"),
+            "{e}"
+        );
         let e = temp_write_failed(std::io::ErrorKind::FileTooLarge.into()).to_string();
         assert!(e.contains("(TMPDIR)") && e.contains("ulimit -f"), "{e}");
     }

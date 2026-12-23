@@ -145,12 +145,9 @@ pub(crate) fn compare_after(
             budget,
             weigh,
         )
-        .map_err(|e| {
-            if e.is_no_room() {
-                no_room_for_runs(&e, paths, room)
-            } else {
-                e
-            }
+        .map_err(|e| match e.no_room() {
+            Some(kind) => no_room_for_runs(&e, kind, paths, room),
+            None => e,
         })
     };
     let sort_b = || sort(1);
@@ -746,14 +743,19 @@ fn read_header(path: &Path, opt: &Options) -> Result<Vec<String>> {
 /// `e`, a run the sort or a merge pass had no room to write in the temporary
 /// directory, which had `room` bytes free when the sort began. It passed on
 /// the system's words alone, which say neither where nor how much it takes.
-fn no_room_for_runs(e: &Error, paths: [&Path; 2], room: Option<u64>) -> Error {
+fn no_room_for_runs(
+    e: &Error,
+    kind: std::io::ErrorKind,
+    paths: [&Path; 2],
+    room: Option<u64>,
+) -> Error {
     let size = |path| crate::source::input_metadata(path).map_or(0, |m| m.len());
     let what = format!(
         "the sorted runs of both files, about as much as the columns compared (the files are \
          {}),",
         crate::source::human(paths.into_iter().map(size).sum())
     );
-    crate::source::no_room_in_temp(e, &what, room)
+    crate::source::no_room_in_temp(e, kind, &what, room)
 }
 
 /// Streams a file into the sorter, projecting and normalising a row at a time.

@@ -467,7 +467,8 @@ pub fn in_file(
         WriteError::Refused(e) => e,
         WriteError::Write(e) if crate::source::no_room(&e) => {
             let had = crate::source::room_had(dir.path(), &page);
-            crate::source::no_room_in_temp(&e, "the report or summary made there first,", had)
+            let what = "the report or summary made there first,";
+            crate::source::no_room_in_temp(&e, e.kind(), what, had)
         }
         WriteError::Write(e) => Error::from(e),
     })?;

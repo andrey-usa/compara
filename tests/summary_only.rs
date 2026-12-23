@@ -461,14 +461,32 @@ fn an_export_that_finds_no_room_names_its_file_and_what_to_do() {
             );
             for said in [
                 "cannot write ex/",
-                ".csv: no room for it in ex",
-                "name a place that can hold it",
+                ".csv: File too large",
+                LIFT,
+                "name a place",
             ] {
                 assert!(err.contains(said), "{engine} {a}, no {said:?}: {err}");
             }
+            assert!(!err.contains(" free"), "{engine} {a}: {err}");
+            assert!(files(&fx.path("ex")).is_empty(), "{engine} {a}");
         }
     }
+    for (flag, name) in [("-o", "r.html"), ("--json", "r.json")] {
+        let args = ["compare", "a.csv", "b.csv", "-k", both, flag, name];
+        let err = run_with_no_room(&fx.0, "1000000000", &args);
+        let named = format!("cannot write {name}: File too large");
+        for said in [&named, LIFT, "name a place"] {
+            assert!(err.contains(said), "{flag}, no {said:?}: {err}");
+        }
+        assert!(!err.contains(" free"), "{flag}: {err}");
+        assert!(!fx.path(name).exists(), "{flag}");
+    }
 }
+
+/// What to do about a file size limit, which every message of a write that
+/// met one says: a larger disk does not lift it, nor does free room.
+#[cfg(unix)]
+const LIFT: &str = "raise the file size limit (`ulimit -f`)";
 
 /// What a run writes to TMPDIR and finds no room for is said as that, with
 /// the directory and what to do, and TMPDIR is left empty: the runs
@@ -496,9 +514,10 @@ fn a_temporary_directory_with_no_room_is_named_with_what_to_do() {
         args.extend(more);
         let err = run_with_no_room(&fx.0, "65536", &args);
         let place = format!("in the temporary directory {} (TMPDIR)", tmp.display());
-        for said in ["no room for ", what, &place, "set TMPDIR to a larger disk"] {
+        for said in ["no room for ", what, &place, LIFT, "set TMPDIR to a disk"] {
             assert!(err.contains(said), "{more:?}, no {said:?}: {err}");
         }
+        assert!(!err.contains(" free"), "{more:?}: {err}");
     }
 }
 
@@ -544,12 +563,12 @@ fn standard_input_that_finds_no_room_names_where_it_is_kept_and_what_to_do() {
         "head -",
     ] {
         let err = limited(args, "a.csv");
-        for said in [&place, "ulimit -f", "set TMPDIR to a disk"] {
+        for said in [&place, LIFT, "set TMPDIR to a disk"] {
             assert!(err.contains(said), "{args}, no {said:?}: {err}");
         }
     }
     let err = limited("columns -", "small.csv.gz");
-    assert!(err.contains("ulimit -f"), "{err}");
+    assert!(err.contains(LIFT), "{err}");
     assert!(!err.contains("does not gzip-decompress"), "{err}");
 }
 

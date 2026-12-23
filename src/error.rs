@@ -29,10 +29,10 @@ pub struct Error {
     /// that isn't there, two columns of one name): the user's to fix, said
     /// as it is, not as an engine failing.
     input: bool,
-    /// Set when a write found no room ([`crate::source::no_room`]) and the
-    /// message is the system's: what was being written, and where, is for the
-    /// caller that knows it to say.
-    no_room: bool,
+    /// How a write found no room ([`crate::source::no_room`]), where one did
+    /// and the message is the system's: what was being written, and where, is
+    /// for the caller that knows it to say.
+    no_room: Option<std::io::ErrorKind>,
     /// What to do about it, shown after the message. Kept apart so a caller
     /// that does something about it itself can say the first half alone.
     hint: String,
@@ -45,7 +45,7 @@ impl Error {
             unsupported: false,
             out_of_memory: false,
             input: false,
-            no_room: false,
+            no_room: None,
             hint: String::new(),
         }
     }
@@ -110,7 +110,7 @@ impl Error {
             unsupported: false,
             out_of_memory: true,
             input: false,
-            no_room: false,
+            no_room: None,
             hint: String::new(),
         }
     }
@@ -125,8 +125,8 @@ impl Error {
         self.out_of_memory
     }
 
-    /// Whether a write found no room. See [`Error::no_room`].
-    pub(crate) fn is_no_room(&self) -> bool {
+    /// How a write found no room, if one did. See [`Error::no_room`].
+    pub(crate) fn no_room(&self) -> Option<std::io::ErrorKind> {
         self.no_room
     }
 
@@ -230,7 +230,7 @@ impl From<std::io::Error> for Error {
             return crate::alloc::refuse_unsized(crate::alloc::IO_GROWTH);
         }
         Error {
-            no_room: crate::source::no_room(&e),
+            no_room: crate::source::no_room(&e).then(|| e.kind()),
             ..Error::new(e.to_string())
         }
     }

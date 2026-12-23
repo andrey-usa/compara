@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
-use crate::source::{WorkDir, human, no_room, no_room_in_temp, room_had};
+use crate::source::{Place, WorkDir, human, make_room, no_room, no_room_in_temp, room_had};
 
 /// One output being written. `commit` puts it at its name; dropped without a
 /// commit, it leaves nothing behind.
@@ -536,14 +536,18 @@ impl Output {
         }
         let dir = dir_of(&self.dest);
         let had = self.file.as_ref().and_then(|file| room_had(dir, file));
+        let todo = make_room(e.kind(), Place::Named);
         let said = match (&self.staged, had) {
             (Some((_, _, name)), _) if no_room(&e) => {
-                no_room_in_temp(&e, &format!("{name}, on its way to object storage,"), had)
-                    .to_string()
+                let what = format!("{name}, on its way to object storage,");
+                no_room_in_temp(&e, e.kind(), &what, had).to_string()
+            }
+            // The room there does not explain a limit on one file's size.
+            (None, _) if e.kind() == io::ErrorKind::FileTooLarge => {
+                format!("{}{todo}", cannot(&self.dest, &e))
             }
             (None, Some(had)) if no_room(&e) => format!(
-                "cannot write {}: no room for it in {}, which had {} free ({e}); name a place \
-                 that can hold it, or free some there",
+                "cannot write {}: no room for it in {}, which had {} free ({e}){todo}",
                 self.dest.display(),
                 dir.display(),
                 human(had)
@@ -753,6 +757,27 @@ mod tests {
         }
         assert_eq!(fs::read(&dest).unwrap(), b"before");
         assert_eq!(left_in(&dir), ["summary.json"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A full disk is said with the room there was; a limit on one file's
+    /// size is not, for it is not that room that stopped the write.
+    #[test]
+    fn a_write_that_finds_no_room_says_what_would_make_some() {
+        let dir = scratch("room");
+        let out = Output::create(&dir.join("report.html")).unwrap();
+        let said = |kind: io::ErrorKind| out.failed(kind.into()).to_string();
+        for kind in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+            let e = said(kind);
+            let todo = "; name a place that can hold it, or free some there";
+            assert!(e.ends_with(todo), "{e}");
+            // Where the platform tells the free room.
+            assert!(!cfg!(unix) || e.contains(" free ("), "{e}");
+        }
+        let e = said(io::ErrorKind::FileTooLarge);
+        assert!(e.contains("raise the file size limit"), "{e}");
+        assert!(!e.contains(" free"), "{e}");
+        drop(out);
         fs::remove_dir_all(dir).unwrap();
     }
 

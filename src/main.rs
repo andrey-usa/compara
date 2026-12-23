@@ -229,15 +229,12 @@ fn print_text(text: &str) -> Result<()> {
 /// The error of a write to standard output of `what` ("the report ", or
 /// nothing).
 fn stdout_failed(what: &str, e: &std::io::Error) -> Error {
-    use std::io::ErrorKind::{FileTooLarge, QuotaExceeded, StorageFull};
-    let make_room = match e.kind() {
-        StorageFull | QuotaExceeded => "free some room where it goes, or ",
-        FileTooLarge => "raise the file size limit (`ulimit -f`), or ",
-        _ => "",
+    use compara::source::{Place, make_room};
+    let todo = match make_room(e.kind(), Place::Stdout) {
+        "" => "; send it somewhere else",
+        todo => todo,
     };
-    Error::new(format!(
-        "cannot write {what}to standard output: {e}; {make_room}send it somewhere else"
-    ))
+    Error::new(format!("cannot write {what}to standard output: {e}{todo}"))
 }
 
 fn main() -> ExitCode {
