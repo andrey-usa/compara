@@ -310,7 +310,7 @@ could not read them either: {turbo_err}",
                     &crate::source::given_name(path),
                 )
             });
-            eprintln!("note: {said}; comparing with the {other} engine");
+            crate::tell!("note: {said}; comparing with the {other} engine");
             discard_held(opt);
             crate::alloc::hold_reserve();
             let result = match other {
@@ -338,7 +338,7 @@ could not read them either: {turbo_err}",
                 && !turbo::only_this_engine_reads(a)
                 && !turbo::only_this_engine_reads(b) =>
         {
-            eprintln!(
+            crate::tell!(
                 "note: {}, more than this process may use; comparing with the sortmerge \
                  engine, which spills to disk ({})",
                 e.without_hint(),

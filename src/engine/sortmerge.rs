@@ -559,7 +559,7 @@ impl Weigh {
     fn refuse_over(&self, sides: [Side; 2], likely: [Side; 2]) -> Result<()> {
         let need = self.need(sides, false);
         if std::env::var_os("COMPARA_PHASES").is_some() {
-            eprintln!(
+            crate::tell!(
                 "sortmerge budget: need {need} of {} for {sides:?}",
                 self.budget
             );

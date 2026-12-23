@@ -606,6 +606,92 @@ fn a_full_standard_output_is_said_by_every_command() {
     assert_eq!(files(&fx.0), ["r.html", "r.json"]);
 }
 
+/// A standard error that takes nothing loses what is said there and no more:
+/// a run ends in the exit code it has with an open one, its answer the same.
+/// It was an internal error, exit 101, of an answer already written. Linux
+/// alone has a device that is always full.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_standard_error_changes_no_answer_and_no_exit_code() {
+    let fx = Fixture::new();
+    let a = fs::read_to_string(fx.path("a.csv")).unwrap();
+    // A column only one side has, for the note that it is not compared.
+    let wider: String = a.lines().map(|l| format!("{l},x\n")).collect();
+    fs::write(fx.path("wider.csv"), wider).unwrap();
+    let key = "-k account_id,txn_id";
+    // Each line, what it says there, and its exit code.
+    for (line, said, code) in [
+        ("", "usage: compara", 2),
+        ("nonsense", "unknown command", 2),
+        ("columns a.csv", "columns (row count", 0),
+        ("columns none.csv", "error: ", 2),
+        ("head a.csv --delimiter ;", "note: --delimiter", 0),
+        ("head a.csv --encoding latin-1", "note: ", 0),
+        (&format!("compare a.csv b.csv {key} --json -"), "matched", 1),
+        (
+            &format!("compare a.csv b.csv {key} -o - --no-compress"),
+            "Report: ",
+            1,
+        ),
+        (
+            &format!("compare a.csv b.csv {key} --engine native --encoding latin-1"),
+            "note: every engine",
+            1,
+        ),
+        (
+            &format!("compare a.csv b.csv {key} --engine sortmerge"),
+            "note: every engine",
+            1,
+        ),
+        (
+            &format!("compare a.csv wider.csv {key}"),
+            "only in B, not compared: x",
+            0,
+        ),
+        (
+            &format!("compare a.csv b.csv {key} --fail-on-dups"),
+            "exit 3",
+            3,
+        ),
+    ] {
+        // `COMPARA_PHASES` for the engines' own lines too.
+        let command = |phases: bool| {
+            let mut command = Command::new(BIN);
+            command.current_dir(&fx.0).args(line.split_whitespace());
+            if phases {
+                command.env("COMPARA_PHASES", "1");
+            }
+            command
+        };
+        for phases in [false, true] {
+            let open = command(phases).output().expect("the binary");
+            let err = String::from_utf8_lossy(&open.stderr);
+            assert!(err.contains(said), "{line}, no {said:?}: {err}");
+            assert_eq!(open.status.code(), Some(code), "{line}: {err}");
+            let full = fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap();
+            let full = command(phases).stderr(full).output().expect("the binary");
+            assert_eq!(full.status.code(), Some(code), "{line}, phases {phases}");
+            let [open, full] = [open, full].map(|o| String::from_utf8(o.stdout).unwrap());
+            assert_eq!(untimed(&full), untimed(&open), "{line}, phases {phases}");
+        }
+    }
+}
+
+/// `stdout` without what a run's clock puts there: the seconds of the counts
+/// line, of the summary and of the report.
+#[cfg(target_os = "linux")]
+fn untimed(stdout: &str) -> Vec<String> {
+    let clock = |line: &&str| !["seconds", "generated"].iter().any(|w| line.contains(w));
+    let line = |l: &str| match l.starts_with("A ") {
+        true => counts(l),
+        false => l.to_string(),
+    };
+    stdout.lines().filter(clock).map(line).collect()
+}
+
 /// A closed pipe ends a command quietly, on its signal: `head big.csv | head
 /// -1` is no error.
 #[cfg(unix)]

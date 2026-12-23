@@ -1113,7 +1113,6 @@ impl Sent {
     /// last byte, waiting for the answer. Every `every` seconds (0: never) of
     /// a long upload, says how far it has got.
     async fn watch(&self, dest: &str, wait: std::time::Duration, every: f64) -> String {
-        use std::io::Write;
         use std::sync::atomic::Ordering::Relaxed;
         let tick = (wait / 8).clamp(
             std::time::Duration::from_millis(100),
@@ -1161,7 +1160,7 @@ impl Sent {
                 } else {
                     String::new()
                 };
-                let _ = writeln!(std::io::stderr(), "{dest}: {state} in {now:.0}s{quiet}");
+                crate::tell!("{dest}: {state} in {now:.0}s{quiet}");
             }
         }
     }
@@ -2502,7 +2501,6 @@ impl PartOut<'_> {
 /// connections may be serving another lane's requests.
 async fn fetch_jobs(jobs: Vec<Job<'_>>, file: &File, label: &str) -> Result<()> {
     use futures::FutureExt;
-    use std::io::Write;
     use std::sync::atomic::Ordering::Relaxed;
     let part = part_size();
     let pieces: Vec<Piece> = jobs
@@ -2637,10 +2635,7 @@ async fn fetch_jobs(jobs: Vec<Job<'_>>, file: &File, label: &str) -> Result<()> 
             every.tick().await;
             let got = done.load(Relaxed);
             let secs = started.elapsed().as_secs_f64();
-            // Not eprintln: SIGPIPE is held back here ([`QuietPipe`]), and a
-            // closed standard error would make it panic.
-            let _ = writeln!(
-                std::io::stderr(),
+            crate::tell!(
                 "{label}: {} of {} ({}%) in {secs:.0}s, {}/s",
                 human(got),
                 human(total),

@@ -241,7 +241,7 @@ impl Options {
             self.encoding = "utf-8".to_string();
         }
         if let Some(note) = encoding_note(&self.encoding)? {
-            eprintln!("note: {note}");
+            crate::tell!("note: {note}");
         }
         if self.engine.is_empty() {
             self.engine = Engine::Auto.label().to_string();

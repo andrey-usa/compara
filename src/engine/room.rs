@@ -415,9 +415,12 @@ impl ReportRoom {
         };
         let need = room.need(0, 0);
         if std::env::var_os("COMPARA_PHASES").is_some() {
-            eprintln!(
+            crate::tell!(
                 "budget floor: held {} retained {} plan {} need {need} budget {}",
-                base.held, base.retained, base.plan, room.budget
+                base.held,
+                base.retained,
+                base.plan,
+                room.budget
             );
         }
         if need <= room.budget {
@@ -480,7 +483,7 @@ impl ReportRoom {
         let lists = bytes.iter().sum::<u64>();
         let need = self.need(lists, fixed);
         if std::env::var_os("COMPARA_PHASES").is_some() {
-            eprintln!(
+            crate::tell!(
                 "report room: without {} join {} counted {lists} fixed {fixed} rows {:?} need {need} budget {}",
                 self.without(self.budget),
                 self.join,

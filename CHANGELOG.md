@@ -229,7 +229,9 @@ All notable changes to this project are documented here. The format follows
 - A standard output that cannot be written, on a full disk or past a file size
   limit, is told as that by every command, in exit 2 with what to do:
   "internal: failed printing to stdout" was said, in exit 101, of all but
-  `-o -` and `--json -`.
+  `-o -` and `--json -`. A standard error that cannot be written loses its
+  notes and nothing else: the answer and the exit code are those of any other
+  run, where a run with something to say there ended in exit 101.
 - Standard input that a file size limit or a disk quota stops on its way to
   `TMPDIR` is told as that, with the directory and what to do, where it was
   "cannot read standard input"; so are a download, a part of a directory and

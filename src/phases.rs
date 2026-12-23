@@ -39,7 +39,7 @@ impl Phases {
     /// caller.
     pub fn detail(&self, line: &str) {
         if self.on {
-            eprintln!("    {}{line}", self.tag);
+            crate::tell!("    {}{line}", self.tag);
         }
     }
 
@@ -47,7 +47,7 @@ impl Phases {
         let now = Instant::now();
         if self.on {
             let name = format!("{}{}", self.tag, what);
-            eprintln!("  {:<26} {:7.3}s", name, (now - self.last).as_secs_f64());
+            crate::tell!("  {:<26} {:7.3}s", name, (now - self.last).as_secs_f64());
         }
         self.last = now;
     }

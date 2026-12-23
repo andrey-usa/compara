@@ -8,9 +8,9 @@
 //! Exit codes: 0 identical, 1 differences found, 2 error, 3 duplicate keys (only
 //! with `--fail-on-dups`). That makes it a drop-in CI or pipeline gate.
 
-// They panic where standard output takes no more, a full disk: `say!` fails
-// the command instead.
-#![deny(clippy::print_stdout)]
+// They panic where the output takes no more, a full disk: `say!` fails the
+// command instead, and `tell!` drops the line.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 
 use std::fs;
 use std::io::Write;
@@ -22,7 +22,7 @@ use compara::error::{Error, Result};
 #[global_allocator]
 static ALLOCATOR: compara::hugepages::HugePages = compara::hugepages::HugePages;
 use compara::source::{Source, Want};
-use compara::{Options, parse_list, profiles};
+use compara::{Options, parse_list, profiles, tell};
 
 /// The agent skill: what an agent reads to use compara (`compara skill`).
 const SKILL_MD: &str = include_str!("../skills/compara/SKILL.md");
@@ -259,7 +259,7 @@ fn main() -> ExitCode {
 
 fn run(args: &[String]) -> u8 {
     let Some(command) = args.first() else {
-        eprint!("{USAGE}");
+        tell!("{}", USAGE.trim_end());
         return 2;
     };
     let done = match command.as_str() {
@@ -280,7 +280,7 @@ fn run(args: &[String]) -> u8 {
             } else {
                 String::new()
             };
-            eprintln!(
+            tell!(
                 "error: unknown command {shown:?}{hint}; the commands are compare, columns, \
                  head, env, skill and version (compara --help)"
             );
@@ -289,13 +289,8 @@ fn run(args: &[String]) -> u8 {
     };
     done.unwrap_or_else(|e| {
         // An output written in place that the failure cut short is named,
-        // since what is left there can look complete. Not `eprintln!`, which
-        // panics: standard error can be the same full file (`> log 2>&1`).
-        let _ = writeln!(
-            std::io::stderr(),
-            "error: {e}{}",
-            compara::output::incomplete_note()
-        );
+        // since what is left there can look complete.
+        tell!("error: {e}{}", compara::output::incomplete_note());
         2
     })
 }
@@ -639,7 +634,7 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
             } else {
                 "only for a pair whose index does not fit the memory limit"
             };
-            eprintln!(
+            tell!(
                 "note: every engine gives the same answer, and the default (turbo) is the \
                  fastest: leave --engine out here ({why}); {engine} is {role}"
             );
@@ -667,9 +662,9 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
         })
         .transpose()?;
     if std::env::var_os("COMPARA_PHASES").is_some() {
-        eprintln!("{}", arenas.describe());
+        tell!("{}", arenas.describe());
         if let Some(line) = compara::memory::describe_write_behind() {
-            eprintln!("{line}");
+            tell!("{line}");
         }
     }
 
@@ -679,7 +674,7 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
     }
     for (side, source) in [("A", &a), ("B", &b)] {
         for step in source.steps() {
-            eprintln!("{side} {}: {step}", source.spec());
+            tell!("{side} {}: {step}", source.spec());
         }
     }
 
@@ -767,7 +762,7 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
             .any(|n| args.get(n, None).is_some());
     for text in std::iter::once(line).chain(report_line) {
         if json_to_stdout || report_to_stdout {
-            eprintln!("{text}");
+            tell!("{text}");
         } else {
             // The run's files are on their names by now, where a run that
             // fails before this leaves none.
@@ -796,7 +791,7 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
             if left.len() > 12 {
                 list.push_str(&format!(", … ({} in all)", left.len()));
             }
-            eprintln!(
+            tell!(
                 "note: {} only in {side}, not compared: {list}",
                 if left.len() == 1 { "column" } else { "columns" }
             );
@@ -805,7 +800,7 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
 
     if args.flag("fail-on-dups") && (c.a_dup_keys > 0 || c.b_dup_keys > 0) {
         // Exit 3 says nothing on its own: name the option that chose it.
-        eprintln!(
+        tell!(
             "exit 3 (--fail-on-dups): duplicate keys, A {}, B {}",
             comma(c.a_dup_keys),
             comma(c.b_dup_keys)
@@ -1171,7 +1166,7 @@ fn report_peak_rss() {
         if let Some(rest) = line.strip_prefix("VmHWM:") {
             let kb: String = rest.chars().filter(char::is_ascii_digit).collect();
             if !kb.is_empty() {
-                let _ = writeln!(std::io::stderr(), "PEAK_RSS_KB {kb}");
+                tell!("PEAK_RSS_KB {kb}");
             }
             return;
         }
@@ -1201,13 +1196,13 @@ fn cmd_columns(argv: &[String]) -> Result<u8> {
     }
     // To stderr so the names on stdout stay pipeable on their own.
     match shape.rows {
-        Some(rows) => eprintln!(
+        Some(rows) => tell!(
             "{}: {} columns, {} rows",
             shape.format,
             shape.columns.len(),
             thousands(rows)
         ),
-        None => eprintln!(
+        None => tell!(
             "{}: {} columns (row count needs a full read)",
             shape.format,
             shape.columns.len()
@@ -1274,7 +1269,7 @@ fn apply_read_options(args: &Args, opt: &mut Options) -> Result<()> {
     if let Some(v) = args.get("encoding", None) {
         opt.encoding = v.to_string();
         if let Some(note) = compara::options::encoding_note(v)? {
-            eprintln!("note: {note}");
+            tell!("note: {note}");
         }
     }
     Ok(())
@@ -1316,7 +1311,7 @@ fn delimiter_note(source: &Source, opt: &Options) {
     } else {
         source.spec()
     };
-    eprintln!(
+    tell!(
         "note: --delimiter {d:?} is not in {name}'s header, so each row reads as one column{has}"
     );
 }

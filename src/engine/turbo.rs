@@ -4975,10 +4975,12 @@ fn join_tail(
         .unwrap_or(0)
     };
     if std::env::var_os("COMPARA_PHASES").is_some() {
-        eprintln!(
+        crate::tell!(
             "join held: {joined} (A picks {a_picks} keys {a_held_keys}, \
              B picks {b_picks} keys {b_held_keys}, merges {} {} {})",
-            added.keys_most, changed.keys_most, removed.keys_most
+            added.keys_most,
+            changed.keys_most,
+            removed.keys_most
         );
     }
     let mut matched = 0i64;

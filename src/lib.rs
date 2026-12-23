@@ -21,6 +21,10 @@
 //! for byte with the Python, TypeScript, Java and Go implementations of this
 //! tool, so a report from any of them is interchangeable.
 
+// It panics where standard error takes no more, a full disk: `tell!` drops the
+// line. The tests' own notes may.
+#![cfg_attr(not(test), deny(clippy::print_stderr))]
+
 pub mod alloc;
 pub(crate) mod buffered;
 pub mod columns;
@@ -45,6 +49,7 @@ pub mod report;
 pub mod rowstore;
 pub mod sections;
 pub mod source;
+pub mod stderr;
 
 pub use contract::{CellDiff, ColumnStat, CompareResult, Counts, Section, Val};
 pub use engine::compare;
