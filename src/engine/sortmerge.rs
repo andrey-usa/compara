@@ -2832,6 +2832,12 @@ impl Capped {
         self.rows.cell(r, i)
     }
 
+    /// The text of held row `r`'s cells, end to end, as [`Capped::cell`] has
+    /// them.
+    pub(crate) fn text_of(&self, r: usize) -> &str {
+        self.rows.text_of(r)
+    }
+
     /// `more`'s rows held after this list's, in their order: the lists of
     /// parts of one list, made apart and put end to end.
     pub(crate) fn append(&mut self, more: &Capped) -> Result<()> {

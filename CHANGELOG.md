@@ -16,6 +16,9 @@ All notable changes to this project are documented here. The format follows
   compressed column are read too, and booleans stored as runs, as pyarrow
   stores them in these pages. The delta encodings still go to `turbo`. The
   answers are the same.
+- `turbo` formats the export's `added.csv` and `removed.csv` on the threads, as
+  it does `changed.csv`, and no longer starts them anew for every block of
+  rows of the three files. The files are the same.
 
 ### Fixed
 

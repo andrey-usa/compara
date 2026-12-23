@@ -36,6 +36,7 @@
 pub(crate) mod codec;
 mod encoding;
 mod field;
+mod in_order;
 pub(crate) mod parquet;
 mod slab;
 mod text;
@@ -43,11 +44,13 @@ mod thrift;
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use field::{ABSENT, Field, MAX_FIELD_LEN, TOO_LONG, count_byte, count_lines, next_of1};
+use in_order::{Most, made_in_order};
 use slab::{
     Dialect, Slab, cell_text, display_text, push_checked, same_bytes, text_into_checked,
     text_of_checked,
@@ -72,9 +75,7 @@ use crate::options::{Engine, Options};
 use crate::parallel;
 use crate::phases::Phases;
 use crate::rowstore::Packed;
-use crate::sections::{
-    ExportDir, changed_headers, csv_record, packed_result, row_headers, write_rows,
-};
+use crate::sections::{ExportDir, changed_headers, csv_record, packed_result, row_headers};
 
 /// Below this there is nothing to divide: finding the chunk boundaries would
 /// cost more than the parsing it splits.
@@ -5095,7 +5096,7 @@ fn join_tail(
     changed_rows = changed_rows.in_key_order(key_size)?;
 
     phases.mark("  sorts (serial)");
-    // With an export the changed rows are written from here, a block at a
+    // With an export the changed rows are written from here, a few runs at a
     // time in key order, and only the report's share of them is kept.
     if exporting {
         changed_rows = export_changed(
@@ -5123,7 +5124,7 @@ fn join_tail(
         let dir = ExportDir::of(opt)?;
         let cols = row_headers(&opt.key, compared)?;
         for (name, list) in [("added.csv", &added_rows), ("removed.csv", &removed_rows)] {
-            write_rows(&dir, name, &cols, 0..list.len(), |r, i| list.cell(r, i))?;
+            export_list(&dir, name, &cols, list, threads)?;
         }
     }
     removed_rows.set_total(removed.total);
@@ -5262,68 +5263,26 @@ struct ExportSides<'x> {
     compared: &'x [String],
 }
 
-/// Rows decoded and written per block of the changed-row export. A block is
-/// the only place the export holds row text, so its memory does not grow with
-/// the number of changed rows.
-const EXPORT_BLOCK: usize = 1 << 14;
+/// The most rows of an export file made and not yet written ([`made_in_order`]):
+/// the only place the export holds rows as written, so its memory does not
+/// grow with the number of rows.
+const EXPORT_ROWS: usize = 1 << 14;
 
-/// What a block of the changed-row export holds under a stated budget
-/// ([`report_base`]), whatever its rows are: a block takes rows until their
-/// text ([`pair_text`]) is a quarter of it. Its parts' bytes grow by
-/// doubling, three times their text at the most while the last doubling is
-/// copied. The block does not grow with the budget.
+/// What those rows hold under a stated budget ([`report_base`]), whatever they
+/// are: their text ([`pair_text`]) is a quarter of it at the most
+/// ([`EXPORT_TEXT`]). Their bytes grow by doubling, three times their text
+/// at the most while the last doubling is copied. It does not grow with the
+/// budget. Counted in rows of so many cells instead, rows of 20 cells of 500
+/// bytes took 60 MB under a 14 MB budget.
 const EXPORT_BLOCK_BYTES: usize = 4 << 20;
 
-/// What a row whose text alone passes a block's holds, in times its text: it
-/// is written in a block of its own, decoded into a buffer that doubles and
-/// from there into its part's bytes, which do too. Measured 3.8 times with a
-/// pair of rows of 8 MB.
+/// The most text of the rows made and not yet written, where it is bounded.
+const EXPORT_TEXT: usize = EXPORT_BLOCK_BYTES / 4;
+
+/// What a row whose text alone passes that holds, in times its text: it is
+/// made alone, decoded into a buffer that doubles and from there into its
+/// run's bytes, which do too. Measured 3.8 times with a pair of rows of 8 MB.
 const EXPORT_ROW_TIMES: usize = 4;
-
-/// How many of `items` the next block of the changed-row export takes, their
-/// text and the longest one's: [`EXPORT_BLOCK`] rows, or under a stated budget as many as a
-/// quarter of [`EXPORT_BLOCK_BYTES`] holds by `text`, and one at least.
-/// Counted in rows of so many cells instead, a block of rows of 20 cells of
-/// 500 bytes took 60 MB under a 14 MB budget.
-fn export_block<T>(
-    items: &[T],
-    opt: &Options,
-    text: impl Fn(&T) -> usize,
-) -> (usize, usize, usize) {
-    let most = items.len().min(EXPORT_BLOCK);
-    if crate::memory::stated(opt.memory).is_none() {
-        return (most, 0, 0);
-    }
-    let (mut rows, mut bytes, mut longest) = (0, 0usize, 0);
-    for item in &items[..most] {
-        let row = text(item);
-        let with = bytes.saturating_add(row);
-        if rows > 0 && with > EXPORT_BLOCK_BYTES / 4 {
-            break;
-        }
-        (rows, bytes, longest) = (rows + 1, with, longest.max(row));
-    }
-    (rows, bytes, longest)
-}
-
-/// The fewest rows a thread decodes of a block of the changed-row export: a
-/// block a budget keeps small is still decoded on every thread, where a split
-/// of 4,096 rows a thread left it on one.
-const EXPORT_PART_LEAST: usize = 512;
-
-/// The least text a thread decodes of a block of fewer rows than
-/// [`EXPORT_PART_LEAST`] a thread: a budget's block of long rows is few.
-const EXPORT_PART_TEXT: usize = 128 << 10;
-
-/// The rows each thread decodes of a block of `rows` rows of the changed-row
-/// export, `text` bytes of them under a stated budget: the block split evenly
-/// over the threads, no part under [`EXPORT_PART_LEAST`] rows and
-/// [`EXPORT_PART_TEXT`] both unless the block is.
-fn export_part(rows: usize, text: usize, threads: usize) -> usize {
-    let parts = rows.div_ceil(EXPORT_PART_LEAST);
-    let parts = parts.max(text / EXPORT_PART_TEXT).min(threads).max(1);
-    rows.div_ceil(parts).max(1)
-}
 
 /// The text row `row` of `side` takes: as its file lays it out, or the bytes
 /// of a Parquet row's cells.
@@ -5339,10 +5298,10 @@ fn row_text(side: &Side, idx: &RowIndex, row: i32) -> usize {
     }
 }
 
-/// What a changed row weighs in a block of the export ([`export_block`]): the
+/// What a changed row weighs in the export ([`EXPORT_TEXT`]): the
 /// text of its two rows, a comma or a line feed for each of its cells as
-/// written, and the span of each of its key's cells, which are decoded in
-/// blocks first.
+/// written, and the span of each of its key's cells, which are decoded
+/// first.
 fn pair_text(sides: &ExportSides, p: &Pick, key_size: usize, nc: usize) -> usize {
     row_text(sides.a, sides.ai, p.row)
         + row_text(sides.b, sides.bi, p.mate)
@@ -5444,9 +5403,11 @@ fn changed_keys_held(rows: u64, cells: u64, bytes: u64) -> u64 {
 ///
 /// The file is in key order, so the picks are ordered first from a compact
 /// copy of their keys (the bytes of every key in one buffer, not a `String`
-/// per cell; [`key_order`]). Then each block of the order is decoded and
-/// formatted on all threads, written in order, and dropped. Returns the report's share of the rows: the first `max_rows + 1`
-/// in key order, packed, which is what the report keeps of an uncapped list.
+/// per cell; [`key_order`]). Then the rows are decoded and formatted on all
+/// threads, a run at a time, each run written in order and dropped
+/// ([`made_in_order`]). Returns the report's share of the rows: the first
+/// `max_rows + 1` in key order, packed, which is what the report keeps of an
+/// uncapped list.
 fn export_changed(
     picks: &[Pick],
     sides: ExportSides,
@@ -5457,13 +5418,7 @@ fn export_changed(
 ) -> Result<ReportList> {
     let dir = ExportDir::of(opt)?;
     let both = changed_headers(&opt.key, sides.compared)?;
-    let path = dir.path("changed.csv");
-    // The header through the writer every export file is opened with; the
-    // rows go to the file as bytes the threads formatted (`csv_record`).
-    let mut out = dir
-        .file("changed.csv", &both)?
-        .into_inner()
-        .map_err(|e| crate::output::write_failed(&path, e.error()))?;
+    let mut out = ExportFile::open(&dir, "changed.csv", &both)?;
     let (key_size, nc) = (ctx.key_size, ctx.nc);
 
     // The keys, in pick order: one buffer, and per key column where the
@@ -5473,24 +5428,25 @@ fn export_changed(
     let mut bytes: Vec<u8> = Vec::new();
     let mut ends: Vec<u64> = alloc::sized(picks.len() * key_size, "the changed keys")?;
     let weigh = |p: &Pick| pair_text(&sides, p, key_size, nc);
-    let (mut left, mut longest) = (picks, 0usize);
-    while !left.is_empty() {
-        let (rows, text, row) = export_block(left, opt, weigh);
-        longest = longest.max(row);
-        let (block, rest) = left.split_at(rows);
-        left = rest;
-        let slices: Vec<&[Pick]> = block.chunks(export_part(rows, text, threads)).collect();
-        let keys = in_parallel(slices.len(), |p| -> Result<RowText> {
-            let mut text = RowText::default();
-            for pick in slices[p] {
-                text.push_key(sides.a, sides.ai, pick.row, key_size, opt)?;
-            }
-            Ok(text)
-        })?
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
-        for key in &keys {
-            for v in key.cells(0, key.cells.len()) {
+    let most = Most {
+        rows: EXPORT_ROWS,
+        text: crate::memory::stated(opt.memory).map(|_| EXPORT_TEXT),
+    };
+    let keys_of = |rows: Range<usize>| -> Result<RowText> {
+        let mut text = RowText::default();
+        for pick in &picks[rows] {
+            text.push_key(sides.a, sides.ai, pick.row, key_size, opt)?;
+        }
+        Ok(text)
+    };
+    let longest = made_in_order(
+        picks.len(),
+        most,
+        threads,
+        |r| weigh(&picks[r]),
+        keys_of,
+        |keys| {
+            for v in keys.cells(0, keys.cells.len()) {
                 match v {
                     None => ends.push(bytes.len() as u64 | ABSENT_KEY),
                     Some(s) => {
@@ -5500,15 +5456,16 @@ fn export_changed(
                     }
                 }
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
     if let Some(room) = room {
         room.hold(changed_keys_held(
             picks.len() as u64,
             key_size as u64,
             bytes.len() as u64,
         ));
-        // A row a block's room does not hold takes a block of its own.
+        // A row that room does not hold is made alone.
         room.hold(
             longest
                 .saturating_mul(EXPORT_ROW_TIMES)
@@ -5535,20 +5492,16 @@ fn export_changed(
         0
     };
     let mut shown_rows = ReportList::changed(opt.max_rows, key_size).within(room);
-    // A block's picks, reused. A block of them is 256 KB, past
-    // what the reserve covers: collected afresh for each block, the list
-    // aborted the export of the 200,000-row pair under a heap limit
-    // ("memory allocation of 262144 bytes failed").
-    let mut items: Vec<(usize, Pick)> = Vec::new();
     // An exported row is A's key, then each compared column's two sides.
     let a_width = sides.a.width;
-    // Each thread formats its rows as the file's own bytes, so what is left
-    // in order is their copy to the file.
-    let part = |slice: &[(usize, Pick)]| -> Result<(Vec<u8>, ReportList)> {
+    let listed = if over { report_rows } else { usize::MAX };
+    let words = &order.words[..order.words.len().min(listed)];
+    let part = |run: Range<usize>| -> Result<(Vec<u8>, ReportList)> {
         let mut rows = Vec::new();
         let mut shown = ReportList::changed(opt.max_rows, key_size).within(room);
         let mut text = RowText::default();
-        for &(pos, p) in slice {
+        for pos in run {
+            let p = pick_of(words[pos]);
             if !over {
                 text.clear();
                 text.push_side(sides.a, sides.ai, sides.kept, true, p.row, opt)?;
@@ -5556,7 +5509,7 @@ fn export_changed(
                 let cells = (0..key_size).map(|i| text.cell(i)).chain(
                     (key_size..key_size + nc).flat_map(|i| [text.cell(i), text.cell(a_width + i)]),
                 );
-                csv_record(&mut rows, cells, "an exported row")?;
+                csv_record(&mut rows, &text.text, cells, "an exported row")?;
             }
             if pos < report_rows {
                 let pair = [(sides.a, sides.ai), (sides.b, sides.bi)];
@@ -5566,33 +5519,100 @@ fn export_changed(
         }
         Ok((rows, shown))
     };
-    let listed = if over { report_rows } else { usize::MAX };
-    let words = &order.words[..order.words.len().min(listed)];
-    let mut at = 0usize;
-    while at < words.len() {
-        let left = &words[at..];
-        let (rows, text, _) = export_block(left, opt, |&w| weigh(&pick_of(w)));
-        items.clear();
-        alloc::room(&mut items, rows, "a block of changed rows")?;
-        items.extend((at..).zip(left[..rows].iter().map(|&w| pick_of(w))));
-        let slices: Vec<&[(usize, Pick)]> =
-            items.chunks(export_part(rows, text, threads)).collect();
-        // Nothing of a block is written before all of it is decoded, and the
-        // first refusal in block order is the one reported.
-        let done = in_parallel(slices.len(), |p| part(slices[p]))?
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-        for (rows, part_shown) in &done {
-            out.write_all(rows).map_err(|e| Error::new(e.to_string()))?;
-            shown_rows.append(part_shown)?;
-        }
-        at += rows;
-    }
+    made_in_order(
+        words.len(),
+        most,
+        threads,
+        |r| weigh(&pick_of(words[r])),
+        part,
+        |(rows, part_shown)| {
+            out.write(&rows)?;
+            shown_rows.append(&part_shown)
+        },
+    )?;
     if over {
         return Ok(shown_rows);
     }
     out.commit()?;
     Ok(shown_rows)
+}
+
+/// Writes `added.csv` or `removed.csv`: every row of `list`, in its order,
+/// formatted on `threads` threads ([`made_in_order`]).
+///
+/// The rows' text is at hand, so what is made and not yet written is bounded
+/// by it whatever the budget, and a run's bytes take their room at once. Under
+/// a stated budget [`EXPORT_BLOCK_BYTES`] covers it, the changed rows' being
+/// gone by now; a row that does not hold is counted in the list at three
+/// times its bytes ([`TURBO_ROWS_16`]) and held there once.
+fn export_list(
+    dir: &ExportDir,
+    name: &str,
+    header: &[String],
+    list: &ReportList,
+    threads: usize,
+) -> Result<()> {
+    let mut out = ExportFile::open(dir, name, header)?;
+    // A comma or a line feed for each cell beside its text.
+    let text = |r: usize| list.text_of(r).len() + header.len();
+    let part = |run: Range<usize>| -> Result<Vec<u8>> {
+        let mut rows = Vec::new();
+        // What `csv_record` asks past a row's last byte, too, and for a row
+        // alone, which may be megabytes, its quotes: grown for them, its
+        // bytes would be there twice more.
+        let mut bytes = run.clone().map(text).sum::<usize>() + 2;
+        if run.len() == 1 {
+            let quotes = list.text_of(run.start).bytes().filter(|&b| b == b'"');
+            bytes += quotes.count() + 2 * header.len();
+        }
+        alloc::room(&mut rows, bytes, "exported rows")?;
+        for r in run {
+            let cells = (0..header.len()).map(|i| list.cell(r, i));
+            csv_record(&mut rows, list.text_of(r), cells, "an exported row")?;
+        }
+        Ok(rows)
+    };
+    made_in_order(
+        list.len(),
+        Most {
+            rows: EXPORT_ROWS,
+            text: Some(EXPORT_TEXT),
+        },
+        threads,
+        text,
+        part,
+        |rows| out.write(&rows),
+    )?;
+    out.commit()
+}
+
+/// An export file whose rows are written as bytes the threads formatted
+/// ([`csv_record`]), so that what is left in order is their copy to the file;
+/// its header goes through the writer every export file is opened with.
+struct ExportFile {
+    out: crate::output::Output,
+    path: std::path::PathBuf,
+}
+
+impl ExportFile {
+    fn open(dir: &ExportDir, name: &str, header: &[String]) -> Result<Self> {
+        let path = dir.path(name);
+        let out = dir
+            .file(name, header)?
+            .into_inner()
+            .map_err(|e| crate::output::write_failed(&path, e.error()))?;
+        Ok(ExportFile { out, path })
+    }
+
+    fn write(&mut self, rows: &[u8]) -> Result<()> {
+        self.out
+            .write_all(rows)
+            .map_err(|e| crate::output::write_failed(&self.path, &e))
+    }
+
+    fn commit(self) -> Result<()> {
+        self.out.commit()
+    }
 }
 
 // ---------------------------------------------------------------------------

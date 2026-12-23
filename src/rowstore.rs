@@ -173,6 +173,12 @@ impl Packed {
         lengths.max().unwrap_or(0)
     }
 
+    /// The text of row `row`'s cells, end to end.
+    pub fn text_of(&self, row: usize) -> &str {
+        let end = self.starts.get(row + 1).copied();
+        &self.text[self.starts[row]..end.unwrap_or(self.text.len())]
+    }
+
     /// The text a row holds on average, so far.
     pub fn bytes_per_row(&self) -> usize {
         self.text.len() / self.len().max(1)

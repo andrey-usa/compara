@@ -201,23 +201,32 @@ pub fn finish_export(w: csv::Writer<Output>, path: &Path) -> Result<()> {
 /// this, so only the copy of the bytes to the file is left in order; the
 /// writer's own loop, a field at a time, was the export's longest step on
 /// one thread. Grown with a check, it refuses where a row does not fit.
+///
+/// `text` holds the text of every field, whatever else: tested at once, it
+/// says of most rows that no field is quoted, where a test of each field cost
+/// more than its copy. The fields are ten bytes on average in gen-data's rows.
 pub(crate) fn csv_record<'a>(
     out: &mut Vec<u8>,
+    text: &str,
     fields: impl Iterator<Item = Option<&'a str>>,
     what: &str,
 ) -> Result<()> {
     let start = out.len();
+    let plain = !needs_quotes(text.as_bytes());
     for (i, field) in fields.enumerate() {
         let bytes = field.unwrap_or("").as_bytes();
-        // A comma, the field, and its quotes; every byte a quote at worst.
-        crate::alloc::room(out, 2 * bytes.len() + 3, what)?;
+        // A comma and the field, and the last one's line feed.
+        crate::alloc::room(out, bytes.len() + 3, what)?;
         if i > 0 {
             out.push(b',');
         }
-        if !needs_quotes(bytes) {
+        if plain || !needs_quotes(bytes) {
             out.extend_from_slice(bytes);
             continue;
         }
+        // The quotes about it and a second for each in it, as well.
+        let quotes = bytes.iter().filter(|&&b| b == b'"').count();
+        crate::alloc::room(out, bytes.len() + quotes + 3, what)?;
         out.push(b'"');
         let mut rest = bytes;
         while let Some(q) = rest.iter().position(|&b| b == b'"') {
@@ -328,7 +337,8 @@ mod tests {
 
     fn by_record(fields: &[Option<&str>]) -> Vec<u8> {
         let mut out = b"before".to_vec();
-        csv_record(&mut out, fields.iter().copied(), "a test row").expect("a record");
+        let text: String = fields.iter().flatten().copied().collect();
+        csv_record(&mut out, &text, fields.iter().copied(), "a test row").expect("a record");
         out.split_off(6)
     }
 
