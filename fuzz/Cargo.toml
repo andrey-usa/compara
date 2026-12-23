@@ -27,6 +27,11 @@ path = "fuzz_targets/delta_log.rs"
 test = false
 doc = false
 [[bin]]
+name = "delta_checkpoint"
+path = "fuzz_targets/delta_checkpoint.rs"
+test = false
+doc = false
+[[bin]]
 name = "profiles"
 path = "fuzz_targets/profiles.rs"
 test = false

@@ -39,6 +39,8 @@ jobs:
             seeds: parquet
           - target: delta_log
             seeds: none
+          - target: delta_checkpoint
+            seeds: checkpoint
           - target: profiles
             seeds: toml
           - target: compressed_compare
@@ -81,6 +83,7 @@ jobs:
           mkdir -p "corpus/$TARGET" artifacts
           case "$SEEDS" in
             text) cp ../tests/fixtures/formats/*.csv ../tests/fixtures/formats/*.tsv ../tests/fixtures/formats/*.ndjson "corpus/$TARGET/" 2>/dev/null || true ;;
+            checkpoint) cp ../tests/fixtures/delta/*.parquet "corpus/$TARGET/" ;;
             toml) cp ../compara.example.toml "corpus/$TARGET/" ;;
             compressed)
               # A first byte that says how the rest is compressed (Shape in
