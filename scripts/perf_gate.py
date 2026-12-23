@@ -76,7 +76,8 @@ own spread and 1.5% of room.
 The spreads are cachegrind's: under --counter perf, whose spread is not
 measured, and for a row not listed, --max-growth holds. What would move a
 count from run to run is fixed for the run (FIXED): the hash keys, and the
-size from which the C library maps a buffer. sortmerge's batch is made small
+size from which the C library maps a buffer. The caller's environment is
+left out but for what a run needs (KEPT). sortmerge's batch is made small
 (COMPARA_SORTMERGE_BATCH_BYTES, 4 MiB) so that both sizes take its spill
 and merge path: at its default batch the small file is sorted in memory
 and the large one spilled, a step in cost per row that is not a
@@ -169,10 +170,22 @@ FIXED = {"COMPARA_HASH_SEED": "1", "COMPARA_SORTMERGE_BATCH_BYTES": str(4 << 20)
 # sized before it is filled shows in time and memory, and little here.
 
 
+# A look for a variable walks the whole environment, and a build that looks
+# once a page counts the machine's own variables: v0.10.0 on `parts Parquet`
+# is 399 million instructions in an empty environment, 431 million on a CI
+# runner and 694 million under a shell of 12 KB of variables, which hides a
+# cost of the head's or makes up a gain.
+KEPT = ("PATH", "HOME", "TMPDIR", "LD_LIBRARY_PATH")
+
+
+def environment(env):
+    return {**{k: os.environ[k] for k in KEPT if k in os.environ}, **FIXED, **env}
+
+
 def count(counter, binary, files, args, env):
     cmd = [sys.executable, os.path.join(HERE, "icount.py"), "--json", "--counter", counter, "--"]
     cmd += [binary, "compare", *files, *args]
-    p = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, **FIXED, **env})
+    p = subprocess.run(cmd, capture_output=True, text=True, env=environment(env))
     if p.returncode == 77:
         return None
     # compare exits 1 when the files differ, which these do.

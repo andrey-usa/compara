@@ -134,6 +134,10 @@ class Gate(unittest.TestCase):
         base = self.costs("base.txt", "report HTML turbo | 3% | why")
         self.assertEqual(self.gate({}, "--costs", self.costs("head.txt"), "--base-costs", base)[0], 0)
 
+    def test_a_count_leaves_out_the_caller_s_variables(self):
+        with mock.patch.dict(os.environ, {"PATH": "/bin", "COMPARA_THREADS": "3", "FILLER": "x" * 9999}, clear=True):
+            self.assertEqual(perf_gate.environment({"COMPARA_MEMORY": "24M"}), {"PATH": "/bin", "COMPARA_MEMORY": "24M", **perf_gate.FIXED})
+
 
 if __name__ == "__main__":
     unittest.main()
