@@ -68,7 +68,9 @@ use crate::contract::{Cell, Counts, EngineResult, Section, Val};
 use crate::engine::Stage;
 use crate::engine::key_order::KeyOrder;
 use crate::engine::room::{self, ReportRoom, TURBO_ROWS_16};
-use crate::engine::sortmerge::{ADDED, Capped as ReportList, PackedReport, REMOVED, RowList};
+use crate::engine::sortmerge::{
+    ADDED, Capped as ReportList, Filling, PackedReport, REMOVED, RowList,
+};
 use crate::error::{Error, Result};
 use crate::keyhash;
 use crate::least::{self, Gate, Least};
@@ -5050,6 +5052,7 @@ fn join_tail(
     let mut removed_rows = pack_rows(
         keep_removed,
         threads,
+        opt,
         || ReportList::new(cap, exporting, REMOVED, a.width).within(room),
         |p, list, text| {
             text.clear();
@@ -5060,6 +5063,7 @@ fn join_tail(
     let mut added_rows = pack_rows(
         keep_added,
         threads,
+        opt,
         || ReportList::new(cap, exporting, ADDED, b.width).within(room),
         |p, list, text| {
             text.clear();
@@ -5083,6 +5087,7 @@ fn join_tail(
         pack_rows(
             keep_changed,
             threads,
+            opt,
             || ReportList::changed(cap, key_size).within(room),
             |p, list, text| {
                 text.changed([(a, ai), (b, bi)], kept, p, key_size, &ctx.typed, opt)?;
@@ -5117,8 +5122,7 @@ fn join_tail(
             opt,
             threads,
             room,
-        )?
-        .into();
+        )?;
         // Before a file is written from the lists, which hold no more rows
         // once the budget is passed.
         if let Some(room) = room {
@@ -5223,36 +5227,50 @@ fn report_base(
     }
 }
 
+/// Whether the run's memory is bounded, by a stated budget or a heap limit.
+fn tight(opt: &Options) -> bool {
+    crate::memory::stated(opt.memory).is_some() || crate::memory::heap_limit().is_some()
+}
+
 /// Decodes `items`' rows into one list across `threads` threads, in `items`'
 /// order: each thread fills a packed list of its own (`new`) with a run of
 /// them (`each`), and those stay apart, one after another ([`RowList`]). The
 /// lists are uneven -- fifty thousand rows against ten -- so each is split,
 /// not dealt out whole.
-fn pack_rows<T, N, F>(items: &[T], threads: usize, new: N, each: F) -> Result<RowList>
+fn pack_rows<T, N, F>(
+    items: &[T],
+    threads: usize,
+    opt: &Options,
+    new: N,
+    each: F,
+) -> Result<RowList>
 where
     T: Sync,
     N: Fn() -> ReportList + Sync,
     F: Fn(&T, &mut ReportList, &mut RowText) -> Result<()> + Sync,
 {
-    let one = |slice: &[T]| -> Result<ReportList> {
-        let mut list = new();
+    let tight = tight(opt);
+    let one = |slice: &[T]| -> Result<Vec<ReportList>> {
+        let mut lists = Filling::new(slice.len(), tight, &new);
         let mut text = RowText::default();
         for item in slice {
-            each(item, &mut list, &mut text)?;
+            each(item, lists.list()?, &mut text)?;
         }
-        Ok(list)
+        lists.done()
     };
     let parts = threads.clamp(1, items.len().div_ceil(1 << 12).max(1));
     if parts <= 1 {
-        return Ok(one(items)?.into());
+        return RowList::of(one(items)?);
     }
     let chunk = items.len().div_ceil(parts);
     let slices: Vec<&[T]> = items.chunks(chunk).collect();
     let made = in_parallel(slices.len(), |p| one(slices[p]))?;
-    let mut lists = alloc::sized(made.len(), "the list of the threads' rows")?;
+    let mut lists = Vec::new();
     // The first refusal is the one reported.
-    for list in made {
-        lists.push(list?);
+    for part in made {
+        let part = part?;
+        alloc::room(&mut lists, part.len(), "the list of the threads' rows")?;
+        lists.extend(part);
     }
     RowList::of(lists)
 }
@@ -5360,7 +5378,7 @@ fn export_changed(
     opt: &Options,
     threads: usize,
     room: Option<&std::sync::Arc<ReportRoom>>,
-) -> Result<ReportList> {
+) -> Result<RowList> {
     let dir = ExportDir::of(opt)?;
     let both = changed_headers(&opt.key, sides.compared)?;
     let mut out = ExportFile::open(&dir, "changed.csv", &both)?;
@@ -5438,7 +5456,9 @@ fn export_changed(
     } else {
         0
     };
-    let mut shown_rows = ReportList::changed(opt.max_rows, key_size).within(room);
+    let mut shown_rows = Filling::new(picks.len().min(report_rows), tight(opt), || {
+        ReportList::changed(opt.max_rows, key_size).within(room)
+    });
     // An exported row is A's key, then each compared column's two sides.
     let a_width = sides.a.width;
     let listed = picks.len().min(if over { report_rows } else { usize::MAX });
@@ -5476,10 +5496,10 @@ fn export_changed(
             shown_rows.append(&part_shown)
         },
     )?;
-    if over {
-        return Ok(shown_rows);
+    let shown_rows = RowList::of(shown_rows.done()?)?;
+    if !over {
+        out.commit()?;
     }
-    out.commit()?;
     Ok(shown_rows)
 }
 

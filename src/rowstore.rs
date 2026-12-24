@@ -62,6 +62,13 @@ fn grow<T>(v: &mut Vec<T>, extra: usize) -> bool {
     beside_promises(to, || v.try_reserve(extra).is_ok())
 }
 
+/// Gives back `v`'s room past what it holds, where that is worth a call.
+pub(crate) fn fit<T>(v: &mut Vec<T>) {
+    if v.capacity() - v.len() > v.len() / 32 {
+        v.shrink_to_fit();
+    }
+}
+
 impl Packed {
     pub fn new(width: usize) -> Self {
         Packed {
@@ -157,6 +164,15 @@ impl Packed {
     /// its last row would otherwise double to twice that.
     pub fn bound_text(&mut self, most: usize) {
         self.text_most = most;
+    }
+
+    /// Gives back the room past what it holds, where that is worth a call.
+    pub(crate) fn fit(&mut self) {
+        if self.text.capacity() - self.text.len() > self.text.len() / 32 {
+            self.text.shrink_to_fit();
+        }
+        fit(&mut self.ends);
+        fit(&mut self.starts);
     }
 
     /// Whether `text` more bytes fit the room the text has.

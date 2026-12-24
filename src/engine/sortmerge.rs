@@ -38,7 +38,7 @@ use crate::error::{Error, Result};
 use crate::options::Options;
 use crate::phases::Phases;
 use crate::report::{Checked, PackedRow, PayloadHead, ReportSections, Rows};
-use crate::rowstore::{Joined, Packed};
+use crate::rowstore::{Joined, Packed, fit};
 use crate::sections::{ExportDir, assemble, changed_headers, finish_export, row_headers};
 use crate::source::WorkDir;
 
@@ -2878,6 +2878,26 @@ impl Capped {
         let _ = self.columns.try_reserve_exact(cells);
     }
 
+    /// Room for about `bytes` of rows like those `other` holds, as far as the
+    /// allocator will.
+    fn reserve_like(&mut self, other: &Capped, bytes: usize) {
+        let share = bytes as f64 / other.held().max(1) as f64;
+        let of = |n: usize| (n as f64 * share) as usize + 1;
+        self.reserve(of(other.rows.len()), of(other.rows.bytes_text()));
+        if self.changed {
+            self.reserve_diffs(of(other.columns.len()), of(other.diffs.bytes_text()));
+            let _ = self.diff_ends.try_reserve_exact(of(other.rows.len()));
+        }
+    }
+
+    /// Gives back the room its rows did not take.
+    fn fit(&mut self) {
+        self.rows.fit();
+        self.diffs.fit();
+        fit(&mut self.columns);
+        fit(&mut self.diff_ends);
+    }
+
     /// How many rows the list had in all, for a list whose rows were held
     /// rather than pushed: the report says it was truncated by this.
     pub(crate) fn set_total(&mut self, total: i64) {
@@ -2889,22 +2909,17 @@ impl Capped {
         self.rows.len()
     }
 
-    /// `more`'s rows held after this list's, in their order: the lists of
-    /// parts of one list, made apart and put end to end.
-    pub(crate) fn append(&mut self, more: &Capped) -> Result<()> {
-        let width = self.rows.width();
-        for r in 0..more.rows.len() {
-            self.keep(&more.rows, r)?;
-            if self.changed {
-                for d in more.diff_range(r) {
-                    let column = more.columns[d];
-                    self.hold_diff(column, more.diffs.cell(d, 0), more.diffs.cell(d, 1))?;
-                }
-                self.end_diffs()?;
+    /// `more`'s row `r` held after this list's.
+    fn append_row(&mut self, more: &Capped, r: usize) -> Result<()> {
+        debug_assert_eq!(self.rows.width(), more.rows.width());
+        self.keep(&more.rows, r)?;
+        if self.changed {
+            for d in more.diff_range(r) {
+                let column = more.columns[d];
+                self.hold_diff(column, more.diffs.cell(d, 0), more.diffs.cell(d, 1))?;
             }
+            self.end_diffs()?;
         }
-        debug_assert_eq!(width, more.rows.width());
-        self.total += more.total;
         Ok(())
     }
 
@@ -3034,6 +3049,101 @@ impl Capped {
         }
         to.room(1)?.push(b']');
         Ok(())
+    }
+}
+
+/// A list of rows as it is filled: in lists one after another, each sized
+/// before it is filled for all the rows to come, as long as those before
+/// them. One list doubled as it fills holds up to twice its rows' bytes, and
+/// three times while the block it doubles out of is moved.
+///
+/// The rows to come may be shorter than that: a list takes at most eight times
+/// what those before it hold, and a quarter under a budget or a heap limit
+/// (`tight`), where the lists take 1.4 times what they hold at the most.
+pub(crate) struct Filling<N> {
+    new: N,
+    /// The rows still to come, as far as is known.
+    rows: usize,
+    tight: bool,
+    full: Vec<Capped>,
+    /// The list being filled, ended once it holds `most` bytes.
+    list: Capped,
+    most: u64,
+    /// The least `most` is ([`FIRST_LIST`]).
+    least: u64,
+    /// The bytes the lists before it hold.
+    held: u64,
+}
+
+/// The bytes the first of a [`Filling`]'s lists holds, and the least another
+/// does.
+const FIRST_LIST: u64 = 64 << 10;
+
+impl<N: Fn() -> Capped> Filling<N> {
+    /// Lists for `rows` rows, made with `new`.
+    pub(crate) fn new(rows: usize, tight: bool, new: N) -> Self {
+        Self::from(FIRST_LIST, rows, tight, new)
+    }
+
+    fn from(least: u64, rows: usize, tight: bool, new: N) -> Self {
+        Filling {
+            list: new(),
+            new,
+            rows,
+            tight,
+            full: Vec::new(),
+            most: least,
+            least,
+            held: 0,
+        }
+    }
+
+    /// The list to hold the next row in.
+    #[inline]
+    pub(crate) fn list(&mut self) -> Result<&mut Capped> {
+        if self.list.held() >= self.most {
+            self.next()?;
+        }
+        Ok(&mut self.list)
+    }
+
+    /// `more`'s rows held after these, in their order.
+    pub(crate) fn append(&mut self, more: &Capped) -> Result<()> {
+        for r in 0..more.len() {
+            self.list()?.append_row(more, r)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn next(&mut self) -> Result<()> {
+        self.list.fit();
+        let (rows, held) = (self.list.len(), self.list.held());
+        self.held += held;
+        self.rows = self.rows.saturating_sub(rows);
+        let to_come = self.rows as f64 * (held as f64 / rows.max(1) as f64);
+        let most = if self.tight {
+            self.held / 4
+        } else {
+            self.held.saturating_mul(8)
+        };
+        self.most = most.min(to_come as u64).max(self.least);
+        let mut list = (self.new)();
+        // A sixteenth more, for rows whose text and cells are not in the
+        // proportion those before them were in.
+        list.reserve_like(&self.list, (self.most + self.most / 16) as usize);
+        crate::alloc::room(&mut self.full, 1, "the threads' lists of rows")?;
+        self.full.push(std::mem::replace(&mut self.list, list));
+        Ok(())
+    }
+
+    /// The lists, at least one, in the order of their rows.
+    pub(crate) fn done(mut self) -> Result<Vec<Capped>> {
+        self.list.fit();
+        crate::alloc::room(&mut self.full, 1, "the threads' lists of rows")?;
+        self.full.push(self.list);
+        Ok(self.full)
     }
 }
 
@@ -3612,21 +3722,25 @@ mod tests {
                         row
                     })
                     .collect();
-                let one = |parts: &[Capped], mut all: Capped| {
+                // Put end to end, in one list and in lists of a few rows.
+                let again = |parts: &[Capped], least, new: &dyn Fn() -> Capped| {
+                    let mut all = Filling::from(least, usize::MAX, true, new);
                     for part in parts {
                         all.append(part).unwrap();
                     }
-                    RowList::from(all)
+                    let lists = all.done().unwrap();
+                    assert_eq!(lists.len() > 1, least == 64);
+                    RowList::of(lists).unwrap()
                 };
-                let appended = one(&added, Capped::new(1000, false, ADDED, 4));
+                let new_added = || Capped::new(1000, false, ADDED, 4);
+                let new_changed = || Capped::changed(1000, key_size);
                 let held: u64 = added.iter().map(Capped::held).sum();
-                assert_eq!(appended.held(), held);
+                assert_eq!(again(&added, 1 << 16, &new_added).held(), held);
                 let lists = [
-                    (one(&added, Capped::new(1000, false, ADDED, 4)), &want_added),
-                    (
-                        one(&changed, Capped::changed(1000, key_size)),
-                        &want_changed,
-                    ),
+                    (again(&added, 1 << 16, &new_added), &want_added),
+                    (again(&added, 64, &new_added), &want_added),
+                    (again(&changed, 1 << 16, &new_changed), &want_changed),
+                    (again(&changed, 64, &new_changed), &want_changed),
                     (RowList::of(added).unwrap(), &want_added),
                     (RowList::of(changed).unwrap(), &want_changed),
                 ];
@@ -3659,6 +3773,89 @@ mod tests {
                         .collect();
                     assert_eq!(json, rows.concat(), "{what}");
                     assert_eq!(&list.rows.into_cells().unwrap(), want, "{what}");
+                }
+            }
+        }
+    }
+
+    /// The bytes `list`'s buffers have room for.
+    fn room_of(list: &Capped) -> u64 {
+        let cells = list.columns.capacity() + list.diff_ends.capacity();
+        (list.rows.held() + list.diffs.held() + cells * 4) as u64
+    }
+
+    /// A list filled a row at a time takes little past its rows once it is
+    /// filled, and under a budget at most 1.4 times what they hold as it
+    /// fills, whether they are as long as each other, longer and longer or
+    /// shorter, or one is much longer: the room the budget counts it at.
+    #[test]
+    fn a_list_takes_little_more_than_its_rows_as_it_fills() {
+        const ROWS: usize = 20_000;
+        let long = "x".repeat(200_000);
+        type Length = fn(usize) -> usize;
+        // How long each row is, and the longest that is much longer.
+        let shapes: [(&str, Length, u64); 4] = [
+            ("alike", |_| 40, 0),
+            ("longer", |r| r / 100, 0),
+            ("shorter", |r| 200 - r / 100, 0),
+            (
+                "one long",
+                |r| if r == 9_000 { 200_000 } else { r % 50 },
+                200_000,
+            ),
+        ];
+        for (shape, length, longest) in shapes {
+            for (changed, tight) in [(false, true), (true, true), (false, false), (true, false)] {
+                let what = format!("{shape}, changed {changed}, tight {tight}");
+                let new = || match changed {
+                    true => Capped::changed(usize::MAX, 1),
+                    false => Capped::new(usize::MAX, false, ADDED, 1),
+                };
+                let mut all = Filling::new(ROWS, tight, new);
+                let mut full = (0, 0);
+                for r in 0..ROWS {
+                    let text = Some(&long[..length(r)]);
+                    let list = all.list().unwrap();
+                    let sized = room_of(list);
+                    if changed {
+                        let diff = [(0, text, None)];
+                        list.hold_changed_cells([Some("k")].into_iter(), diff.into_iter())
+                    } else {
+                        list.hold_cells([text].into_iter())
+                    }
+                    .unwrap();
+                    // The room taken before the first row holds the last.
+                    if shape == "alike" && !all.full.is_empty() {
+                        assert_eq!(room_of(&all.list), sized, "{what}, row {r}");
+                    }
+                    if !tight {
+                        continue;
+                    }
+                    if all.full.len() > full.0 {
+                        full = (all.full.len(), all.full.iter().map(room_of).sum::<u64>());
+                    }
+                    let (room, held) = (full.1 + room_of(&all.list), all.held + all.list.held());
+                    // The first list doubles, and so may the longest row's.
+                    let few = 2 * FIRST_LIST + 2 * longest;
+                    assert!(
+                        room <= held * 7 / 5 + few,
+                        "{what}, row {r}: room for {room}, {held} held"
+                    );
+                }
+                let lists = all.done().unwrap();
+                let held = lists.iter().map(Capped::held).sum::<u64>();
+                let room = lists.iter().map(room_of).sum::<u64>();
+                assert_eq!(lists.iter().map(Capped::len).sum::<usize>(), ROWS, "{what}");
+                assert!(
+                    room <= held + held / 32,
+                    "{what}: room for {room}, {held} held"
+                );
+                if shape == "alike" {
+                    // Rows as long as those before them take the lists they
+                    // are sized for: 64 KB, eight times that and the rest.
+                    let least = if tight { 5 } else { 3 };
+                    assert!(lists.len() >= least, "{what}: {} lists", lists.len());
+                    assert!(tight || lists.len() <= 4, "{what}: {} lists", lists.len());
                 }
             }
         }
