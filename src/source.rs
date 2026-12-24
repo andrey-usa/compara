@@ -52,17 +52,24 @@ use ledger::{Claim, Claimed};
 #[cfg(feature = "cloud")]
 use remote::Stop;
 
-/// Without the `cloud` feature there is no download to stop.
+/// Without the `cloud` feature there is no download to stop, only standard
+/// input.
 #[cfg(not(feature = "cloud"))]
-struct Stop;
+struct Stop(std::sync::atomic::AtomicBool);
 
 #[cfg(not(feature = "cloud"))]
 impl Stop {
     fn new() -> Stop {
-        Stop
+        Stop(false.into())
     }
 
-    fn now(&self) {}
+    fn now(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn given(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// One side of a comparison, as a local file the engines can map.
@@ -325,10 +332,10 @@ fn map_part_lines(msg: &str, path: &Path, parts: &[(String, u64)]) -> Option<Str
     Some(out)
 }
 
-/// A download is stopped only for the other side's refusal, which is then
+/// An input is stopped only for the other side's refusal, which is then
 /// the error: this one says a bug.
 fn never_stopped() -> Error {
-    Error::new("a download was stopped though nothing was refused")
+    Error::new("an input was stopped though nothing was refused")
 }
 
 impl Source {
@@ -340,8 +347,9 @@ impl Source {
     /// Opens both sides of a comparison at once: a download is network-bound,
     /// and the two share nothing until the engine runs.
     ///
-    /// Once one is refused, a download of the other stops: the run is over,
-    /// and it said why only when gigabytes nobody would read were in. The
+    /// Once one is refused, a download of the other stops, and so does
+    /// standard input: the run is over, and it said why only when gigabytes
+    /// nobody would read were in, or never where a pipe has no end. The
     /// error is A's where both are refused for reasons of their own.
     pub fn open_both(a: &str, b: &str, want: &Want) -> Result<(Source, Source)> {
         let stop = Stop::new();
@@ -374,10 +382,14 @@ impl Source {
         }
     }
 
-    /// [`Source::open`], or `None` if it was a download that `stop` ended.
+    /// [`Source::open`], or `None` if it was a download or standard input,
+    /// and `stop` ended it.
     fn open_unless(spec: &str, want: &Want, stop: &Stop) -> Result<Option<Source>> {
         let source = if spec == "-" {
-            Source::stdin()?
+            match Source::stdin(stop)? {
+                Some(source) => source,
+                None => return Ok(None),
+            }
         } else if is_remote(spec) {
             match Source::remote(spec, want, stop)? {
                 Some(source) => source,
@@ -535,8 +547,11 @@ impl Source {
         Ok(source)
     }
 
-    fn stdin() -> Result<Source> {
-        Source::spool(&mut std::io::stdin().lock())
+    /// Standard input, or `None` if `stop` was given before its end.
+    fn stdin(stop: &Stop) -> Result<Option<Source>> {
+        let input = std::io::stdin().lock();
+        let source = Source::spool(&mut Until { input, stop })?;
+        Ok((!stop.given()).then_some(source))
     }
 
     /// Standard input, or what stands for it in a test, spooled to a
@@ -715,6 +730,51 @@ impl Source {
         ));
         Ok(())
     }
+}
+
+/// Standard input, which ends when `stop` is given as at its own end: a pipe
+/// can be gigabytes behind, or wait for ever.
+struct Until<'a> {
+    input: std::io::StdinLock<'a>,
+    stop: &'a Stop,
+}
+
+impl Read for Until<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.stop.given() {
+                return Ok(0);
+            }
+            if stdin_ready() {
+                return self.input.read(buf);
+            }
+        }
+    }
+}
+
+/// Whether a read of standard input returns at once, with bytes or its end,
+/// waited for a tenth of a second at most. One that cannot be asked is read:
+/// Windows has no such wait for a pipe, and there a silent one is waited for
+/// to its next bytes.
+fn stdin_ready() -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut stdin = libc::pollfd {
+            fd: std::io::stdin().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `poll` is given one `pollfd`, which outlives the call.
+        match unsafe { libc::poll(&mut stdin, 1, 100) } {
+            0 => false,
+            // Woken by a signal, a stopped job's going on.
+            -1 => std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted,
+            _ => true,
+        }
+    }
+    #[cfg(not(unix))]
+    true
 }
 
 /// Where a decompressed input goes.

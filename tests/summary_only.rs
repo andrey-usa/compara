@@ -1147,3 +1147,59 @@ fn an_output_in_a_directory_that_takes_no_new_file_is_refused_before_any_input()
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// A pair refused for its other side says so at once, whatever standard input
+/// is at: a pipe that says nothing more was waited for as long as it stayed
+/// open, and one that goes on was kept in TMPDIR to its end, or to the disk's.
+#[test]
+fn a_refusal_does_not_wait_for_standard_input_to_end() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let fx = Fixture::new();
+    let tmp = fx.path("tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    // Windows has no wait for a pipe's next bytes that can be given up.
+    let pipes = if cfg!(unix) {
+        &["silent", "endless"][..]
+    } else {
+        &["endless"]
+    };
+    for pipe in pipes {
+        for sides in [["-", "none.csv"], ["none.csv", "-"]] {
+            let mut child = Command::new(BIN)
+                .current_dir(&fx.0)
+                .arg("compare")
+                .args(sides)
+                .args(["-k", "id"])
+                .envs(["TMPDIR", "TMP", "TEMP"].map(|name| (name, &tmp)))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("the binary");
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(b"id,v\n1,2\n").unwrap();
+            let started = Instant::now();
+            let mut ended = false;
+            while !ended && started.elapsed() < Duration::from_secs(20) {
+                // 4 MB every 10 ms at most: a run that does not stop reading
+                // is not given a disk's worth of them. A write that fails
+                // found the run ended.
+                if *pipe == "endless" {
+                    let _ = stdin.write_all(&b"1,2\n".repeat(1 << 20));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                ended = child.try_wait().unwrap().is_some();
+            }
+            let _ = child.kill();
+            drop(stdin);
+            let out = child.wait_with_output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(ended, "{pipe}, {sides:?}: still reading after 20 s: {err}");
+            assert_eq!(out.status.code(), Some(2), "{pipe}, {sides:?}: {err}");
+            assert_eq!(err.trim(), "error: file not found: none.csv", "{pipe}");
+            assert!(files(&tmp).is_empty(), "{pipe}, {sides:?}: {err}");
+        }
+    }
+}

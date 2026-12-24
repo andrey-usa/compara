@@ -92,6 +92,13 @@ impl Stop {
             let _ = give.send(());
         }
     }
+
+    pub(super) fn given(&self) -> bool {
+        self.give
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+    }
 }
 
 /// The runtime a transfer runs on: the calling thread's own, which drives the

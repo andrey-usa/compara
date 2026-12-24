@@ -239,7 +239,10 @@ All notable changes to this project are documented here. The format follows
 - A run refused for one side, a file that is not there or one `TMPDIR` has no
   room for, waited for the other side's download to end before it said so. The
   download now stops, and what it had written goes, as soon as the first
-  refusal is known. For the library: `Source::open_both` opens a pair this way.
+  refusal is known. So does standard input, which was read to its end: a pipe
+  that has none was kept in `TMPDIR` until that was full, or waited for without
+  end (on Windows, one that says nothing still is, to its next bytes). For the
+  library: `Source::open_both` opens a pair this way.
 - A prefix, a pattern or a Delta table in object storage whose list of objects
   did not fit a heap limit (`ulimit -d`, a container's) ended the run on signal
   6. It is refused, as a directory's list is, at all but the lowest limits
