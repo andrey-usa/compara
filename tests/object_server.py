@@ -437,7 +437,9 @@ def main() -> None:
                 # runs long (macOS runners' timers, a loaded box) is made up
                 # on the next piece, so the body is read at --rate overall.
                 # A 31 ms sleep a KB had read at under 16 KB/s on macOS.
-                data = b""
+                # A bytearray: grown in place, where bytes are copied whole for
+                # each piece, a minute for 40 MB.
+                data = bytearray()
                 start = time.monotonic()
                 while len(data) < n:
                     piece = self.rfile.read(min(1024, n - len(data)))

@@ -803,6 +803,65 @@ fn a_footer_longer_than_its_object_is_refused() {
     }
 }
 
+/// An export sent to object storage under a heap limit that does not hold
+/// eight of its parts beside the rest is sent as many at a time as fit, or
+/// refused: a run that had compared its files ended on signal 6. And a part
+/// takes no more than the file has left.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_upload_sends_as_many_parts_at_once_as_there_is_room_for() {
+    let dir = std::env::temp_dir().join(format!("compara-remote-{}-{}", std::process::id(), id()));
+    let f = Dir(dir);
+    let bucket = f.0.join("bkt");
+    std::fs::create_dir_all(&bucket).unwrap();
+    let rows = |text: &str| {
+        let text = text.repeat(990);
+        (0..16_000).fold(String::from("id,v\n"), |all, i| {
+            all + &format!("{i},{text}\n")
+        })
+    };
+    let local = |n: &str| f.0.join(n).to_string_lossy().into_owned();
+    let (a, b) = (local("a.csv"), local("b.csv"));
+    std::fs::write(&a, rows("x")).unwrap();
+    std::fs::write(&b, rows("y")).unwrap();
+    // Every part is read slowly, so that all there is room for are in flight.
+    let slow = ["--fault", "dribble", "--fault-puts", "--fault-every", "1"];
+    let slow = [&slow[..], &["--rate", "32000000"]].concat();
+    let Some(server) = Server::start(&f.0, &slow) else {
+        eprintln!("skipping: no python to run the object server");
+        return;
+    };
+    let export = |mb: usize, dest: &str, env: &[(&str, &str)]| {
+        let args = ["compare", &a, &b, "-k", "id", "--engine", "turbo"];
+        let args = [&args[..], &["--threads", "1", "--export-dir", dest]].concat();
+        run_under(mb, &args, env)
+    };
+    let (code, err) = export(1024, &local("out"), &[]);
+    assert_eq!(code, Some(1), "{err}");
+    let want = std::fs::read(local("out/changed.csv")).unwrap();
+    assert!(want.len() > 30 << 20);
+    let mut env = s3_env(&server.url);
+    env.push(("COMPARA_UPLOAD_ONE_SHOT", "1".into()));
+    // Eight of these parts are not to be had at the first limit; the
+    // last part is longer than its limit, and than the file.
+    let parts = [("4000000", 36), ("4000000", 128), ("2000000000", 128)];
+    for (part, mb) in parts {
+        let env = [&borrowed(&env)[..], &[("COMPARA_UPLOAD_PART", part)]].concat();
+        let up = format!("up-{part}-{mb}");
+        let (code, err) = export(mb, &format!("s3://bkt/{up}/"), &env);
+        if code == Some(1) {
+            let sent = std::fs::read(bucket.join(up).join("changed.csv")).unwrap();
+            assert!(sent == want, "parts of {part}, {mb} MB: another file");
+        } else {
+            let short = code == Some(2) && err.contains("out of memory");
+            assert!(
+                short && mb < 128,
+                "parts of {part}, {mb} MB: {code:?}: {err}"
+            );
+        }
+    }
+}
+
 /// A prefix, a pattern or a Delta table in object storage of so many objects
 /// that their list does not fit the heap limit is refused for that, as a
 /// directory's is: their names are kept several times over, and the store's

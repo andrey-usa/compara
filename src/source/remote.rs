@@ -930,7 +930,11 @@ async fn upload_async(mut from: std::fs::File, dest: &str) -> Result<u64> {
         unreachable!("store_signed returns a store");
     };
     if size <= one_shot {
-        let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+        let mut bytes = alloc::sized(
+            usize::try_from(size).unwrap_or(usize::MAX),
+            "the file to send",
+        )
+        .map_err(|e| e.context(format!("cannot write {dest}: ")))?;
         std::io::Read::read_to_end(&mut from, &mut bytes)?;
         store
             .put(&path, bytes.into())
@@ -943,7 +947,7 @@ async fn upload_async(mut from: std::fs::File, dest: &str) -> Result<u64> {
         .put_multipart(&path)
         .await
         .map_err(|e| fail(explain(&e.to_string())))?;
-    send_parts(upload.as_mut(), file, chunk)
+    send_parts(upload.as_mut(), file, size, chunk)
         .await
         .map_err(fail)?;
     Ok(size)
@@ -979,9 +983,14 @@ impl Drop for PartReport {
     }
 }
 
-/// Sends `file` as the parts of `upload`, `chunk` bytes each,
+/// Sends `file`, `size` bytes, as the parts of `upload`, `chunk` bytes each,
 /// [`PARTS_IN_FLIGHT`] at once, and completes it; aborts it on the first
 /// failure.
+///
+/// A part is in memory until it is sent. Under a heap limit that has no room
+/// for one more, those in flight are waited for, and with none in flight the
+/// upload is refused: taken unchecked, eight at once ended a run on signal 6
+/// that had compared its files and written its export.
 ///
 /// Where there are cores for them and the system gives them, the parts are
 /// sent from up to [`LANES`] threads compara starts itself, each driving its
@@ -996,6 +1005,7 @@ impl Drop for PartReport {
 async fn send_parts(
     upload: &mut dyn object_store::MultipartUpload,
     mut file: std::fs::File,
+    size: u64,
     chunk: usize,
 ) -> std::result::Result<(), String> {
     use futures::FutureExt;
@@ -1056,32 +1066,39 @@ async fn send_parts(
     let mut failed: Option<String> = None;
     let mut in_flight = 0usize;
     let mut turn = 0usize;
-    'parts: loop {
-        while in_flight >= PARTS_IN_FLIGHT {
+    let mut left = size;
+    'parts: while left > 0 {
+        let want = usize::try_from(left).unwrap_or(usize::MAX).min(chunk);
+        let mut part = loop {
+            if in_flight < PARTS_IN_FLIGHT {
+                if let Some(part) = alloc::tried(want) {
+                    break part;
+                }
+                if in_flight == 0 {
+                    let refused = alloc::refuse("a part of the file to send", want);
+                    failed = Some(refused.to_string());
+                    break 'parts;
+                }
+            }
             in_flight -= 1;
             if let Some(Err(e)) = next_report(&mut here, &mut reports).await {
                 failed = Some(e);
                 break 'parts;
             }
-        }
-        let mut buf = vec![0u8; chunk];
-        let mut n = 0;
-        while n < chunk {
-            match file.read(&mut buf[n..]) {
-                Ok(0) => break,
-                Ok(got) => n += got,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    failed = Some(e.to_string());
-                    break 'parts;
-                }
+        };
+        match (&mut file).take(want as u64).read_to_end(&mut part) {
+            Ok(n) if n == want => left -= n as u64,
+            Ok(n) => {
+                let short = left - n as u64;
+                failed = Some(format!("the file ended {short} bytes short"));
+                break;
+            }
+            Err(e) => {
+                failed = Some(e.to_string());
+                break;
             }
         }
-        if n == 0 {
-            break;
-        }
-        buf.truncate(n);
-        let sending = upload.put_part(buf.into());
+        let sending = upload.put_part(part.into());
         let done = PartReport {
             to: report.clone(),
             sent: None,

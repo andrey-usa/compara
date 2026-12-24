@@ -258,6 +258,11 @@ All notable changes to this project are documented here. The format follows
   directory or a prefix are joined without a second copy of each footer. A
   footer that says it is longer than its file is told with both sizes and
   what to do.
+- An export, a report or a summary on its way to object storage under a heap
+  limit (`ulimit -d`, or a container's) that does not hold eight of its parts
+  of 16 MB is sent as many at a time as there is room for, and refused with
+  none, where the run was aborted once the comparison was done. So is one sent
+  in a single request, up to 32 MB.
 - A partition directory or a path in a Delta table's log with a `%` that
   escapes nothing, before a character of several bytes (`rate=5%€`), ended the
   run in an internal error, and `%+1` was read as an escape. Such a `%` is now
