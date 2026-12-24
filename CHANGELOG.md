@@ -59,6 +59,10 @@ All notable changes to this project are documented here. The format follows
   `--memory 103M`, and now hold 102. Under a budget each block is counted
   before it is taken, so a pair is refused while it holds no more than its
   budget, and two such Parquet files answer from smaller ones.
+- `turbo` takes room under a budget for as many rows of a CSV file as it was
+  planned for. A file whose first rows are its shortest took it for as many of
+  those as its bytes would make: 3,000 rows a side held 9.7 MB under
+  `--memory 8M`, and now hold 5.1.
 - A directory, a pattern or a Delta table of so many files that their list
   does not fit in the memory the process may use is refused with a message that
   says so, where the run was aborted.

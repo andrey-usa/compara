@@ -169,6 +169,9 @@ struct Side {
     /// What both files' repeated keys may hold while the files are indexed,
     /// under a stated budget.
     dups: Option<Arc<DupRoom>>,
+    /// Under a stated budget, the rows a text file's key index was planned
+    /// for ([`TextRoom`]): its sweep takes room for no more ahead of them.
+    planned: Option<u64>,
 }
 
 impl Side {
@@ -2974,6 +2977,26 @@ fn chunk_rows_estimate(data: &[u8], begin: usize, stop: usize) -> usize {
     rows.saturating_add(rows / 16).saturating_add(1)
 }
 
+/// The rows bytes `begin..stop` of a text file's sweep takes room for ahead:
+/// [`chunk_rows_estimate`], and under a stated budget no more than the file
+/// was planned for ([`Side::planned`]).
+///
+/// The chunk's first bytes may be its shortest rows: 3,000 rows of 300 bytes
+/// and 3 MB took room for 300,000, 4 MB of a budget of 8. A budget is planned
+/// from windows of the whole file, and the lists of more rows than that gave
+/// grow as they come. Out of line, as the estimate is and for its reason.
+#[inline(never)]
+fn chunk_rows_room(side: &Side, begin: usize, stop: usize) -> usize {
+    let data = side.slab.data();
+    let room = chunk_rows_estimate(data, begin, stop);
+    let Some(rows) = side.planned else {
+        return room;
+    };
+    let part = u128::from(rows) * (stop - begin) as u128 / data.len().max(1) as u128;
+    let part = usize::try_from(part).unwrap_or(usize::MAX);
+    room.min(part.saturating_add(part / 16).saturating_add(1))
+}
+
 /// One chunk per pair of `bounds`, each returned with the offset its sweep
 /// stopped at (the start of the first row past its boundary, or the end of the
 /// file) and, when the fused join is running, the worker's own joined part.
@@ -3022,7 +3045,7 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
         // heap layout, which depends on how the threads interleaved; that was
         // the source of the threaded count's ~0.4% wobble at 50k. Sized from a
         // newline sample, the count no longer depends on the interleaving.
-        let room = chunk_rows_estimate(data, begin, stop);
+        let room = chunk_rows_room(side, begin, stop);
         let mut chunk = Chunk {
             at: alloc::sized(room, "one offset per row")?,
             hash: alloc::sized(room, "one hash per row")?,
@@ -7298,6 +7321,7 @@ impl Input {
                     width,
                     typed: alloc::filled(Typed::Text, width, "one type per column")?,
                     dups: None,
+                    planned: None,
                 })
             }
             Input::Parquet { reader, header } => {
@@ -7317,6 +7341,7 @@ impl Input {
                     width,
                     typed,
                     dups: None,
+                    planned: None,
                 })
             }
         }
@@ -7517,6 +7542,8 @@ impl Spare {
 /// counted once its sweep has found them, before the index takes its memory
 /// ([`TextRoom::check`]).
 struct TextRoom {
+    /// The rows it was planned for, and what it takes for them.
+    rows: u64,
     planned: u64,
     spare: Spare,
     budget: u64,
@@ -7977,9 +8004,9 @@ fn plan_one_sided(
         let rows = text_rows_planned(input, LINE_WINDOWS, LINE_WINDOW)?;
         let likely = text_rows_likely(input, rows, LINE_WINDOWS, LINE_WINDOW);
         let width = Offsets::width(slab.data().len() as u64);
-        Some((index_bytes(rows, width), index_bytes(likely, width)))
+        Some((rows, index_bytes(rows, width), index_bytes(likely, width)))
     });
-    let (text, likely) = texts.iter().flatten().next().copied().unwrap_or_default();
+    let (_, text, likely) = texts.iter().flatten().next().copied().unwrap_or_default();
     // What the run holds beside the Parquet file's decoded values: the
     // program's own, both key indexes, the columns' names.
     let beside = [room::PROGRAM, index, text, names]
@@ -8078,7 +8105,8 @@ fn plan_one_sided(
         lanes: lanes as usize,
         rooms,
         texts: texts.map(|t| {
-            t.map(|(planned, _)| TextRoom {
+            t.map(|(rows, planned, _)| TextRoom {
+                rows,
                 planned,
                 spare,
                 budget,
@@ -8157,7 +8185,7 @@ fn plan_text(
         rows = rows.saturating_add(side_rows);
         indexes = indexes.saturating_add(index);
         read = read.saturating_add(slab.held());
-        planned[at] = Some(index);
+        planned[at] = Some((side_rows, index));
         sides[at] = crate::memory::Input::Text {
             rows: side_rows,
             columns: header.len() as u64,
@@ -8210,7 +8238,8 @@ fn plan_text(
     };
     let flag = opt.memory.is_some();
     let texts = planned.map(|p| {
-        p.map(|planned| TextRoom {
+        p.map(|(rows, planned)| TextRoom {
+            rows,
             planned,
             spare,
             budget,
@@ -8346,6 +8375,7 @@ pub(crate) fn compare_staged(
             input.project(&wanted, key_size, plan.lanes, plan.rooms[side_at].as_ref())?;
         side.slab.set_json_text(json_text);
         side.dups = dup_room.clone();
+        side.planned = plan.texts[side_at].as_ref().map(|text| text.rows);
         let heap = fits
             .as_ref()
             .map(|f| f as &(dyn Fn(usize) -> Result<()> + Sync));
@@ -10068,6 +10098,7 @@ mod reckoned_tests {
                 shared: Some(shared.clone()),
             };
             let text = TextRoom {
+                rows: 0,
                 planned: index_bytes(0, 4),
                 spare: Spare {
                     from: 0,

@@ -14,7 +14,9 @@
 //!
 //! A long text column of a Parquet file was held twice as it was read, and its
 //! pages were in no count: 400 rows of 50 KB were answered at 47 MB under a
-//! budget of 29.
+//! budget of 29. A text file whose first rows are its shortest took room for
+//! as many of those as its bytes would make: 3,000 rows were answered at 9.7
+//! MB under one of 8.
 #![cfg(target_os = "linux")]
 
 use std::path::PathBuf;
@@ -382,6 +384,26 @@ fn a_long_text_column_holds_the_budget_it_answers_under() {
             for memory in (24..=64).step_by(4) {
                 refused(&case, &pair, &args, None, memory, &mut over);
             }
+        }
+    }
+    assert!(over.is_empty(), "over budget:\n{}", over.join("\n"));
+}
+
+/// A CSV file whose first rows are its shortest, against one like it and
+/// against a Parquet one.
+#[test]
+fn a_text_file_of_short_rows_first_holds_the_budget_it_answers_under() {
+    let scratch = Scratch::new("short-first");
+    let mut rows: Vec<_> = (0..4_000).map(|id| (id, "x".repeat(8))).collect();
+    rows.extend((4_000..4_010).map(|id| (id, "y".repeat(1_000_000))));
+    let [a, b] = ['a', 'b'].map(|last| both_formats(&scratch.path(&last.to_string()), &rows, last));
+    let mut over = Vec::new();
+    for x in [0, 1] {
+        let pair = [a[x].clone(), b[0].clone()];
+        for threads in ["1", "4"] {
+            let case = format!("{} {}, t{threads}", pair[0], pair[1]);
+            let args = ["--threads", threads].map(String::from);
+            over.extend(climbed(&case, &pair, &args, None));
         }
     }
     assert!(over.is_empty(), "over budget:\n{}", over.join("\n"));
