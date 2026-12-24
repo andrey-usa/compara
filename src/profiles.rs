@@ -13,7 +13,7 @@
 //! The file format is shared with the other implementations.
 
 use std::collections::HashMap;
-use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
@@ -104,8 +104,7 @@ pub fn find(explicit: Option<&str>) -> Result<(Option<PathBuf>, HashMap<String, 
         if !path.is_file() {
             continue;
         }
-        let text = fs::read_to_string(&path)
-            .map_err(|e| Error::from(e).context(format!("cannot read {}: ", path.display())))?;
+        let text = read(&path)?;
         let profiles = parse(&text)
             .map_err(|e| Error::input(format!("cannot parse {}: {e}", path.display())))?;
         return Ok((Some(path), profiles));
@@ -116,15 +115,55 @@ pub fn find(explicit: Option<&str>) -> Result<(Option<PathBuf>, HashMap<String, 
     }
 }
 
+/// The most a config file may have: it is a few lines a profile, and with
+/// `--profile` one is read that a checked-out repository may have brought.
+const MOST_BYTES: u64 = 1 << 20;
+
+fn read(path: &Path) -> Result<String> {
+    let failed = |e| Error::from(e).context(format!("cannot read {}: ", path.display()));
+    let file = std::fs::File::open(path).map_err(failed)?;
+    let mut len = file.metadata().map_err(failed)?.len();
+    let mut text = String::new();
+    if len <= MOST_BYTES {
+        // One byte more than that shows a file that has grown since.
+        let mut file = file.take(MOST_BYTES + 1);
+        file.read_to_string(&mut text).map_err(failed)?;
+        len = text.len() as u64;
+    }
+    if len > MOST_BYTES {
+        let human = crate::source::human;
+        return Err(Error::input(format!(
+            "{} is {}; a file of profiles is at most {}",
+            path.display(),
+            human(len),
+            human(MOST_BYTES)
+        )));
+    }
+    Ok(text)
+}
+
+/// What an error repeats of `text`, which may be all of the file.
+fn shown(text: &str) -> String {
+    crate::columns::shown_name(text, false)
+}
+
 /// The refusal for a profile name the config file does not have, with what
 /// it does have: a name is usually one letter off one of them.
 pub fn not_found(name: &str, file: Option<&Path>, profiles: &HashMap<String, Profile>) -> Error {
     let mut names: Vec<&str> = profiles.keys().map(String::as_str).collect();
     names.sort_unstable();
+    let more = match names.len().saturating_sub(20) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    names.truncate(20);
     let has = match (file, names.is_empty()) {
         (None, _) => "no compara.toml here or in ~/.config/compara; --config PATH names one".into(),
         (Some(path), true) => format!("{} has no [profiles.NAME] table", path.display()),
-        (Some(path), false) => format!("{} has: {}", path.display(), names.join(", ")),
+        (Some(path), false) => {
+            let names: Vec<String> = names.into_iter().map(shown).collect();
+            format!("{} has: {}{more}", path.display(), names.join(", "))
+        }
     };
     Error::input(format!("profile not found: {name} ({has})"))
 }
@@ -166,7 +205,12 @@ pub fn parse(text: &str) -> Result<HashMap<String, Profile>> {
         if let Some(table) = line.strip_prefix('[') {
             let name = table
                 .strip_suffix(']')
-                .ok_or_else(|| at(Error::new(format!("a table name is never closed: {line}"))))?
+                .ok_or_else(|| {
+                    at(Error::new(format!(
+                        "a table name is never closed: {}",
+                        shown(line)
+                    )))
+                })?
                 .trim();
             current = match name.strip_prefix("profiles.") {
                 Some(profile) => {
@@ -182,7 +226,9 @@ pub fn parse(text: &str) -> Result<HashMap<String, Profile>> {
         };
         let Some((key, value)) = line.split_once('=') else {
             return Err(at(Error::new(format!(
-                "expected `key = value` in profile {name}, got: {line}"
+                "expected `key = value` in profile {}, got: {}",
+                shown(name),
+                shown(line)
             ))));
         };
         // An array may be written over several lines, one name to a line,
@@ -198,7 +244,7 @@ pub fn parse(text: &str) -> Result<HashMap<String, Profile>> {
             let Some((_, more)) = lines.next() else {
                 return Err(at(Error::new(format!(
                     "the list for `{}` is never closed with a `]`",
-                    key.trim()
+                    shown(key.trim())
                 ))));
             };
             value.push(' ');
@@ -222,10 +268,11 @@ fn assign(profile: &mut Profile, name: &str, key: &str, raw: &str) -> Result<()>
         "true" => Ok(true),
         "false" => Ok(false),
         _ => Err(Error::new(format!(
-            "{key} must be true or false, got: {raw}"
+            "{key} must be true or false, got: {}",
+            shown(raw)
         ))),
     };
-    let number = || Error::new(format!("{key} must be a number, got: {raw}"));
+    let number = || Error::new(format!("{key} must be a number, got: {}", shown(raw)));
     match key {
         "key" => profile.key = Some(list()?),
         "compare" => profile.compare = Some(list()?),
@@ -250,7 +297,9 @@ fn assign(profile: &mut Profile, name: &str, key: &str, raw: &str) -> Result<()>
                 .map(|(_, k)| format!(" (did you mean `{k}`?)"))
                 .unwrap_or_default();
             return Err(Error::new(format!(
-                "unknown key `{key}` in profile {name}{meant}: a profile sets {}",
+                "unknown key `{}` in profile {}{meant}: a profile sets {}",
+                shown(key),
+                shown(name),
                 KEYS.join(", ")
             )));
         }
@@ -312,7 +361,7 @@ fn text_of(raw: &str) -> Result<String> {
     } else {
         Err(Error::new(format!(
             "unexpected text after a value: {}",
-            rest.trim()
+            shown(rest.trim())
         )))
     }
 }
@@ -323,7 +372,10 @@ fn string_at(raw: &str) -> Result<(String, &str)> {
     match chars.next() {
         Some((_, '\'')) => match raw[1..].find('\'') {
             Some(end) => Ok((raw[1..1 + end].to_string(), &raw[end + 2..])),
-            None => Err(Error::new(format!("a string is never closed: {raw}"))),
+            None => Err(Error::new(format!(
+                "a string is never closed: {}",
+                shown(raw)
+            ))),
         },
         Some((_, '"')) => {
             let mut out = String::new();
@@ -338,26 +390,36 @@ fn string_at(raw: &str) -> Result<(String, &str)> {
                         Some('\\') => out.push('\\'),
                         Some('u') => {
                             let hex: String = chars.by_ref().take(4).map(|(_, h)| h).collect();
+                            // Digits alone: `from_str_radix` takes a sign too.
+                            let four = hex.len() == 4 && hex.bytes().all(|b| b.is_ascii_hexdigit());
                             let c = u32::from_str_radix(&hex, 16)
                                 .ok()
-                                .filter(|_| hex.len() == 4)
+                                .filter(|_| four)
                                 .and_then(char::from_u32)
                                 .ok_or_else(|| {
-                                    Error::new(format!("\\u{hex} is not a character in: {raw}"))
+                                    Error::new(format!(
+                                        "\\u{} is not a character in: {}",
+                                        shown(&hex),
+                                        shown(raw)
+                                    ))
                                 })?;
                             out.push(c);
                         }
                         other => {
                             return Err(Error::new(format!(
-                                "\\{} is not an escape a string has, in: {raw}",
-                                other.map(String::from).unwrap_or_default()
+                                "\\{} is not an escape a string has, in: {}",
+                                shown(&other.map(String::from).unwrap_or_default()),
+                                shown(raw)
                             )));
                         }
                     },
                     c => out.push(c),
                 }
             }
-            Err(Error::new(format!("a string is never closed: {raw}")))
+            Err(Error::new(format!(
+                "a string is never closed: {}",
+                shown(raw)
+            )))
         }
         _ => {
             let end = raw.find([',', ']']).unwrap_or(raw.len());
@@ -377,7 +439,7 @@ fn list_of(raw: &str) -> Result<Vec<String>> {
             } else {
                 Err(Error::new(format!(
                     "unexpected text after a list: {}",
-                    after.trim()
+                    shown(after.trim())
                 )))
             };
         }
@@ -389,7 +451,8 @@ fn list_of(raw: &str) -> Result<Vec<String>> {
             None if rest.starts_with(']') => {}
             None => {
                 return Err(Error::new(format!(
-                    "expected `,` or `]` in a list, got: {rest}"
+                    "expected `,` or `]` in a list, got: {}",
+                    shown(rest)
                 )));
             }
         }

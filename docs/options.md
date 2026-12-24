@@ -41,4 +41,5 @@ comparisons: key, compared and ignored columns, normalisation, engine. See
 [`compara.example.toml`](../compara.example.toml). The command line overrides the
 profile. A list may run over several lines. A key a profile does not have,
 or a value of the wrong kind (`trim = yes`), is refused with its line, and
-a profile name that is not in the file is answered with the names that are.
+a profile name that is not in the file is answered with the names that are. A
+file is at most 1 MB.

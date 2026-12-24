@@ -219,9 +219,10 @@ pub fn places<'a>(
 /// fitted in. The start of a name and its length tell it apart in a message.
 pub(crate) const SHOWN_NAME: usize = 64;
 
-/// `name` as a message shows it, quoted (as `{:?}` writes it) or not: whole
-/// up to [`SHOWN_NAME`] bytes, else its first [`SHOWN_NAME`] bytes or less,
-/// at a character boundary, then `…` and its length.
+/// `name`, or any text of a file, as a message shows it, quoted (as `{:?}`
+/// writes it) or not: whole up to [`SHOWN_NAME`] bytes, else its first
+/// [`SHOWN_NAME`] bytes or less, at a character boundary, then `…` and its
+/// length. Control characters are escapes: a terminal would act on them.
 pub(crate) fn shown_name(name: &str, quoted: bool) -> String {
     let mut end = name.len().min(SHOWN_NAME);
     while !name.is_char_boundary(end) {
@@ -231,7 +232,14 @@ pub(crate) fn shown_name(name: &str, quoted: bool) -> String {
     let mut out = if quoted {
         format!("{start:?}")
     } else {
-        start.to_string()
+        let mut out = String::new();
+        for c in start.chars() {
+            match c.is_control() {
+                true => out.extend(c.escape_default()),
+                false => out.push(c),
+            }
+        }
+        out
     };
     if end < name.len() {
         out.push_str(&format!("… ({} bytes)", name.len()));
@@ -855,6 +863,8 @@ mod tests {
     fn a_long_name_is_shown_cut_with_its_length() {
         assert_eq!(shown_name("id", false), "id");
         assert_eq!(shown_name("id ", true), "\"id \"");
+        // A terminal would act on it: this one clears the screen.
+        assert_eq!(shown_name("\u{1b}[2Jid\u{e9}", false), "\\u{1b}[2Jid\u{e9}");
         let exact = "x".repeat(SHOWN_NAME);
         assert_eq!(shown_name(&exact, false), exact);
         let long = format!("{}{}", "x".repeat(63), "\u{e9}".repeat(10));

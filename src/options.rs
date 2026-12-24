@@ -4,6 +4,7 @@ use serde::Serialize;
 use std::fmt;
 use std::str::FromStr;
 
+use crate::columns::shown_name;
 use crate::error::{Error, Result};
 
 /// Which comparison backend to run.
@@ -50,7 +51,8 @@ impl FromStr for Engine {
             "sortmerge" => Ok(Engine::SortMerge),
             "native" => Ok(Engine::Native),
             other => Err(Error::new(format!(
-                "unknown engine: {other}. Choose one of auto, turbo, sortmerge, native"
+                "unknown engine: {}. Choose one of auto, turbo, sortmerge, native",
+                shown_name(other, false)
             ))),
         }
     }
@@ -302,7 +304,8 @@ pub fn parse_delimiter(value: &str) -> Result<Option<char>> {
             Ok(Some(c))
         }
         _ => Err(Error::new(format!(
-            "--delimiter must be one character, got {value:?} (a tab is --delimiter '\\t')"
+            "--delimiter must be one character, got {} (a tab is --delimiter '\\t')",
+            shown_name(value, true)
         ))),
     }
 }
@@ -328,6 +331,8 @@ pub fn parse_list(value: &str) -> Vec<String> {
 /// UTF-32 don't: their commas are two or four bytes.
 pub fn encoding_note(name: &str) -> Result<Option<String>> {
     let lower = name.trim().to_ascii_lowercase().replace('_', "-");
+    // A profile may give it: what a message repeats is cut to a name's length.
+    let name = shown_name(name, false);
     let single_byte = lower.starts_with("iso-8859-")
         || lower.starts_with("iso8859-")
         || lower.starts_with("windows-125")

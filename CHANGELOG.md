@@ -315,6 +315,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 
+- A `compara.toml` of more than 1 MB is refused by its size, before it is
+  read: `--profile` reads the working directory's, which a checked-out
+  repository may have brought. An error repeats at most 64 bytes of a line, a
+  name or a value of one, where it repeated all of it. `\u` in a string takes
+  four hexadecimal digits: `"\u+069d"` was read as `id`.
+- An error shows the control characters of a column name or a profile as
+  escapes: a file could send the terminal its own sequences.
 - The container image's base images (the Rust compiler image, the
   distroless base and the Dockerfile syntax frontend) are named by digest
   as well as tag, so an image build takes the images that were reviewed;

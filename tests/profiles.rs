@@ -243,3 +243,92 @@ fn a_profile_names_a_tab_delimiter() {
     let refused = profiles::parse("[profiles.p]\nkey = [\"id\"]\ndelimiter = \"ab\"\n");
     assert!(refused.is_err(), "a two-character delimiter was accepted");
 }
+
+/// A checked-out repository brings the file `--profile` reads: what is wrong
+/// in it is said in a line, not repeated whole, and not to a terminal that
+/// would act on it.
+#[test]
+fn an_error_repeats_a_line_s_worth_of_the_file() {
+    let long = "\u{1b}[2Jx".repeat(100_000);
+    let table = "[profiles.p]\n";
+    for text in [
+        format!("[{long}"),
+        format!("[profiles.{long}]\nx"),
+        format!("[profiles.{long}]\nx = 1"),
+        format!("[profiles.\"{long}]"),
+        format!("{table}{long}"),
+        format!("{table}{long} = 1"),
+        format!("{table}{long} = ["),
+        format!("{table}key = '{long}"),
+        format!("{table}key = \"{long}"),
+        format!("{table}key = \"\\u{long}"),
+        format!("{table}key = \"\\q{long}"),
+        format!("{table}key = 'a' {long}"),
+        format!("{table}key = ['a'] {long}"),
+        format!("{table}key = ['a' {long}]"),
+        format!("{table}trim = {long}"),
+        format!("{table}tolerance = {long}"),
+        format!("{table}max_rows = {long}"),
+        format!("{table}delimiter = '{long}'"),
+    ] {
+        let said = profiles::parse(&text)
+            .expect_err("a mistake in the file")
+            .to_string();
+        let start: String = said.chars().take(300).collect();
+        assert!(said.len() < 1_200, "{} bytes: {start}", said.len());
+        assert!(!said.contains('\u{1b}'), "{start:?}");
+    }
+    // What a profile may set to any text is refused where it is used.
+    let long = "\u{1b}[2J\u{9b}x".repeat(100_000);
+    let engine = long.parse::<compara::options::Engine>().map(|_| ());
+    let encoding = compara::options::encoding_note(&long).map(|_| ());
+    let utf_16 = compara::options::encoding_note(&format!("utf-16{long}")).map(|_| ());
+    for said in [engine, encoding, utf_16] {
+        let said = said.expect_err("no such name").to_string();
+        assert!(said.len() < 1_200, "{} bytes", said.len());
+        assert!(!said.contains(['\u{1b}', '\u{9b}']), "{said:?}");
+    }
+    let names: String = (0..5_000).map(|i| format!("[profiles.p{i}]\n")).collect();
+    let found = profiles::parse(&names).expect("parse");
+    let said = profiles::not_found("q", Some("c.toml".as_ref()), &found).to_string();
+    assert!(
+        said.contains("p0, p1, ") && said.contains(" and 4980 more"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_file_too_long_for_profiles_is_refused_unread() {
+    let path = std::env::temp_dir().join(format!("compara-long-{}.toml", std::process::id()));
+    let file = path.to_str().expect("a UTF-8 path");
+    let text = |bytes: usize| format!("[profiles.p]\ntrim = true\n#{}", "x".repeat(bytes - 26));
+    fs::write(&path, text(1 << 20)).expect("a file");
+    let whole = profiles::load(Some(file));
+    fs::write(&path, text((1 << 20) + 1)).expect("a file");
+    let longer = profiles::load(Some(file));
+    // Three gigabytes that take no room on disk.
+    let sparse = fs::File::create(&path).and_then(|f| f.set_len(3 << 30));
+    let sparse = sparse.map(|()| profiles::load(Some(file)));
+    fs::remove_file(&path).expect("the file");
+    assert_eq!(whole.expect("a megabyte")["p"].trim, Some(true));
+    longer.expect_err("a byte more");
+    let said = sparse.expect("a file").expect_err("3 GB").to_string();
+    assert!(
+        said.contains("is 3.0 GB; a file of profiles is at most 1.0 MB"),
+        "{said}"
+    );
+}
+
+/// `\u` takes four hexadecimal digits; a sign is not one.
+#[test]
+fn an_escape_is_four_digits() {
+    let read = |hex: &str| profiles::parse(&format!("[profiles.p]\nkey = \"\\u{hex}\""));
+    assert_eq!(
+        read("0069d").expect("i, d")["p"].key,
+        Some(vec!["id".into()])
+    );
+    for hex in ["+069d", "-069", "69", "d800", "00g9"] {
+        let said = read(hex).expect_err(hex).to_string();
+        assert!(said.contains("is not a character in"), "{hex}: {said}");
+    }
+}
