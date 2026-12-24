@@ -60,9 +60,10 @@ All notable changes to this project are documented here. The format follows
 - A Parquet file of many columns with long names is compared or refused under a
   heap limit (a container's, `ulimit -d`), by `auto` and `turbo`, where it could
   end the run on a signal. Its names are read where the file has them instead of
-  being copied at each step, so such a file answers from smaller limits: two
-  files of 2,000 names of 1,000 bytes from 8 MB, where they took 15 MB (`auto`)
-  and 13 MB (`turbo`).
+  being copied at each step, so such a file answers from smaller limits: one
+  column of two files of 2,000 with names of 1,000 bytes from 8 MB, where it
+  took 15 MB (`auto`) and 13 MB (`turbo`). What `auto` keeps of each column it
+  compares is checked too, which ended the run when all of them were compared.
 - A Parquet file without a field its table is read by is refused, and the
   field named, by `auto` and `turbo`: one damaged byte in a footer can leave it
   without its row count, or a column without its name, and the first was read

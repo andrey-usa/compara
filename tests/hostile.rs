@@ -1856,22 +1856,21 @@ fn a_list_of_files_too_long_for_the_heap_limit_is_refused() {
 
 /// A Parquet file of four rows: `id`, the texts 1 to 4, and as many columns
 /// of the text `value` as `names` has.
-#[cfg(target_os = "linux")]
-fn four_wide_rows(names: &[String], value: u8) -> Vec<u8> {
+fn four_wide_rows<N: AsRef<[u8]>>(names: &[N], value: u8) -> Vec<u8> {
     let page = |texts: [u8; 4]| {
         let body: Vec<u8> = texts.iter().flat_map(|&c| [1, 0, 0, 0, c]).collect();
         data_page(4, body.len() as i64, &body)
     };
-    let columns: Vec<(&str, Vec<u8>)> = std::iter::once(("id", page(*b"1234")))
-        .chain(names.iter().map(|n| (n.as_str(), page([value; 4]))))
+    let columns: Vec<(&[u8], Vec<u8>)> = std::iter::once((&b"id"[..], page(*b"1234")))
+        .chain(names.iter().map(|n| (n.as_ref(), page([value; 4]))))
         .collect();
     let count = |n: usize| [vec![0xFC], varint(n as u64)].concat();
-    let text = |field: u8, s: &str| [&[field][..], &varint(s.len() as u64), s.as_bytes()].concat();
+    let text = |field: u8, s: &[u8]| [&[field][..], &varint(s.len() as u64), s].concat();
     // What [`four_rows`] has, with the lists' counts after their headers.
     let mut meta = [vec![0x15, 2, 0x19], count(columns.len() + 1)].concat();
     meta.extend(
         [
-            text(0x48, "schema"),
+            text(0x48, b"schema"),
             vec![0x15],
             zigzag(columns.len() as i64),
             vec![0],
@@ -1899,9 +1898,11 @@ fn four_wide_rows(names: &[String], value: u8) -> Vec<u8> {
 }
 
 /// A Parquet pair of thousands of columns with long names is compared or
-/// refused under a heap limit, by either engine: each reading of a footer
-/// copied every name, a small allocation that nothing checked, and ended the
-/// run on signal 6 where one failed. Linux alone: it has the limit.
+/// refused under a heap limit, by either engine, one column of it or all: each
+/// reading of a footer copied every name, a small allocation that nothing
+/// checked, and ended the run on signal 6 where one failed, as the columnar
+/// path's lists of an entry a compared column did. Linux alone: it has the
+/// limit.
 #[cfg(target_os = "linux")]
 #[test]
 fn many_long_column_names_are_read_or_refused_under_a_heap_limit() {
@@ -1910,12 +1911,13 @@ fn many_long_column_names_are_read_or_refused_under_a_heap_limit() {
         .collect();
     let a = Scratch::new("long-names-a.parquet", &four_wide_rows(&names, b'x'));
     let b = Scratch::new("long-names-b.parquet", &four_wide_rows(&names, b'y'));
-    let limits = |engine: &str| {
+    let limits = &|engine: &str, columns: &[&str]| {
         let mut refusals = 0;
         for mb in (3..=16).chain([64]) {
             let out = under_heap_limit(mb)
                 .args([Path::new("compare"), &a.0, &b.0])
-                .args(["-k", "id", "-c", &names[1_000], "--engine", engine])
+                .args(["-k", "id", "--engine", engine])
+                .args(columns)
                 .output()
                 .expect("run compara");
             let err = String::from_utf8_lossy(&out.stderr);
@@ -1924,17 +1926,51 @@ fn many_long_column_names_are_read_or_refused_under_a_heap_limit() {
                 && err.contains("raise it");
             assert!(
                 out.status.code() == Some(1) || (short && mb < 64),
-                "{engine}, {mb} MB: {:?} {err}",
+                "{engine} {}, {mb} MB: {:?} {err}",
+                columns.len(),
                 out.status
             );
             refusals += usize::from(short);
         }
-        assert!(refusals > 0, "{engine}");
+        assert!(refusals > 0, "{engine} {}", columns.len());
     };
+    let one = ["-c", names[1_000].as_str()];
     std::thread::scope(|s| {
-        s.spawn(|| limits("auto"));
-        s.spawn(|| limits("turbo"));
+        for engine in ["auto", "turbo"] {
+            s.spawn(move || limits(engine, &one));
+            s.spawn(move || limits(engine, &[]));
+        }
     });
+}
+
+/// A column whose name is not UTF-8 is called what the name reads as with its
+/// damage marked, and is found by that among a few or among many, by either
+/// engine.
+#[test]
+fn a_column_name_that_is_not_utf_8_is_found_as_it_is_shown() {
+    let mut names = vec![b"v".to_vec(), b"\xFFv".to_vec(), b"v\xC3".to_vec()];
+    names.extend((0..12).map(|i| format!("w{i}").into_bytes()));
+    let a = Scratch::new("odd-names-a.parquet", &four_wide_rows(&names, b'x'));
+    let b = Scratch::new("odd-names-b.parquet", &four_wide_rows(&names, b'y'));
+    for engine in ["auto", "turbo"] {
+        for (columns, compared) in [(&["-c", "\u{FFFD}v,v\u{FFFD}"][..], 2), (&[], names.len())] {
+            let out = Command::new(BIN)
+                .args([Path::new("compare"), &a.0, &b.0])
+                .args(["-k", "id", "--engine", engine, "--json", "-"])
+                .args(columns)
+                .output()
+                .expect("run compara");
+            assert_eq!(out.status.code(), Some(1), "{engine}: {out:?}");
+            let said: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+            let said = said["columns"].as_array().expect("the columns");
+            // Every row of every column differs, so none was read as absent.
+            assert!(said.iter().all(|c| c["changed"] == 4), "{said:?}");
+            assert_eq!(said.len(), compared, "{said:?}");
+            for odd in ["\u{FFFD}v", "v\u{FFFD}"] {
+                assert!(said.iter().any(|c| c["name"] == odd), "{said:?}");
+            }
+        }
+    }
 }
 
 /// A checkpoint is mostly nulls -- a row is one action, and every column of

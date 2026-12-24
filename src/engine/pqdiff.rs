@@ -1994,6 +1994,17 @@ struct ColOut {
     compare: f64,
 }
 
+/// What a refused list of an entry a compared column says it was for.
+const EACH_COLUMN: &str = "the list of what each compared column came to";
+
+/// `items`, `n` of them at most, in a list taken with a check: an entry a
+/// compared column is megabytes for a table of thousands.
+fn listed<T>(n: usize, items: impl Iterator<Item = T>) -> Result<Vec<T>> {
+    let mut list = alloc::sized(n, EACH_COLUMN)?;
+    list.extend(items.take(n));
+    Ok(list)
+}
+
 const BLOCK: usize = 4096;
 
 /// The bytes of the thirty-two-or-sixty-four at `at` that are not zero, one bit
@@ -2652,11 +2663,15 @@ pub(crate) fn compare_staged(
     // holds: a dictionary column holds a handle per row and decodes almost
     // nothing.
     let expanded = |meta: &parquet::Meta, n: &str| meta.expanded[slot_of(meta.names, n)];
-    let mut order: Vec<usize> = (0..nc).collect();
-    order.sort_by_key(|&c| {
-        let n = &resolved.compared[c];
-        std::cmp::Reverse(expanded(&a_meta, n) + expanded(&b_meta, n))
-    });
+    let mut order: Vec<(std::cmp::Reverse<u64>, usize)> = listed(
+        nc,
+        resolved.compared.iter().enumerate().map(|(c, n)| {
+            let work = expanded(&a_meta, n) + expanded(&b_meta, n);
+            (std::cmp::Reverse(work), c)
+        }),
+    )?;
+    // In place, columns of as much work in their own order.
+    order.sort_unstable();
     let next = AtomicUsize::new(0);
     let compared = &resolved.compared;
     let (pa, pb) = (&pair_a, &pair_b);
@@ -2678,8 +2693,10 @@ pub(crate) fn compare_staged(
         .sum();
     let stash = exporting
         && memory::available(opt.memory).saturating_sub(floor) >= stash_bytes + stash_bytes / 4;
+    // A place for each column's two sides, where they are kept.
+    let kept = if stash { nc } else { 0 };
     let stashed: Vec<Mutex<Option<(Col<'_>, Col<'_>)>>> =
-        (0..nc).map(|_| Mutex::new(None)).collect();
+        listed(kept, (0..kept).map(|_| Mutex::new(None)))?;
     let read_a = |c: usize, ways: usize| {
         parquet::read_column(
             &a_map,
@@ -3088,9 +3105,9 @@ pub(crate) fn compare_staged(
             if at >= nc || !failed.wanted(at) {
                 return mine;
             }
-            let c = order[at];
-            match column(c) {
-                Ok(out) => mine.push((c, out)),
+            let (_, c) = order[at];
+            match column(c).and_then(|out| alloc::push(&mut mine, (c, out), EACH_COLUMN)) {
+                Ok(()) => {}
                 Err(e) => {
                     failed.note(at, e);
                     return mine;
@@ -3099,7 +3116,7 @@ pub(crate) fn compare_staged(
         }
     };
 
-    let mut cols: Vec<ColOut> = (0..nc).map(|_| ColOut::default()).collect();
+    let mut cols: Vec<ColOut> = listed(nc, (0..nc).map(|_| ColOut::default()))?;
     {
         let gathered: Vec<Option<Vec<(usize, ColOut)>>> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..lanes).map(|_| parallel::spawn(scope, &work)).collect();
@@ -3118,7 +3135,7 @@ pub(crate) fn compare_staged(
     *stage = Stage::Comparing;
     if phases.on() {
         phases.detail(&format!("{lanes} at once, {per} thread(s) each"));
-        for &c in &order {
+        for &(_, c) in &order {
             let o = &cols[c];
             phases.detail(&format!(
                 "{:<20} from {:.3}s  read {:.3}s  compare {:.3}s",
@@ -3127,11 +3144,10 @@ pub(crate) fn compare_staged(
         }
     }
 
-    let columns: Vec<ColumnStat> = compared
-        .iter()
-        .zip(&cols)
-        .map(|(name, c)| alloc::column_stat(name, c.changed, c.blanked, c.filled))
-        .collect::<Result<_>>()?;
+    let mut columns: Vec<ColumnStat> = alloc::sized(nc, alloc::COLUMN_TALLIES)?;
+    for (name, c) in compared.iter().zip(&cols) {
+        columns.push(alloc::column_stat(name, c.changed, c.blanked, c.filled)?);
+    }
 
     // --- which pairs changed ---------------------------------------------
     let mut any = alloc::filled(0u64, words, "one bit per pair")?;
@@ -3185,7 +3201,7 @@ pub(crate) fn compare_staged(
             }
         }
         let changed_list = Listed::new(changed_found, &a_keys, |p| pair_a[p] as usize, opt)?;
-        let mut sides: Vec<Sides> = (0..nc).map(|_| Default::default()).collect();
+        let mut sides: Vec<Sides> = listed(nc, (0..nc).map(|_| Default::default()))?;
         if !changed_list.found.is_empty() {
             if stash {
                 // The columns stayed in memory: each changed pair's cells come
@@ -3231,8 +3247,9 @@ pub(crate) fn compare_staged(
                         if c >= nc || !failed.wanted(c) {
                             return mine;
                         }
-                        match cells(c) {
-                            Ok(pair) => mine.push((c, pair)),
+                        let pair = cells(c);
+                        match pair.and_then(|p| alloc::push(&mut mine, (c, p), EACH_COLUMN)) {
+                            Ok(()) => {}
                             Err(e) => {
                                 failed.note(c, e);
                                 return mine;
@@ -3257,11 +3274,11 @@ pub(crate) fn compare_staged(
 
         let dir = ExportDir::of(opt)?;
         let (plain, both) = export_headers(opt, compared)?;
-        let added_cols: Vec<&Cells> = cols.iter().map(|c| &c.export_added).collect();
+        let added_cols: Vec<&Cells> = listed(nc, cols.iter().map(|c| &c.export_added))?;
         added_list.write(&dir, "added.csv", &plain, &added_cols, threads)?;
-        let removed_cols: Vec<&Cells> = cols.iter().map(|c| &c.export_removed).collect();
+        let removed_cols: Vec<&Cells> = listed(nc, cols.iter().map(|c| &c.export_removed))?;
         removed_list.write(&dir, "removed.csv", &plain, &removed_cols, threads)?;
-        let changed_cols: Vec<&Cells> = sides.iter().flat_map(|(a, b)| [a, b]).collect();
+        let changed_cols: Vec<&Cells> = listed(2 * nc, sides.iter().flat_map(|(a, b)| [a, b]))?;
         changed_list.write(&dir, "changed.csv", &both, &changed_cols, threads)?;
         phases.mark("export write");
     }
