@@ -86,7 +86,8 @@ writing takes, by turbo and auto: an `-o` report of the 200k CSV and Parquet
 pairs and an `--export-dir` of 50k-row CSV and Parquet pairs (`--rows 50k
 --format parquet --prefix 50kpq`), with every row changed (no `-i`, so the
 report's sections are cut at `--max-rows`), the CSV export once more under
-`--memory 24M --threads 4`, at its head and at its base:
+`--memory 24M --threads 4`, and one of 50k rows a side with few keys in both
+files (rows 47,501 to 97,500 of `200k_b.csv` as B), at its head and at its base:
 
 ```sh
 python3 scripts/perf_gate.py --head target/release/compara --base /path/to/base/compara \
@@ -95,7 +96,8 @@ python3 scripts/perf_gate.py --head target/release/compara --base /path/to/base/
   --parquet 200kpq_a.parquet 200kpq_b.parquet --parquet-plain 200kpp_a.parquet 200kpp_b.parquet \
   --report 200k_a.csv 200k_b.csv --report 200kpq_a.parquet 200kpq_b.parquet \
   --export 50k_a.csv 50k_b.csv --export 50kpq_a.parquet 50kpq_b.parquet \
-  --export-memory 24M --output-args "-k account_id,txn_id" --counter cachegrind \
+  --export-memory 24M --export-apart 50k_a.csv 50kap_b.csv \
+  --output-args "-k account_id,txn_id" --counter cachegrind \
   --costs scripts/perf_costs.txt --base-costs /path/to/base/scripts/perf_costs.txt \
   -- -k account_id,txn_id -i updated_at
 ```

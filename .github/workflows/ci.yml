@@ -240,6 +240,8 @@ jobs:
           # The export writes every changed row and costs about three times
           # the report of the same pair, so it is counted on 50k rows.
           ./target/release/compara-gen-data --rows 50k --format parquet --out-dir gate --prefix 50kpq
+          # 50k rows of which one in twenty has a row of 50k_a.csv's key.
+          (head -n 1 gate/200k_b.csv; sed -n 47502,97501p gate/200k_b.csv) > gate/50kap_b.csv
           # Tables of 400 small files a side, each file a partition of its own.
           ./target/release/compara-gen-data --rows 28 --out-dir gate --prefix part
           ./target/release/compara-gen-data --rows 28 --format parquet --out-dir gate --prefix part
@@ -260,7 +262,8 @@ jobs:
             --parquet-plain gate/200kpp_a.parquet gate/200kpp_b.parquet
             --report gate/200k_a.csv gate/200k_b.csv --report gate/200kpq_a.parquet gate/200kpq_b.parquet
             --export gate/50k_a.csv gate/50k_b.csv --export gate/50kpq_a.parquet gate/50kpq_b.parquet
-            --export-memory 24M --output-args "-k account_id,txn_id"
+            --export-memory 24M --export-apart gate/50k_a.csv gate/50kap_b.csv
+            --output-args "-k account_id,txn_id"
             --parts gate/parts-csv.gz/a gate/parts-csv.gz/b --parts gate/parts-parquet/a gate/parts-parquet/b
             --parts-args "-k part,account_id,txn_id -i updated_at")
           python3 scripts/perf_gate.py --head gate/head --base gate/base \

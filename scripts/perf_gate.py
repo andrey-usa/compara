@@ -60,7 +60,9 @@ the export. --export-memory SIZE also counts the first --export pair by
 turbo under `--memory SIZE --threads 4`: a stated budget small enough to
 share one allocator arena between the threads, where the export writes in
 smaller blocks. The threads are fixed so that the budget's plan is the same
-on every machine.
+on every machine. --export-apart counts a pair with few keys in both files by
+turbo: its export is the added and removed rows, held in lists and put in key
+order, where the pair's above are nearly all changed rows, which are not.
 
 --parts gives two directories of many small files, each read as one table,
 counted by auto; give it once per format. What a file costs whatever its
@@ -154,6 +156,8 @@ SPREAD = {
     # One heap for every thread, by the budget: a buffer that grows below the
     # mapped size is copied or not as the threads' order leaves it.
     "export --memory CSV turbo": 0.0079,
+    # 40 counts of each of two trees (2026-12-24), at a load of 9 to 24.
+    "export apart CSV turbo": 0.0006,
     "parts gzip CSV": 0.0015,
     "parts Parquet": 0.0067,
 }
@@ -310,6 +314,8 @@ def main():
                     help="a pair counted with --export-dir DIR by turbo and by auto; once per format")
     ap.add_argument("--export-memory", metavar="SIZE",
                     help="also count the first --export pair by turbo under --memory SIZE --threads 4")
+    ap.add_argument("--export-apart", nargs=2, metavar=("A", "B"),
+                    help="a CSV pair with few keys in both files, exported by turbo")
     ap.add_argument("--output-args", metavar="ARGS",
                     help="the compare options of --report and --export, as one string "
                          "(default: the compare options)")
@@ -376,6 +382,9 @@ def main():
             os.path.splitext(files[0])[1].lower(), os.path.basename(files[0]))
         row = ask(f"{out}{' --memory' if more else ''} {fmt} {eng}", files, [*out_args, "--engine", eng, *more], out)
         outputs.append(([out + (f" --memory {a.export_memory}" if more else ""), fmt, eng], row))
+    if a.export_apart:
+        row = ask("export apart CSV turbo", a.export_apart, [*out_args, "--engine", "turbo"], "export")
+        outputs.append((["export, few keys in both", "CSV", "turbo"], row))
     parts_args = shlex.split(a.parts_args) if a.parts_args is not None else a.compare_args
     for dirs in a.parts:
         fmt = parts_format(dirs[0])
