@@ -52,8 +52,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use field::{ABSENT, Field, MAX_FIELD_LEN, TOO_LONG, count_byte, count_lines, next_of1};
 use in_order::{Most, made_in_order};
 use slab::{
-    Dialect, Slab, cell_text, display_text, push_checked, same_bytes, text_into_checked,
-    text_of_checked,
+    Dialect, Slab, cell_text, push_checked, same_bytes, text_into_checked, text_of_checked,
 };
 pub(crate) use text::refuse_non_text;
 use text::{
@@ -5918,7 +5917,7 @@ const ROW_FIELDS: &str = "a report row's fields";
 /// loop asks it, so the report lists exactly the cells the join counted.
 ///
 /// Not asked of the strings shown: a value is shown as written, a lone
-/// surrogate as its escape (`slab::display_text`), so a lone surrogate and a
+/// surrogate as its escape (`slab::text_of_checked`), so a lone surrogate and a
 /// string holding its six characters show alike, and a nested value and a
 /// string holding its JSON do, though the compare tells each pair apart.
 ///
@@ -7303,13 +7302,11 @@ impl Input {
             }
             Input::Parquet { reader, header } => {
                 let place = crate::columns::places(&header, wanted.iter().copied())?;
-                let names: Vec<Option<&str>> = wanted
-                    .iter()
-                    .zip(&place)
-                    .map(|(n, at)| at.map(|_| n.as_str()))
-                    .collect();
+                let mut names: Vec<Option<&str>> = alloc::sized(width, alloc::COLUMN_LOOKUP)?;
+                names.extend((wanted.iter().zip(&place)).map(|(n, at)| at.map(|_| n.as_str())));
                 let rows = reader.rows();
-                let typed = wanted.iter().map(|n| reader.typed(n)).collect();
+                let mut typed = alloc::sized(width, "one type per column")?;
+                typed.extend(place.iter().map(|at| reader.typed(*at)));
                 let (fields, arena) = reader.project(&names, threads, usize::MAX, room)?;
                 // The mapping is finished with: everything the join reads now
                 // lives in the arena, so the file's pages can be given back.
@@ -8460,52 +8457,54 @@ pub fn shape(path: &Path, opt: &Options) -> Result<Shape> {
 /// unquote it, and a `\u` escape in ndjson is decoded the same way. A preview
 /// that disagreed with the comparison would be worse than none.
 pub fn head(path: &Path, want: usize, opt: &Options) -> Result<(Vec<String>, Vec<Vec<String>>)> {
-    let input = Input::open_rows(path, opt, want.max(1))?;
-    let header: Vec<String> = input.header().to_vec();
-    let width = header.len();
-    if want == 0 || width == 0 {
-        return Ok((header, Vec::new()));
-    }
-
-    match input {
-        Input::Parquet { reader, .. } => {
-            let rows = reader.rows().min(want);
-            if rows == 0 {
+    match Input::open_rows(path, opt, want.max(1))? {
+        Input::Parquet { reader, header } => {
+            let (width, rows) = (header.len(), reader.rows().min(want));
+            if rows == 0 || width == 0 {
                 return Ok((header, Vec::new()));
             }
-            let names: Vec<Option<&str>> = header.iter().map(|n| Some(n.as_str())).collect();
+            let mut names = alloc::sized(width, alloc::COLUMN_LOOKUP)?;
+            names.extend(header.iter().map(|n| Some(n.as_str())));
             let (fields, arena) = reader.project(&names, opt.thread_budget(), want, None)?;
-            drop(reader);
+            drop((names, reader));
             let slab = Slab::owned(arena, Dialect::Raw);
-            let mut out = Vec::with_capacity(rows);
-            for r in 0..rows {
-                out.push(render_row(&slab, &fields[r * width..(r + 1) * width]));
+            let mut room = preview_room(width, rows);
+            let mut out = alloc::sized(rows, PREVIEW)?;
+            for row in fields.chunks_exact(width).take(rows) {
+                out.push(render_row(&slab, row, &mut room)?);
             }
             Ok((header, out))
         }
+        Input::Text { header, .. } if want == 0 || header.is_empty() => Ok((header, Vec::new())),
         Input::Text {
             slab,
             delimiter,
             from,
+            header,
             names_unique,
             ..
         } => {
-            let json = slab.dialect() == Dialect::Json;
-            let parser = if json {
-                RowParser::json(
-                    header.iter().cloned().map(Some).collect(),
-                    0,
-                    json_framed(slab.data()),
-                )
-                .names_unique(names_unique)
+            let width = header.len();
+            let parser = if slab.dialect() == Dialect::Json {
+                // The parser looks its columns up by name, and holds a copy
+                // of each.
+                let mut names = alloc::sized(width, alloc::COLUMN_NAMES)?;
+                for name in &header {
+                    names.push(Some(alloc::name(name)?));
+                }
+                RowParser::json(names, 0, json_framed(slab.data())).names_unique(names_unique)
             } else {
-                RowParser::csv(delimiter, (0..width).map(Some).collect())?
+                let mut places = alloc::sized(width, alloc::COLUMN_LOOKUP)?;
+                places.extend((0..width).map(Some));
+                RowParser::csv(delimiter, places)?
             };
             let data = slab.data();
             let end = data.len();
             let mut at = from;
             let mut fields = alloc::filled(ABSENT, width, ROW_SCRATCH)?;
-            let mut out = Vec::with_capacity(want);
+            let mut room = preview_room(width, want);
+            // Not sized for `want`: it is any number, and the file ends.
+            let mut out = Vec::new();
             while at < end && out.len() < want {
                 // A line with nothing on it is not a row, here as in a comparison.
                 match data[at] {
@@ -8520,7 +8519,7 @@ pub fn head(path: &Path, want: usize, opt: &Options) -> Result<(Vec<String>, Vec
                     _ => {}
                 }
                 at = parser.parse(data, at, end, &mut fields);
-                out.push(render_row(&slab, &fields));
+                alloc::push(&mut out, render_row(&slab, &fields, &mut room)?, PREVIEW)?;
                 fields.iter_mut().for_each(|f| *f = ABSENT);
             }
             Ok((header, out))
@@ -8528,19 +8527,37 @@ pub fn head(path: &Path, want: usize, opt: &Options) -> Result<(Vec<String>, Vec
     }
 }
 
+/// What a preview with no room for its rows says it was for.
+const PREVIEW: &str = "the rows to show";
+
+/// Room for the cells of a preview's `rows` rows, small ones that add up in a
+/// wide table or a long preview; `None` for the few of any other.
+fn preview_room(width: usize, rows: usize) -> Option<alloc::Small> {
+    // A short cell's block, with the C library's words beside it.
+    let cells = width.saturating_mul(rows).saturating_mul(32);
+    (cells > alloc::Small::BLOCK / 4).then(|| alloc::Small::new(PREVIEW))
+}
+
 /// One row of field words as text. An absent or over-long field prints empty:
 /// a preview says what is there, and a short row is itself worth seeing.
-fn render_row(slab: &Slab, fields: &[Field]) -> Vec<String> {
-    fields
-        .iter()
-        .map(|&f| {
-            if field::is_real(f) {
-                display_text(slab, f)
-            } else {
-                String::new()
-            }
-        })
-        .collect()
+fn render_row(
+    slab: &Slab,
+    fields: &[Field],
+    room: &mut Option<alloc::Small>,
+) -> Result<Vec<String>> {
+    let mut row = alloc::sized(fields.len(), PREVIEW)?;
+    for &f in fields {
+        let shown = field::is_real(f) && field::len_of(f) > 0;
+        if let (true, Some(room)) = (shown, &mut *room) {
+            room.take(field::len_of(f))?;
+        }
+        row.push(if shown {
+            text_of_checked(slab, f, PREVIEW)?
+        } else {
+            String::new()
+        });
+    }
+    Ok(row)
 }
 
 #[cfg(test)]

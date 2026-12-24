@@ -1247,10 +1247,10 @@ fn cmd_head(argv: &[String]) -> Result<u8> {
     let (columns, rows) =
         compara::engine::head(source.path(), want, &opt).map_err(|e| as_given(e, &[&source]))?;
     if args.flag("csv") {
-        say!("{}", csv_line(&columns))?;
-        for row in &rows {
-            say!("{}", csv_line(row))?;
-        }
+        print_lines(|out| {
+            write_csv(out, &columns)?;
+            rows.iter().try_for_each(|row| write_csv(out, row))
+        })?;
         return Ok(0);
     }
     print_table(&columns, &rows)?;
@@ -1313,89 +1313,118 @@ fn delimiter_note(source: &Source, opt: &Options) {
     );
 }
 
-/// One CSV line, quoting only what has to be quoted.
-fn csv_line(cells: &[String]) -> String {
-    cells
-        .iter()
-        .map(|c| {
-            if c.contains([',', '"', '\n', '\r']) {
-                format!("\"{}\"", c.replace('"', "\"\""))
-            } else {
-                c.clone()
+/// Writes one CSV line, quoting only what has to be quoted: a cell at a time,
+/// since the line of a wide table is as long as all its cells.
+fn write_csv(out: &mut dyn Write, cells: &[String]) -> std::io::Result<()> {
+    for (i, cell) in cells.iter().enumerate() {
+        if i > 0 {
+            out.write_all(b",")?;
+        }
+        if !cell.contains([',', '"', '\n', '\r']) {
+            out.write_all(cell.as_bytes())?;
+            continue;
+        }
+        out.write_all(b"\"")?;
+        for (j, part) in cell.split('"').enumerate() {
+            if j > 0 {
+                out.write_all(b"\"\"")?;
             }
-        })
-        .collect::<Vec<_>>()
-        .join(",")
+            out.write_all(part.as_bytes())?;
+        }
+        out.write_all(b"\"")?;
+    }
+    out.write_all(b"\n")
 }
 
-/// An aligned table, capped so one wide column cannot push the rest off screen.
-fn print_table(columns: &[String], rows: &[Vec<String>]) -> Result<()> {
-    const CAP: usize = 32;
-    let clip = |s: &str| -> String {
-        // One row is one line: a line break or a tab inside a value is shown
-        // as its escape, or the rows after it no longer line up (`--csv`
-        // prints the value as it is).
-        let escaped;
-        let s = if s.contains(['\n', '\r', '\t']) {
-            escaped = s
-                .replace('\r', "\\r")
-                .replace('\n', "\\n")
-                .replace('\t', "\\t");
-            escaped.as_str()
-        } else {
-            s
-        };
-        let count = s.chars().count();
-        if count <= CAP {
-            s.to_string()
-        } else {
-            // A marker rather than a silent cut: a preview that quietly shortens
-            // a value teaches the wrong thing about the data.
-            format!("{}…", s.chars().take(CAP - 1).collect::<String>())
-        }
-    };
-    let head: Vec<String> = columns.iter().map(|c| clip(c)).collect();
-    let body: Vec<Vec<String>> = rows
-        .iter()
-        .map(|r| r.iter().map(|c| clip(c)).collect())
-        .collect();
+/// The most characters of a cell that the aligned table shows, so one wide
+/// column cannot push the rest off screen.
+const CAP: usize = 32;
 
-    let mut width: Vec<usize> = head.iter().map(|c| c.chars().count()).collect();
-    for row in &body {
-        for (i, cell) in row.iter().enumerate() {
-            if i < width.len() {
-                width[i] = width[i].max(cell.chars().count());
+/// Puts in `shown` what the aligned table shows of `cell`, and answers its
+/// characters.
+///
+/// One row is one line: a line break or a tab inside a value is shown as its
+/// escape, or the rows after it no longer line up (`--csv` prints the value as
+/// it is). A longer cell ends in a marker rather than a silent cut: a preview
+/// that quietly shortens a value teaches the wrong thing about the data.
+fn clip(cell: &str, shown: &mut String) -> usize {
+    shown.clear();
+    let (mut count, mut marked) = (0, 0);
+    for c in cell.chars() {
+        let (first, then) = match c {
+            '\r' => ('\\', Some('r')),
+            '\n' => ('\\', Some('n')),
+            '\t' => ('\\', Some('t')),
+            c => (c, None),
+        };
+        for c in std::iter::once(first).chain(then) {
+            if count == CAP {
+                shown.truncate(marked);
+                shown.push('…');
+                return CAP;
+            }
+            shown.push(c);
+            count += 1;
+            if count == CAP - 1 {
+                marked = shown.len();
             }
         }
     }
+    count
+}
 
-    let line = |cells: &[String]| -> String {
-        cells
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let pad = width.get(i).copied().unwrap_or(0);
-                format!("{c:<pad$}")
-            })
-            .collect::<Vec<_>>()
-            .join("  ")
-            .trim_end()
-            .to_string()
-    };
-
-    say!("{}", line(&head))?;
-    say!(
-        "{}",
-        width
-            .iter()
-            .map(|w| "-".repeat(*w))
-            .collect::<Vec<_>>()
-            .join("  ")
-    )?;
-    for row in &body {
-        say!("{}", line(row))?;
+/// Writes one line of the aligned table, a cell at a time, with no spaces
+/// after its last cell that shows anything.
+fn write_aligned(
+    out: &mut dyn Write,
+    cells: &[String],
+    width: &[usize],
+    shown: &mut String,
+) -> std::io::Result<()> {
+    let last = cells.iter().rposition(|cell| {
+        clip(cell, shown);
+        !shown.trim_end().is_empty()
+    });
+    for (i, cell) in cells.iter().enumerate().take(last.map_or(0, |at| at + 1)) {
+        clip(cell, shown);
+        if Some(i) == last {
+            out.write_all(shown.trim_end().as_bytes())?;
+        } else {
+            let pad = width.get(i).copied().unwrap_or(0);
+            write!(out, "{shown:<pad$}  ")?;
+        }
     }
-    Ok(())
+    out.write_all(b"\n")
+}
+
+/// Prints an aligned table.
+fn print_table(columns: &[String], rows: &[Vec<String>]) -> Result<()> {
+    let mut shown = String::with_capacity((CAP + 1) * 4);
+    let mut width = compara::alloc::sized(columns.len(), "the width of each column")?;
+    width.extend(columns.iter().map(|c| clip(c, &mut shown)));
+    for row in rows {
+        for (width, cell) in width.iter_mut().zip(row) {
+            *width = clip(cell, &mut shown).max(*width);
+        }
+    }
+    print_lines(|out| {
+        write_aligned(out, columns, &width, &mut shown)?;
+        for (i, &w) in width.iter().enumerate() {
+            let gap = if i > 0 { "  " } else { "" };
+            write!(out, "{gap}{:-<w$}", "")?;
+        }
+        out.write_all(b"\n")?;
+        rows.iter()
+            .try_for_each(|row| write_aligned(out, row, &width, &mut shown))
+    })
+}
+
+/// Hands `write` a buffered standard output, and flushes it.
+fn print_lines(write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>) -> Result<()> {
+    let mut out = std::io::BufWriter::with_capacity(32 << 10, std::io::stdout().lock());
+    write(&mut out)
+        .and_then(|()| out.flush())
+        .map_err(|e| stdout_failed("", &e))
 }
 
 /// `1234567` as `1,234,567`, the way the compare summary already writes counts.

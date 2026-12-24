@@ -180,6 +180,50 @@ fn the_aligned_table_is_the_default_and_carries_a_rule() {
     assert!(lines[1].starts_with("---"), "{stdout}");
 }
 
+/// Any number of rows may be asked for, of any format: room is taken for the
+/// rows there are. A text file's list was sized for the number, so 10^15 ended
+/// the run on a signal and the largest there is in an internal error.
+#[test]
+fn head_takes_any_row_count() {
+    let f = Fixture::new(10);
+    for ext in ["csv", "tsv", "ndjson", "parquet"] {
+        let file = f.path(&format!("a.{ext}"));
+        let whole = run(&["head", "-n", "100", "--csv"], &file);
+        assert_eq!(whole.0, 0, "{ext}: {}", whole.2);
+        for rows in ["999999999999999", "18446744073709551615"] {
+            let many = run(&["head", "-n", rows, "--csv"], &file);
+            assert_eq!(many, whole, "{ext} -n {rows}");
+        }
+    }
+}
+
+/// The table to the byte: a cell of 32 characters whole and one of 33 cut to
+/// 31 and a marker, a line break or a tab as its escape, columns as wide as
+/// their widest cell in characters, no spaces at the end of a line; and the
+/// same cells as CSV, quoted where they need it.
+#[test]
+fn a_preview_is_laid_out_to_the_byte() {
+    let f = Fixture::new(1);
+    let (whole, long) = ("x".repeat(32), "é".repeat(33));
+    let file = f.path("cells.csv");
+    let text = format!("id,text,last\n1,{whole},\n2,{long},  \n3,\"a\nb\tc\",\"q\"\"q\"\n,, \n");
+    std::fs::write(&file, &text).expect("a fixture");
+    let (code, table, stderr) = run(&["head"], &file);
+    assert_eq!(code, 0, "{stderr}");
+    let wide = |s: &str| format!("{s:<32}");
+    let lines = [
+        format!("id  {}  last", wide("text")),
+        format!("--  {}  ----", "-".repeat(32)),
+        format!("1   {whole}"),
+        format!("2   {}…", "é".repeat(31)),
+        format!("3   {}  q\"q", wide("a\\nb\\tc")),
+        String::new(),
+    ];
+    assert_eq!(table, lines.map(|line| line + "\n").concat());
+    let (code, csv, stderr) = run(&["head", "--csv"], &file);
+    assert_eq!((code, csv), (0, text), "{stderr}");
+}
+
 #[test]
 fn a_bad_row_count_is_an_error() {
     let f = Fixture::new(2_000);

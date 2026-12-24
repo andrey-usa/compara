@@ -372,11 +372,11 @@ impl Reader {
         }
     }
 
-    /// What the column holds, for comparing it with another file's text: its
-    /// typed values are rendered in one canonical spelling (see the module
-    /// notes), so only their value can be compared.
-    pub(super) fn typed(&self, name: &str) -> Typed {
-        match self.leaf(name).map(|at| self.columns[at].render) {
+    /// What the column at `place` holds, for comparing it with another file's
+    /// text: its typed values are rendered in one canonical spelling (see the
+    /// module notes), so only their value can be compared.
+    pub(super) fn typed(&self, place: Option<usize>) -> Typed {
+        match place.map(|at| self.columns[at].render) {
             Some(Render::Int { .. } | Render::Float | Render::Double | Render::Decimal { .. }) => {
                 Typed::Number
             }

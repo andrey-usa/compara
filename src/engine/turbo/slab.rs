@@ -2002,7 +2002,7 @@ fn lossy_checked(bytes: &[u8]) -> crate::Result<String> {
 
 /// A cell's value as text, read by [`shown`], as the normalising paths
 /// compare and hash it; the fast path never builds a string for a cell at
-/// all. What the report shows is [`display_text`] ([`text_of_checked`]).
+/// all. What the report shows is [`text_of_checked`].
 pub(super) fn cell_text(slab: &Slab, f: Field) -> String {
     if slab.mode(f) == Mode::Raw {
         let raw = slab.raw(f);
@@ -2026,24 +2026,13 @@ pub(super) fn cell_text(slab: &Slab, f: Field) -> String {
 /// written back as it was read. A lone surrogate and a string holding its six
 /// characters then show alike; [`cell_text`] tells them apart, and the cells
 /// a changed row lists are decided by it, not by what is shown.
-pub(super) fn display_text(slab: &Slab, f: Field) -> String {
-    if slab.mode(f) == Mode::Raw {
-        let raw = slab.raw(f);
-        return match std::str::from_utf8(raw) {
-            Ok(s) => s.to_owned(),
-            Err(_) => as_written(raw.to_vec()),
-        };
-    }
-    as_written(slab.logical(f).collect())
-}
-
-/// [`display_text`] that refuses rather than aborting when there is no room.
 ///
-/// The report path uses this one. The comparison path keeps [`cell_text`]: it
-/// decodes a cell only when `--trim` or `--ignore-case` is on, throws the string
-/// away immediately, and is the hottest loop in the port -- a `Result` there
-/// would be paid ten million times to report a failure that cannot happen,
-/// because nothing of that size is being held.
+/// It refuses rather than aborting when there is no room. The comparison path
+/// keeps [`cell_text`]: it decodes a cell only when `--trim` or
+/// `--ignore-case` is on, throws the string away immediately, and is the
+/// hottest loop in the port -- a `Result` there would be paid ten million
+/// times to report a failure that cannot happen, because nothing of that size
+/// is being held.
 pub(super) fn text_of_checked(slab: &Slab, f: Field, what: &str) -> crate::Result<String> {
     if slab.mode(f) == Mode::Raw {
         let raw = slab.raw(f);
@@ -2724,7 +2713,6 @@ mod tests {
         // lone surrogate, and a lone surrogate.
         let (slab, f) = member(r#"["\\ud800", "\\\ud800", "\ud800"]"#);
         let json = r#"["\\ud800","\\\ud800","\ud800"]"#;
-        assert_eq!(display_text(&slab, f), json);
         assert_eq!(text_of_checked(&slab, f, "a test").expect("room"), json);
         // Compared, its text is read as a string's is: the same as a JSON
         // string holding that text, and apart from one holding the shown JSON.
@@ -2768,8 +2756,8 @@ mod tests {
             (r"C:\\temp\\x", r"C:\temp\x", r"C:\temp\x"),
         ] {
             let (slab, f) = json(spelled);
-            assert_eq!(display_text(&slab, f), want, "{spelled}");
-            assert_eq!(text_of_checked(&slab, f, "a test").expect("room"), want);
+            let shown = text_of_checked(&slab, f, "a test").expect("room");
+            assert_eq!(shown, want, "{spelled}");
             assert_eq!(cell_text(&slab, f), compared, "{spelled}");
         }
         // CSV cells as their bytes: UTF-8 exactly, a lone surrogate's WTF-8
@@ -2785,8 +2773,8 @@ mod tests {
         ] {
             let slab = Slab::owned(bytes.to_vec(), Dialect::Csv);
             let f = pack(0, bytes.len() as u64, false);
-            assert_eq!(display_text(&slab, f), want, "{bytes:?}");
-            assert_eq!(text_of_checked(&slab, f, "a test").expect("room"), want);
+            let shown = text_of_checked(&slab, f, "a test").expect("room");
+            assert_eq!(shown, want, "{bytes:?}");
         }
     }
 

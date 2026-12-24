@@ -1943,6 +1943,52 @@ fn many_long_column_names_are_read_or_refused_under_a_heap_limit() {
     });
 }
 
+/// So is the preview of such a file, or of a CSV one, as a table and as CSV:
+/// `head` copied its names twice, made each cell and then each line of what it
+/// printed in one piece, none of it checked.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_preview_of_many_long_column_names_is_shown_or_refused_under_a_heap_limit() {
+    let names: Vec<String> = (0..2_000)
+        .map(|i| format!("c{i:04}{}", "n".repeat(995)))
+        .collect();
+    let parquet = Scratch::new("preview.parquet", &four_wide_rows(&names, b'x'));
+    let row = "x,".repeat(names.len());
+    let text = format!("{}\n{}\n", names.join(","), &row[..row.len() - 1]);
+    let csv = Scratch::new("preview.csv", text.as_bytes());
+    std::thread::scope(|s| {
+        for file in [&parquet, &csv] {
+            s.spawn(move || {
+                for form in [&["head"][..], &["head", "--csv"]] {
+                    let mut shown = Vec::new();
+                    for mb in (3..=16).chain([64]) {
+                        let out = under_heap_limit(mb)
+                            .args(form)
+                            .arg(&file.0)
+                            .output()
+                            .expect("run compara");
+                        let err = String::from_utf8_lossy(&out.stderr);
+                        let what =
+                            format!("{form:?} {}, {mb} MB: {:?}", file.0.display(), out.status);
+                        if out.status.code() == Some(0) {
+                            shown.push(out.stdout);
+                        } else {
+                            let short = err.contains("out of memory") && err.contains("raise it");
+                            assert!(
+                                out.status.code() == Some(2) && short && mb < 64,
+                                "{what} {err}"
+                            );
+                            assert!(out.stdout.is_empty(), "{what}: a part was shown");
+                        }
+                    }
+                    assert!(shown.len() < 15, "{form:?} {}", file.0.display());
+                    assert!(shown.windows(2).all(|two| two[0] == two[1]), "{form:?}");
+                }
+            });
+        }
+    });
+}
+
 /// A column whose name is not UTF-8 is called what the name reads as with its
 /// damage marked, and is found by that among a few or among many, by either
 /// engine.

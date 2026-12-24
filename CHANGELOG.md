@@ -64,6 +64,12 @@ All notable changes to this project are documented here. The format follows
   column of two files of 2,000 with names of 1,000 bytes from 8 MB, where it
   took 15 MB (`auto`) and 13 MB (`turbo`). What `auto` keeps of each column it
   compares is checked too, which ended the run when all of them were compared.
+- `compara head` of such a file, or of a CSV one as wide, is shown or refused
+  under a heap limit too. It copied the names and made each line it
+  printed in one piece; now it writes a cell at a time.
+- `compara head -n` takes any number for a text file. Room was taken for that
+  many rows before one was read, so `-n 999999999999999` ended on a signal and
+  the largest number there is in an internal error.
 - A Parquet file without a field its table is read by is refused, and the
   field named, by `auto` and `turbo`: one damaged byte in a footer can leave it
   without its row count, or a column without its name, and the first was read
