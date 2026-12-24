@@ -5054,7 +5054,7 @@ fn join_tail(
         |p, list, text| {
             text.clear();
             text.push_side(a, ai, kept, true, p.row, opt)?;
-            list.hold_text(text.text.len(), text.cells(0, a.width))
+            text.hold_in(list, a.width, opt)
         },
     )?;
     let mut added_rows = pack_rows(
@@ -5064,7 +5064,7 @@ fn join_tail(
         |p, list, text| {
             text.clear();
             text.push_side(b, bi, kept, false, p.row, opt)?;
-            list.hold_text(text.text.len(), text.cells(0, b.width))
+            text.hold_in(list, b.width, opt)
         },
     )?;
     // A changed row is shown as its key and the cells that differ, and only
@@ -5949,6 +5949,18 @@ impl RowText {
             self.push(slab, f, opt, what)?;
         }
         Ok(())
+    }
+
+    /// Holds the one row in it, `width` cells, in `list`. Its cells lie end to
+    /// end, so its text goes as one, unless `--trim` left spaces between them.
+    fn hold_in(&self, list: &mut ReportList, width: usize, opt: &Options) -> Result<()> {
+        if opt.trim {
+            return list.hold_text(self.text.len(), self.cells(0, width));
+        }
+        let ends = self.cells[..width]
+            .iter()
+            .map(|cell| cell.map(|(_, to)| to));
+        list.hold_whole(&self.text, width, ends)
     }
 
     /// Cell `i`'s text.

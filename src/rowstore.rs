@@ -456,6 +456,33 @@ impl Packed {
         Ok(true)
     }
 
+    /// Appends one row whose cells' text is `text`, end to end, each given as
+    /// where it ends there, `None` for a cell with no value: copied at once,
+    /// and not a cell at a time. The caller has the room
+    /// ([`Packed::try_room`]).
+    pub(crate) fn push_whole(
+        &mut self,
+        text: &str,
+        cells: impl Iterator<Item = Option<usize>>,
+    ) -> Result<()> {
+        if text.len() >= ABSENT as usize {
+            return Err(Error::new("a row holds more than 2 GB of text"));
+        }
+        let mut end = 0;
+        self.ends.extend(cells.map(|cell| match cell {
+            Some(at) => {
+                debug_assert!(end <= at as u32 && text.is_char_boundary(at));
+                end = at as u32;
+                end
+            }
+            None => end | ABSENT,
+        }));
+        debug_assert_eq!(end as usize, text.len());
+        self.starts.push(self.text.len());
+        self.text.push_str(text);
+        Ok(())
+    }
+
     pub fn clear(&mut self) {
         self.text.clear();
         self.ends.clear();

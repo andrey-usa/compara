@@ -466,6 +466,12 @@ impl ReportRoom {
         self.fixed.fetch_add(bytes, AtomicOrdering::Relaxed);
     }
 
+    /// The bytes counted for the lists so far.
+    #[cfg(test)]
+    pub(crate) fn counted(&self) -> u64 {
+        self.total.load(AtomicOrdering::Relaxed)
+    }
+
     /// Whether what was counted so far already takes the run past the budget,
     /// so that [`ReportRoom::check`] refuses it whatever is counted next.
     pub(crate) fn over(&self) -> bool {

@@ -2755,6 +2755,24 @@ impl Capped {
         self.hold_cells_of(most, cells)
     }
 
+    /// [`Capped::hold_text`] for a row whose `n` cells' text is `text`, end to
+    /// end, each given as where it ends there, `None` for no value.
+    pub(crate) fn hold_whole(
+        &mut self,
+        text: &str,
+        n: usize,
+        cells: impl Iterator<Item = Option<usize>>,
+    ) -> Result<()> {
+        debug_assert_eq!(n, self.rows.width());
+        if !self.admit(|| row_bytes(text.len(), n)) {
+            return Ok(());
+        }
+        if !self.rows.try_room(text.len()) {
+            return Err(self.refusal(self.rows.bytes() + row_bytes(text.len(), n)));
+        }
+        self.rows.push_whole(text, cells)
+    }
+
     /// A row given as its cells' text, unweighed, read
     /// twice: once for the room, once to copy.
     pub(crate) fn hold_cells<'a>(
@@ -3644,6 +3662,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A row given as its text and where its cells end is the row its cells
+    /// give, and counts the same in a budget.
+    #[test]
+    fn a_row_held_whole_is_the_row_its_cells_make() {
+        let rows = [
+            [Some("a"), None, Some("éé"), Some("z")],
+            [None, None, None, None],
+            [None, Some("one"), None, None],
+            [Some("x"), Some("y"), Some("z"), Some("é")],
+        ];
+        let opt = Options {
+            memory: Some(1 << 30),
+            row_lists: true,
+            ..Options::with_key(["id"])
+        };
+        let made = |whole: bool| {
+            let room = ReportRoom::of(&opt, room::Base::default(), 0, 16, [false; 3]);
+            let mut list = Capped::new(10, false, ADDED, 4).within(room.as_ref());
+            for row in rows {
+                let text: String = row.iter().copied().flatten().collect();
+                if whole {
+                    let mut end = 0;
+                    let ends = row.map(|cell| {
+                        end += cell.map_or(0, str::len);
+                        cell.map(|_| end)
+                    });
+                    list.hold_whole(&text, 4, ends.into_iter()).unwrap();
+                } else {
+                    list.hold_text(text.len(), row.into_iter()).unwrap();
+                }
+            }
+            let counted = room.unwrap().counted();
+            (counted, RowList::from(list).into_cells().unwrap())
+        };
+        assert_eq!(made(true), made(false));
+        assert_eq!(made(true).1.len(), rows.len());
     }
 
     /// A list shows its cap's rows and no more: the one past the cap that it

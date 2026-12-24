@@ -141,6 +141,36 @@ fn added_and_removed_rows_are_written_as_one_writer_writes_them() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Under `--trim` a cell is written without the spaces around it, and none of
+/// them goes to the cell beside it.
+#[test]
+fn a_trimmed_row_is_written_without_the_spaces_between_its_cells() {
+    let dir = std::env::temp_dir().join(format!("compara-export-trim-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a temp directory");
+    let trimmed: Vec<Row> = (0..200)
+        .map(|i| row(i).map(|cell| cell.trim().to_string()))
+        .collect();
+    let spaced: Vec<Row> = (0..200)
+        .map(|i| {
+            let mut left = i;
+            row(i).map(|cell| {
+                left += 1;
+                format!("{}{cell}{}", " ".repeat(left % 3), " ".repeat(left % 4))
+            })
+        })
+        .collect();
+    let (a, b) = (&spaced[..100], &spaced[100..]);
+    as_csv(&dir.join("a.csv"), a);
+    as_csv(&dir.join("b.csv"), b);
+    as_ndjson(&dir.join("a.ndjson"), a);
+    as_ndjson(&dir.join("b.ndjson"), b);
+    for pair in [["a.csv", "b.csv"], ["a.ndjson", "b.ndjson"]] {
+        exports(&dir, pair, &trimmed[..100], &trimmed[100..], &["--trim"]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Keys of two columns: a region of a few, or none, that thousands of rows
 /// share, and an account whose start its region's share, equal for the first
 /// bytes past it, of any length, or none.
