@@ -1179,7 +1179,8 @@ fn a_refusal_does_not_wait_for_standard_input_to_end() {
                 .spawn()
                 .expect("the binary");
             let mut stdin = child.stdin.take().unwrap();
-            stdin.write_all(b"id,v\n1,2\n").unwrap();
+            // The refusal can come first, and then nobody reads this.
+            let _ = stdin.write_all(b"id,v\n1,2\n");
             let started = Instant::now();
             let mut ended = false;
             while !ended && started.elapsed() < Duration::from_secs(20) {
