@@ -42,7 +42,7 @@ mod slab;
 mod text;
 mod thrift;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Write;
 use std::ops::Range;
 use std::path::Path;
@@ -56,7 +56,7 @@ use slab::{
 };
 pub(crate) use text::refuse_non_text;
 use text::{
-    KeyBudget, LaterKeys, RowParser, Runs, csv_header, detect_delimiter, guard_span, in_order,
+    KeyBudget, LaterKeys, Names, RowParser, Runs, csv_header, detect_delimiter, guard_span,
     json_array_row_starts, json_framed, json_header, json_later_keys, json_row_indent,
     json_rows_match, json_rows_match_at, shared_tail, sniff_dialect,
 };
@@ -988,7 +988,7 @@ fn sample_rows(
         for (name, at) in wanted.iter().zip(&place) {
             names.push(at.map(|_| alloc::name(name)).transpose()?);
         }
-        RowParser::json(names, wanted.len(), json_framed(data))
+        RowParser::json(names, wanted.len(), json_framed(data))?
     } else {
         RowParser::csv(*delimiter, place)?
     };
@@ -7054,7 +7054,7 @@ fn json_keys_after_the_first(
     // let go and the file walked again as one piece, each name held and
     // charged once. Either way the answer is the one a single thread gives.
     if shared.spent() {
-        let mut once: HashSet<String> = HashSet::new();
+        let mut once = Names::new();
         let mut total = 0usize;
         let mut failed = false;
         for piece in found {
@@ -7064,7 +7064,7 @@ fn json_keys_after_the_first(
             };
             for name in names {
                 let cost = KeyBudget::cost(name.len());
-                if once.insert(name) {
+                if once.add(name)? {
                     total += cost;
                 }
             }
@@ -7078,9 +7078,9 @@ fn json_keys_after_the_first(
         drop(once);
         return Ok((whole()?, walks));
     }
-    // Each name moves from its piece into the map, or is dropped there as one
+    // Each name moves from its piece into the list, or is dropped there as one
     // an earlier piece had: never copied.
-    let mut later: HashMap<String, usize> = HashMap::new();
+    let mut later = Names::new();
     let mut objects = 0usize;
     let mut repeats = false;
     // A piece that failed fails the read: its columns would otherwise be
@@ -7091,12 +7091,11 @@ fn json_keys_after_the_first(
         // Pieces start at rows, so an object's names are all in one piece.
         repeats |= walked.repeats;
         for name in walked.names {
-            let at = later.len();
-            later.entry(name).or_insert(at);
+            later.add(name)?;
         }
     }
     let found = LaterKeys {
-        names: in_order(later),
+        names: later.list,
         rows: objects,
         repeats,
     };
@@ -7207,6 +7206,7 @@ impl Input {
                 rows: objects,
                 repeats,
             } = found;
+            alloc::grow(&mut header, later.len(), alloc::COLUMN_NAMES)?;
             header.extend(later);
             if header.is_empty() {
                 return Err(Error::new(format!(
@@ -7300,7 +7300,7 @@ impl Input {
                         for (n, at) in names.iter().zip(place) {
                             wanted.push(at.map(|_| alloc::name(n)).transpose()?);
                         }
-                        Ok(RowParser::json(wanted, key_size, array).names_unique(names_unique))
+                        Ok(RowParser::json(wanted, key_size, array)?.names_unique(names_unique))
                     } else {
                         let mut source = alloc::sized(names.len(), alloc::COLUMN_LOOKUP)?;
                         source.extend_from_slice(place);
@@ -8576,7 +8576,7 @@ pub fn head(path: &Path, want: usize, opt: &Options) -> Result<(Vec<String>, Vec
                 for name in &header {
                     names.push(Some(alloc::name(name)?));
                 }
-                RowParser::json(names, 0, json_framed(slab.data())).names_unique(names_unique)
+                RowParser::json(names, 0, json_framed(slab.data()))?.names_unique(names_unique)
             } else {
                 let mut places = alloc::sized(width, alloc::COLUMN_LOOKUP)?;
                 places.extend((0..width).map(Some));

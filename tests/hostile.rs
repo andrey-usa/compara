@@ -2001,31 +2001,34 @@ fn wide_json(stem: &str, names: &[String]) -> [Scratch; 2] {
     })
 }
 
-/// A JSON file of many long names is shown, compared or refused under a heap
-/// limit: each thread reading a piece of it for its names spelled every one of
-/// them again, and took that, its lookup of them and its counts unchecked.
+/// A JSON file of many long names, or of very many short ones, is shown,
+/// compared or refused under a heap limit: each thread reading a piece of it
+/// for its names spelled every one of them again, and took that, its lookup of
+/// them and its counts unchecked, as the row parser took its table.
 #[cfg(target_os = "linux")]
 #[test]
-fn many_long_json_names_are_read_or_refused_under_a_heap_limit() {
-    let names: Vec<String> = (0..2_000)
-        .map(|i| format!("c{i:04}{}", "n".repeat(995)))
-        .collect();
-    let [a, b] = wide_json("wide", &names);
-    let (a, b) = (a.0.as_os_str(), b.0.as_os_str());
-    let [compare, key, id] = ["compare", "-k", "id"].map(std::ffi::OsStr::new);
-    for args in [&["head".as_ref(), a][..], &[compare, a, b, key, id]] {
-        let mut answered = 0;
-        for mb in (3..=24).chain([64]) {
-            let out = under_heap_limit(mb).args(args).output();
-            let out = out.expect("run compara");
-            let err = String::from_utf8_lossy(&out.stderr);
-            match out.status.code() {
-                Some(0 | 1) => answered += 1,
-                Some(2) if err.contains("out of memory") && mb < 64 => {}
-                _ => panic!("{args:?}, {mb} MB: {:?} {err}", out.status),
+fn many_json_names_are_read_or_refused_under_a_heap_limit() {
+    for (count, long) in [(2_000, 995), (20_000, 0)] {
+        let names: Vec<String> = (0..count)
+            .map(|i| format!("c{i:04}{}", "n".repeat(long)))
+            .collect();
+        let [a, b] = wide_json(&format!("wide{count}"), &names);
+        let (a, b) = (a.0.as_os_str(), b.0.as_os_str());
+        let [compare, key, id] = ["compare", "-k", "id"].map(std::ffi::OsStr::new);
+        for args in [&["head".as_ref(), a][..], &[compare, a, b, key, id]] {
+            let mut answered = 0;
+            for mb in (3..=24).chain([64]) {
+                let out = under_heap_limit(mb).args(args).output();
+                let out = out.expect("run compara");
+                let err = String::from_utf8_lossy(&out.stderr);
+                match out.status.code() {
+                    Some(0 | 1) => answered += 1,
+                    Some(2) if err.contains("out of memory") && mb < 64 => {}
+                    _ => panic!("{args:?}, {mb} MB: {:?} {err}", out.status),
+                }
             }
+            assert!((1..23).contains(&answered), "{args:?}: {answered}");
         }
-        assert!((1..23).contains(&answered), "{args:?}: {answered}");
     }
 }
 
