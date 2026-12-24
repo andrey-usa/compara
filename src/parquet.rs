@@ -204,6 +204,9 @@ pub struct Meta<'f> {
     /// What the footer says each column's pages expand to, every row group
     /// together: the bytes a read of it decodes, so a measure of its work.
     pub expanded: Vec<u64>,
+    /// What the lists read from the footer hold, these two among them: an
+    /// entry or a few for each column, and one for each in every row group.
+    pub listed: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -1494,8 +1497,9 @@ fn schema_difference(
         // columns can have no name in common.
         let only = |x: &Part, y: &Part| {
             let y = alloc::set_of(names(y), alloc::COLUMN_LOOKUP)?;
-            let only: Vec<&str> = names(x).filter(|n| !y.contains(n)).collect();
-            Ok(only.join(", "))
+            Ok(crate::columns::first_names(
+                names(x).filter(|n| !y.contains(n)),
+            ))
         };
         let (missing, extra) = match (only(a, b), only(b, a)) {
             (Ok(missing), Ok(extra)) => (missing, extra),
@@ -1516,12 +1520,15 @@ fn schema_difference(
         if x.1 != y.1 {
             format!(
                 "{} {} where {a_name} has it {}",
-                x.0,
+                crate::columns::shown_name(&x.0, false),
                 if y.1 { "nullable" } else { "required" },
                 if x.1 { "nullable" } else { "required" }
             )
         } else {
-            format!("{} stored as another type", x.0)
+            format!(
+                "{} stored as another type",
+                crate::columns::shown_name(&x.0, false)
+            )
         }
     };
     Error::new(format!(
@@ -2314,7 +2321,20 @@ pub(crate) fn read_meta(fm: &FileMeta) -> Result<Meta<'_>> {
         row_groups: fm.groups.len(),
         held,
         expanded,
+        listed: listed_by(fm),
     })
+}
+
+/// [`Meta::listed`].
+fn listed_by(fm: &FileMeta) -> u64 {
+    // `names`, `optional`, `type_length` and `types`, then `held` and
+    // `expanded`.
+    let column = size_of::<(String, bool, usize, i64)>() + 2 * size_of::<u64>();
+    let names = fm.names.iter().map(|n| column + alloc::block(n.len()));
+    let groups = fm.groups.iter().map(|g| {
+        size_of::<RowGroupMeta>() + alloc::block(g.columns.len() * size_of::<ChunkMeta>())
+    });
+    names.chain(groups).fold(0, |sum, n| sum + n as u64)
 }
 
 /// [`Meta::held`] of column `which`.

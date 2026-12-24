@@ -17,6 +17,12 @@
 //! budget of 29. A text file whose first rows are its shortest took room for
 //! as many of those as its bytes would make: 3,000 rows were answered at 9.7
 //! MB under one of 8.
+//!
+//! So does `auto` on two Parquet files, on its columnar path. What it holds
+//! for a column whatever its rows was in no count, and an export's changed
+//! rows were counted in the columns that differ, where `changed.csv` has every
+//! compared one: 200,000 rows of 20 columns, one of them changed in each row,
+//! were exported at 164 MB under a budget of 54.
 #![cfg(target_os = "linux")]
 
 use std::path::PathBuf;
@@ -258,6 +264,54 @@ fn a_wide_table_holds_the_budget_it_answers_under() {
             );
             let args = ["--threads", threads].map(String::from);
             over.extend(climbed(&case, &pair, &args, None));
+        }
+    }
+    assert!(
+        over.is_empty(),
+        "answered over budget:\n{}",
+        over.join("\n")
+    );
+}
+
+/// `auto` on two Parquet files, with nothing written, a report and an export:
+/// thousands of columns, where what a column takes whatever its rows is most
+/// of what is held, and rows that change in one column of many, which an
+/// export writes whole.
+#[test]
+fn a_parquet_pair_holds_the_budget_it_answers_under() {
+    use compara::gendata::parquet::{Compression, Writer};
+    let scratch = Scratch::new("columnar");
+    let mut over = Vec::new();
+    for (rows, columns) in [(4, 5_000), (40_000, 12)] {
+        let names: Vec<String> = (0..columns).map(|c| format!("column_{c}")).collect();
+        let names: Vec<&str> = ["id"]
+            .into_iter()
+            .chain(names.iter().map(String::as_str))
+            .collect();
+        let pair = ['a', 'b'].map(|last| {
+            let path = scratch.path(&format!("{columns}-{last}.parquet"));
+            let mut parquet = Writer::create(path.as_ref(), &names, Compression::None, 1 << 20)
+                .expect("a writer")
+                .with_dictionary_limit(0);
+            for r in 0..rows {
+                let (id, same) = (r.to_string(), format!("{:016}", r * 7_919));
+                let first = format!("{same}{last}");
+                let cells = [id.as_str(), &first];
+                let cells = cells.into_iter().chain((1..columns).map(|_| same.as_str()));
+                parquet.write_row(cells).expect("a row");
+            }
+            parquet.finish().expect("the footer");
+            path
+        });
+        let page = scratch.path("report.html");
+        let files = scratch.path("export");
+        for output in [&[][..], &["-o", &page], &["--export-dir", &files]] {
+            for threads in ["1", "4", "16"] {
+                let case = format!("{rows} rows of {columns} columns, {output:?}, t{threads}");
+                let args = [output, &["--engine", "auto", "--threads", threads]].concat();
+                let args: Vec<String> = args.into_iter().map(String::from).collect();
+                over.extend(climbed(&case, &pair, &args, None));
+            }
         }
     }
     assert!(

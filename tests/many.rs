@@ -392,6 +392,19 @@ fn parts_that_are_not_one_table_are_refused_by_name() {
     let got = compare(&d.0.join("pq").to_string_lossy(), &one, &["-k", "id"]);
     assert_eq!(got.0, 2, "{}", got.1);
     assert!(got.1.contains("has w instead of v"), "{}", got.1);
+    // Of many names the first twelve, whole or not, and never as they are.
+    let wide: Vec<String> = (0..500).map(|i| format!("\u{1b}[2J{i}")).collect();
+    let wide: Vec<&str> = ["id"]
+        .into_iter()
+        .chain(wide.iter().map(String::as_str))
+        .collect();
+    pq("wide/1.parquet", &["id", "v"], &[&["1", "a"]]);
+    pq("wide/2.parquet", &wide, &[&vec!["2"; 501]]);
+    let got = compare(&d.0.join("wide").to_string_lossy(), &one, &["-k", "id"]);
+    assert_eq!(got.0, 2, "{}", got.1);
+    let says = "\\u{1b}[2J11, … (500 in all) instead of v;";
+    assert!(got.1.contains(says), "{}", got.1);
+    assert!(!got.1.contains('\u{1b}'), "{:?}", got.1);
     pq("same/1.parquet", &["id", "v"], &[&["1", "a"], &["2", "b"]]);
     pq("same/2.parquet", &["id", "v"], &[&["3", "c"]]);
     let got = compare(&d.0.join("same").to_string_lossy(), &one, &["-k", "id"]);

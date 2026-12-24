@@ -7656,8 +7656,7 @@ fn text_rows_likely(input: &Input, rows: u64, windows: usize, size: usize) -> u6
 /// about 100 B more a column until its pages are read. `sortmerge`'s count (its own
 /// `names_held`) is of its readers, and comes to half of this.
 fn names_held(inputs: [&Input; 2], compared: &[String]) -> u64 {
-    // A name's block: its length rounded up, and the C library's beside it.
-    let block = |name: &String| (name.len().next_multiple_of(16) + 16).max(32) as u64;
+    let block = |name: &String| alloc::block(name.len()).max(32) as u64;
     let each = |names: &[String], copies: u64, more: u64| {
         names.iter().fold(0u64, |sum, name| {
             sum.saturating_add(copies * block(name) + more)

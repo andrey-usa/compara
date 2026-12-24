@@ -68,6 +68,17 @@ All notable changes to this project are documented here. The format follows
   planned for. A file whose first rows are its shortest took it for as many of
   those as its bytes would make: 3,000 rows a side held 9.7 MB under
   `--memory 8M`, and now hold 5.1.
+- `auto` holds the budget (`--memory`) it answers under for two Parquet files
+  of many columns, and for an export of rows that change in few of their
+  columns. What it holds of each column whatever its rows was in no count:
+  20,000 integer columns by 100 rows held 38 MB under `--memory 6M`. An
+  export counted a changed row's cells in the columns that differ, where
+  `changed.csv` has every compared one: 200,000 rows of 20 columns, one of
+  them changed in each row, held 164 MB under `--memory 54M`. Such a budget is
+  refused now, with one that holds the pair. Under a heap limit such an export
+  is answered or refused too, where it could end the run on a signal.
+- The refusal of a directory whose Parquet files differ in their columns lists
+  the first twelve of them, control characters escaped, and how many there are.
 - A directory, a pattern or a Delta table of so many files that their list
   does not fit in the memory the process may use is refused with a message that
   says so, where the run was aborted.

@@ -248,6 +248,25 @@ pub(crate) fn shown_name(name: &str, quoted: bool) -> String {
     out
 }
 
+/// The columns a message lists of a file's: the first twelve, [`shown_name`]
+/// each, and where there are more, how many in all. A wide file's names
+/// together are megabytes, which no message needs.
+pub(crate) fn first_names<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    const LISTED: usize = 12;
+    let (mut list, mut count) = (String::new(), 0);
+    for name in names {
+        if count < LISTED {
+            list.push_str(if count > 0 { ", " } else { "" });
+            list.push_str(&shown_name(name, false));
+        }
+        count += 1;
+    }
+    if count > LISTED {
+        list.push_str(&format!(", … ({count} in all)"));
+    }
+    list
+}
+
 /// A list of names asked for, as a message shows it: [`shown_name`] each.
 fn shown_names(list: &[&str]) -> String {
     list.iter()

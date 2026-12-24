@@ -510,6 +510,12 @@ pub(crate) fn probe(bytes: usize, what: &str) -> Result<()> {
     }
 }
 
+/// What an allocation of `bytes` takes: its length rounded up, and a few words
+/// of the C library's beside it.
+pub(crate) fn block(bytes: usize) -> usize {
+    bytes.next_multiple_of(16).saturating_add(16)
+}
+
 /// Room for small allocations that add up, asked for a block at a time.
 ///
 /// A list of files is a few short strings a file. Checked one by one, each
@@ -552,9 +558,7 @@ impl Small {
 
     /// Room for an allocation of `bytes`, about to be made.
     pub(crate) fn take(&mut self, bytes: usize) -> Result<()> {
-        // A block is its length rounded up, and a few words of the C
-        // library's beside it.
-        let bytes = bytes.next_multiple_of(16).saturating_add(16);
+        let bytes = block(bytes);
         self.taken = self.taken.saturating_add(bytes);
         if self.left < bytes {
             self.block(bytes.max(Self::BLOCK), 0)?;
@@ -651,9 +655,6 @@ where
     let count = first
         .len()
         .saturating_add(list.size_hint().0.saturating_mul(suffixes.len()));
-    // A name's block is its length rounded up, and a few words of the C
-    // library's beside it.
-    let block = |len: usize| len.next_multiple_of(16).saturating_add(16);
     let need = first
         .iter()
         .fold(count.saturating_mul(size_of::<String>()), |n, s| {
