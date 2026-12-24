@@ -5214,6 +5214,7 @@ fn report_base(
         crate::Engine::Turbo,
         opt,
     );
+    base.decoding = opt.thread_budget() as u64;
     // The fused join makes its picks and copies of rows as it sweeps, in
     // the room the reading takes, rather than after it is given back: what
     // the allocator kept counts beside the lists there, not under them.
@@ -5258,7 +5259,7 @@ where
         }
         lists.done()
     };
-    let parts = threads.clamp(1, items.len().div_ceil(1 << 12).max(1));
+    let parts = threads.clamp(1, items.len().div_ceil(room::PART_ROWS as usize).max(1));
     if parts <= 1 {
         return RowList::of(one(items)?);
     }
@@ -5514,8 +5515,9 @@ const FETCH_ROWS: usize = 64;
 /// The rows' text is at hand, so what is made and not yet written is bounded
 /// by it whatever the budget, and a run's bytes take their room at once. Under
 /// a stated budget [`EXPORT_BLOCK_BYTES`] covers it, the changed rows' being
-/// gone by now; a row that does not hold is counted in the list at three
-/// times its bytes ([`TURBO_ROWS_16`]) and held there once.
+/// gone by now; a row that does not hold is held in the list once and counted
+/// at three times its bytes, twice there and once for the buffers it was
+/// decoded into ([`ReportRoom::count`]).
 fn export_list(
     dir: &ExportDir,
     name: &str,

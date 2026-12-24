@@ -36,6 +36,8 @@ pub(crate) struct ReportRoom {
     /// The most the join held at once besides `base`, before the lists are
     /// made ([`Base::join`]).
     join: u64,
+    /// The threads that decode rows for the lists ([`Base::decoding`]).
+    decoding: u64,
     /// The planning estimate the arenas are chosen on ([`Base::plan`]).
     plan: u64,
     /// The threads the run may start, each counted as the budget has the
@@ -63,17 +65,21 @@ pub(crate) struct ReportRoom {
 
 /// What a byte the report's lists hold counts in a budget, in sixteenths,
 /// for the engine that fills them: the lists, the room a list doubled into,
-/// and, for `turbo`, the order they are read in, eight bytes a row, or the
-/// block a list doubled out of, half as much as it holds: while the kernel
-/// moves one it counts both, now and then. Measured past the run's [`Base`],
+/// and, for `turbo`, whose lists do not double
+/// ([`crate::engine::sortmerge::Filling`]), the 1.4 times they take at the
+/// most as they are filled or, filled, the order they are read in, eight bytes
+/// a row beside the 12 the shortest holds. Measured past the run's [`Base`],
 /// its threads and [`REPORT_WRITER`]. Under `turbo`, with 65,000 to 530,000
-/// rows a list, their number just past a power of two, where a thread's list
-/// has just doubled: up to 2.95 times with every row in one list, 2.46 in two
-/// and 1.4 to 2.2 on gen-data's 200,000- and 1M-row pairs with no key in both.
+/// rows a list in no order: up to 1.28 times in two lists of one short number
+/// a row, 1.21 of that and a cell of three bytes, 1.03 with rows of 250 bytes
+/// and more, and 1.00 with every row in one list.
 /// On its 50,000-, 200,000- and 1M-row pairs, mostly the same and every cell
 /// changed, 1.50 under `native` and 1.41 under `sortmerge`.
-pub(crate) const TURBO_ROWS_16: u64 = 48;
+pub(crate) const TURBO_ROWS_16: u64 = 28;
 pub(crate) const HELD_ROWS_16: u64 = 28;
+
+/// The fewest rows of a list that `turbo` decodes on a thread more.
+pub(crate) const PART_ROWS: u64 = 1 << 12;
 
 /// The rows of a list, each as long as its longest, counted at all of the
 /// room a list may double into: 2, 4 or 8 long rows that lengthen by a byte
@@ -119,6 +125,11 @@ pub(crate) struct Base {
     /// among them, counted from what they held. It is held where the lists
     /// are held later, so it counts beside them as the larger.
     pub join: u64,
+    /// The threads that decode a list's rows, each a row at a time in a
+    /// buffer of its own, where the engine fills its lists so (`turbo`): what
+    /// the longest row takes there counts beside the lists
+    /// ([`ReportRoom::decoded`]). 0 for an engine that does not.
+    pub decoding: u64,
     /// The planning estimate of the run ([`crate::memory::need_of`]) from
     /// the inputs as read, which the budget weighs to choose the arenas, as
     /// the command line chooses them before the inputs are read: each thread
@@ -134,6 +145,7 @@ impl Base {
             held: PROGRAM.saturating_add(held),
             retained: RETAINED_ROW.saturating_mul(rows),
             join: 0,
+            decoding: 0,
             plan: 0,
         }
     }
@@ -250,6 +262,7 @@ impl ReportRoom {
             base: base.held,
             retained: base.retained,
             join: base.join,
+            decoding: base.decoding,
             plan: base.plan,
             threads: opt.thread_budget() as u64,
             keep_16: keep_16.min(8),
@@ -295,7 +308,8 @@ impl ReportRoom {
         // peak of a Parquet export when they were counted in it.
         let lists = writer
             .saturating_add(counted)
-            .saturating_add(self.doubled());
+            .saturating_add(self.doubled())
+            .saturating_add(self.decoded());
         self.fixed_at(budget)
             .saturating_add(lists.max(self.retained).max(self.join))
             .saturating_add(fixed)
@@ -315,6 +329,20 @@ impl ReportRoom {
                 let long = load(all).min(load(most).saturating_mul(LONG_ROWS));
                 sum.saturating_add((long / 16).saturating_mul(short))
             })
+    }
+
+    /// What the longest row takes in the buffers it is decoded into, one a
+    /// thread that fills the list it is in: a list has a thread for every
+    /// [`PART_ROWS`] rows. The lists are filled one after another, so it is
+    /// the most any of them takes.
+    fn decoded(&self) -> u64 {
+        let load = |n: &AtomicU64| n.load(AtomicOrdering::Relaxed);
+        let a_list = |(rows, most): (&AtomicU64, &AtomicU64)| {
+            let threads = self.decoding.min(load(rows).div_ceil(PART_ROWS));
+            load(most).saturating_mul(threads)
+        };
+        let lists = self.rows.iter().zip(&self.most).map(a_list);
+        lists.max().unwrap_or(0)
     }
 
     /// What the run needs under `budget` with lists of `lists` counted bytes
@@ -365,6 +393,7 @@ impl ReportRoom {
             base: base.held,
             retained: base.retained,
             join: base.join,
+            decoding: base.decoding,
             plan: base.plan,
             threads,
             keep_16: keep_16.min(8),
@@ -570,6 +599,37 @@ mod tests {
         assert_eq!(need(1, 32 << 20), 64 << 20);
         assert_eq!(need(8, 4 << 20), 64 << 20);
         assert_eq!(need(32 << 10, 1 << 10), (56 << 20) + 8 * 256);
+    }
+
+    /// The buffers a list's rows are decoded into count for as many threads as
+    /// decode them, once a list and for the list where they are the most.
+    #[test]
+    fn the_longest_row_counts_once_a_thread_that_decodes_its_list() {
+        const MB: u64 = 1 << 20;
+        let opt = Options {
+            memory: Some(1 << 40),
+            row_lists: true,
+            ..Options::with_key(["id"])
+        };
+        let need = |decoding: u64, slot: usize, rows: u64| {
+            let base = Base {
+                decoding,
+                ..Base::default()
+            };
+            let room = ReportRoom::of(&opt, base, 0, 32, [false; 3]).expect("a stated budget");
+            let empty = room.need(0, 0);
+            room.count(0, MB as usize);
+            for _ in 0..rows {
+                room.count(slot, 2 * MB as usize);
+            }
+            room.need(0, 0) - empty
+        };
+        assert_eq!(need(0, 1, 5), 0);
+        assert_eq!(need(4, 1, 5), 2 * MB);
+        assert_eq!(need(4, 0, 5), 2 * MB);
+        assert_eq!(need(4, 1, PART_ROWS), 2 * MB);
+        assert_eq!(need(4, 1, PART_ROWS + 1), 4 * MB);
+        assert_eq!(need(4, 2, 9 * PART_ROWS), 8 * MB);
     }
 
     /// A refusal names a budget over the one it refuses, and that one holds

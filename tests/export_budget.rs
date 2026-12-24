@@ -300,3 +300,51 @@ fn an_export_of_long_rows_holds_the_budget_it_answers_under() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Every thread that decodes rows for a list may have the longest one in its
+/// buffer, so a long row among enough short ones for two threads is counted
+/// there twice where the run has two, and once where it has one.
+#[test]
+fn a_long_row_counts_once_a_thread_that_may_decode_it() {
+    const LONG: usize = 6 << 20;
+    let dir = std::env::temp_dir().join(format!("compara-export-decode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a temp directory");
+    let write = |name: &str, first: usize, rows: usize, long: usize| {
+        let mut text = String::from("account_id,txn_id,c\n");
+        for r in first..first + rows {
+            let cell = "k".repeat(if r == first + rows / 2 { long } else { 1 });
+            text.push_str(&format!("{r},{r},{cell}\n"));
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, text).expect("a fixture");
+        path
+    };
+    let a = write("a.csv", 0, 1, 1);
+    let (short, long) = (write("s.csv", 1, 5_000, 1), write("l.csv", 1, 5_000, LONG));
+    // The last budget the refusals name, which answers.
+    let named = |b: &std::path::Path, threads: &str| -> i64 {
+        let mut memory = "5M".to_string();
+        for _ in 0..5 {
+            let args = ["--engine", "turbo", "--threads", threads];
+            let args = [&args[..], &["--memory", &memory]].concat();
+            let (code, said) = run(&a, b, &dir.join("out"), &args);
+            if code == 1 {
+                return memory.trim_end_matches('M').parse().expect("a size");
+            }
+            assert_eq!(code, 2, "{said}");
+            memory = named_memory(&said)
+                .unwrap_or_else(|| panic!("{said}"))
+                .to_string();
+        }
+        panic!("no budget named answers {b:?} on {threads} threads");
+    };
+    let more = |threads| named(&long, threads) - named(&short, threads);
+    let (one, two) = (more("1"), more("2"));
+    let row = (LONG >> 20) as i64;
+    assert!(
+        (row - 1..=row + 1).contains(&(two - one)),
+        "a row of {row} MB takes {one} MB more on one thread, {two} on two"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
