@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""arena_gate: hold one glibc arena's cost to 2% (T-0069's A/B, gated each release).
+"""arena_gate: hold one glibc arena's cost to 2%, an A/B run each release.
 
     arena_gate.py --bin BIN --gen BIN [--rows 10m] [--memory 8g] [--runs 7]
                   [--threshold 0.02] [--configs auto:4,auto:16,sortmerge:4,sortmerge:16]
@@ -7,7 +7,7 @@
 
 The same binary is run twice: `base` with glibc's default arenas, and `base_am1`
 with one arena forced (`GLIBC_TUNABLES=glibc.malloc.arena_max=1`), which is what
-T-0069 does under a heap limit (contain() -> RLIMIT_DATA -> mallopt(M_ARENA_MAX,1)).
+compara does under a heap limit (contain() -> RLIMIT_DATA -> mallopt(M_ARENA_MAX,1)).
 Both run in a cgroup of --memory, so the run is the memory-capped case contain()
 makes, on a --rows-row CSV pair (compara-gen-data, seed 7), keyed on
 (account_id, txn_id) with updated_at ignored, in interleaved rounds whose order

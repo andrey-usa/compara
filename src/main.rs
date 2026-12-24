@@ -948,13 +948,13 @@ fn write_report(
 
 /// Room the JSON summary is written through, in bytes: one fixed buffer,
 /// taken with a checked allocation, so `--json` needs no heap beyond the
-/// result it prints (T-0190: a 100,000-column summary built a `Value` tree
+/// result it prints (a 100,000-column summary built a `Value` tree
 /// of every column and aborted at a 96 MB heap limit).
 const SUMMARY_ROOM: usize = 64 * 1024;
 
 /// Writes the `--json` summary of `result` to `dest` (`to_stdout`: `-`),
 /// streamed through a fixed buffer: the bytes `summary()` printed, without
-/// the tree (T-0190).
+/// the tree.
 fn write_json_summary(
     result: &compara::CompareResult,
     dest: &str,
@@ -996,7 +996,7 @@ fn write_json_summary(
 
 /// A writer that gathers small writes in a buffer of fixed size, taken once
 /// with a checked allocation, and passes larger ones straight on: it never
-/// grows, so serializing through it cannot abort at a heap limit (T-0190).
+/// grows, so serializing through it cannot abort at a heap limit.
 struct FixedBuffer<W: Write> {
     sink: W,
     buf: Vec<u8>,

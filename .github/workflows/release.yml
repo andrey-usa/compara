@@ -200,7 +200,7 @@ jobs:
           path: dist/
 
   # One glibc arena under a heap limit is the common case in a memory-capped
-  # container (T-0069: contain() -> RLIMIT_DATA -> mallopt(M_ARENA_MAX,1)). This
+  # container (contain() -> RLIMIT_DATA -> mallopt(M_ARENA_MAX,1)). This
   # A/B holds its cost to 2% on the bench runner, each release: the same binary
   # run with glibc's default arenas (`base`) and with one arena forced
   # (`base_am1`, GLIBC_TUNABLES=glibc.malloc.arena_max=1), on 10M-row CSV,

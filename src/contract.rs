@@ -232,7 +232,7 @@ impl CompareResult {
     ///
     /// The `Value` tree above holds a four-key map and a value for every
     /// column: for 100,000 columns that ran a 96 MB heap limit out and
-    /// aborted while the tree grew (T-0190). This borrows every field and
+    /// aborted while the tree grew. This borrows every field and
     /// writes it as it is met, so the summary needs no heap of its own.
     pub fn write_summary<W: std::io::Write>(&self, w: W) -> std::io::Result<()> {
         serde_json::to_writer_pretty(w, &Summary(self)).map_err(std::io::Error::from)
