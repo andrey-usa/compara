@@ -3263,7 +3263,7 @@ impl RowList {
 
     /// The order of the rows by their first `key_size` cells ([`KeyOrder`]),
     /// the held row's place breaking ties; `None` where they are held in it.
-    pub(crate) fn key_order(&self, key_size: usize) -> Result<Option<KeyOrder>> {
+    pub(crate) fn key_order(&self, key_size: usize, threads: usize) -> Result<Option<KeyOrder>> {
         let refusal = |bytes| self.lists[0].refusal(bytes);
         // One thread's list is read without asking which it is, four times a
         // row or more.
@@ -3272,11 +3272,12 @@ impl RowList {
                 &self.starts,
                 key_size,
                 |_, r, i| rows.cell_bytes(r, i),
+                threads,
                 refusal,
             );
         }
         let cell = |list: usize, r, i| self.lists[list].rows.cell_bytes(r, i);
-        KeyOrder::of(&self.starts, key_size, cell, refusal)
+        KeyOrder::of(&self.starts, key_size, cell, threads, refusal)
     }
 
     /// Has the rows read in `order`, which is of this list's rows
@@ -3773,7 +3774,7 @@ mod tests {
                 ];
                 for (n, (mut list, want)) in lists.into_iter().enumerate() {
                     let what = format!("split {split} {given} list {n}");
-                    list.read_in(list.key_order(key_size).unwrap());
+                    list.read_in(list.key_order(key_size, 1).unwrap());
                     assert_eq!(list.len(), want.len(), "{what}");
                     let mut found = Vec::new();
                     list.fetch(0..want.len(), &mut found);

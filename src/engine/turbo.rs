@@ -2670,7 +2670,7 @@ impl RowSink<'_> {
 /// allocation of 1568 bytes failed") aborted the process with the sweep's
 /// chunks in hand (the 200,000-row pair at `ulimit -d` 6.3 MB). Sized first, a
 /// heap limit refuses them with no thread running, so nothing is left to join.
-fn in_parallel<T, F>(parts: usize, each: F) -> Result<Vec<Result<T>>>
+pub(crate) fn in_parallel<T, F>(parts: usize, each: F) -> Result<Vec<Result<T>>>
 where
     T: Send,
     F: Fn(usize) -> Result<T> + Sync,
@@ -5104,7 +5104,7 @@ fn join_tail(
         key_size,
         threads,
     )?;
-    phases.mark("  sorts (a list a thread)");
+    phases.mark("  sorts (par)");
     // With an export the changed rows are written from here, a few runs at a
     // time in key order, and only the report's share of them is kept.
     if exporting {
@@ -5276,16 +5276,18 @@ where
     RowList::of(lists)
 }
 
-/// Has each list's rows read in the order of their keys, a thread for each
-/// list where more than one is long and `threads` allows it.
+/// Has each list's rows read in the order of their keys, on a thread for each
+/// list where more than one is long and `threads` allows it, and the threads
+/// there are more shared among them.
 fn put_in_key_order(mut lists: [&mut RowList; 3], key_size: usize, threads: usize) -> Result<()> {
     // The longest first, which this thread takes.
     lists.sort_unstable_by_key(|list| std::cmp::Reverse(list.len()));
     let long = lists.iter().filter(|list| list.len() > 1 << 12).count();
     let parts = long.clamp(1, threads.max(1));
-    let mut orders = in_parallel(parts, |p| lists[p].key_order(key_size))?.into_iter();
+    let each = threads / parts;
+    let mut orders = in_parallel(parts, |p| lists[p].key_order(key_size, each))?.into_iter();
     for list in lists {
-        let order = orders.next().unwrap_or_else(|| list.key_order(key_size));
+        let order = orders.next().unwrap_or_else(|| list.key_order(key_size, 1));
         list.read_in(order?);
     }
     Ok(())
@@ -5445,7 +5447,7 @@ fn export_changed(
         let start = at.checked_sub(1).map_or(0, |b| ends[b] & !ABSENT_KEY);
         (end & ABSENT_KEY == 0).then(|| &bytes[start as usize..end as usize])
     };
-    let order = KeyOrder::of(&[0, picks.len()], key_size, key_at, |bytes| {
+    let order = KeyOrder::of(&[0, picks.len()], key_size, key_at, threads, |bytes| {
         alloc::refuse("the changed-row order", bytes)
     })?;
     let pick_of = |pos: usize| picks[order.as_ref().map_or(pos, |order| order.row(pos).1)];
