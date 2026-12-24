@@ -70,9 +70,9 @@ run on these. They are compared with --parts-args in place of the compare
 options, so that the key can take in the directories' partition column. The
 calls a file costs the kernel are not counted.
 
-A count repeats to 0.5% or better, on a busy machine too, and that of the
-budgeted export to 0.8% (SPREAD below, row by row). Each row's bound is its
-own spread and 1.5% of room.
+A count repeats to 0.5% or better, on a busy machine too, that of the small
+Parquet files to 0.7% and that of the budgeted export to 0.8% (SPREAD below,
+row by row). Each row's bound is its own spread and 1.5% of room.
 The spreads are cachegrind's: under --counter perf, whose spread is not
 measured, and for a row not listed, --max-growth holds. What would move a
 count from run to run is fixed for the run (FIXED): the hash keys, and the
@@ -128,7 +128,8 @@ from icount import choose  # noqa: E402
 # Each row's spread: the widest range, (max - min) / min, of one binary's
 # counts under cachegrind on ci.yml's files (2026-12-23, compara 0.10.0 and
 # four trees after it, 10 to 24 counts each on 4 cores, idle and at a load of
-# up to 22). A row's bound is its spread and ROOM, rounded up to half a
+# up to 22; then 40 more of each, side by side at a load of 8 to 19, where they
+# ranged wider). A row's bound is its spread and ROOM, rounded up to half a
 # percent. Measure a row again when what it runs changes, and a new row before
 # it is listed here.
 SPREAD = {
@@ -140,22 +141,21 @@ SPREAD = {
     "NDJSON spaced": 0.0008,
     "Parquet dictionary pages turbo": 0.0002,
     "Parquet dictionary pages auto": 0.0001,
-    "Parquet plain pages turbo": 0.0005,
+    "Parquet plain pages turbo": 0.0006,
     "Parquet plain pages auto": 0.0001,
     "report CSV turbo": 0.0016,
     "report CSV auto": 0.0016,
     "report Parquet turbo": 0.0016,
     "report Parquet auto": 0.0024,
-    "export CSV turbo": 0.0022,
-    "export CSV auto": 0.0018,
-    "export Parquet turbo": 0.0015,
-    "export Parquet auto": 0.0003,
+    "export CSV turbo": 0.0024,
+    "export CSV auto": 0.0026,
+    "export Parquet turbo": 0.0025,
+    "export Parquet auto": 0.0004,
     # One heap for every thread, by the budget: a buffer that grows below the
     # mapped size is copied or not as the threads' order leaves it.
     "export --memory CSV turbo": 0.0079,
-    # On the tree that added them, 16 counts each.
-    "parts gzip CSV": 0.0011,
-    "parts Parquet": 0.0034,
+    "parts gzip CSV": 0.0015,
+    "parts Parquet": 0.0067,
 }
 # A release's worth of small costs, as the base of a push to next is the
 # latest release: at 0.10.0 the report rows stood 0.95% over 0.9.1, while a
