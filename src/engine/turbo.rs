@@ -6530,7 +6530,7 @@ fn compare_fused(
             )?;
             if joined.counts != check.counts
                 || joined.columns != check.columns
-                || !joined.same_rows(&check)?
+                || !joined.same_rows(&check)
             {
                 return Err(Error::new(
                     "COMPARA_FUSED_JOIN: the join inside the sweep disagrees with the join after it",

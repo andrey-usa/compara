@@ -2366,20 +2366,18 @@ impl PackedReport {
         Ok((section(changed)?, section(added)?, section(removed)?))
     }
 
-    /// Whether `other` holds the same rows in every list, as the payload
-    /// would write them: for a join checked against another (the fused
-    /// join's, when it is forced).
-    pub(crate) fn same_rows(&self, other: &PackedReport) -> Result<bool> {
-        for (x, y) in [
+    /// Whether `other` shows the same rows in every list: for a join checked
+    /// against another (the fused join's, when it is forced). Compared where
+    /// they are held: written out first, as the payload has them, they took as
+    /// much again as both lists, which no budget counted.
+    pub(crate) fn same_rows(&self, other: &PackedReport) -> bool {
+        [
             (&self.changed, &other.changed),
             (&self.added, &other.added),
             (&self.removed, &other.removed),
-        ] {
-            if x.len() != y.len() || x.truncated() != y.truncated() || x.json()? != y.json()? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        ]
+        .into_iter()
+        .all(|(x, y)| x.shows_the_same(y))
     }
 
     /// The report's own facts, for the payload's head.
@@ -2424,7 +2422,19 @@ impl PackedList {
 }
 
 impl PackedList {
+    /// Whether `other` shows the same rows, in the same order.
+    fn shows_the_same(&self, other: &PackedList) -> bool {
+        let same = |r: usize| {
+            let ((x, at), (y, by)) = (self.rows.place(r), other.rows.place(r));
+            x.same_row(at, y, by)
+        };
+        self.len() == other.len()
+            && self.truncated() == other.truncated()
+            && (0..self.len()).all(same)
+    }
+
     /// The rows the report shows, as the payload writes them.
+    #[cfg(test)]
     fn json(&self) -> Result<Vec<u8>> {
         let mut buf = Vec::new();
         let mut out = Checked::new(&mut buf, "a report's list of rows");
@@ -2921,6 +2931,23 @@ impl Capped {
             self.end_diffs()?;
         }
         Ok(())
+    }
+
+    /// Whether the row held at `r` is `other`'s at `s`: its cells and, for a
+    /// changed row, its differing cells.
+    fn same_row(&self, r: usize, other: &Capped, s: usize) -> bool {
+        if self.rows.row_raw(r) != other.rows.row_raw(s) || self.changed != other.changed {
+            return false;
+        }
+        if !self.changed {
+            return true;
+        }
+        let (x, y) = (self.diff_range(r), other.diff_range(s));
+        x.len() == y.len()
+            && x.zip(y).all(|(d, e)| {
+                self.columns[d] == other.columns[e]
+                    && self.diffs.row_raw(d) == other.diffs.row_raw(e)
+            })
     }
 
     /// Where the changed row held at `r` has its differing cells in `diffs`.
@@ -3897,6 +3924,58 @@ mod tests {
         };
         assert_eq!(made(true), made(false));
         assert_eq!(made(true).1.len(), rows.len());
+    }
+
+    /// Two lists show the same rows where every cell and every differing cell's
+    /// column and sides are the same, however the rows are split among lists.
+    #[test]
+    fn lists_that_differ_in_a_row_do_not_show_the_same() {
+        type Diff<'a> = (usize, Option<&'a str>, Option<&'a str>);
+        let changed = |rows: &[(&str, &[Diff])], split: usize| {
+            let lists = rows.chunks(split).map(|part| {
+                let mut list = Capped::changed(3, 1);
+                for (key, diffs) in part {
+                    let diffs = diffs.iter().copied();
+                    list.hold_changed_text([Some(*key)].into_iter(), diffs)
+                        .unwrap();
+                }
+                list.set_total(part.len() as i64);
+                list
+            });
+            PackedList::new(RowList::of(lists.collect()).unwrap(), Vec::new())
+        };
+        let added = |rows: &[[Option<&str>; 2]]| {
+            let mut list = Capped::new(3, false, ADDED, 2);
+            for row in rows {
+                list.hold_cells(row.iter().copied()).unwrap();
+            }
+            list.set_total(rows.len() as i64);
+            PackedList::new(list.into(), Vec::new())
+        };
+        let one: [Diff; 2] = [(0, Some("x"), None), (2, Some("y"), Some("z"))];
+        let rows = [("a", &one[..]), ("b", &one[..1]), ("c", &one[..])];
+        let list = changed(&rows, 3);
+        assert!(list.shows_the_same(&changed(&rows, 1)));
+        // The row past the cap is not shown, but says that there is one.
+        let more = [&rows[..], &[("d", &one[..])]].concat();
+        let other = [&rows[..], &[("e", &one[..1])]].concat();
+        assert!(!list.shows_the_same(&changed(&more, 2)));
+        assert!(changed(&other, 1).shows_the_same(&changed(&more, 2)));
+        for (what, last) in [
+            ("a key", ("d", &one[..])),
+            ("a cell fewer", ("c", &one[..1])),
+            ("a column", ("c", &[one[0], (1, one[1].1, one[1].2)][..])),
+            ("a side", ("c", &[one[0], (2, one[1].1, None)][..])),
+            ("the sides", ("c", &[one[0], (2, one[1].2, one[1].1)][..])),
+        ] {
+            let other = changed(&[rows[0], rows[1], last], 2);
+            assert!(!list.shows_the_same(&other), "{what}");
+        }
+        assert!(!list.shows_the_same(&changed(&rows[..2], 3)));
+        let row = [Some("a"), None];
+        assert!(added(&[row]).shows_the_same(&added(&[row])));
+        assert!(!added(&[row]).shows_the_same(&added(&[[Some("a"), Some("")]])));
+        assert!(!added(&[row]).shows_the_same(&added(&[[None, Some("a")]])));
     }
 
     /// A list shows its cap's rows and no more: the one past the cap that it
