@@ -7344,13 +7344,23 @@ struct Plan {
 /// What one Parquet file's decode was planned to hold under a stated budget,
 /// checked as it goes ([`parquet::Reader::project`]).
 pub(super) struct Room {
+    /// What it may hold to the end of the join.
     most: u64,
+    /// What the file's key index takes once the decode is over: what is given
+    /// back by then may take that too.
+    later: u64,
+    /// At most how many bytes of text each slot's column has
+    /// ([`parquet::Need::text`]).
+    text: Vec<u64>,
     budget: u64,
-    /// Beside a text file, the least budget a refusal names: what the run
-    /// was weighed to need with this decode at its bound, where that is more
-    /// than the budget plus what the decode took past its room, as when it is
-    /// stopped with columns still to come. 0 for two Parquet files.
+    /// Beside a text file, the least budget a refusal names, in megabytes:
+    /// what the run was weighed to need with this decode at its bound, where
+    /// that is more than the budget plus what the decode takes past its room,
+    /// as when it is stopped with columns still to come. 0 for two Parquet
+    /// files.
     least: u64,
+    /// The smaller budget it names beside that ([`joined_budgets`]).
+    smaller: Option<(u64, String)>,
     /// The budget came from `--memory`, not `COMPARA_MEMORY`.
     flag: bool,
     /// Beside a text file, what its index takes past its plan ([`Shared`]).
@@ -7358,26 +7368,43 @@ pub(super) struct Room {
 }
 
 impl Room {
-    /// Refuses a decode `holding` more than was planned for it.
-    pub(super) fn check(&self, path: &str, holding: u64) -> Result<()> {
+    /// What a decode counts that holds `held` to the end of the join and
+    /// `beside` until it is over, when the file's key index takes its place.
+    fn counted(&self, held: u64, beside: u64) -> u64 {
+        held.saturating_add(beside.saturating_sub(self.later))
+    }
+
+    /// How much more than that it may hold to the end of the join.
+    fn left(&self, held: u64, beside: u64) -> u64 {
+        let index = self.shared.as_ref().map_or(0, |s| s.index());
+        self.most
+            .saturating_sub(index)
+            .saturating_sub(self.counted(held, beside))
+    }
+
+    /// Refuses a decode that is to hold more than was planned for it: `held`
+    /// to the end of the join and `beside` until it is over.
+    pub(super) fn check(&self, path: &str, held: u64, beside: u64) -> Result<()> {
+        let holding = self.counted(held, beside);
         let index = self.shared.as_ref().map_or(0, |s| s.decoded(holding));
         let most = self.most.saturating_sub(index);
         if holding <= most {
             return Ok(());
         }
-        let least = self.budget.saturating_add(holding - most).max(self.least);
+        let least = self.budget.saturating_add(holding - most).div_ceil(1 << 20);
+        let least = least.max(self.least);
         let human = crate::source::human;
         let said = if most >= self.budget {
             // The whole budget was this decode's: it alone is past it.
             format!(
-                "{path}: its decoded columns took {}, more than the {} budget",
+                "{path}: its decoded columns take {}, more than the {} budget",
                 human(holding),
                 human(self.budget)
             )
         } else if self.least > 0 {
             // Beside a text file: the decode had what the rest left it.
             format!(
-                "{path}: its decoded columns took {}, more than the {} of the {} budget left \
+                "{path}: its decoded columns take {}, more than the {} of the {} budget left \
                  beside both files' key indexes",
                 human(holding),
                 human(most),
@@ -7385,14 +7412,15 @@ impl Room {
             )
         } else {
             format!(
-                "{path}: its decoded columns took {}, more than the {} of the {} budget \
+                "{path}: its decoded columns take {}, more than the {} of the {} budget \
                  planned for them (this file's pages decode to more than their size)",
                 human(holding),
                 human(most),
                 human(self.budget)
             )
         };
-        Err(Error::new(said).with_hint(budget_hint(least, self.flag)))
+        let hint = room::budget_hint(least, self.smaller.clone(), self.flag);
+        Err(Error::new(said).with_hint(hint))
     }
 }
 
@@ -7412,6 +7440,11 @@ impl Shared {
     /// Counts a decode `holding`, and answers what the index took.
     fn decoded(&self, holding: u64) -> u64 {
         self.decoded.fetch_max(holding, Ordering::SeqCst);
+        self.index.load(Ordering::SeqCst)
+    }
+
+    /// What the index took past its plan.
+    fn index(&self) -> u64 {
         self.index.load(Ordering::SeqCst)
     }
 
@@ -7672,7 +7705,8 @@ fn plan_parquet(
     };
     let [a, b] = inputs.map(|input| match input {
         Input::Parquet { reader, header } => {
-            let need = reader.need(&crate::columns::places(header, wanted.iter().copied())?);
+            let places = crate::columns::places(header, wanted.iter().copied())?;
+            let need = reader.need(&places, budget.saturating_sub(room::PROGRAM + names))?;
             let rows = reader.rows() as u64;
             let index = index_bytes(rows, Offsets::width(need.held));
             Ok::<_, Error>(Some((need, index)))
@@ -7690,11 +7724,12 @@ fn plan_parquet(
         return plan_one_sided(inputs, needs, wanted, opt, budget, per_file, names);
     }
     let program = room::PROGRAM + names;
-    let held = |fixed: u64, lanes: u64| {
-        needs.iter().flatten().fold(fixed, |sum, (need, index)| {
-            sum.saturating_add(need.held)
-                .saturating_add(*index)
-                .saturating_add(need.per_column.saturating_mul(lanes))
+    // What is there beside the decoded values: the columns in flight, and
+    // once they are decoded the file's key index.
+    let beside = |(need, index): &(parquet::Need, u64), lanes: u64| need.beside(lanes).max(*index);
+    let held = |fixed: u64, beside: &dyn Fn(&(parquet::Need, u64)) -> u64| {
+        needs.iter().flatten().fold(fixed, |sum, file| {
+            sum.saturating_add(file.0.held).saturating_add(beside(file))
         })
     };
     // Each thread counts as the budget has the arenas chosen from the run's
@@ -7704,9 +7739,11 @@ fn plan_parquet(
     // refuse the same everywhere.
     let count = threads;
     let planned = planned(inputs, opt);
-    let threads = crate::memory::thread_need_planned(budget, planned).saturating_mul(count as u64);
+    let threads = |budget: u64| {
+        crate::memory::thread_need_planned(budget, planned).saturating_mul(count as u64)
+    };
     let fixed = crate::memory::need::FIXED.max(program);
-    let at = |lanes: u64| held(fixed, lanes).saturating_add(threads);
+    let at = |lanes: u64| held(fixed, &|file| beside(file, lanes)).saturating_add(threads(budget));
     let floor = at(1);
     if floor > budget {
         // The rows a report and an export hold, which no count before the
@@ -7715,10 +7752,12 @@ fn plan_parquet(
         // back.
         let unread = unread_rows(inputs, wanted, opt)?;
         let base = room::Base {
-            held: held(program, 0),
+            held: held(program, &|(_, index)| *index),
             plan: planned,
             ..Default::default()
         };
+        // The budget named may be one that gives each thread an arena.
+        let floor = floor.max(floor - threads(budget) + threads(floor));
         let (least, smaller) = joined_budgets(floor, base, unread, opt);
         let what = lists_named(opt);
         return Err(Error::new(format!(
@@ -7730,22 +7769,27 @@ fn plan_parquet(
         ))
         .with_hint(room::budget_hint(least, smaller, flag)));
     }
-    let lanes = match at(2) - floor {
-        0 => per_file as u64,
-        per => 1 + (budget - floor) / per,
-    }
-    .clamp(1, per_file.max(1) as u64);
+    let lanes = (2..=per_file as u64)
+        .take_while(|&lanes| at(lanes) <= budget)
+        .last()
+        .unwrap_or(1);
     plan.dups = Some(budget.saturating_sub(at(lanes)));
     let spare = budget.saturating_sub(at(lanes)) / parquet;
     plan.lanes = lanes as usize;
-    plan.rooms = needs.map(|n| {
-        n.map(|(need, _)| Room {
+    plan.rooms = needs.map(|file| {
+        let file = file?;
+        let beside = beside(&file, lanes);
+        let (need, index) = file;
+        Some(Room {
             most: need
                 .held
-                .saturating_add(need.per_column.saturating_mul(lanes))
+                .saturating_add(beside - index)
                 .saturating_add(spare),
+            later: index,
+            text: need.text,
             budget,
             least: 0,
+            smaller: None,
             flag,
             shared: None,
         })
@@ -7837,12 +7881,15 @@ fn unread_rows(
         };
     }
     let least = rows[0].min(rows[1]);
+    let budget = crate::memory::stated(opt.memory).unwrap_or(0);
+    let most = budget.saturating_sub(room::PROGRAM);
     // A row of file `at`, by its cells of `names`; `reach` as sampled.
     let reckoned = |at: usize, names: &[&String], reach: usize| {
         let bytes = match inputs[at] {
-            Input::Parquet { reader, header } => {
-                reader.text(&crate::columns::places(header, names.iter().copied())?)
-            }
+            Input::Parquet { reader, header } => reader.text(
+                &crate::columns::places(header, names.iter().copied())?,
+                most,
+            ),
             input @ Input::Text { slab, .. } => {
                 let sample = sample_rows(input, names, BUDGET_WINDOWS, BUDGET_WINDOW, reach)?;
                 if let Some(sample) = sample {
@@ -7908,7 +7955,7 @@ fn unread_rows(
 /// file's).
 fn plan_one_sided(
     inputs: [&Input; 2],
-    needs: [Option<(parquet::Need, u64)>; 2],
+    mut needs: [Option<(parquet::Need, u64)>; 2],
     wanted: &[&String],
     opt: &Options,
     budget: u64,
@@ -7916,7 +7963,8 @@ fn plan_one_sided(
     names: u64,
 ) -> Result<Plan> {
     let flag = opt.memory.is_some();
-    let Some((need, index)) = needs.iter().flatten().next().copied() else {
+    let file = needs.iter().position(Option::is_some);
+    let Some((file, (need, index))) = file.and_then(|at| Some((at, needs[at].take()?))) else {
         return Err(Error::new(
             "a one-sided Parquet plan without its Parquet file",
         ));
@@ -7937,22 +7985,21 @@ fn plan_one_sided(
     let beside = [room::PROGRAM, index, text, names]
         .into_iter()
         .fold(0, u64::saturating_add);
-    let certain = |lanes: u64| {
-        beside
-            .saturating_add(need.least)
-            .saturating_add(need.least_per_column.saturating_mul(lanes))
-    };
+    // The columns in flight are gone when the Parquet file's index is made.
+    let certain = beside
+        .saturating_add(need.least)
+        .saturating_add(need.least_first.saturating_sub(index));
     let bound = |lanes: u64| {
         beside
             .saturating_add(need.held)
-            .saturating_add(need.per_column.saturating_mul(lanes))
+            .saturating_add(need.beside(lanes).saturating_sub(index))
     };
     // As for two Parquet files: each thread as the budget has the arenas
     // chosen from the run's planning estimate.
     let count = opt.thread_budget();
     let plan = planned(inputs, opt);
     let threads = crate::memory::thread_need_planned(budget, plan).saturating_mul(count as u64);
-    let floor = certain(1).saturating_add(threads);
+    let floor = certain.saturating_add(threads);
     let named = bound(1).saturating_add(threads);
     // The most columns decoded at once: the threads, or the columns there are.
     let mut columns = 0;
@@ -7973,21 +8020,27 @@ fn plan_one_sided(
     let spare = Spare {
         from: bound(1),
         first: text,
-        then: need.per_column.saturating_mul(all - 1),
+        then: bound(all) - bound(1),
         threads: count as u64,
         plan,
     };
     let least = spare.budget(likely.saturating_sub(text));
-    if floor > budget {
-        // As for two Parquet files: the rows a report and an export hold
-        // ([`unread_rows`]), beside what the run holds joined.
+    // Under the decode's bound the pair may be refused, before its pages are
+    // read or while they are: as for two Parquet files, the budget named
+    // counts the rows a report and an export hold ([`unread_rows`]), beside
+    // what the run holds joined.
+    let (least, smaller) = if budget < named {
         let unread = unread_rows(inputs, wanted, opt)?;
         let base = room::Base {
             held: beside.saturating_add(need.held),
             plan,
             ..Default::default()
         };
-        let (least, smaller) = joined_budgets(least, base, unread, opt);
+        joined_budgets(least, base, unread, opt)
+    } else {
+        (least.div_ceil(1 << 20), None)
+    };
+    if floor > budget {
         let what = lists_named(opt);
         return Err(Error::new(format!(
             "comparing these files with the turbo engine needs about {} MB here (the Parquet \
@@ -7998,31 +8051,32 @@ fn plan_one_sided(
         ))
         .with_hint(room::budget_hint(least, smaller, flag)));
     }
-    let lanes = match (budget.checked_sub(named), need.per_column) {
-        // Under the decode's bound: a column at a time.
-        (None, _) => 1,
-        (Some(_), 0) => all,
-        (Some(over), per) => 1 + over.saturating_sub(text) / per,
-    }
-    .clamp(1, all);
+    // Under the decode's bound, a column at a time.
+    let over = budget.saturating_sub(named).saturating_sub(text);
+    let lanes = (2..=all)
+        .take_while(|&lanes| bound(lanes) - bound(1) <= over)
+        .last()
+        .unwrap_or(1);
     // The decode may hold what the rest leaves, the text file's index what was
     // planned for it, and past that what the decode does not take.
     let most = budget.saturating_sub(beside.saturating_add(threads));
     let shared = Arc::new(Shared::default());
-    let held = bound(lanes)
-        .saturating_add(threads)
-        .saturating_add(spare.share(budget));
+    let whole = bound(lanes).saturating_add(threads);
+    let held = whole.saturating_add(spare.share(budget));
+    let mut rooms = [None, None];
+    rooms[file] = Some(Room {
+        most,
+        later: index,
+        text: need.text,
+        budget,
+        least: least.max(whole.div_ceil(1 << 20)),
+        smaller,
+        flag,
+        shared: Some(shared.clone()),
+    });
     Ok(Plan {
         lanes: lanes as usize,
-        rooms: needs.map(|n| {
-            n.map(|_| Room {
-                most,
-                budget,
-                least: least.max(bound(lanes).saturating_add(threads)),
-                flag,
-                shared: Some(shared.clone()),
-            })
-        }),
+        rooms,
         texts: texts.map(|t| {
             t.map(|(planned, _)| TextRoom {
                 planned,
@@ -9948,7 +10002,10 @@ mod reckoned_tests {
             panic!("a Parquet file");
         };
         let places: Vec<_> = (0..header.len()).map(Some).collect();
-        let (reckoned, once) = (reader.text(&places), reader.need(&places).held);
+        let (reckoned, once) = (
+            reader.text(&places, 0),
+            reader.need(&places, 0).unwrap().held,
+        );
         let names: Vec<_> = header.iter().map(|name| Some(name.as_str())).collect();
         let (fields, _) = reader.project(&names, 1, usize::MAX, None).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
@@ -10002,8 +10059,11 @@ mod reckoned_tests {
         let made = |shared: Arc<Shared>| {
             let room = Room {
                 most: (50 << 20) + more,
+                later: 0,
+                text: Vec::new(),
                 budget,
                 least: 1,
+                smaller: None,
                 flag: true,
                 shared: Some(shared.clone()),
             };
@@ -10027,14 +10087,14 @@ mod reckoned_tests {
                 let (room, text) = made(Arc::new(Shared::default()));
                 let index = || text.check("b.csv", rows, 4).is_ok();
                 let before = !text_first || index();
-                let decode = room.check("a.parquet", decoded).is_ok();
+                let decode = room.check("a.parquet", decoded, 0).is_ok();
                 let both = before && decode && (text_first || index());
                 assert_eq!(both, fits, "{decoded}, text first {text_first}");
                 // An index past its share is refused alone.
                 let (room, mut text) = made(Arc::new(Shared::default()));
                 (text.spare.first, text.spare.then) = (more - 1, budget);
                 assert!(text.check("b.csv", rows, 4).is_err());
-                assert!(room.check("a.parquet", room.most).is_ok());
+                assert!(room.check("a.parquet", room.most, 0).is_ok());
             }
         }
     }

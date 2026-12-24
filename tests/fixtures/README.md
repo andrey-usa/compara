@@ -66,6 +66,13 @@ expectation for how a typed column becomes text (integers and decimals in full, 
 shortest round-trip form, dates `YYYY-MM-DD`, timestamps ISO 8601), so a change to that rule fails
 a test rather than passing quietly.
 
+# Budget
+
+`budget/long_text_a.parquet` and `budget/long_text_b.parquet` hold 20 MB of nullable text each, one
+page of it, in 5.5 KB: what a run holds of such a file against the budget it was given is all theirs
+to show. `tests/turbo_budget.rs` writes the same rows as CSV. Written by
+`scripts/make_long_text_fixtures.py`.
+
 # Fold
 
 `fold/` is one small pair, written as CSV, newline-delimited JSON and dictionary and plain Parquet,

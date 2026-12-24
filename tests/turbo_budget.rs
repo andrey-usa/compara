@@ -11,6 +11,10 @@
 //! Parquet file it was given that plan and nothing of what the budget had
 //! left, so a file with more rows than the sample gave was refused under every
 //! budget, each time naming a larger one.
+//!
+//! A long text column of a Parquet file was held twice as it was read, and its
+//! pages were in no count: 400 rows of 50 KB were answered at 47 MB under a
+//! budget of 29.
 #![cfg(target_os = "linux")]
 
 use std::path::PathBuf;
@@ -111,32 +115,42 @@ fn named(said: &str) -> Option<u64> {
     said[at..].split('M').next()?.parse().ok()
 }
 
-/// From a budget too small, the budget each refusal names, until one answers,
-/// and then each a little under it: every budget that is answered under is
-/// held. Answers a line for each that was not.
+/// What a refusal under `memory` megabytes said, or nothing where the pair is
+/// answered, with a line in `over` if that held more.
 ///
 /// `VmPeak` may have seen as much mapped before a block is moved, a moment one
 /// run in 25 or so shows, so what a run holds is the least of a few.
+fn refused(
+    case: &str,
+    pair: &[String; 2],
+    args: &[String],
+    env: Option<&str>,
+    memory: u64,
+    over: &mut Vec<String>,
+) -> Option<String> {
+    let args = [args, &["--memory".into(), format!("{memory}M")]].concat();
+    let (code, said, mut held) = watched(compare(pair, &args, env));
+    if code == 2 {
+        return Some(said);
+    }
+    assert!(code == 0 || code == 1, "{case} at {memory}M: {said}");
+    for _ in 0..4 {
+        if held > memory * 1024 {
+            held = held.min(watched(compare(pair, &args, env)).2);
+        }
+    }
+    if held > memory * 1024 {
+        over.push(format!("{case}: --memory {memory}M, held {held} KB"));
+    }
+    None
+}
+
+/// From a budget too small, the budget each refusal names, until one answers,
+/// and then each a little under it: every budget that is answered under is
+/// held. Answers a line for each that was not.
 fn climbed(case: &str, pair: &[String; 2], args: &[String], env: Option<&str>) -> Vec<String> {
     let mut over = Vec::new();
-    // Whether `memory` megabytes answer; if not, what was said.
-    let mut refused = |memory: u64| {
-        let args = [args, &["--memory".into(), format!("{memory}M")]].concat();
-        let (code, said, mut held) = watched(compare(pair, &args, env));
-        if code == 2 {
-            return Some(said);
-        }
-        assert!(code == 0 || code == 1, "{case} at {memory}M: {said}");
-        for _ in 0..4 {
-            if held > memory * 1024 {
-                held = held.min(watched(compare(pair, &args, env)).2);
-            }
-        }
-        if held > memory * 1024 {
-            over.push(format!("{case}: --memory {memory}M, held {held} KB"));
-        }
-        None
-    };
+    let mut refused = |memory| refused(case, pair, args, env, memory, &mut over);
     let mut memory = 2;
     for tries in 0.. {
         let Some(said) = refused(memory) else { break };
@@ -337,4 +351,38 @@ fn a_parquet_file_against_more_text_rows_than_sampled_answers_at_a_named_budget(
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A nullable long text column that is most of a Parquet file, in one page,
+/// against CSV, either one first, and against Parquet. The budgets between a
+/// refusal and the one it names were answered under and not held.
+#[test]
+fn a_long_text_column_holds_the_budget_it_answers_under() {
+    let scratch = Scratch::new("long-text");
+    // The rows of the fixtures: `scripts/make_long_text_fixtures.py`.
+    let [a, b] = ['a', 'b'].map(|last| {
+        let mut rows = String::from("id,t,v\n");
+        for id in 0..400 {
+            let text = format!("{id:05} fox ").repeat(5_000);
+            let v = if id % 100 == 3 { last } else { 'v' };
+            rows.push_str(&format!("{id},{text},{v}\n"));
+        }
+        let csv = scratch.path(&format!("{last}.csv"));
+        std::fs::write(&csv, rows).expect("a fixture");
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/budget");
+        [csv, format!("{fixtures}/long_text_{last}.parquet")]
+    });
+    let mut over = Vec::new();
+    for (x, y) in [(1, 0), (0, 1), (1, 1)] {
+        let pair = [a[x].clone(), b[y].clone()];
+        for threads in ["1", "4"] {
+            let case = format!("{} {}, t{threads}", pair[0], pair[1]);
+            let args = ["--engine", "turbo", "--threads", threads].map(String::from);
+            over.extend(climbed(&case, &pair, &args, None));
+            for memory in (24..=64).step_by(4) {
+                refused(&case, &pair, &args, None, memory, &mut over);
+            }
+        }
+    }
+    assert!(over.is_empty(), "over budget:\n{}", over.join("\n"));
 }

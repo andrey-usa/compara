@@ -95,9 +95,14 @@ cell and its values' text, before the join. Under a stated budget
 is, and a budget that cannot hold it, the key indexes and a column of each
 file in flight is refused before a page is decoded, with the budget that
 would do; the budget left over sets how many columns are decoded at once.
+A column in flight is a word per row and its largest page, decompressed: a
+writer that looks at a page's size every thousand rows makes one of 50 MB of
+rows of 50 KB. The headers do not say how much text a page of prefix-shared
+values (`DELTA_BYTE_ARRAY`) has, so under a budget their lengths are read
+first, which decompresses those pages once more.
 A Parquet file against a text one is refused only a budget under what its
-decode holds for certain (a word per cell, and the text of pages that give
-its length), and stopped only once its decode holds more than the budget, or
+decode holds for certain (a word per cell, the text of pages that give its
+length, and a page), and stopped before its decode takes more than the budget, or
 once the text file is found to have more rows than a sample of it gave and
 their index needs more than the budget has left.
 

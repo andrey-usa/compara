@@ -52,6 +52,13 @@ All notable changes to this project are documented here. The format follows
   miss, and where a file has more still, the second answers; two CSV files with
   more rows than their samples gave are told that budget at once too, where
   they could be refused four times.
+- `turbo` holds the budget (`--memory`) it answers under where a Parquet file
+  has a long text column. Such a column was held twice as it was read, in room
+  that had doubled, and its pages, as long as 1,000 of its rows, were in no
+  count: 2,000 rows of 50 KB against their CSV file held 153 MB under
+  `--memory 103M`, and now hold 102. Under a budget each block is counted
+  before it is taken, so a pair is refused while it holds no more than its
+  budget, and two such Parquet files answer from smaller ones.
 - A directory, a pattern or a Delta table of so many files that their list
   does not fit in the memory the process may use is refused with a message that
   says so, where the run was aborted.
