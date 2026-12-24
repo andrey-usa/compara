@@ -774,11 +774,14 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
     // exit 0. Said last, where it is read. Not for a column the options
     // leave out themselves: `-i` names it, or `-c` names the others.
     if opt.compare.is_none() {
+        // In order, to be looked up in: a wide table can differ from the
+        // other in every column, and `-i` name them all.
+        opt.ignore.sort_unstable();
         let meta = &result.meta.engine_meta;
         for (side, names) in [("A", &meta.only_in_a), ("B", &meta.only_in_b)] {
             let left: Vec<&str> = names
                 .iter()
-                .filter(|n| !opt.ignore.contains(n))
+                .filter(|n| opt.ignore.binary_search(n).is_err())
                 .map(String::as_str)
                 .collect();
             if left.is_empty() {

@@ -335,21 +335,35 @@ impl Reader {
             leaves.extend(wanted.iter().map(|name| self.leaf((*name)?)));
             return Ok(leaves);
         }
+        // A name that is not UTF-8 is found by what it reads as; any other is
+        // what the file has, and bytes alone tell those apart.
+        let marked = |name: &&str| name.contains(char::REPLACEMENT_CHARACTER);
+        let as_read = wanted.iter().flatten().any(marked);
         let stored = |leaf: usize| self.stored_name(&self.columns[leaf]);
+        let cmp = |name: &[u8], other: &[u8]| match as_read {
+            true => Self::read_as(name).cmp(Self::read_as(other)),
+            false => name.cmp(other),
+        };
         let mut order: Vec<usize> = alloc::sized(self.columns.len(), alloc::COLUMN_LOOKUP)?;
         order.extend(0..self.columns.len());
         // Equal names stay in the schema's order, so the first is found.
-        order.sort_unstable_by(|&x, &y| stored(x).cmp(stored(y)).then(x.cmp(&y)));
+        order.sort_unstable_by(|&x, &y| cmp(stored(x), stored(y)).then(x.cmp(&y)));
         leaves.extend(wanted.iter().map(|name| {
-            let name = (*name)?;
-            if name.contains(char::REPLACEMENT_CHARACTER) {
-                return self.leaf(name);
-            }
-            let at = order.partition_point(|&leaf| stored(leaf) < name.as_bytes());
+            let name = (*name)?.as_bytes();
+            let at = order.partition_point(|&leaf| cmp(stored(leaf), name).is_lt());
             let found = order.get(at).copied();
-            found.filter(|&leaf| stored(leaf) == name.as_bytes())
+            found.filter(|&leaf| cmp(stored(leaf), name).is_eq())
         }));
         Ok(leaves)
+    }
+
+    /// The bytes of `name` as [`schema_name`] reads it, without a copy.
+    fn read_as(name: &[u8]) -> impl Iterator<Item = u8> {
+        name.utf8_chunks().flat_map(|chunk| {
+            let damaged = !chunk.invalid().is_empty();
+            let mark = if damaged { "\u{FFFD}" } else { "" };
+            chunk.valid().bytes().chain(mark.bytes())
+        })
     }
 
     pub(super) fn rows(&self) -> usize {
@@ -2209,6 +2223,26 @@ mod tests {
         let mut out = Vec::new();
         f(&mut out);
         String::from_utf8(out).expect("ascii")
+    }
+
+    /// A name is looked up by the bytes it is shown as, not copied.
+    #[test]
+    fn a_name_reads_as_the_column_is_called() {
+        let mut state = 7u32;
+        for len in (0..12).cycle().take(4_000) {
+            let name: Vec<u8> = (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    *b"ab\xC3\xA9\xE2\x82\xAC\xFF\xF0\x9F"
+                        .get((state >> 16) as usize % 10)
+                        .expect("one of ten")
+                })
+                .collect();
+            let read: Vec<u8> = Reader::read_as(&name).collect();
+            let shown = schema_name(&name).expect("a short name");
+            assert_eq!(read, shown.as_bytes(), "{name:?}");
+            assert_eq!(shown, String::from_utf8_lossy(&name));
+        }
     }
 
     #[test]

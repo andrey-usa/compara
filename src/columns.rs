@@ -4,6 +4,7 @@
 //! place rather than in each backend.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use crate::contract::{EngineMeta, Val};
 use crate::error::{Error, Result};
@@ -259,24 +260,37 @@ fn shown_names(list: &[&str]) -> String {
 /// the same but for its case or the spaces around it, which is nearly always
 /// the one that was meant. Names are matched exactly, and a header of `ID`
 /// or `id ` answered a key of `id` with a list in which the name seemed to
-/// be there.
-fn near<'a>(missing: &[&str], cols: impl Iterator<Item = &'a String> + Clone) -> String {
+/// be there. None of `missing` is among `cols`.
+///
+/// The columns are gone through once however many names are missing: a
+/// profile's list of names can be as long as the header.
+fn near<'a>(missing: &[&str], cols: impl Iterator<Item = &'a String>) -> String {
     let fold = |s: &str| s.trim().to_lowercase();
+    // The first column that folds as each missing name does.
+    let mut first: HashMap<String, Option<&String>> = HashMap::new();
+    if crate::alloc::map_room(&mut first, missing.len(), LOOKUP).is_err() {
+        return String::new(); // The message says what is wrong without it.
+    }
+    first.extend(missing.iter().map(|name| (fold(name), None)));
+    // A character's lower case is a byte at least and the character four at
+    // most, so a column more than four times as long as the longest name's
+    // lower case cannot fold to any: it is passed over before its lower case
+    // is made, which for a long name is a copy as long.
+    let longest = first.keys().map(String::len).max().unwrap_or(0);
+    for c in cols.filter(|c| c.trim().len() <= longest.saturating_mul(4)) {
+        if let Some(slot) = first.get_mut(&fold(c)) {
+            slot.get_or_insert(c);
+        }
+    }
     let found: Vec<String> = missing
         .iter()
         .filter_map(|name| {
-            let folded = fold(name);
-            // A character's lower case is a byte at least and the character
-            // four at most, so a column more than four times as long as the
-            // name's lower case cannot fold to it: it is passed over before
-            // its lower case is made, which for a long name is a copy as long.
-            cols.clone()
-                .find(|c| {
-                    c.as_str() != *name
-                        && c.trim().len() <= folded.len().saturating_mul(4)
-                        && fold(c) == folded
-                })
-                .map(|c| format!("{} for {}", shown_name(c, true), shown_name(name, true)))
+            let c = (*first.get(&fold(name))?)?;
+            Some(format!(
+                "{} for {}",
+                shown_name(c, true),
+                shown_name(name, true)
+            ))
         })
         .collect();
     if found.is_empty() {
@@ -595,6 +609,30 @@ mod tests {
         }
     }
 
+    /// [`near`] as it was, each missing name looked for among the columns.
+    fn near_by_search<'a>(
+        missing: &[&str],
+        cols: impl Iterator<Item = &'a String> + Clone,
+    ) -> String {
+        let fold = |s: &str| s.trim().to_lowercase();
+        let found: Vec<String> = missing
+            .iter()
+            .filter_map(|name| {
+                let c = cols
+                    .clone()
+                    .find(|c| c.as_str() != *name && fold(c) == fold(name))?;
+                Some(format!("{c:?} for {name:?}"))
+            })
+            .collect();
+        if found.is_empty() {
+            return String::new();
+        }
+        format!(
+            "; a name is matched exactly, case and spaces included: there is {}",
+            found.join(", ")
+        )
+    }
+
     /// The search-based resolution this module had before it used lookups;
     /// kept as the reference the lookup version is checked against.
     fn resolve_by_search(a_cols: &[String], b_cols: &[String], opt: &Options) -> Result<Resolved> {
@@ -657,7 +695,7 @@ mod tests {
                         .collect::<Vec<_>>()
                         .join(", "),
                     shown(cols),
-                    near(&missing, cols.iter())
+                    near_by_search(&missing, cols.iter())
                 )));
             }
         }
@@ -685,7 +723,7 @@ mod tests {
                 unknown.join(", "),
                 shown(a_cols),
                 shown(b_cols),
-                near(&unknown, either.iter())
+                near_by_search(&unknown, either.iter())
             )));
         }
 
@@ -712,7 +750,7 @@ mod tests {
                         "compare column(s) not present in both files: {} (in both: {}){}",
                         bad.join(", "),
                         shown(&common),
-                        near(&bad, common.iter())
+                        near_by_search(&bad, common.iter())
                     )));
                 }
                 wanted.clone()
@@ -757,7 +795,7 @@ mod tests {
                 8 => " id".to_string(),
                 _ => format!("c{i}"),
             })
-            .chain(["id".to_string(), "ID".to_string(), String::new()])
+            .chain(["id", "ID", "C1", "c1 ", ""].map(String::from))
             .collect();
         let pick = |max: usize, next: &mut dyn FnMut(usize) -> usize| -> Vec<String> {
             (0..next(max + 1))

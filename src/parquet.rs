@@ -1485,18 +1485,22 @@ fn schema_difference(
     a_name: &str,
     b_name: &str,
 ) -> Error {
-    let names =
-        |s: &[(String, bool, usize, i64)]| s.iter().map(|c| c.0.clone()).collect::<Vec<_>>();
-    let (an, bn) = (names(a), names(b));
-    let only = |x: &[String], y: &[String]| {
-        x.iter()
-            .filter(|n| !y.contains(n))
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let what = if an != bn {
-        let (missing, extra) = (only(&an, &bn), only(&bn, &an));
+    type Part = [(String, bool, usize, i64)];
+    fn names(part: &Part) -> impl Iterator<Item = &str> {
+        part.iter().map(|c| c.0.as_str())
+    }
+    let what = if !names(a).eq(names(b)) {
+        // Looked up, not searched for: two parts of a hundred thousand
+        // columns can have no name in common.
+        let only = |x: &Part, y: &Part| {
+            let y = alloc::set_of(names(y), alloc::COLUMN_LOOKUP)?;
+            let only: Vec<&str> = names(x).filter(|n| !y.contains(n)).collect();
+            Ok(only.join(", "))
+        };
+        let (missing, extra) = match (only(a, b), only(b, a)) {
+            (Ok(missing), Ok(extra)) => (missing, extra),
+            (Err(e), _) | (_, Err(e)) => return e,
+        };
         match (missing.is_empty(), extra.is_empty()) {
             (true, true) => "the same columns in a different order".to_string(),
             (false, true) => format!("no {missing}"),

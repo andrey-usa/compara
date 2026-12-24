@@ -91,6 +91,14 @@ All notable changes to this project are documented here. The format follows
   names took 4 seconds, or 14 where they were alike, and takes under 0.1.
   Objects that leave columns out, or give them in another order than the
   first, are read for their names in fewer instructions too.
+- A table of many columns is compared, or refused, in time in line with their
+  number. For two Parquet files `auto` searched the header some ten times for
+  each compared column: 40,000 integer columns by 100 rows took 13 seconds,
+  and take 0.23. A search for each column is gone too from `turbo` where
+  Parquet names are not UTF-8, from the refusals of names the files do not
+  have and of a directory whose Parquet files differ in their columns, from
+  the note on columns only one file has, and from the choice of what to fetch
+  of a remote Parquet file.
 - `compara head -n` takes any number for a text file. Room was taken for that
   many rows before one was read, so `-n 999999999999999` ended on a signal and
   the largest number there is in an internal error.

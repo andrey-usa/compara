@@ -42,7 +42,7 @@ use memmap2::Mmap;
 
 use super::turbo::parquet::{ValueKind, value_kinds};
 use crate::alloc;
-use crate::columns::{compare_keys, resolve};
+use crate::columns::{compare_keys, places, resolve};
 use crate::contract::{Cell, ColumnStat, Counts, EngineResult, Section, Val};
 use crate::engine::Stage;
 use crate::engine::sortmerge::{ADDED, Capped as ReportList, PackedReport, REMOVED};
@@ -470,21 +470,41 @@ fn code<'v>(col: &'v Col<'_>, ids: &mut Ids<'v>, opt: &Options) -> Result<Vec<i3
 // What a compared column costs while it is in flight
 // ---------------------------------------------------------------------------
 
-/// One file's mapping, footer, column table and name.
+/// One file's mapping, footer, column table and name, and where the key and
+/// then the compared columns are in it ([`slots`]).
 type FileParts<'f> = (
     &'f [u8],
     &'f parquet::FileMeta,
     &'f parquet::Meta<'f>,
     &'f str,
+    &'f [usize],
 );
+
+/// Where each of `names`, which [`resolve`] found in the file, is among the
+/// file's columns. Found once for the run: a search of the header wherever a
+/// column's place was wanted was the square of the width, 9 parts in 10 of
+/// the run at 5,000 columns.
+fn slots<'n>(header: &[String], names: impl Iterator<Item = &'n String>) -> Result<Vec<usize>> {
+    let found = places(header, names)?;
+    let mut slots = alloc::sized(found.len(), alloc::COLUMN_LOOKUP)?;
+    slots.extend(found.into_iter().map(|at| at.expect("a resolved column")));
+    Ok(slots)
+}
 
 /// What [`column_costs`] weighs.
 struct ColumnSizes<'f> {
-    compared: &'f [String],
+    /// How many of each file's places are the key's; the rest are compared.
+    keys: usize,
     a: FileParts<'f>,
     b: FileParts<'f>,
     /// How many of a column's changed pairs the report holds at most.
     shown: u64,
+}
+
+/// What the column at `at` holds once read, and its dictionary's values.
+fn held_at((data, fm, meta, path, _): FileParts<'_>, at: usize) -> (u64, u64) {
+    let held = meta.held.get(at).copied().unwrap_or(0);
+    (held, parquet::dictionary_values(data, fm, at, path))
 }
 
 /// The room each compared column takes while it is read and compared, beyond
@@ -498,14 +518,10 @@ struct ColumnSizes<'f> {
 /// - The pairs the report shows: each pair's position, its two cells' ends
 ///   and its key while the least keys are chosen.
 fn column_costs(s: &ColumnSizes<'_>) -> Result<Vec<u64>> {
-    let mut costs = alloc::sized(s.compared.len(), "the cost of each compared column")?;
-    for name in s.compared {
-        let side = |(data, fm, meta, path): FileParts<'_>| {
-            let at = meta.names.iter().position(|c| c == name).unwrap_or(0);
-            let held = meta.held.get(at).copied().unwrap_or(0);
-            (held, parquet::dictionary_values(data, fm, at, path))
-        };
-        let ((held_a, dict_a), (held_b, dict_b)) = (side(s.a), side(s.b));
+    let (a_slots, b_slots) = (&s.a.4[s.keys..], &s.b.4[s.keys..]);
+    let mut costs = alloc::sized(a_slots.len(), "the cost of each compared column")?;
+    for (&at_a, &at_b) in a_slots.iter().zip(b_slots) {
+        let ((held_a, dict_a), (held_b, dict_b)) = (held_at(s.a, at_a), held_at(s.b, at_b));
         let interned = if dict_a > 0 && dict_b > 0 {
             id_table_bytes(dict_a.max(dict_b)).saturating_add((dict_a + dict_b).saturating_mul(12))
         } else {
@@ -798,21 +814,15 @@ fn figures(meta: &parquet::Meta) -> memory::Input {
 /// ([`memory::thread_need`]).
 fn need_of(
     s: &ColumnSizes<'_>,
-    key: &[String],
     rows: (u64, u64),
     threads: usize,
     stated: Option<u64>,
     plan: u64,
 ) -> Result<Need> {
     let (a_rows, b_rows) = rows;
-    let side = |(data, fm, meta, path): FileParts<'_>, name: &str| {
-        let at = meta.names.iter().position(|c| c == name).unwrap_or(0);
-        let held = meta.held.get(at).copied().unwrap_or(0);
-        (held, parquet::dictionary_values(data, fm, at, path))
-    };
     let mut keys = 0u64;
-    for name in key {
-        let ((held_a, dict_a), (held_b, dict_b)) = (side(s.a, name), side(s.b, name));
+    for (&at_a, &at_b) in s.a.4[..s.keys].iter().zip(&s.b.4[..s.keys]) {
+        let ((held_a, dict_a), (held_b, dict_b)) = (held_at(s.a, at_a), held_at(s.b, at_b));
         keys = keys.saturating_add(held_a.saturating_add(held_b).saturating_mul(2));
         if dict_a > 0 && dict_b > 0 {
             keys = keys
@@ -2154,8 +2164,6 @@ pub(crate) fn compare_staged(
     let cap = opt.max_rows;
     let exporting = opt.export_dir.is_some();
 
-    let slot_of = |names: &[String], n: &str| names.iter().position(|c| c == n).unwrap();
-
     // What each column holds. Two columns are compared here only when both
     // files store them the same way -- as text, or as words of one kind -- since
     // a word's eight bytes and another file's text, or a FLOAT and a DOUBLE, are
@@ -2173,10 +2181,11 @@ pub(crate) fn compare_staged(
     let (a_kinds, b_kinds) = (kinds(&a_map, a_meta.names)?, kinds(&b_map, b_meta.names)?);
     // Both footers are read, and with them the most of the small lists.
     alloc::halve_reserve();
-    let a_kind = |n: &str| a_kinds[slot_of(a_meta.names, n)];
-    let b_kind = |n: &str| b_kinds[slot_of(b_meta.names, n)];
-    for name in opt.key.iter().chain(&resolved.compared) {
-        let (ka, kb) = (a_kind(name), b_kind(name));
+    // The key columns' places in each file, then the compared columns'.
+    let named = || opt.key.iter().chain(&resolved.compared);
+    let (a_slots, b_slots) = (slots(a_meta.names, named())?, slots(b_meta.names, named())?);
+    for ((name, &at_a), &at_b) in named().zip(&a_slots).zip(&b_slots) {
+        let (ka, kb) = (a_kinds[at_a], b_kinds[at_b]);
         let same_text = ka.is_text() && kb.is_text();
         if !same_text && !(ka == kb && ka.is_word()) {
             return Err(Error::unsupported(format!(
@@ -2197,7 +2206,6 @@ pub(crate) fn compare_staged(
     // someone stated that cannot hold even one is refused before anything is
     // read, rather than taken as a suggestion.
     let (a_rows, b_rows) = (a_meta.rows.max(0) as u64, b_meta.rows.max(0) as u64);
-    let held = |meta: &parquet::Meta, n: &str| meta.held[slot_of(meta.names, n)];
     // Weighed from the footers ([`Need`]): the key columns, read in runs and
     // coded, their index and the matched pairs, then each compared column in
     // flight, the costliest first, or the report's rows once they are gone.
@@ -2216,12 +2224,11 @@ pub(crate) fn compare_staged(
     );
     let need = need_of(
         &ColumnSizes {
-            compared: &resolved.compared,
-            a: (&a_map, &a_fm, &a_meta, &a_name),
-            b: (&b_map, &b_fm, &b_meta, &b_name),
+            keys: key_size,
+            a: (&a_map, &a_fm, &a_meta, &a_name, &a_slots),
+            b: (&b_map, &b_fm, &b_meta, &b_name, &b_slots),
             shown: shown_rows,
         },
-        &opt.key,
         (a_rows, b_rows),
         threads,
         memory::stated(opt.memory),
@@ -2278,15 +2285,12 @@ pub(crate) fn compare_staged(
                 return mine;
             }
             let (from_b, j) = jobs[at];
-            let (data, fm, meta, name) = if from_b {
-                (&b_map, &b_fm, &b_meta, &b_name)
+            let (data, fm, slot, name) = if from_b {
+                (&b_map, &b_fm, b_slots[j], &b_name)
             } else {
-                (&a_map, &a_fm, &a_meta, &a_name)
+                (&a_map, &a_fm, a_slots[j], &a_name)
             };
-            mine.push((
-                at,
-                parquet::read_column(data, fm, slot_of(meta.names, &opt.key[j]), name, key_ways),
-            ));
+            mine.push((at, parquet::read_column(data, fm, slot, name, key_ways)));
         }
     };
     let mut read: Vec<Option<Result<parquet::Column>>> = (0..jobs.len()).map(|_| None).collect();
@@ -2331,8 +2335,8 @@ pub(crate) fn compare_staged(
     let mut a_keys = KeySide {
         col: a_key_cols
             .into_iter()
-            .zip(&opt.key)
-            .map(|(c, name)| Col::new(c, &a_map, a_kind(name)))
+            .zip(&a_slots)
+            .map(|(c, &at)| Col::new(c, &a_map, a_kinds[at]))
             .collect(),
         id: vec![Vec::new(); key_size],
         rows: 0,
@@ -2340,8 +2344,8 @@ pub(crate) fn compare_staged(
     let mut b_keys = KeySide {
         col: b_key_cols
             .into_iter()
-            .zip(&opt.key)
-            .map(|(c, name)| Col::new(c, &b_map, b_kind(name)))
+            .zip(&b_slots)
+            .map(|(c, &at)| Col::new(c, &b_map, b_kinds[at]))
             .collect(),
         id: vec![Vec::new(); key_size],
         rows: 0,
@@ -2639,9 +2643,9 @@ pub(crate) fn compare_staged(
             lanes.min(lanes_in_room(
                 room,
                 &column_costs(&ColumnSizes {
-                    compared: &resolved.compared,
-                    a: (&a_map, &a_fm, &a_meta, &a_name),
-                    b: (&b_map, &b_fm, &b_meta, &b_name),
+                    keys: key_size,
+                    a: (&a_map, &a_fm, &a_meta, &a_name, &a_slots),
+                    b: (&b_map, &b_fm, &b_meta, &b_name, &b_slots),
                     shown: cap_rows,
                 })?,
             ))
@@ -2662,11 +2666,11 @@ pub(crate) fn compare_staged(
     // The work of a column is the bytes its pages expand to, not what it
     // holds: a dictionary column holds a handle per row and decodes almost
     // nothing.
-    let expanded = |meta: &parquet::Meta, n: &str| meta.expanded[slot_of(meta.names, n)];
+    let (a_slots, b_slots) = (&a_slots[key_size..], &b_slots[key_size..]);
     let mut order: Vec<(std::cmp::Reverse<u64>, usize)> = listed(
         nc,
-        resolved.compared.iter().enumerate().map(|(c, n)| {
-            let work = expanded(&a_meta, n) + expanded(&b_meta, n);
+        (0..nc).map(|c| {
+            let work = a_meta.expanded[a_slots[c]] + b_meta.expanded[b_slots[c]];
             (std::cmp::Reverse(work), c)
         }),
     )?;
@@ -2686,10 +2690,8 @@ pub(crate) fn compare_staged(
     // bytes × 2 sides per word column while it is held, so it is taken only
     // when the memory budget leaves room for it with margin; otherwise the
     // export falls back to the second read.
-    let stash_bytes: u64 = resolved
-        .compared
-        .iter()
-        .map(|n| held(&a_meta, n) + held(&b_meta, n))
+    let stash_bytes: u64 = (0..nc)
+        .map(|c| a_meta.held[a_slots[c]] + b_meta.held[b_slots[c]])
         .sum();
     let stash = exporting
         && memory::available(opt.memory).saturating_sub(floor) >= stash_bytes + stash_bytes / 4;
@@ -2697,24 +2699,10 @@ pub(crate) fn compare_staged(
     let kept = if stash { nc } else { 0 };
     let stashed: Vec<Mutex<Option<(Col<'_>, Col<'_>)>>> =
         listed(kept, (0..kept).map(|_| Mutex::new(None)))?;
-    let read_a = |c: usize, ways: usize| {
-        parquet::read_column(
-            &a_map,
-            &a_fm,
-            slot_of(a_meta.names, &compared[c]),
-            &a_name,
-            ways,
-        )
-    };
-    let read_b = |c: usize, ways: usize| {
-        parquet::read_column(
-            &b_map,
-            &b_fm,
-            slot_of(b_meta.names, &compared[c]),
-            &b_name,
-            ways,
-        )
-    };
+    let read_a =
+        |c: usize, ways: usize| parquet::read_column(&a_map, &a_fm, a_slots[c], &a_name, ways);
+    let read_b =
+        |c: usize, ways: usize| parquet::read_column(&b_map, &b_fm, b_slots[c], &b_name, ways);
     let read_pair = |c: usize| -> Result<(Col<'_>, Col<'_>)> {
         let (a, b) = if per < 2 {
             (read_a(c, 1), read_b(c, 1))
@@ -2726,8 +2714,8 @@ pub(crate) fn compare_staged(
                 (a, b.join().unwrap_or_else(|_| Err(panicked())))
             })
         };
-        let a_col = Col::new(a?, &a_map, a_kind(&compared[c]));
-        let b_col = Col::new(b?, &b_map, b_kind(&compared[c]));
+        let a_col = Col::new(a?, &a_map, a_kinds[a_slots[c]]);
+        let b_col = Col::new(b?, &b_map, b_kinds[b_slots[c]]);
         if a_col.rows() != a_keys.rows || b_col.rows() != b_keys.rows {
             return Err(Error::new(
                 "parquet columns disagree about how many rows the file has",

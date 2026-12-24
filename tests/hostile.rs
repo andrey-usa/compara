@@ -2062,6 +2062,82 @@ fn a_json_file_of_many_names_is_read_in_line_with_their_number() {
     }
 }
 
+/// A table of many columns is compared, or refused, in time in line with their
+/// number: the columnar path searched the header some ten times for each
+/// column, `turbo` the header for each name that is not UTF-8, and a refusal
+/// one file's names, or the names asked for, for each of the other's.
+#[test]
+fn many_columns_take_time_in_line_with_their_number() {
+    let dir = std::env::temp_dir().join(format!("compara-hostile-{}-parts", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("make a directory");
+    let dir = ScratchDir(dir);
+    let names = |start: &[u8], count: usize| -> Vec<Vec<u8>> {
+        let name = |i| [start, format!("{i:06}").as_bytes()].concat();
+        (0..count).map(name).collect()
+    };
+    let compared = |start: &'static [u8], engine: &'static str| {
+        move |count: usize| {
+            let [a, b] = b"xy".map(|value| {
+                let file = four_wide_rows(&names(start, count), value);
+                Scratch::new(&format!("{engine}{count}{value}.parquet"), &file)
+            });
+            let mut run = Command::new(BIN);
+            run.args([Path::new("compare"), &a.0, &b.0]);
+            run.args(["-k", "id", "--engine", engine]);
+            (run, vec![a, b], 1)
+        }
+    };
+    let parts = |count: usize| {
+        for (part, start) in [("0.parquet", b"a"), ("1.parquet", b"b")] {
+            let file = four_wide_rows(&names(start, count), b'x');
+            std::fs::write(dir.0.join(part), file).expect("write a part");
+        }
+        let mut run = Command::new(BIN);
+        run.args([Path::new("compare"), &dir.0, &dir.0])
+            .args(["-k", "id"]);
+        (run, vec![], 2)
+    };
+    let misspelled = |count: usize| {
+        let list = |start: &[u8]| {
+            let names = names(start, count).into_iter();
+            let names: Vec<String> = names
+                .map(|n| String::from_utf8(n).expect("UTF-8"))
+                .collect();
+            names
+        };
+        let header = format!("id,{}\n", list(b"a").join(","));
+        let file = Scratch::new("header.csv", header.as_bytes());
+        let asked = list(b"b").join("\", \"");
+        let asked = format!("[profiles.p]\nkey = [\"id\"]\ncompare = [\"{asked}\"]\n");
+        let asked = Scratch::new("asked.toml", asked.as_bytes());
+        let mut run = Command::new(BIN);
+        run.args([Path::new("compare"), &file.0, &file.0]);
+        run.args(["-p", "p", "--config"]).arg(&asked.0);
+        (run, vec![file, asked], 2)
+    };
+    type Case<'c> = &'c dyn Fn(usize) -> (Command, Vec<Scratch>, i32);
+    let cases: [(&str, usize, Case); 4] = [
+        ("auto", 15_000, &compared(b"c", "auto")),
+        ("turbo, not UTF-8", 10_000, &compared(b"\xFF", "turbo")),
+        ("two parts", 15_000, &parts),
+        ("names not found", 6_000, &misspelled),
+    ];
+    for (what, few, case) in cases {
+        let took = [few, 4 * few].map(|count| {
+            let (mut run, _files, code) = case(count);
+            let since = Instant::now();
+            let out = run.output().expect("run compara");
+            let took = since.elapsed();
+            assert_eq!(out.status.code(), Some(code), "{what}, {count} columns");
+            took
+        });
+        // Four times the columns: sixteen times the work, were each searched
+        // for among the others.
+        let most = took[0] * 8 + Duration::from_secs(2);
+        assert!(took[1] < most, "{what}: {took:?}");
+    }
+}
+
 /// A column whose name is not UTF-8 is called what the name reads as with its
 /// damage marked, and is found by that among a few or among many, by either
 /// engine.

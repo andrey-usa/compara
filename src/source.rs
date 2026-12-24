@@ -123,6 +123,8 @@ pub fn given_name(path: &Path) -> String {
 /// only as far as that.
 #[derive(Clone, Debug, Default)]
 pub struct Want {
+    /// Each list in order of its names, so that a column is looked up: `-c`
+    /// can name every one of a wide table's.
     key: Vec<String>,
     compare: Option<Vec<String>>,
     ignore: Vec<String>,
@@ -149,10 +151,15 @@ impl Want {
     /// superset of what the engines resolve, never less: a column present on
     /// one side only is fetched and then not compared.
     pub fn for_options(opt: &Options) -> Self {
+        let sorted = |list: &Vec<String>| {
+            let mut list = list.clone();
+            list.sort_unstable();
+            list
+        };
         Want {
-            key: opt.key.clone(),
-            compare: opt.compare.clone(),
-            ignore: opt.ignore.clone(),
+            key: sorted(&opt.key),
+            compare: opt.compare.as_ref().map(sorted),
+            ignore: sorted(&opt.ignore),
             footer_only: false,
         }
     }
@@ -162,16 +169,14 @@ impl Want {
         if self.footer_only {
             return false;
         }
-        if self.key.iter().any(|k| k == name) {
+        let among = |list: &[String]| list.binary_search_by(|c| c.as_str().cmp(name)).is_ok();
+        if among(&self.key) {
             return true;
         }
-        if self.ignore.iter().any(|i| i == name) {
+        if among(&self.ignore) {
             return false;
         }
-        match &self.compare {
-            Some(list) => list.iter().any(|c| c == name),
-            None => true,
-        }
+        self.compare.as_deref().is_none_or(among)
     }
 }
 
