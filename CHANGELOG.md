@@ -240,6 +240,11 @@ All notable changes to this project are documented here. The format follows
   room for, waited for the other side's download to end before it said so. The
   download now stops, and what it had written goes, as soon as the first
   refusal is known. For the library: `Source::open_both` opens a pair this way.
+- A prefix, a pattern or a Delta table in object storage whose list of objects
+  did not fit a heap limit (`ulimit -d`, a container's) ended the run on signal
+  6. It is refused, as a directory's list is, at all but the lowest limits
+  (about 3 MB, by a first thousand of long names), and a prefix's takes less
+  memory: 3,000 names of 850 bytes are listed from 11 MB, not 21 MB.
 - A partition directory or a path in a Delta table's log with a `%` that
   escapes nothing, before a character of several bytes (`rate=5%€`), ended the
   run in an internal error, and `%+1` was read as an escape. Such a `%` is now

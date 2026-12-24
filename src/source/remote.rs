@@ -29,14 +29,17 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use futures::{StreamExt, TryStreamExt};
-use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, path::Path as ObjectPath};
+use object_store::{
+    GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, path::Path as ObjectPath,
+};
 
 use super::delta;
 use super::ledger::{ledger, temp_disk};
 use super::many::{self, Combined, read_at, write_at};
 use super::{Source, Temp, Want, human, room_for, temp_file, temp_write_failed};
+use crate::alloc::{self, FILES, Small};
 use crate::error::{Error, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Bytes per ranged request.
 const PART: u64 = 8 << 20;
@@ -142,6 +145,16 @@ async fn look_up(host: String) -> std::io::Result<Vec<std::net::SocketAddr>> {
 enum Reader {
     Store(Arc<dyn ObjectStore>, ObjectPath),
     Http(reqwest::Client, String),
+}
+
+impl Reader {
+    /// What a copy of it takes, in bytes: the key's or the URL's.
+    fn length(&self) -> usize {
+        match self {
+            Reader::Store(_, key) => key.as_ref().len(),
+            Reader::Http(_, url) => url.len(),
+        }
+    }
 }
 
 async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
@@ -337,6 +350,20 @@ struct Part {
     etag: Option<String>,
 }
 
+impl Part {
+    /// `range` of it, for a local file it starts at `shift` in.
+    fn job(&self, range: Range<u64>, shift: u64) -> Job<'_> {
+        Job {
+            reader: &self.reader,
+            range,
+            shift,
+            etag: self.etag.as_deref(),
+            size: self.size,
+            spec: &self.name,
+        }
+    }
+}
+
 /// Every object under a prefix, or matching a glob, read as one table (see
 /// [`many`]): listed, sorted by key, the end of each fetched, and then each
 /// fetched into its place in one local file -- for Parquet only as far as the
@@ -364,21 +391,13 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
     };
     let url = url::Url::parse(root).map_err(|e| Error::new(format!("{spec}: not a URL: {e}")))?;
     let trimmed = prefix.trim_end_matches('/');
-    let list = |store: Arc<dyn ObjectStore>| async move {
-        if trimmed.is_empty() {
-            store.list(None).try_collect::<Vec<_>>().await
-        } else {
-            store
-                .list(Some(&ObjectPath::from(trimmed)))
-                .try_collect()
-                .await
-        }
-    };
+    // What the lists of the objects take, a name or two an object.
+    let mut room = Small::new(FILES);
     let Reader::Store(mut store, _) = store_for(root, &url).await? else {
         unreachable!("store_for returns a store");
     };
     let mut public = false;
-    let listed: Vec<object_store::ObjectMeta> = match list(store.clone()).await {
+    let mut objects: Vec<ObjectMeta> = match list(&store, trimmed, &mut room).await? {
         Ok(listed) => listed,
         Err(e) => {
             let message = explain(&e.to_string());
@@ -388,7 +407,10 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
                 else {
                     unreachable!("store_signed returns a store");
                 };
-                list(unsigned.clone()).await.ok().map(|l| (unsigned, l))
+                list(&unsigned, trimmed, &mut room)
+                    .await?
+                    .ok()
+                    .map(|l| (unsigned, l))
             } else {
                 None
             };
@@ -400,61 +422,64 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
             listed
         }
     };
-    let relative = |m: &object_store::ObjectMeta| -> String {
-        let loc = m.location.as_ref();
-        loc.strip_prefix(trimmed)
-            .unwrap_or(loc)
-            .trim_start_matches('/')
-            .to_string()
-    };
     let mut delta_note = String::new();
-    let mut delta_files: Option<BTreeSet<String>> = None;
+    let mut delta_files: Option<Vec<String>> = None;
     if pattern.is_none() {
-        let names: Vec<String> = listed.iter().map(relative).collect();
-        if delta::is_delta(names.iter().map(String::as_str)) {
+        let mut names: Vec<&str> = alloc::sized(objects.len(), FILES)?;
+        names.extend(objects.iter().map(|m| below(m, trimmed)));
+        if delta::is_delta(names.iter().copied()) {
             // A Delta table: its log says which files are this version.
-            let log: Vec<String> = names
-                .iter()
-                .filter_map(|n| n.strip_prefix("_delta_log/"))
-                .filter(|n| !n.contains('/'))
-                .map(str::to_string)
-                .collect();
+            let mut log: Vec<String> = Vec::new();
+            let mut sizes: HashMap<&str, u64> = HashMap::new();
+            for m in &objects {
+                let Some(n) = below(m, trimmed)
+                    .strip_prefix("_delta_log/")
+                    .filter(|n| !n.contains('/'))
+                else {
+                    continue;
+                };
+                room.take(n.len())?;
+                alloc::push(&mut log, n.to_string(), FILES)?;
+                alloc::map_room(&mut sizes, 1, FILES)?;
+                sizes.insert(n, m.size);
+            }
             let plan = delta::plan(&log, version, spec)?;
-            let wanted: Vec<String> = plan
-                .checkpoint
-                .iter()
-                .chain(&plan.commits)
-                .cloned()
-                .collect();
-            let fetched: Vec<(String, Vec<u8>)> =
-                futures::stream::iter(wanted.into_iter().map(|n| {
-                    let store = store.clone();
-                    let path = ObjectPath::from(
-                        format!("{trimmed}/_delta_log/{n}").trim_start_matches('/'),
-                    );
-                    async move {
-                        let fail = |e: object_store::Error| {
-                            Error::new(format!("{spec}: cannot read the log ({n}): {e}"))
-                        };
-                        let got = store.get(&path).await.map_err(fail)?;
-                        let bytes = got.bytes().await.map_err(fail)?;
-                        Ok::<_, Error>((n, bytes.to_vec()))
-                    }
-                }))
-                .buffered(concurrency())
-                .try_collect()
-                .await?;
-            let files: BTreeMap<String, Vec<u8>> = fetched.into_iter().collect();
+            let wanted = || plan.checkpoint.iter().chain(&plan.commits);
+            // Each is held whole until it is read, in memory the store's
+            // client takes with no check.
+            let size = |n: &String| sizes.get(n.as_str()).copied().unwrap_or(0);
+            let width = concurrency().min(wanted().count().max(1));
+            let (width, _requests) =
+                room_for_requests(width, wanted().map(size).max().unwrap_or(0))
+                    .await
+                    .map_err(|e| Error::new(format!("{spec}: {e}")))?;
+            room.ahead(usize::try_from(wanted().map(size).sum::<u64>()).unwrap_or(usize::MAX))?;
+            let mut files: HashMap<&str, Vec<u8>> = futures::stream::iter(wanted().map(|n| {
+                let store = store.clone();
+                let path =
+                    ObjectPath::from(format!("{trimmed}/_delta_log/{n}").trim_start_matches('/'));
+                async move {
+                    let fail = |e: object_store::Error| {
+                        Error::new(format!("{spec}: cannot read the log ({n}): {e}"))
+                    };
+                    let got = store.get(&path).await.map_err(fail)?;
+                    let bytes = got.bytes().await.map_err(fail)?;
+                    Ok::<_, Error>((n.as_str(), Vec::from(bytes)))
+                }
+            }))
+            .buffer_unordered(width)
+            .try_collect()
+            .await?;
+            // Handed over, not copied: each is read once.
             let mut read = |n: &str| -> Result<Vec<u8>> {
                 files
-                    .get(n)
-                    .cloned()
+                    .remove(n)
                     .ok_or_else(|| Error::new(format!("{spec}: {n} was not read")))
             };
-            let set: BTreeSet<String> =
-                delta::replay(&plan, &mut read, spec)?.into_iter().collect();
-            let present: BTreeSet<String> = names.iter().cloned().collect();
-            if let Some(gone) = set.iter().find(|f| !present.contains(*f)) {
+            let set = delta::replay(&plan, &mut read, spec)?;
+            names.sort_unstable();
+            let present = |f: &str| names.binary_search(&f).is_ok();
+            if let Some(gone) = set.iter().find(|f| !present(f)) {
                 return Err(Error::new(format!(
                     "{spec}: version {} names {gone}, which is no longer there (vacuumed?)",
                     plan.version
@@ -467,29 +492,30 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
                 "{spec}: @v{} names a version of a Delta table, and {table} is not one",
                 version.unwrap_or_default()
             )));
-        } else if let Some(found) = many::table_format(names.iter().map(String::as_str)) {
+        } else if let Some(found) = many::table_format(names.iter().copied()) {
             return Err(many::refuse_table(spec, &found));
         }
     }
     let glob = pattern.map(many::Glob::new);
-    let mut objects: Vec<object_store::ObjectMeta> = listed
-        .into_iter()
-        .filter(|m| {
-            m.size > 0
-                && match (&delta_files, &glob) {
-                    (Some(set), _) => set.contains(&relative(m)),
-                    (None, Some(g)) => g.matches(m.location.as_ref()),
-                    (None, None) => !many::hidden(&relative(m)),
-                }
-        })
-        .collect();
+    // In place, and sorted in place: a list of its own, or a stable sort's
+    // half of one, would be one more to have room for.
+    objects.retain(|m| {
+        let name = below(m, trimmed);
+        m.size > 0
+            && match (&delta_files, &glob) {
+                // In path order, as `replay` gives them.
+                (Some(set), _) => set.binary_search_by(|f| f.as_str().cmp(name)).is_ok(),
+                (None, Some(g)) => g.matches(m.location.as_ref()),
+                (None, None) => !many::hidden(name),
+            }
+    });
     if objects.is_empty() {
         return Err(Error::new(match pattern {
             Some(_) => format!("no objects match {spec}"),
             None => format!("no objects under {spec}"),
         }));
     }
-    objects.sort_by(|a, b| a.location.as_ref().cmp(b.location.as_ref()));
+    objects.sort_unstable_by(|a, b| a.location.as_ref().cmp(b.location.as_ref()));
     let listed_bytes: u64 = objects.iter().map(|m| m.size).sum();
     let mut cap = Cap::now()?;
 
@@ -506,32 +532,29 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
         held: None,
         parts: Vec::new(),
     };
-    let label = |m: &object_store::ObjectMeta| format!("{root}{}", m.location.as_ref());
 
-    let relative_names: Vec<String> = objects.iter().map(relative).collect();
-    let partitions = many::table_partitions(relative_names.iter().map(String::as_str))?;
+    let partitions = many::table_partitions(objects.iter().map(|m| below(m, trimmed)))?;
     if let Some((names, _)) = &partitions {
         combined.set_partitions(names.clone());
     }
-    let values_of =
-        |i: usize| -> Vec<String> { partitions.as_ref().map_or(Vec::new(), |p| p.1[i].clone()) };
-    let whole: Vec<(String, ObjectPath, u64, Vec<String>)> = objects
-        .iter()
-        .enumerate()
-        .map(|(i, m)| (label(m), m.location.clone(), m.size, values_of(i)))
-        .collect();
+    let values_of = |i: usize| -> &[String] { partitions.as_ref().map_or(&[], |p| &p.1[i]) };
 
     if compressed {
         cap.needs(listed_bytes, spec)?;
-        append_whole(&store, &whole, &mut combined).await?;
+        append_whole(&store, root, &objects, &values_of, &mut combined).await?;
     } else {
         // The end of every object first: sizes, versions, Parquet footers.
-        let parts: Vec<Part> = futures::stream::iter(objects.iter().map(|m| {
-            let reader = Reader::Store(store.clone(), m.location.clone());
-            let name = label(m);
-            let known = m.size;
+        let mut parts: Vec<Part> = alloc::sized(objects.len(), FILES)?;
+        let mut ends = futures::stream::iter(objects.iter().map(|m| {
+            // Its name and its key, kept with its end.
+            let length = m.location.as_ref().len();
+            let there = room.take(root.len() + length).and(room.take(length));
+            let store = store.clone();
             async move {
-                let (size, tail, etag) = tail(&reader, &name, Some(known))
+                there?;
+                let reader = Reader::Store(store, m.location.clone());
+                let name = format!("{root}{}", m.location.as_ref());
+                let (size, tail, etag) = tail(&reader, &name, Some(m.size))
                     .await
                     .map_err(|e| e.into_error(&name))?
                     .ranged(&name)?;
@@ -544,9 +567,10 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
                 })
             }
         }))
-        .buffered(concurrency())
-        .try_collect()
-        .await?;
+        .buffered(concurrency());
+        while let Some(part) = ends.try_next().await? {
+            parts.push(part);
+        }
         let parquet = parts[0].size >= 12 && parts[0].tail.ends_with(b"PAR1");
         if !parquet && combined.has_partitions() {
             // Text gets its partition values written into every row, so it
@@ -554,13 +578,13 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
             // in place.
             drop(parts);
             cap.needs(listed_bytes, spec)?;
-            append_whole(&store, &whole, &mut combined).await?;
+            append_whole(&store, root, &objects, &values_of, &mut combined).await?;
             let size = combined.finish()?;
             let _ = size;
             source.steps.push(format!(
                 "downloaded {} in {} objects in {:.1}s",
                 human(listed_bytes),
-                whole.len(),
+                objects.len(),
                 started.elapsed().as_secs_f64()
             ));
             source
@@ -589,7 +613,7 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
         };
         let tails: u64 = parts.iter().map(|p| p.tail.len() as u64).sum();
         combined.claim.take_download(tails, spec)?;
-        let mut bases = Vec::with_capacity(parts.len());
+        let mut bases = alloc::sized(parts.len(), FILES)?;
         for p in parts {
             bases.push(combined.reserve(p.size + u64::from(!parquet)));
         }
@@ -602,7 +626,7 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
         if parquet {
             // A footer longer than the tail first.
             let mut footers: Vec<Job> = Vec::new();
-            let mut footer_at = Vec::with_capacity(parts.len());
+            let mut footer_at = alloc::sized(parts.len(), FILES)?;
             for (p, &base) in parts.iter().zip(&bases) {
                 let t = &p.tail;
                 let len =
@@ -619,14 +643,8 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
                     })?;
                 let tail_at = p.size - t.len() as u64;
                 if at < tail_at {
-                    footers.push(Job {
-                        reader: &p.reader,
-                        range: at..tail_at,
-                        shift: base,
-                        etag: p.etag.as_deref(),
-                        size: p.size,
-                        spec: &p.name,
-                    });
+                    let job = p.job(at..tail_at, base);
+                    alloc::push(&mut footers, job, FILES)?;
                 }
                 footer_at.push(at);
                 write_at(&combined.file, b"PAR1", base)?;
@@ -654,14 +672,7 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
                     columns = format!(", {wanted} of {} columns", names.len());
                 }
                 for range in coalesce(chunks, p.size - p.tail.len() as u64) {
-                    jobs.push(Job {
-                        reader: &p.reader,
-                        range,
-                        shift: base,
-                        etag: p.etag.as_deref(),
-                        size: p.size,
-                        spec: &p.name,
-                    });
+                    alloc::push(&mut jobs, p.job(range, base), FILES)?;
                 }
             }
             let _ = wanted;
@@ -669,14 +680,7 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
             for (p, &base) in parts.iter().zip(&bases) {
                 let rest = p.size - p.tail.len() as u64;
                 if rest > 0 {
-                    jobs.push(Job {
-                        reader: &p.reader,
-                        range: 0..rest,
-                        shift: base,
-                        etag: p.etag.as_deref(),
-                        size: p.size,
-                        spec: &p.name,
-                    });
+                    alloc::push(&mut jobs, p.job(0..rest, base), FILES)?;
                 }
             }
         }
@@ -693,7 +697,7 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
         fetch_jobs(jobs, &combined.file, spec).await?;
         combined.claim.written();
         for (i, (p, &base)) in parts.iter().zip(&bases).enumerate() {
-            combined.placed(&p.name, base, p.size, !parquet, &values_of(i))?;
+            combined.placed(&p.name, base, p.size, !parquet, values_of(i))?;
         }
         let secs = started.elapsed().as_secs_f64();
         if public {
@@ -716,24 +720,88 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
     Ok(source)
 }
 
+/// The objects under `prefix`, in the order the store gives them. The outer
+/// error is a list there is no room for.
+///
+/// The store's client reads a page of the list, a thousand names or so, whole
+/// and with no check, and makes its strings before it hands over the first:
+/// each time a page is waited for, room is asked for what the one before took,
+/// put together and then as strings, beside the connection's buffer.
+async fn list(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    room: &mut Small,
+) -> Result<object_store::Result<Vec<ObjectMeta>>> {
+    use futures::FutureExt;
+    // The first page is as long as it is: what its connection may take is
+    // promised, as for a part.
+    let (_, request) = room_for_requests(1, READ_BUFFER_MAX)
+        .await
+        .map_err(Error::new)?;
+    let mut request = Some(request);
+    let under = (!prefix.is_empty()).then(|| ObjectPath::from(prefix));
+    let mut objects = store.list(under.as_ref());
+    let mut listed: Vec<ObjectMeta> = Vec::new();
+    let mut page = 0;
+    loop {
+        let mut next = objects.try_next();
+        let next = match (&mut next).now_or_never() {
+            Some(next) => next,
+            None => {
+                if page > 0 {
+                    room.ahead(2 * page + READ_BUFFER_MAX as usize)?;
+                }
+                page = 0;
+                next.await
+            }
+        };
+        let m = match next {
+            Ok(Some(m)) => m,
+            Ok(None) => return Ok(Ok(listed)),
+            Err(e) => return Ok(Err(e)),
+        };
+        drop(request.take());
+        let tags = [&m.e_tag, &m.version].map(|t| t.as_ref().map_or(0, String::len));
+        let length = m.location.as_ref().len() + tags[0] + tags[1];
+        room.take(length)?;
+        page += length + LISTED;
+        alloc::push(&mut listed, m, FILES)?;
+    }
+}
+
+/// What a page of a list spends on an object besides its key and its tags:
+/// the names of its fields, twice each, its size and its date.
+const LISTED: usize = 300;
+
+/// An object's key below `prefix`.
+fn below<'a>(m: &'a ObjectMeta, prefix: &str) -> &'a str {
+    let key = m.location.as_ref();
+    key.strip_prefix(prefix)
+        .unwrap_or(key)
+        .trim_start_matches('/')
+}
+
 /// Downloads each object whole, four at a time, and appends it to `combined`
 /// in order -- expanded when compressed, its partition values added when
 /// text -- each download deleted once it is in.
-async fn append_whole(
+async fn append_whole<'a>(
     store: &Arc<dyn ObjectStore>,
-    objects: &[(String, ObjectPath, u64, Vec<String>)],
+    root: &str,
+    objects: &[ObjectMeta],
+    values_of: &impl Fn(usize) -> &'a [String],
     combined: &mut Combined,
 ) -> Result<()> {
-    for group in objects.chunks(4) {
-        let done = futures::future::try_join_all(group.iter().map(|(name, key, size, values)| {
-            let reader = Reader::Store(store.clone(), key.clone());
+    for (g, group) in objects.chunks(4).enumerate() {
+        let done = futures::future::try_join_all(group.iter().enumerate().map(|(i, m)| {
+            let reader = Reader::Store(store.clone(), m.location.clone());
             async move {
-                let (size, tail, etag) = tail(&reader, name, Some(*size))
+                let name = format!("{root}{}", m.location.as_ref());
+                let (size, tail, etag) = tail(&reader, &name, Some(m.size))
                     .await
-                    .map_err(|e| e.into_error(name))?
-                    .ranged(name)?;
+                    .map_err(|e| e.into_error(&name))?
+                    .ranged(&name)?;
                 let (temp, file) = temp_file("part")?;
-                temp.claim().take_download(size, name)?;
+                temp.claim().take_download(size, &name)?;
                 file.set_len(size)?;
                 write_at(&file, &tail, size - tail.len() as u64)?;
                 let rest = size - tail.len() as u64;
@@ -744,19 +812,19 @@ async fn append_whole(
                         std::iter::once(0..rest).collect(),
                         etag.as_deref(),
                         size,
-                        name,
+                        &name,
                     )
                     .await?;
                 }
                 temp.claim().written();
-                Ok::<_, Error>((name, temp, values))
+                Ok::<_, Error>((name, temp, values_of(4 * g + i)))
             }
         }))
         .await?;
         for (name, temp, values) in done {
             #[cfg(all(test, unix))]
             super::tests::written(temp.path());
-            combined.append_file(name, temp.path(), values)?;
+            combined.append_file(&name, temp.path(), values)?;
         }
     }
     Ok(())
@@ -1565,7 +1633,8 @@ async fn held(
     let size = got.meta.size;
     let etag = got.meta.e_tag.clone();
     let span = got.range.clone();
-    let mut bytes = Vec::with_capacity((span.end - span.start) as usize);
+    let mut bytes = alloc::sized((span.end - span.start) as usize, "the end of an object")
+        .map_err(|e| FetchError::Other(e.to_string()))?;
     let mut stream = got.into_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
@@ -2503,26 +2572,28 @@ async fn fetch_jobs(jobs: Vec<Job<'_>>, file: &File, label: &str) -> Result<()> 
     use futures::FutureExt;
     use std::sync::atomic::Ordering::Relaxed;
     let part = part_size();
-    let pieces: Vec<Piece> = jobs
-        .iter()
-        .flat_map(|job| {
-            let mut out = Vec::new();
-            let mut at = job.range.start;
-            while at < job.range.end {
-                let end = (at + part).min(job.range.end);
-                out.push(Piece {
-                    reader: job.reader.clone(),
-                    part: at..end,
-                    shift: job.shift,
-                    etag: job.etag.map(str::to_string),
-                    size: job.size,
-                    spec: job.spec.to_string(),
-                });
-                at = end;
-            }
-            out
-        })
-        .collect();
+    // Under a prefix of many objects, a list as long as theirs.
+    let mut room = Small::new(FILES);
+    let mut pieces: Vec<Piece> = Vec::new();
+    for job in &jobs {
+        let mut at = job.range.start;
+        while at < job.range.end {
+            let end = (at + part).min(job.range.end);
+            let etag = job.etag.map_or(0, str::len);
+            room.take(etag + job.spec.len())?;
+            room.take(job.reader.length())?;
+            let piece = Piece {
+                reader: job.reader.clone(),
+                part: at..end,
+                shift: job.shift,
+                etag: job.etag.map(str::to_string),
+                size: job.size,
+                spec: job.spec.to_string(),
+            };
+            alloc::push(&mut pieces, piece, FILES)?;
+            at = end;
+        }
+    }
     let total: u64 = pieces.iter().map(|p| p.part.end - p.part.start).sum();
     let longest = pieces
         .iter()

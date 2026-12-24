@@ -209,7 +209,7 @@ def main() -> None:
             return '"' + hashlib.md5(f"{full}:{st.st_mtime_ns}:{st.st_size}:{version}".encode()).hexdigest() + '"'
 
         def list_bucket(self, bucket, query):
-            """S3 ListObjectsV2, every key at once."""
+            """S3 ListObjectsV2, a thousand keys a page, as S3 answers it."""
             from urllib.parse import parse_qs
             from xml.sax.saxutils import escape
             q = {k: v[0] for k, v in parse_qs(query, keep_blank_values=True).items()}
@@ -226,6 +226,11 @@ def main() -> None:
                     if key.startswith(prefix):
                         keys.append((key, full))
             keys.sort()
+            # A page's token is the last key before it.
+            keys = [k for k in keys if k[0] > q.get("continuation-token", "")]
+            more = len(keys) > 1000
+            keys = keys[:1000]
+            token = f"<NextContinuationToken>{escape(keys[-1][0])}</NextContinuationToken>" if more else ""
             items = "".join(
                 f"<Contents><Key>{escape(k)}</Key><LastModified>"
                 f"{__import__('datetime').datetime.fromtimestamp(os.stat(full).st_mtime, __import__('datetime').timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.000Z')}"
@@ -234,7 +239,7 @@ def main() -> None:
                 for k, full in keys)
             xml = (f"<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult>"
                    f"<Name>{escape(bucket)}</Name><Prefix>{escape(prefix)}</Prefix><KeyCount>{len(keys)}</KeyCount>"
-                   f"<MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>{items}</ListBucketResult>").encode()
+                   f"<MaxKeys>1000</MaxKeys><IsTruncated>{str(more).lower()}</IsTruncated>{token}{items}</ListBucketResult>").encode()
             self.reply(200, xml)
             self.record("LIST", len(xml))
 

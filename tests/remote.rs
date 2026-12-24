@@ -674,6 +674,78 @@ fn urls_near_the_heap_limit_answer_or_refuse_rather_than_aborting() {
     assert!(answered > 0, "no limit in the band was enough to answer");
 }
 
+/// A prefix, a pattern or a Delta table in object storage of so many objects
+/// that their list does not fit the heap limit is refused for that, as a
+/// directory's is: their names are kept several times over, and the store's
+/// client reads a thousand of them at a time, and both ended the run on
+/// signal 6. Where the list fits, the run goes on to read the objects, which
+/// this server refuses: what is tested is the list.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_list_of_objects_too_long_for_the_heap_limit_is_refused() {
+    // Few objects with long names: an object costs the time, its name the
+    // memory.
+    const OBJECTS: usize = 3_000;
+    let below: Vec<String> = (0..4)
+        .map(|i| format!("k{i}={}", "x".repeat(200)))
+        .collect();
+    let below = below.join("/");
+    let dir = std::env::temp_dir().join(format!("compara-remote-{}-{}", std::process::id(), id()));
+    let f = Dir(dir);
+    let table = f.0.join("bkt/t");
+    let parts = table.join("data").join(&below);
+    std::fs::create_dir_all(&parts).unwrap();
+    let mut commit = String::new();
+    for i in 0..OBJECTS {
+        let part = format!("part-{i:05}.csv");
+        std::fs::write(parts.join(&part), "id,v\n1,1\n").unwrap();
+        commit.push_str(&format!(
+            "{{\"add\":{{\"path\":\"data/{below}/{part}\"}}}}\n"
+        ));
+    }
+    std::fs::create_dir(table.join("_delta_log")).unwrap();
+    std::fs::write(table.join(format!("_delta_log/{:020}.json", 0)), commit).unwrap();
+    let csv = f.0.join("none-of-them.csv");
+    std::fs::write(&csv, "id,v\nx,1\n").unwrap();
+    let refuses = ["--fault", "http-403", "--fault-every", "1"];
+    let Some(server) = Server::start(&f.0, &refuses) else {
+        eprintln!("skipping: no python to run the object server");
+        return;
+    };
+    let env = s3_env(&server.url);
+    let lists = |spec: &str| {
+        let mut refusals = 0;
+        for mb in (8..=24).step_by(4).chain([128]) {
+            let out = Command::new("bash")
+                .args([
+                    "-c",
+                    &format!("ulimit -d {}; exec \"$0\" \"$@\"", mb * 1024),
+                ])
+                .args([env!("CARGO_BIN_EXE_compara"), "compare", spec])
+                .arg(&csv)
+                .args(["-k", "id", "--summary"])
+                .envs(borrowed(&env))
+                .env_remove("COMPARA_MEMORY")
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{spec}, {mb} MB: {err}");
+            let listed = err.contains("lacked the necessary privileges");
+            assert!(
+                listed || (mb < 128 && err.contains("out of memory")),
+                "{spec}, {mb} MB: {err}"
+            );
+            refusals += usize::from(err.contains("the list of the files"));
+        }
+        assert!(refusals > 0, "{spec}");
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| lists("s3://bkt/t/data/"));
+        s.spawn(|| lists("s3://bkt/t/data/**/part-0000*.csv"));
+        s.spawn(|| lists("s3://bkt/t"));
+    });
+}
+
 /// What goes wrong says what it is: a missing object, a refused one, a
 /// compression this does not read.
 #[test]

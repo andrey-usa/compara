@@ -503,6 +503,14 @@ impl Small {
         self.take(0)
     }
 
+    /// Room for `bytes` that code outside this crate is about to take, in
+    /// allocations nothing checks.
+    #[cfg_attr(not(feature = "cloud"), allow(dead_code))]
+    pub(crate) fn ahead(&mut self, bytes: usize) -> Result<()> {
+        self.left = 0;
+        self.block(bytes.max(Self::BLOCK), bytes)
+    }
+
     /// Room for an allocation of `bytes`, about to be made.
     pub(crate) fn take(&mut self, bytes: usize) -> Result<()> {
         // A block is its length rounded up, and a few words of the C
@@ -510,23 +518,29 @@ impl Small {
         let bytes = bytes.next_multiple_of(16).saturating_add(16);
         self.taken = self.taken.saturating_add(bytes);
         if self.left < bytes {
-            let block = bytes.max(Self::BLOCK);
-            let there = crate::memory::beside_promises(block, || {
-                let mut room: Vec<u8> = Vec::new();
-                let there = room.try_reserve_exact(block).is_ok();
-                // An allocation nothing looks at may be compiled away.
-                std::hint::black_box(&room);
-                there
-            });
-            // What an allocation did spend of the reserve is put back first:
-            // the other side's buffers can take the room it gives back, and a
-            // chunk lost now and then is all of it in a few thousand files.
-            if !there || !reserve_whole() {
-                return Err(refuse(self.what, self.taken));
-            }
-            self.left = block;
+            self.block(bytes.max(Self::BLOCK), 0)?;
         }
         self.left -= bytes;
+        Ok(())
+    }
+
+    /// Asks for a block of `block` bytes. A refusal says what was taken, and
+    /// `more`.
+    fn block(&mut self, block: usize, more: usize) -> Result<()> {
+        let there = crate::memory::beside_promises(block, || {
+            let mut room: Vec<u8> = Vec::new();
+            let there = room.try_reserve_exact(block).is_ok();
+            // An allocation nothing looks at may be compiled away.
+            std::hint::black_box(&room);
+            there
+        });
+        // What an allocation did spend of the reserve is put back first:
+        // the other side's buffers can take the room it gives back, and a
+        // chunk lost now and then is all of it in a few thousand files.
+        if !there || !reserve_whole() {
+            return Err(refuse(self.what, self.taken.saturating_add(more)));
+        }
+        self.left = block;
         Ok(())
     }
 }
