@@ -471,6 +471,28 @@ pub fn push<T>(v: &mut Vec<T>, value: T, what: &str) -> Result<()> {
 /// or a Delta table is a name and a path or two for each.
 pub(crate) const FILES: &str = "the list of the files";
 
+/// Whether `bytes` are to be had: asked for, and given back.
+fn there(bytes: usize) -> bool {
+    crate::memory::beside_promises(bytes, || {
+        let mut room: Vec<u8> = Vec::new();
+        let there = room.try_reserve_exact(bytes).is_ok();
+        // An allocation nothing looks at may be compiled away.
+        std::hint::black_box(&room);
+        there
+    })
+}
+
+/// Refuses `what` where `bytes` are not to be had for it now, before the work
+/// it takes to have something to put there.
+#[cfg_attr(not(feature = "cloud"), allow(dead_code))]
+pub(crate) fn probe(bytes: usize, what: &str) -> Result<()> {
+    if there(bytes) {
+        Ok(())
+    } else {
+        Err(refuse(what, bytes))
+    }
+}
+
 /// Room for small allocations that add up, asked for a block at a time.
 ///
 /// A list of files is a few short strings a file. Checked one by one, each
@@ -486,7 +508,7 @@ pub(crate) struct Small {
 }
 
 impl Small {
-    const BLOCK: usize = 256 << 10;
+    pub(crate) const BLOCK: usize = 256 << 10;
 
     pub(crate) fn new(what: &'static str) -> Small {
         Small {
@@ -527,13 +549,7 @@ impl Small {
     /// Asks for a block of `block` bytes. A refusal says what was taken, and
     /// `more`.
     fn block(&mut self, block: usize, more: usize) -> Result<()> {
-        let there = crate::memory::beside_promises(block, || {
-            let mut room: Vec<u8> = Vec::new();
-            let there = room.try_reserve_exact(block).is_ok();
-            // An allocation nothing looks at may be compiled away.
-            std::hint::black_box(&room);
-            there
-        });
+        let there = there(block);
         // What an allocation did spend of the reserve is put back first:
         // the other side's buffers can take the room it gives back, and a
         // chunk lost now and then is all of it in a few thousand files.

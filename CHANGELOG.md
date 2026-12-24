@@ -249,6 +249,15 @@ All notable changes to this project are documented here. The format follows
   6. It is refused, as a directory's list is, at all but the lowest limits
   (about 3 MB, by a first thousand of long names), and a prefix's takes less
   memory: 3,000 names of 850 bytes are listed from 11 MB, not 21 MB.
+- A Parquet file at a URL or in object storage, alone or under a prefix, whose
+  footer does not fit in the memory the process may use is refused, before the
+  footer is fetched, where the run was aborted. It took twice the footer and
+  takes it once, and nothing beside what is already read for one of up to
+  64 KB. What a Parquet reader keeps of a footer of many long names, of a
+  local file as of a remote one, is refused the same way, and the files of a
+  directory or a prefix are joined without a second copy of each footer. A
+  footer that says it is longer than its file is told with both sizes and
+  what to do.
 - A partition directory or a path in a Delta table's log with a `%` that
   escapes nothing, before a character of several bytes (`rate=5%€`), ended the
   run in an internal error, and `%+1` was read as an escape. Such a `%` is now

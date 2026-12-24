@@ -276,14 +276,9 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
     let mut ranges: Vec<Range<u64>> = Vec::new();
     let parquet = tail_end == size && size >= 12 && tail.ends_with(b"PAR1");
     if parquet {
-        let footer_len =
-            u32::from_le_bytes(tail[tail.len() - 8..tail.len() - 4].try_into().unwrap()) as u64;
-        let footer_at = size.checked_sub(8 + footer_len).ok_or_else(|| {
-            Error::new(format!(
-                "{spec}: the parquet footer is longer than the file"
-            ))
-        })?;
+        let footer_at = footer_place(&tail, size, spec)?;
         if footer_at < tail_at {
+            footer_room(size - footer_at, spec)?;
             cap.needs(tail_at - footer_at, spec)?;
             claim.take_download(tail_at - footer_at, spec)?;
             fetch_ranges(
@@ -296,10 +291,11 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
             )
             .await?;
         }
-        let mut footer = vec![0u8; (size - footer_at) as usize];
-        read_at(&file, &mut footer, footer_at)?;
-        let (names, chunks) = crate::parquet::chunk_ranges(&footer, &|n| want.needs(n))
+        let mut read = Vec::new();
+        let (names, chunks) = footer(&tail, size, footer_at, (&file, 0), &mut read)
+            .and_then(|footer| crate::parquet::chunk_ranges(footer, &|n| want.needs(n)))
             .map_err(|e| e.context(format!("{spec}: ")))?;
+        drop(read);
         let wanted = names.iter().filter(|n| want.needs(n)).count();
         ranges.push(0..4.min(tail_at));
         ranges.extend(chunks);
@@ -328,6 +324,58 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
     ));
     cap.keep();
     Ok(source)
+}
+
+/// Where the footer of a Parquet object of `size` bytes begins, by the length
+/// that the end of the object, `tail`, gives it.
+fn footer_place(tail: &[u8], size: u64, name: &str) -> Result<u64> {
+    let len = u32::from_le_bytes(tail[tail.len() - 8..tail.len() - 4].try_into().unwrap());
+    size.checked_sub(8 + u64::from(len))
+        .filter(|&at| at >= 4)
+        .ok_or_else(|| {
+            Error::new(format!(
+                "{name}: the parquet footer is longer than the file: {len} bytes, by its own \
+                 count, of {size}; the file is damaged or was cut short: write it again"
+            ))
+        })
+}
+
+/// What a refused footer says it was for.
+const FOOTER: &str = "the parquet footer";
+
+/// Refuses a footer of `len` bytes, longer than the end of its object that is
+/// held, before it is fetched if there is no room to read it: the length is
+/// the file's own figure, up to 4 GB.
+fn footer_room(len: u64, name: &str) -> Result<()> {
+    alloc::probe(usize::try_from(len).unwrap_or(usize::MAX), FOOTER)
+        .map_err(|e| e.context(format!("{name}: ")))
+}
+
+/// The metadata of a Parquet object of `size` bytes whose footer begins at
+/// `at`: in the end of it that is held, `tail`, or, where it is longer than
+/// that, read back into `read` from `file`, a local file and where the object
+/// begins there.
+fn footer<'a>(
+    tail: &'a [u8],
+    size: u64,
+    at: u64,
+    file: (&File, u64),
+    read: &'a mut Vec<u8>,
+) -> Result<&'a [u8]> {
+    let tail_at = size - tail.len() as u64;
+    if at >= tail_at {
+        return Ok(&tail[(at - tail_at) as usize..tail.len() - 8]);
+    }
+    let len = usize::try_from(size - 8 - at).unwrap_or(usize::MAX);
+    if read.capacity() < len {
+        // Given back first: grown, it would be copied, and both held.
+        *read = Vec::new();
+    }
+    read.clear();
+    alloc::grow(read, len, FOOTER)?;
+    read.resize(len, 0);
+    read_at(file.0, read, file.1 + at)?;
+    Ok(read)
 }
 
 /// `scheme://bucket/` and the key after it, as the spec spells them: a glob
@@ -634,27 +682,22 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
             // A footer longer than the tail first.
             let mut footers: Vec<Job> = Vec::new();
             let mut footer_at = alloc::sized(parts.len(), FILES)?;
+            let mut longest: Option<(u64, &str)> = None;
             for (p, &base) in parts.iter().zip(&bases) {
-                let t = &p.tail;
-                let len =
-                    u32::from_le_bytes(t[t.len() - 8..t.len() - 4].try_into().unwrap()) as u64;
-                let at = p
-                    .size
-                    .checked_sub(8 + len)
-                    .filter(|&a| a >= 4)
-                    .ok_or_else(|| {
-                        Error::new(format!(
-                            "{}: the parquet footer is longer than the file",
-                            p.name
-                        ))
-                    })?;
-                let tail_at = p.size - t.len() as u64;
+                let at = footer_place(&p.tail, p.size, &p.name)?;
+                let tail_at = p.size - p.tail.len() as u64;
                 if at < tail_at {
+                    if longest.is_none_or(|(len, _)| len < p.size - at) {
+                        longest = Some((p.size - at, &p.name));
+                    }
                     let job = p.job(at..tail_at, base);
                     alloc::push(&mut footers, job, FILES)?;
                 }
                 footer_at.push(at);
                 write_at(&combined.file, b"PAR1", base)?;
+            }
+            if let Some((len, name)) = longest {
+                footer_room(len, name)?;
             }
             let footer_bytes = footers
                 .iter()
@@ -669,11 +712,13 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
                 .take_download(footer_bytes - tails + first, spec)?;
             fetch_jobs(footers, &combined.file, spec).await?;
             let mut wanted = 0;
+            // The footers read back, one at a time.
+            let mut read = Vec::new();
             for ((p, &base), &at) in parts.iter().zip(&bases).zip(&footer_at) {
-                let mut footer = vec![0u8; (p.size - at) as usize];
-                read_at(&combined.file, &mut footer, base + at)?;
-                let (names, chunks) = crate::parquet::chunk_ranges(&footer, &|n| want.needs(n))
-                    .map_err(|e| e.context(format!("{}: ", p.name)))?;
+                let (names, chunks) =
+                    footer(&p.tail, p.size, at, (&combined.file, base), &mut read)
+                        .and_then(|f| crate::parquet::chunk_ranges(f, &|n| want.needs(n)))
+                        .map_err(|e| e.context(format!("{}: ", p.name)))?;
                 if columns.is_empty() {
                     wanted = names.iter().filter(|n| want.needs(n)).count();
                     columns = format!(", {wanted} of {} columns", names.len());
@@ -2982,21 +3027,22 @@ fn changed() -> String {
 
 /// Sorted, merged where they touch or nearly do, and cut at `limit` (what is
 /// already held past it).
+///
+/// In place: a footer names a range for each column of each row group.
 fn coalesce(mut ranges: Vec<Range<u64>>, limit: u64) -> Vec<Range<u64>> {
-    ranges.retain(|r| r.start < r.end);
-    ranges.sort_by_key(|r| r.start);
-    let mut out: Vec<Range<u64>> = Vec::new();
-    for r in ranges {
-        let r = r.start.min(limit)..r.end.min(limit);
-        if r.start >= r.end {
-            continue;
-        }
-        match out.last_mut() {
-            Some(last) if r.start <= last.end.saturating_add(GAP) => last.end = last.end.max(r.end),
-            _ => out.push(r),
-        }
+    for r in &mut ranges {
+        *r = r.start.min(limit)..r.end.min(limit);
     }
-    out
+    ranges.retain(|r| r.start < r.end);
+    ranges.sort_unstable_by_key(|r| r.start);
+    ranges.dedup_by(|r, last| {
+        let near = r.start <= last.end.saturating_add(GAP);
+        if near {
+            last.end = last.end.max(r.end);
+        }
+        near
+    });
+    ranges
 }
 
 /// Whether a refused `https://` URL names a bucket or account to sign for.

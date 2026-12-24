@@ -674,6 +674,135 @@ fn urls_near_the_heap_limit_answer_or_refuse_rather_than_aborting() {
     assert!(answered > 0, "no limit in the band was enough to answer");
 }
 
+/// `parquet` with `bytes` more in its footer, in a field no reader knows.
+#[cfg(target_os = "linux")]
+fn with_long_footer(parquet: &[u8], bytes: usize) -> Vec<u8> {
+    let end = parquet.len() - 8;
+    let len = u32::from_le_bytes(parquet[end..end + 4].try_into().unwrap()) as usize;
+    // Before the byte that ends the footer: a string, its field's number (100)
+    // and its length as varints.
+    let mut out = parquet[..end - 1].to_vec();
+    out.extend_from_slice(&[0x08, 0xC8, 0x01]);
+    let mut n = bytes;
+    while n >= 0x80 {
+        out.push(n as u8 | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+    out.resize(out.len() + bytes, b'x');
+    out.push(0);
+    let len = len + out.len() - end;
+    out.extend_from_slice(&(len as u32).to_le_bytes());
+    out.extend_from_slice(b"PAR1");
+    out
+}
+
+/// A run of `args` under `ulimit -d` of `mb` MB: its exit and standard error.
+#[cfg(target_os = "linux")]
+fn run_under(mb: usize, args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String) {
+    let limit = format!("ulimit -d {}; exec \"$0\" \"$@\"", mb * 1024);
+    let out = Command::new("bash")
+        .args(["-c", &limit, env!("CARGO_BIN_EXE_compara")])
+        .args(args)
+        .envs(env.iter().copied())
+        .env_remove("COMPARA_MEMORY")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    (out.status.code(), err)
+}
+
+/// A remote Parquet object whose footer is megabytes long, alone or under a
+/// prefix, is read or refused for it under a heap limit: the footer was held
+/// twice, with no check, and ended the run on signal 6. One whose footer is
+/// gigabytes long, which its own end says, is refused before it is fetched.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_long_footer_is_read_or_refused_under_a_heap_limit() {
+    let f = fixture("1k", &["--format", "parquet"]);
+    let bucket = f.0.join("bkt");
+    std::fs::create_dir(bucket.join("parts")).unwrap();
+    for (side, part) in [("a", "0"), ("b", "1")] {
+        let file = std::fs::read(bucket.join(format!("t_{side}.parquet"))).unwrap();
+        let long = with_long_footer(&file, 6 << 20);
+        std::fs::write(bucket.join(format!("long_{side}.parquet")), &long).unwrap();
+        let long = with_long_footer(&file, 3 << 20);
+        std::fs::write(bucket.join(format!("parts/{part}.parquet")), long).unwrap();
+    }
+    // 3 GB, a hole but for its end, and all of it footer but its first bytes.
+    let huge = std::fs::File::create(bucket.join("huge.parquet")).unwrap();
+    huge.set_len(3 << 30).unwrap();
+    let len = (3u32 << 30) - 12;
+    let end = [&len.to_le_bytes()[..], b"PAR1"].concat();
+    std::os::unix::fs::FileExt::write_all_at(&huge, &end, (3 << 30) - 8).unwrap();
+    let Some(server) = Server::start(&f.0, &[]) else {
+        eprintln!("skipping: no python to run the object server");
+        return;
+    };
+    let env = s3_env(&server.url);
+    let env = borrowed(&env);
+    let long = ["s3://bkt/long_a.parquet", "s3://bkt/long_b.parquet"];
+    let whole: Vec<&str> = [&["compare"], &long[..], &KEY[..]].concat();
+    let one = ["columns", long[0]];
+    let parts = ["columns", "s3://bkt/parts/"];
+    for (args, want) in [(&whole[..], 1), (&one, 0), (&parts, 0)] {
+        let mut refused = 0;
+        for mb in [4, 6, 8, 10, 12, 128] {
+            let (code, err) = run_under(mb, args, &env);
+            let short =
+                code == Some(2) && err.contains("out of memory") && err.contains("raise it");
+            assert!(
+                code == Some(want) || (short && mb < 128),
+                "{args:?}, {mb} MB: {code:?}: {err}"
+            );
+            refused += usize::from(err.contains("out of memory: the parquet footer needs"));
+        }
+        assert!(refused > 0, "{args:?}");
+    }
+    let sent = server.sent();
+    let (code, err) = run_under(64, &["columns", "s3://bkt/huge.parquet"], &env);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.contains("huge.parquet: out of memory: the parquet footer needs 3071 MB"),
+        "{err}"
+    );
+    assert!(server.sent() - sent < 1 << 20, "the footer was fetched");
+}
+
+/// A Parquet object that says its footer is longer than it is itself, alone
+/// or under a prefix, is refused for that, whatever length it says.
+#[test]
+fn a_footer_longer_than_its_object_is_refused() {
+    let dir = std::env::temp_dir().join(format!("compara-remote-{}-{}", std::process::id(), id()));
+    let f = Dir(dir);
+    let bucket = f.0.join("bkt");
+    std::fs::create_dir_all(bucket.join("p")).unwrap();
+    let Some(server) = Server::start(&f.0, &[]) else {
+        eprintln!("skipping: no python to run the object server");
+        return;
+    };
+    let env = s3_env(&server.url);
+    // 100 bytes: a footer of 89 leaves three for the four the file begins with.
+    for len in [89, 1 << 20, u32::MAX] {
+        let mut file = [&b"PAR1"[..], &[0; 88]].concat();
+        file.extend_from_slice(&len.to_le_bytes());
+        file.extend_from_slice(b"PAR1");
+        std::fs::write(bucket.join("p/one.parquet"), file).unwrap();
+        for spec in ["s3://bkt/p/one.parquet", "s3://bkt/p/"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_compara"))
+                .args(["columns", spec])
+                .envs(borrowed(&env))
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{spec}, {len}: {err}");
+            let says = format!("the parquet footer is longer than the file: {len} bytes");
+            assert!(err.contains(&says), "{spec}, {len}: {err}");
+            assert!(err.contains("write it again"), "{spec}, {len}: {err}");
+        }
+    }
+}
+
 /// A prefix, a pattern or a Delta table in object storage of so many objects
 /// that their list does not fit the heap limit is refused for that, as a
 /// directory's is: their names are kept several times over, and the store's

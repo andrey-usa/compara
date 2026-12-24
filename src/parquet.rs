@@ -724,7 +724,11 @@ fn read_chunk(t: &mut Thrift, out: &mut ChunkMeta) -> Result<()> {
     }
 }
 
-fn read_row_group(t: &mut Thrift, out: &mut RowGroupMeta) -> Result<()> {
+fn read_row_group(
+    t: &mut Thrift,
+    out: &mut RowGroupMeta,
+    room: &mut Option<alloc::Small>,
+) -> Result<()> {
     let (mut id, mut last, mut seen) = (0i16, 0i16, 0u32);
     loop {
         let ty = t.field_of(&GROUP_FIELDS, &mut seen, &mut id, &mut last)?;
@@ -733,15 +737,42 @@ fn read_row_group(t: &mut Thrift, out: &mut RowGroupMeta) -> Result<()> {
         }
         match id {
             1 => {
-                out.columns = vec![ChunkMeta::default(); t.structs()?];
-                for c in out.columns.iter_mut() {
-                    read_chunk(t, c)?;
+                let n = t.structs()?;
+                if let Some(room) = room {
+                    room.take(n.saturating_mul(size_of::<ChunkMeta>()))?;
+                }
+                out.columns = alloc::sized(n, LISTED)?;
+                for _ in 0..n {
+                    let mut chunk = ChunkMeta::default();
+                    read_chunk(t, &mut chunk)?;
+                    out.columns.push(chunk);
                 }
             }
             3 => out.rows = t.zigzag()?,
             _ => t.skip(ty)?,
         }
     }
+}
+
+/// What a refused list out of a footer says it was for.
+const LISTED: &str = "the list of a parquet footer's columns and row groups";
+
+/// A name in the schema: [`String::from_utf8_lossy`], taken with a check.
+fn schema_name(bytes: &[u8]) -> Result<String> {
+    if let Ok(name) = std::str::from_utf8(bytes) {
+        return alloc::string(name, LISTED);
+    }
+    let mut name = Vec::new();
+    for chunk in bytes.utf8_chunks() {
+        let valid = chunk.valid().as_bytes();
+        alloc::room(&mut name, valid.len() + 3, LISTED)?;
+        name.extend_from_slice(valid);
+        if !chunk.invalid().is_empty() {
+            name.extend_from_slice("\u{FFFD}".as_bytes());
+        }
+    }
+    // Valid pieces and replacement characters only.
+    Ok(String::from_utf8(name).unwrap_or_default())
 }
 
 pub(crate) fn read_file_meta(data: &[u8], path: &str) -> Result<FileMeta> {
@@ -754,7 +785,19 @@ pub(crate) fn read_file_meta(data: &[u8], path: &str) -> Result<FileMeta> {
         return fail("the parquet footer is longer than the file", path);
     }
     let start = data.len() - 8 - meta_len;
-    let mut t = Thrift::new(&data[start..start + meta_len], path);
+    read_footer(&data[start..start + meta_len], path)
+}
+
+/// [`read_file_meta`] of the file's metadata alone: what it has before the
+/// metadata's length and the magic it ends with.
+///
+/// What it keeps is as long as the footer makes it, and is taken with checks.
+/// The names and the row groups' lists are a small allocation each: in a long
+/// footer, where they add up, room for them is asked for a block at a time
+/// ([`alloc::Small`]).
+fn read_footer(meta: &[u8], path: &str) -> Result<FileMeta> {
+    let mut t = Thrift::new(meta, path);
+    let mut room = (meta.len() > alloc::Small::BLOCK / 4).then(|| alloc::Small::new(LISTED));
 
     let mut out = FileMeta::default();
     let (mut id, mut last, mut seen) = (0i16, 0i16, 0u32);
@@ -765,7 +808,12 @@ pub(crate) fn read_file_meta(data: &[u8], path: &str) -> Result<FileMeta> {
         }
         match id {
             2 => {
-                for i in 0..t.structs()? {
+                let n = t.structs()?;
+                out.names = alloc::sized(n, LISTED)?;
+                out.optional = alloc::sized(n, LISTED)?;
+                out.type_length = alloc::sized(n, LISTED)?;
+                out.types = alloc::sized(n, LISTED)?;
+                for i in 0..n {
                     // SchemaElement: type is 1, type_length 2, repetition_type 3,
                     // name 4, num_children 5.
                     let (mut sid, mut slast, mut held) = (0i16, 0i16, 0u32);
@@ -781,7 +829,13 @@ pub(crate) fn read_file_meta(data: &[u8], path: &str) -> Result<FileMeta> {
                             1 => physical = t.zigzag()?,
                             2 => type_length = t.zigzag()?,
                             3 => repetition = t.zigzag()?,
-                            4 => name = String::from_utf8_lossy(t.binary()?).into_owned(),
+                            4 => {
+                                let bytes = t.binary()?;
+                                if let Some(room) = &mut room {
+                                    room.take(bytes.len())?;
+                                }
+                                name = schema_name(bytes)?;
+                            }
                             5 => children = t.zigzag()?,
                             _ => t.skip(st)?,
                         }
@@ -809,9 +863,12 @@ pub(crate) fn read_file_meta(data: &[u8], path: &str) -> Result<FileMeta> {
             }
             3 => out.rows = t.zigzag()?,
             4 => {
-                out.groups = vec![RowGroupMeta::default(); t.structs()?];
-                for g in out.groups.iter_mut() {
-                    read_row_group(&mut t, g)?;
+                let n = t.structs()?;
+                out.groups = alloc::sized(n, LISTED)?;
+                for _ in 0..n {
+                    let mut group = RowGroupMeta::default();
+                    read_row_group(&mut t, &mut group, &mut room)?;
+                    out.groups.push(group);
                 }
             }
             _ => t.skip(ty)?,
@@ -845,9 +902,8 @@ pub(crate) fn read_file_meta(data: &[u8], path: &str) -> Result<FileMeta> {
 
 /// What a remote Parquet object must hold for the columns `want` to be read:
 /// their column chunks in every row group, as byte ranges of the file, with
-/// the column names in file order. `footer` is the file's footer as it ends
-/// the file -- its metadata, the metadata's length and the magic -- which is
-/// all of the file this needs.
+/// the column names in file order. `footer` is the file's metadata, without
+/// the length and the magic after it, which is all of the file this needs.
 ///
 /// A chunk is read from its first page, the dictionary's when there is one,
 /// for its stored size. The two readers here disagree only on a dictionary
@@ -860,10 +916,7 @@ pub(crate) fn chunk_ranges(
     footer: &[u8],
     want: &dyn Fn(&str) -> bool,
 ) -> Result<(Vec<String>, Vec<std::ops::Range<u64>>)> {
-    let mut whole = Vec::with_capacity(footer.len() + 4);
-    whole.extend_from_slice(b"PAR1");
-    whole.extend_from_slice(footer);
-    let fm = read_file_meta(&whole, "the remote parquet footer")?;
+    let fm = read_footer(footer, "the remote parquet footer")?;
     let mut out = Vec::new();
     for g in &fm.groups {
         for (i, name) in fm.names.iter().enumerate() {
@@ -880,7 +933,8 @@ pub(crate) fn chunk_ranges(
             let size = c.total_compressed_size.max(0) as u64;
             // Not only where the footer places a dictionary: the writers that
             // leave out its header may not say there is one.
-            out.push(first..last.saturating_add(size + DICTIONARY_HEADER_MOST));
+            let chunk = first..last.saturating_add(size + DICTIONARY_HEADER_MOST);
+            alloc::push(&mut out, chunk, LISTED)?;
         }
     }
     Ok((fm.names, out))
@@ -975,14 +1029,14 @@ impl Out {
 
 /// The schema of one part, for saying how two parts differ: per column its
 /// name, whether it may be null, its fixed width and its physical type.
-fn part_schema(fm: &FileMeta) -> Vec<(String, bool, usize, i64)> {
+fn part_schema(fm: FileMeta) -> Result<Vec<(String, bool, usize, i64)>> {
     let first = fm.groups.first();
-    (0..fm.names.len())
-        .map(|i| {
-            let ty = first.and_then(|g| g.columns.get(i)).map_or(-1, |c| c.ty);
-            (fm.names[i].clone(), fm.optional[i], fm.type_length[i], ty)
-        })
-        .collect()
+    let mut columns = alloc::sized(fm.names.len(), LISTED)?;
+    for (i, name) in fm.names.into_iter().enumerate() {
+        let ty = first.and_then(|g| g.columns.get(i)).map_or(-1, |c| c.ty);
+        columns.push((name, fm.optional[i], fm.type_length[i], ty));
+    }
+    Ok(columns)
 }
 
 /// The footer of the file made by writing several Parquet files one after
@@ -1033,20 +1087,7 @@ fn merge(
     let Some(&(_, first)) = parts.first() else {
         return fail("no parquet files to read", "");
     };
-    // A copy as large as the footer, taken with a check: a part whose footer
-    // says 24 MB aborted the process here under heap limits of 28-48 MB.
-    let with_magic = |meta: &[u8], name: &str| -> Result<Vec<u8>> {
-        let mut whole = alloc::sized(
-            meta.len().saturating_add(12),
-            &format!("the parquet footer of {name}"),
-        )?;
-        whole.extend_from_slice(b"PAR1");
-        whole.extend_from_slice(meta);
-        whole.extend_from_slice(&(meta.len() as u32).to_le_bytes());
-        whole.extend_from_slice(b"PAR1");
-        Ok(whole)
-    };
-    let schema0 = part_schema(&read_file_meta(&with_magic(first, names[0])?, names[0])?);
+    let schema0 = part_schema(read_footer(first, names[0])?)?;
     // The partition columns the files do not have themselves, and those they
     // do, by their column's place.
     let extra: Vec<usize> = partitions.map_or(Vec::new(), |p| {
@@ -1070,7 +1111,7 @@ fn merge(
     for (p, &(base, meta)) in parts.iter().enumerate() {
         let name = names[p];
         if p > 0 {
-            let schema = part_schema(&read_file_meta(&with_magic(meta, name)?, name)?);
+            let schema = part_schema(read_footer(meta, name)?)?;
             if schema != schema0 {
                 return Err(schema_difference(&schema0, &schema, names[0], name));
             }
@@ -4239,7 +4280,7 @@ mod tests {
             let fm = read_file_meta(&data, &path).unwrap();
             let end = data.len() - 8;
             let len = u32::from_le_bytes(data[end..end + 4].try_into().unwrap()) as usize;
-            let (_, ranges) = chunk_ranges(&data[end - len..], &|_| true).unwrap();
+            let (_, ranges) = chunk_ranges(&data[end - len..end], &|_| true).unwrap();
             let chunks: Vec<&ChunkMeta> = fm.groups.iter().flat_map(|g| &g.columns).collect();
             assert_eq!(ranges.len(), chunks.len(), "{path}");
             for (range, c) in ranges.iter().zip(chunks) {
