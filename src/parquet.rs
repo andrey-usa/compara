@@ -3261,7 +3261,7 @@ fn words_run(
                 if h.encoding != ENC_PLAIN && h.encoding != ENC_PLAIN_DICTIONARY {
                     return unsupported("only PLAIN parquet dictionaries are read here", path);
                 }
-                if !plain_words(body, n_vals, ty, width, &mut dict) {
+                if !plain_words(body, n_vals, ty, width, &mut dict)? {
                     return fail("a parquet page holds fewer values than it says", path);
                 }
             } else if h.ty == PAGE_DATA || h.ty == PAGE_DATA_V2 {
@@ -3296,7 +3296,7 @@ fn words_run(
                 if real == 0 {
                     // Nulls alone: no values to read, whatever the encoding.
                 } else if h.encoding == ENC_PLAIN {
-                    if !plain_words(&body[vat..], real, ty, width, &mut got) {
+                    if !plain_words(&body[vat..], real, ty, width, &mut got)? {
                         return fail("a parquet page holds fewer values than it says", path);
                     }
                 } else if h.encoding == ENC_PLAIN_DICTIONARY || h.encoding == ENC_RLE_DICTIONARY {
@@ -3374,19 +3374,28 @@ fn words_run(
 
 /// PLAIN values of a word-sized type, appended to `out` as their words.
 /// `false` when the page is too short to hold `count` of them.
-fn plain_words(page: &[u8], count: usize, ty: i64, width: usize, out: &mut Vec<[u8; 8]>) -> bool {
+fn plain_words(
+    page: &[u8],
+    count: usize,
+    ty: i64,
+    width: usize,
+    out: &mut Vec<[u8; 8]>,
+) -> Result<bool> {
+    const WHAT: &str = "the values of a parquet page";
     if ty == TYPE_BOOLEAN {
         if count.div_ceil(8) > page.len() {
-            return false;
+            return Ok(false);
         }
+        alloc::room(out, count, WHAT)?;
         out.extend((0..count).map(|i| [(page[i / 8] >> (i % 8)) & 1, 0, 0, 0, 0, 0, 0, 0]));
-        return true;
+        return Ok(true);
     }
     let Some(len) = count.checked_mul(width).filter(|&n| n <= page.len()) else {
-        return false;
+        return Ok(false);
     };
+    alloc::room(out, count, WHAT)?;
     out.extend(page[..len].chunks_exact(width).map(|v| word(ty, v)));
-    true
+    Ok(true)
 }
 
 /// One stored value as its word: see [`Words::values`].

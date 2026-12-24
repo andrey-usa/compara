@@ -1864,6 +1864,12 @@ fn four_wide_rows<N: AsRef<[u8]>>(names: &[N], value: u8) -> Vec<u8> {
     let columns: Vec<(&[u8], Vec<u8>)> = std::iter::once((&b"id"[..], page(*b"1234")))
         .chain(names.iter().map(|n| (n.as_ref(), page([value; 4]))))
         .collect();
+    plain_columns(6, 4, &columns)
+}
+
+/// A Parquet file of `rows` rows: the columns, by name, each of the physical
+/// type `ty`, required and stored as one page in a chunk of no codec.
+fn plain_columns(ty: u8, rows: i64, columns: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
     let count = |n: usize| [vec![0xFC], varint(n as u64)].concat();
     let text = |field: u8, s: &[u8]| [&[field][..], &varint(s.len() as u64), s].concat();
     // What [`four_rows`] has, with the lists' counts after their headers.
@@ -1877,14 +1883,16 @@ fn four_wide_rows<N: AsRef<[u8]>>(names: &[N], value: u8) -> Vec<u8> {
         ]
         .concat(),
     );
-    for (name, _) in &columns {
-        meta.extend([vec![0x15, 6 * 2, 0x25, 0], text(0x18, name), vec![0]].concat());
+    for (name, _) in columns {
+        meta.extend([vec![0x15, ty * 2, 0x25, 0], text(0x18, name), vec![0]].concat());
     }
-    meta.extend([vec![0x16, 8, 0x19, 0x1C, 0x19], count(columns.len())].concat());
+    meta.push(0x16);
+    meta.extend(zigzag(rows));
+    meta.extend([vec![0x19, 0x1C, 0x19], count(columns.len())].concat());
     let mut file = b"PAR1".to_vec();
-    for (name, page) in &columns {
-        meta.extend([0x26, 0, 0x1C, 0x15, 6 * 2, 0x19, 0x15, 0, 0x19]);
-        meta.extend([text(0x18, name), vec![0x15, 0, 0x16, 8]].concat());
+    for (name, page) in columns {
+        meta.extend([0x26, 0, 0x1C, 0x15, ty * 2, 0x19, 0x15, 0, 0x19]);
+        meta.extend([text(0x18, name), vec![0x15, 0, 0x16], zigzag(rows)].concat());
         for (field, n) in [(0x16, page.len()), (0x16, page.len()), (0x26, file.len())] {
             meta.push(field);
             meta.extend(zigzag(n as i64));
@@ -1892,9 +1900,52 @@ fn four_wide_rows<N: AsRef<[u8]>>(names: &[N], value: u8) -> Vec<u8> {
         meta.extend([0x00, 0x00]);
         file.extend(page);
     }
-    meta.extend([0x16, 0, 0x16, 8, 0x00, 0x00]);
+    meta.extend([vec![0x16, 0, 0x16], zigzag(rows), vec![0x00, 0x00]].concat());
     file.extend_from_slice(&with_footer(&meta)[4..]);
     file
+}
+
+/// Plain numbers of a Parquet pair are read or refused under a heap limit:
+/// the list a page's values are read into, as long as the page, was taken with
+/// no check. Linux alone: it has the limit.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_parquet_page_of_plain_numbers_is_read_or_refused_under_a_heap_limit() {
+    const ROWS: i64 = 100_000;
+    let names: Vec<String> = (0..4).map(|i| format!("n{i}")).collect();
+    let file = |add: i64| {
+        let page = |of: &dyn Fn(i64) -> i64| {
+            let body: Vec<u8> = (0..ROWS).flat_map(|r| of(r).to_le_bytes()).collect();
+            data_page(ROWS, body.len() as i64, &body)
+        };
+        let columns: Vec<(&[u8], Vec<u8>)> = std::iter::once((&b"id"[..], page(&|r| r)))
+            .chain(names.iter().map(|n| (n.as_bytes(), page(&|r| r * 3 + add))))
+            .collect();
+        plain_columns(2, ROWS, &columns)
+    };
+    let a = Scratch::new("plain-numbers-a.parquet", &file(0));
+    let b = Scratch::new("plain-numbers-b.parquet", &file(1));
+    let mut ends = [0; 2];
+    for kb in (4_000..40_000).step_by(500) {
+        let mut sh = Command::new("sh");
+        let out = sh
+            .arg("-c")
+            .arg(format!("ulimit -c 0; ulimit -d {kb}; exec \"$0\" \"$@\""))
+            .args([Path::new(BIN), Path::new("compare"), &a.0, &b.0])
+            .args(["-k", "id", "--engine", "auto", "--threads", "1"])
+            .env_remove("COMPARA_CONTAIN")
+            .output()
+            .expect("run compara");
+        let err = String::from_utf8_lossy(&out.stderr);
+        let short = out.status.code() == Some(2) && err.contains("out of memory");
+        assert!(
+            out.status.code() == Some(1) || short,
+            "{kb} KB: {:?} {err}",
+            out.status
+        );
+        ends[usize::from(short)] += 1;
+    }
+    assert!(ends.iter().all(|&n| n > 0), "answers, refusals: {ends:?}");
 }
 
 /// A Parquet pair of thousands of columns with long names is compared or

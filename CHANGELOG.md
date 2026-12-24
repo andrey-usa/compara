@@ -75,8 +75,11 @@ All notable changes to this project are documented here. The format follows
   export counted a changed row's cells in the columns that differ, where
   `changed.csv` has every compared one: 200,000 rows of 20 columns, one of
   them changed in each row, held 164 MB under `--memory 54M`. Such a budget is
-  refused now, with one that holds the pair. Under a heap limit such an export
-  is answered or refused too, where it could end the run on a signal.
+  refused now, with one that holds the pair. Under a heap limit an export of
+  thousands of columns is answered or refused, where it could end the run on a
+  signal.
+- So is a Parquet pair with plain pages of numbers, dates or times under
+  `auto`: the values of a page were taken room for with no check.
 - The refusal of a directory whose Parquet files differ in their columns lists
   the first twelve of them, control characters escaped, and how many there are.
 - A directory, a pattern or a Delta table of so many files that their list
