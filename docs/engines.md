@@ -115,10 +115,14 @@ are read. Nothing the process or the allocator holds is read for it, so the same
 files, budget, `--threads` and `--max-rows` answer or are refused the same
 on every system and every run, and in a library call. Without a report the engines hold none of its rows,
 and under a budget `turbo` writes an export's changed rows a few megabytes
-at a time. Which rows differ is not known before the files are read, so
-`turbo`'s refusal there names two budgets for an export: one that holds the
-keys of as many changed rows as the smaller file has, and a smaller one that
-does where at most 1 row in 100 changed, was added or removed.
+at a time. Which rows differ, and how long they are, is not known before the
+files are read, so `turbo`'s refusal there names a budget for a report or an
+export that holds the rows of a pair where 1 in 100 differs, as long as a
+sample of them, and the keys of as many changed rows as the smaller file has;
+where one of the two takes less, or no differing row at all, it also names the
+smaller budget and the pairs that one holds. With more or longer rows that
+differ, the run may be refused again once they are read, naming what holds
+them.
 
 Two Parquet files take a columnar path instead, which never builds a row: it
 joins on the key columns, then compares one column at a time, string columns

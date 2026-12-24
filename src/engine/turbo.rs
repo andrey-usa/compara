@@ -910,27 +910,64 @@ fn windows_of(len: usize, count: usize, size: usize) -> Vec<(usize, usize)> {
     }
 }
 
-/// The bytes a row's `key` cells take in the text file `input`, on average
-/// over the rows that start in [`rows_in_windows`]'s windows of it, rounded
-/// up: what the changed-row export holds of a row's keys while it orders
-/// them ([`changed_keys_held`]), weighed before the file is read. Counted as
-/// the file has them, quotes and escapes included, which is no less than a
-/// key decoded. A CSV window's first row starts past the first line end its
-/// quotes settle ([`settled_after`]); a JSON window's at the first line that
-/// opens an object where the file's first one opens ([`json_row_indent`]).
-/// `None` for a Parquet file, and where no window gives a row (a JSON array
-/// laid out on one line).
-fn key_bytes_planned(
+/// What a refusal before the reading takes a file's rows for, from a sample
+/// of them ([`sample_rows`]) or from a Parquet file's page headers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Reckoned {
+    /// One row in [`room::FEW`], to the nearest, and one at the least.
+    few: u64,
+    /// The bytes of a row's wanted cells, on average, rounded up.
+    cells: u64,
+    /// The same of the longest of `few` rows, and that row's own bytes, line
+    /// end included.
+    longest_cells: u64,
+    longest: u64,
+}
+
+impl Reckoned {
+    /// `rows` rows as long as each other.
+    fn alike(rows: u64, row: u64) -> Reckoned {
+        Reckoned {
+            few: (rows.saturating_add(room::FEW / 2) / room::FEW).max(1),
+            cells: row,
+            longest_cells: row,
+            longest: row,
+        }
+    }
+}
+
+/// How far past its windows [`sample_rows`] reads for a file whose rows are
+/// longer than those, in all of them: with 16 MB the budgets named are no
+/// nearer, and a refusal of rows of 3 MB takes twice as long, 0.04 s.
+const REACH: usize = 4 << 20;
+
+/// The rows that start in [`rows_in_windows`]'s windows of the text file
+/// `input`, and what their `wanted` cells take: what the lists and the
+/// changed-row export hold of a row ([`changed_keys_held`]), weighed before
+/// the file is read. Counted as the file has them, quotes and escapes
+/// included, which is no less than a cell decoded. A CSV window's first row
+/// starts past the first line end its quotes settle ([`settled_after`]); a
+/// JSON window's at the first line that opens an object where the file's
+/// first one opens ([`json_row_indent`]). A window no row starts in, as most
+/// are where rows are longer than one, is read on to the first row past it,
+/// `reach` bytes at the most in all the windows. The longest row is taken for
+/// the sampled one with one in `few + 1` past it: the longest sampled named up
+/// to seven times the least budget that answers where one row in many is far
+/// longer than the rest. `None` for a Parquet file, and where no window gives a
+/// row (a JSON array laid out on one line).
+fn sample_rows(
     input: &Input,
-    key: &[String],
+    wanted: &[&String],
     count: usize,
     size: usize,
-) -> Result<Option<u64>> {
+    mut reach: usize,
+) -> Result<Option<Reckoned>> {
     let Input::Text {
         slab,
         delimiter,
         from,
         header,
+        objects,
         ..
     } = input
     else {
@@ -943,13 +980,13 @@ fn key_bytes_planned(
         (true, None) => return Ok(None),
         (_, indent) => indent.filter(|_| json),
     };
-    let place = crate::columns::places(header, key)?;
+    let place = crate::columns::places(header, wanted.iter().copied())?;
     let parser = if json {
-        let mut wanted = alloc::sized(key.len(), alloc::COLUMN_NAMES)?;
-        for (name, at) in key.iter().zip(&place) {
-            wanted.push(at.map(|_| alloc::name(name)).transpose()?);
+        let mut names = alloc::sized(wanted.len(), alloc::COLUMN_NAMES)?;
+        for (name, at) in wanted.iter().zip(&place) {
+            names.push(at.map(|_| alloc::name(name)).transpose()?);
         }
-        RowParser::json(wanted, key.len(), json_framed(data))
+        RowParser::json(names, wanted.len(), json_framed(data))
     } else {
         RowParser::csv(*delimiter, place)?
     };
@@ -963,17 +1000,34 @@ fn key_bytes_planned(
     } else {
         b'\r'
     };
-    let mut fields = alloc::filled(ABSENT, key.len(), "a row's key fields")?;
-    let (mut rows, mut bytes) = (0u64, 0u64);
-    for (lo, hi) in windows {
-        let first = if lo == 0 {
+    let start = |lo: usize, hi: usize| {
+        if lo == 0 {
             Some(0)
         } else if let Some(indent) = indent {
             json_row_after(text, lo, hi, indent)
+        } else if !text[lo..hi].contains(&b'"') {
+            // Outside a field throughout, as below, but a word at a time.
+            Some(next_of1(text, lo, hi, end) + 1).filter(|&at| at <= hi)
         } else {
             settled_after(text, lo, hi, *delimiter)
                 .and_then(|at| row_start_after(text, at, hi, *delimiter, end))
-        };
+        }
+    };
+    let mut fields = alloc::filled(ABSENT, wanted.len(), "a row's fields")?;
+    // Each row's own bytes and its wanted cells'.
+    let mut sample: Vec<[u64; 2]> = Vec::new();
+    // Seven windows on each time, all of them once: spread over the file
+    // however soon `reach` is used up.
+    for i in 0..windows.len() {
+        let (lo, mut hi) = windows[i * 7 % windows.len()];
+        let mut first = start(lo, hi);
+        let mut span = size;
+        while first.is_none() && hi < text.len() && span <= reach {
+            reach -= span;
+            hi = hi.saturating_add(span).min(text.len());
+            span *= 2;
+            first = start(lo, hi);
+        }
         let Some(mut at) = first else { continue };
         while at < hi {
             let next = parser
@@ -982,18 +1036,41 @@ fn key_bytes_planned(
             if next <= at {
                 break;
             }
-            rows += 1;
-            for &f in fields.iter() {
-                bytes += match f {
+            let cells = fields
+                .iter()
+                .map(|&f| match f {
                     TOO_LONG => MAX_FIELD_LEN,
                     f if field::is_real(f) => field::len_of(f) as u64,
                     _ => 0,
-                };
+                })
+                .sum::<u64>();
+            alloc::room(&mut sample, 1, "a sample of the rows")?;
+            sample.push([(next - at) as u64, cells]);
+            // Read on for: one row, so that a long window has no more say.
+            if span > size {
+                break;
             }
             at = next;
         }
     }
-    Ok((rows > 0).then(|| bytes.div_ceil(rows)))
+    if sample.is_empty() {
+        return Ok(None);
+    }
+    sample.sort_unstable();
+    let read = sample.len() as u64;
+    let mean = |of: usize| sample.iter().map(|row| row[of]).sum::<u64>().div_ceil(read);
+    let rows = if json {
+        *objects as u64
+    } else {
+        text.len() as u64 / mean(0).max(1)
+    };
+    let reckoned = Reckoned::alike(rows, mean(1));
+    let [longest, longest_cells] = sample[(read - read.div_ceil(reckoned.few + 1)) as usize];
+    Ok(Some(Reckoned {
+        longest_cells,
+        longest,
+        ..reckoned
+    }))
 }
 
 /// Where the first row starting past `from` in `text[..hi]` starts: just
@@ -5323,7 +5400,14 @@ const EXPORT_TEXT: usize = EXPORT_BLOCK_BYTES / 4;
 /// What a row whose text alone passes that holds, in times its text: it is
 /// made alone, decoded into a buffer that doubles and from there into its
 /// run's bytes, which do too. Measured 3.8 times with a pair of rows of 8 MB.
-const EXPORT_ROW_TIMES: usize = 4;
+const EXPORT_ROW_TIMES: u64 = 4;
+
+/// What the export holds of its longest pair of rows, `text` bytes, past the
+/// block of rows it counts ([`EXPORT_BLOCK_BYTES`]).
+fn long_pair_held(text: u64) -> u64 {
+    text.saturating_mul(EXPORT_ROW_TIMES)
+        .saturating_sub(EXPORT_BLOCK_BYTES as u64)
+}
 
 /// The text row `row` of `side` takes: as its file lays it out, or the bytes
 /// of a Parquet row's cells.
@@ -5432,11 +5516,7 @@ fn export_changed(
             bytes.len() as u64,
         ));
         // A row that room does not hold is made alone.
-        room.hold(
-            longest
-                .saturating_mul(EXPORT_ROW_TIMES)
-                .saturating_sub(EXPORT_BLOCK_BYTES) as u64,
-        );
+        room.hold(long_pair_held(longest as u64));
     }
     // Past the budget already, the run is refused once its rows are counted
     // ([`ReportRoom::check`]): the report's are, and no row is formatted.
@@ -7314,7 +7394,7 @@ impl Room {
                 human(self.budget)
             )
         };
-        Err(Error::new(said).with_hint(budget_hint(least, None, self.flag)))
+        Err(Error::new(said).with_hint(budget_hint(least, self.flag)))
     }
 }
 
@@ -7347,17 +7427,14 @@ impl TextRoom {
         ))
         .with_hint(budget_hint(
             self.budget.saturating_add(need - self.most),
-            None,
             self.flag,
         )))
     }
 }
 
-/// [`room::budget_hint`] for `bytes`, rounded up to a megabyte, and for the
-/// `few` of a pair of few different rows.
-fn budget_hint(bytes: u64, few: Option<u64>, flag: bool) -> String {
-    let megabytes = |bytes: u64| bytes.div_ceil(1 << 20).max(1);
-    room::budget_hint(megabytes(bytes), few.map(megabytes), flag)
+/// [`room::budget_hint`] for `bytes`, rounded up to a megabyte.
+fn budget_hint(bytes: u64, flag: bool) -> String {
+    room::budget_hint(bytes.div_ceil(1 << 20).max(1), None, flag)
 }
 
 /// The rows a text file's key index is planned for, before the file is read:
@@ -7486,17 +7563,15 @@ fn plan_parquet(
     let flag = opt.memory.is_some();
     let human = crate::source::human;
     if parquet == 1 {
-        return plan_one_sided(inputs, needs, opt, budget, per_file, threads, names);
+        return plan_one_sided(inputs, needs, wanted, opt, budget, per_file, names);
     }
-    let held = |lanes: u64| {
-        needs.iter().flatten().fold(
-            crate::memory::need::FIXED.max(room::PROGRAM + names),
-            |sum, (need, index)| {
-                sum.saturating_add(need.held)
-                    .saturating_add(*index)
-                    .saturating_add(need.per_column.saturating_mul(lanes))
-            },
-        )
+    let program = room::PROGRAM + names;
+    let held = |fixed: u64, lanes: u64| {
+        needs.iter().flatten().fold(fixed, |sum, (need, index)| {
+            sum.saturating_add(need.held)
+                .saturating_add(*index)
+                .saturating_add(need.per_column.saturating_mul(lanes))
+        })
     };
     // Each thread counts as the budget has the arenas chosen from the run's
     // planning estimate, as the command line chooses them, not as this
@@ -7506,26 +7581,30 @@ fn plan_parquet(
     let count = threads;
     let planned = planned(inputs, opt);
     let threads = crate::memory::thread_need_planned(budget, planned).saturating_mul(count as u64);
-    let at = |lanes: u64| held(lanes).saturating_add(threads);
+    let fixed = crate::memory::need::FIXED.max(program);
+    let at = |lanes: u64| held(fixed, lanes).saturating_add(threads);
     let floor = at(1);
     if floor > budget {
-        // An export's changed rows' keys and the join's picks, which no
-        // count before the join gives but bounds ([`export_bound`]): the
-        // budget named holds them, so it answers; the decision does not.
-        // Joined, the decode's columns in flight are given back.
-        let export = export_bound(inputs, opt)?;
-        let [named, few] = joined_budgets(floor, held(0), export, opt, |budget| {
-            crate::memory::thread_need_planned(budget, planned).saturating_mul(count as u64)
-        });
-        let what = export.map_or("", |_| EXPORT_KEYS);
+        // The rows a report and an export hold, which no count before the
+        // join gives ([`unread_rows`]): the budget named holds them; the
+        // decision does not. Joined, the decode's columns in flight are given
+        // back.
+        let unread = unread_rows(inputs, wanted, opt)?;
+        let base = room::Base {
+            held: held(program, 0),
+            plan: planned,
+            ..Default::default()
+        };
+        let (least, smaller) = joined_budgets(floor, base, unread, opt);
+        let what = lists_named(opt);
         return Err(Error::new(format!(
             "comparing these files with the turbo engine needs about {} MB here (every \
              compared column of both files decoded into memory, their key indexes, and one \
              column of each at a time{what}), more than the {} budget",
-            named.div_ceil(1 << 20),
+            least,
             human(budget)
         ))
-        .with_hint(budget_hint(named, Some(few), flag)));
+        .with_hint(room::budget_hint(least, smaller, flag)));
     }
     let lanes = match at(2) - floor {
         0 => per_file as u64,
@@ -7564,55 +7643,61 @@ fn planned(inputs: [&Input; 2], opt: &Options) -> u64 {
     )
 }
 
-/// What a refusal's named budget holds of an export, in its text.
-const EXPORT_KEYS: &str =
-    ", and the export's changed rows' keys, as many as the smaller file has rows";
-
-/// The budgets a refusal before a Parquet file is read names: `floor`, or with
-/// an export what holds it once the pair is joined, where that is more, with
-/// every row changed that can be and with few ([`room::ExportHeld`]). Joined,
-/// the run holds `held`, its `threads` as each budget has them, a block of
-/// rows ([`EXPORT_BLOCK_BYTES`]) and the lists, made in what the allocator
-/// kept of the reading ([`room::RETAINED_ROW`]).
-fn joined_budgets(
-    floor: u64,
-    held: u64,
-    export: Option<room::ExportHeld>,
-    opt: &Options,
-    threads: impl Fn(u64) -> u64,
-) -> [u64; 2] {
-    let Some(export) = export else {
-        return [floor; 2];
-    };
-    let writer = if opt.row_lists {
-        room::REPORT_WRITER
-    } else {
-        0
-    };
-    [(0, export.every), (export.few_lists, export.few)].map(|(lists, beside)| {
-        let lists = writer.saturating_add(lists.saturating_mul(TURBO_ROWS_16) / 16);
-        let joined = held
-            .saturating_add(EXPORT_BLOCK_BYTES as u64)
-            .saturating_add(lists.max(room::RETAINED_ROW.saturating_mul(export.rows)))
-            .saturating_add(beside);
-        let at = |budget: u64| joined.saturating_add(threads(budget));
-        let first = floor.max(at(0));
-        first.max(at(first))
-    })
+/// What a refusal's named budget holds of a report's and an export's rows
+/// ([`unread_rows`]), in its text.
+fn lists_named(opt: &Options) -> &'static str {
+    match (opt.export_dir.is_some(), opt.row_lists) {
+        (false, false) => "",
+        (false, true) => ", and the rows the report holds where 1 in 100 differs",
+        (true, _) => {
+            ", and the export's changed rows' keys, as many as the smaller file has rows, or \
+             the rows held where 1 in 100 differs"
+        }
+    }
 }
 
-/// What an export holds once its pair is joined, beside what the plans
-/// before the reading weigh, bounded from counts: every changed row's keys
-/// while it orders them ([`changed_keys_held`]), at most as many rows as the
-/// smaller file has, their text as A's: a Parquet file's share of its key
-/// columns' decoded bound ([`parquet::Reader::need`]), a text file's as a
-/// sample of its rows has it ([`key_bytes_planned`]); and the join's picks,
-/// one a row it lists, a changed row's one for its two, with a bit a row of B
-/// ([`Pick`]). And the same where one row in [`room::FEW`] differs, with what
-/// the lists hold of those rows, added, removed or, with a report, changed.
-/// `None` without an export, or where a text file's rows cannot be planned.
-fn export_bound(inputs: [&Input; 2], opt: &Options) -> Result<Option<room::ExportHeld>> {
-    if opt.export_dir.is_none() {
+/// The budgets a refusal before a Parquet file is read names
+/// ([`room::ReportRoom::named`]): `floor` bytes, or what holds the pair once it
+/// is joined: `base`, every thread, with an export a block of rows
+/// ([`EXPORT_BLOCK_BYTES`]), and the lists, made in what the allocator kept of
+/// the reading ([`room::RETAINED_ROW`]).
+fn joined_budgets(
+    floor: u64,
+    mut base: room::Base,
+    unread: Option<room::Unread>,
+    opt: &Options,
+) -> (u64, Option<(u64, String)>) {
+    if opt.export_dir.is_some() {
+        base = base.and(EXPORT_BLOCK_BYTES as u64);
+    }
+    base.retained = room::RETAINED_ROW.saturating_mul(unread.map_or(0, |unread| unread.rows));
+    let floor = floor.div_ceil(1 << 20).max(1);
+    room::ReportRoom::before(opt, base, 0, 0)
+        .map_or((floor, None), |room| room.named(opt, unread, floor))
+}
+
+/// What a report and an export hold once their pair is joined, beside what
+/// the plans before the reading weigh, bounded or reckoned from counts.
+///
+/// With every row changed, an export holds their keys while it orders them
+/// ([`changed_keys_held`]), at most as many rows as the smaller file has,
+/// their text as A's: a Parquet file's as its page headers have it
+/// ([`parquet::Reader::text`]), a text file's as a sample of its rows does
+/// ([`sample_rows`]); and the join's picks, one a row it lists, a changed
+/// row's one for its two, with a bit a row of B ([`Pick`]).
+///
+/// With one row in [`room::FEW`] different, that for those rows, the longest
+/// pair as the export makes it ([`long_pair_held`]), and what the lists count
+/// of them, as long as the rows sampled: changed ones where a report shows
+/// them, or as many added and removed. `None` without a report or an export,
+/// or where a text file's rows cannot be planned.
+fn unread_rows(
+    inputs: [&Input; 2],
+    wanted: &[&String],
+    opt: &Options,
+) -> Result<Option<room::Unread>> {
+    let exporting = opt.export_dir.is_some();
+    if !exporting && !opt.row_lists {
         return Ok(None);
     }
     let key_size = opt.key.len() as u64;
@@ -7626,60 +7711,70 @@ fn export_bound(inputs: [&Input; 2], opt: &Options) -> Result<Option<room::Expor
             },
         };
     }
-    let changed = rows[0].min(rows[1]);
-    let text = match inputs[0] {
-        Input::Parquet { reader, header } => {
-            let keys = crate::columns::places(header, &opt.key)?;
-            let decoded = reader.need(&keys).held.saturating_sub(
-                rows[0]
-                    .saturating_mul(key_size)
-                    .saturating_mul(size_of::<Field>() as u64),
-            );
-            u64::try_from(u128::from(decoded) * u128::from(changed) / u128::from(rows[0].max(1)))
-                .unwrap_or(u64::MAX)
-        }
-        input @ Input::Text { slab, .. } => {
-            let a_row = match key_bytes_planned(input, &opt.key, BUDGET_WINDOWS, BUDGET_WINDOW)? {
-                Some(bytes) => bytes,
-                // No row read: a row's keys are at most the row.
-                None => (slab.data().len() as u64).div_ceil(rows[0].max(1)),
-            };
-            changed.saturating_mul(a_row)
-        }
+    let least = rows[0].min(rows[1]);
+    // A row of file `at`, by its cells of `names`; `reach` as sampled.
+    let reckoned = |at: usize, names: &[&String], reach: usize| {
+        let bytes = match inputs[at] {
+            Input::Parquet { reader, header } => {
+                reader.text(&crate::columns::places(header, names.iter().copied())?)
+            }
+            input @ Input::Text { slab, .. } => {
+                let sample = sample_rows(input, names, BUDGET_WINDOWS, BUDGET_WINDOW, reach)?;
+                if let Some(sample) = sample {
+                    return Ok::<_, Error>(sample);
+                }
+                // No row read: its cells are at most the row.
+                slab.data().len() as u64
+            }
+        };
+        Ok(Reckoned::alike(rows[at], bytes.div_ceil(rows[at].max(1))))
     };
-    let held = |changed: u64, text: u64, listed: u64| {
-        changed_keys_held(changed, key_size, text)
+    let a_key = reckoned(0, &wanted[..opt.key.len()], 0)?.cells;
+    let held = |changed: u64, key: u64, listed: u64| {
+        changed_keys_held(changed, key_size, changed.saturating_mul(key))
             .saturating_add(listed.saturating_mul(size_of::<Pick>() as u64))
             .saturating_add(rows[1].div_ceil(64) * 8)
     };
-    // One row in so many, of the longer file's: a file's share of its text
-    // for a row added or removed, and with a report both files' for a changed
-    // one, its cells as the lists hold them ([`room::diff_bytes`]). Its picks
-    // are in a list that doubles.
-    let few = rows[0].max(rows[1]).div_ceil(room::FEW);
-    let mut texts = [0u64; 2];
-    let mut cells = 0;
-    for (at, input) in inputs.into_iter().enumerate() {
-        cells = cells.max(input.header().len() as u64);
-        texts[at] = match input {
-            Input::Parquet { reader, header } => {
-                reader.need(&crate::columns::places(header, header)?).held
-            }
-            Input::Text { slab, .. } => slab.data().len() as u64,
+    let (a, b) = (reckoned(0, wanted, REACH)?, reckoned(1, wanted, REACH)?);
+    let cells = wanted.len() as u64;
+    let shown = (opt.max_rows as u64).saturating_add(1);
+    // A row as the lists count it ([`room::row_bytes`]), and a changed one,
+    // each of its cells different ([`room::diff_bytes`]).
+    let apart = |of: Reckoned| {
+        let row = |text: u64| text.saturating_add(cells * 4 + 8);
+        room::List {
+            rows: of.few.min(if exporting { u64::MAX } else { shown }),
+            row: row(of.cells),
+            longest: row(of.longest_cells),
         }
-        .div_ceil(rows[at].max(1));
-    }
-    let row = if opt.row_lists {
-        (texts[0] + texts[1]).saturating_add(cells * 20 + 8)
-    } else {
-        texts[0].max(texts[1]).saturating_add(cells * 4 + 8)
     };
-    let few_text = text.div_ceil(changed.max(1)).saturating_mul(few);
-    Ok(Some(room::ExportHeld {
+    let pairs = a.few.max(b.few);
+    let pair = |text: u64| text.saturating_add(cells * 20 + 8);
+    // Each file's rows at that file's length: where the two samples differ,
+    // the rows of the one at the length of the other are far more than either.
+    let text = |of: Reckoned| of.few.saturating_mul(of.cells);
+    let changed = room::List {
+        rows: pairs.min(if opt.row_lists { shown } else { 0 }),
+        row: pair(text(a).saturating_add(text(b)).div_ceil(pairs)),
+        longest: pair(a.longest_cells.saturating_add(b.longest_cells)),
+    };
+    let none = room::List::default();
+    let (every, few) = if exporting {
+        let long = long_pair_held(a.longest.saturating_add(b.longest));
+        let every = held(least, a_key, rows[0] + rows[1] - least);
+        // The picks are in a list that doubles.
+        let few = held(pairs, a_key, 2 * pairs);
+        (every.saturating_add(long), few.saturating_add(long))
+    } else {
+        (0, held(0, 0, 2 * pairs))
+    };
+    Ok(Some(room::Unread {
         rows: rows[0] + rows[1],
-        every: held(changed, text, rows[0] + rows[1] - changed),
-        few: held(few, few_text, 2 * few),
-        few_lists: few.saturating_mul(row),
+        every,
+        few: [
+            (few, [changed, none, none]),
+            (held(0, 0, 2 * (a.few + b.few)), [none, apart(b), apart(a)]),
+        ],
     }))
 }
 
@@ -7689,10 +7784,10 @@ fn export_bound(inputs: [&Input; 2], opt: &Options) -> Result<Option<room::Expor
 fn plan_one_sided(
     inputs: [&Input; 2],
     needs: [Option<(parquet::Need, u64)>; 2],
+    wanted: &[&String],
     opt: &Options,
     budget: u64,
     per_file: usize,
-    threads: usize,
     names: u64,
 ) -> Result<Plan> {
     let flag = opt.memory.is_some();
@@ -7726,28 +7821,30 @@ fn plan_one_sided(
     };
     // As for two Parquet files: each thread as the budget has the arenas
     // chosen from the run's planning estimate.
-    let count = threads;
+    let count = opt.thread_budget();
     let plan = planned(inputs, opt);
     let threads = crate::memory::thread_need_planned(budget, plan).saturating_mul(count as u64);
     let floor = certain(1).saturating_add(threads);
     let named = bound(1).saturating_add(threads);
     if floor > budget {
-        // As for two Parquet files: an export's changed rows' keys and the
-        // join's picks ([`export_bound`]), beside what the run holds joined.
-        let export = export_bound(inputs, opt)?;
-        let held = beside.saturating_add(need.held);
-        let [named, few] = joined_budgets(named, held, export, opt, |budget| {
-            crate::memory::thread_need_planned(budget, plan).saturating_mul(count as u64)
-        });
-        let what = export.map_or("", |_| EXPORT_KEYS);
+        // As for two Parquet files: the rows a report and an export hold
+        // ([`unread_rows`]), beside what the run holds joined.
+        let unread = unread_rows(inputs, wanted, opt)?;
+        let base = room::Base {
+            held: beside.saturating_add(need.held),
+            plan,
+            ..Default::default()
+        };
+        let (least, smaller) = joined_budgets(named, base, unread, opt);
+        let what = lists_named(opt);
         return Err(Error::new(format!(
             "comparing these files with the turbo engine needs about {} MB here (the Parquet \
              file's compared columns decoded into memory, one column at a time, and both files' \
              key indexes{what}), more than the {} budget",
-            named.div_ceil(1 << 20),
+            least,
             crate::source::human(budget)
         ))
-        .with_hint(budget_hint(named, Some(few), flag)));
+        .with_hint(room::budget_hint(least, smaller, flag)));
     }
     let lanes = match (budget.checked_sub(named), need.per_column) {
         // Under the decode's bound: a column at a time.
@@ -7814,6 +7911,7 @@ struct TextPlan {
 /// few is refused there rather than held past the budget.
 fn plan_text(
     inputs: [&Input; 2],
+    wanted: &[&String],
     opt: &Options,
     fused: bool,
     names: u64,
@@ -7854,18 +7952,13 @@ fn plan_text(
         .fold(0, u64::saturating_add)
         .max(opening_held(inputs));
     let mut base = room::Base::of(rows, held).planned(sides, crate::Engine::Turbo, opt);
-    let what = if opt.export_dir.is_some() {
+    if opt.export_dir.is_some() {
         base = base.and(EXPORT_BLOCK_BYTES as u64);
-        "both files' key indexes, the program and its threads, and the export's changed \
-         rows' keys, as many as the smaller file has rows, before the other rows the report \
-         or export holds"
-    } else if opt.row_lists {
-        "both files' key indexes, and the program and its threads, before the rows the \
-         report holds"
-    } else {
+    } else if !opt.row_lists {
         base.retained = 0;
-        "both files' key indexes, and the program and its threads"
-    };
+    }
+    let lists = lists_named(opt);
+    let what = format!("both files' key indexes, and the program and its threads{lists}");
     let others = threads.saturating_sub(2);
     // The fused join's own: what it holds of the reading, and with a report
     // its copies of rows.
@@ -7875,17 +7968,16 @@ fn plan_text(
         && (fused_forced()
             || room::ReportRoom::floor_need(opt, fused_base, others, kept) <= budget);
     let (base, kept) = if fused { (fused_base, kept) } else { (base, 0) };
-    // An export holds its changed rows' keys and the join's picks
-    // ([`export_bound`]), which no count before the join gives but bounds.
-    // The refusal's named budget holds that, so it answers; the decision
-    // does not count it, so a pair with few changed rows is not refused
-    // for keys it never holds.
-    let export = if room::ReportRoom::floor_need(opt, base, others, kept) > budget {
-        export_bound(inputs, opt)?
+    // The rows a report and an export hold ([`unread_rows`]), which no count
+    // before the join gives. The refusal's named budgets hold those; the
+    // decision does not count them, so a pair is not refused for rows it
+    // never holds.
+    let unread = if room::ReportRoom::floor_need(opt, base, others, kept) > budget {
+        unread_rows(inputs, wanted, opt)?
     } else {
         None
     };
-    let need = room::ReportRoom::floor(opt, base, others, kept, what, export)?;
+    let need = room::ReportRoom::floor(opt, base, others, kept, &what, unread)?;
     // Each index may take what was planned for it and half of what the
     // budget has left.
     let spare = budget.saturating_sub(need) / 2;
@@ -7959,7 +8051,7 @@ pub(crate) fn compare_staged(
     // Two text files are weighed against a stated budget here, which may
     // keep them on the ordinary join ([`plan_text`]).
     let names = names_held([&a_input, &b_input], &resolved.compared);
-    let (text, fused) = plan_text([&a_input, &b_input], opt, fused, names)?;
+    let (text, fused) = plan_text([&a_input, &b_input], &wanted, opt, fused, names)?;
     let past_memory = past_memory && fused;
     let per_file = if fused { total } else { (total / 2).max(1) };
     let mut plan = plan_parquet([&a_input, &b_input], &wanted, opt, per_file, total, names)?;
@@ -9552,5 +9644,129 @@ mod lead_key_tests {
             assert_eq!(&out, want, "row at {at}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod reckoned_tests {
+    use super::*;
+
+    /// `text` as an input, from a file named `name`.
+    fn input(name: &str, text: &str) -> Input {
+        let dir = std::env::temp_dir().join(format!("compara-reckoned-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        let input = Input::open(&path, &Options::with_key(["id"])).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        input
+    }
+
+    /// What a sample takes the rows of a file of `text` for, its cells of
+    /// `names`, reading `reach` bytes past its windows.
+    fn reckoned(name: &str, text: &str, names: &[&str], reach: usize) -> Reckoned {
+        let input = input(name, text);
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        let wanted: Vec<&String> = names.iter().collect();
+        let of = sample_rows(&input, &wanted, BUDGET_WINDOWS, BUDGET_WINDOW, reach);
+        of.unwrap().expect("a row read")
+    }
+
+    /// Rows far longer than the windows a budget is weighed by are read
+    /// whole, as many as `reach` has room for, quoted ones and JSON's too, and
+    /// a column that is not compared does not count.
+    #[test]
+    fn rows_longer_than_a_window_are_reckoned_at_their_length() {
+        let cell = "a, \"\"".repeat(40_000);
+        let rows = |row: &dyn Fn(usize) -> String| (10..310).map(row).collect::<String>();
+        let csv = String::from("id,v,w\n") + &rows(&|i| format!("9{i},\"{cell}\",xyz\n"));
+        let json = rows(&|i| {
+            let cell = cell.replace("\"\"", "\\\"");
+            format!("{{\"id\":\"9{i:02}\",\"v\":\"{cell}\",\"w\":\"xyz\"}}\n")
+        });
+        for (name, text, cell) in [("a.csv", csv, 200_000), ("a.ndjson", json, 200_000)] {
+            let row = (text.len() as u64).div_ceil(300);
+            for (names, cells) in [(&["id", "v"][..], cell + 3), (&["id", "w"], 6)] {
+                let of = reckoned(name, &text, names, REACH);
+                assert_eq!(of.few, 3, "{name} {names:?}");
+                let read = [of.cells, of.longest_cells, of.longest];
+                for (read, want) in read.into_iter().zip([cells, cells, row]) {
+                    assert!(read.abs_diff(want) <= 6, "{name} {names:?}: {read}, {want}");
+                }
+            }
+        }
+    }
+
+    /// One row in a hundred is a hundred times longer than the rest: it is the
+    /// longest of the few that differ only where they are enough to have it.
+    #[test]
+    fn the_longest_of_few_rows_is_the_one_they_are_likely_to_have() {
+        let text = |rows: usize| {
+            let row =
+                |i: usize| format!("{i},{}\n", "x".repeat(if i % 100 == 50 { 200 } else { 2 }));
+            String::from("id,v\n") + &(1_000..1_000 + rows).map(row).collect::<String>()
+        };
+        let few = reckoned("few.csv", &text(400), &["id", "v"], 0);
+        assert_eq!((few.few, few.longest_cells, few.longest), (4, 6, 8));
+        assert_eq!(few.cells, 8);
+        let many = reckoned("many.csv", &text(8_000), &["id", "v"], 0);
+        assert_eq!((many.few, many.longest_cells, many.longest), (80, 6, 8));
+    }
+
+    /// A file of many short rows against one of a few long ones, each 2 MB: the
+    /// changed rows a report lists are a hundredth of the two files' text, not
+    /// the many of one at the length of the other.
+    #[test]
+    fn a_pair_of_unlike_files_is_reckoned_at_a_hundredth_of_its_text() {
+        let text = |rows: usize, long: usize| {
+            let row = |i: usize| format!("{i},{}\n", "x".repeat(long));
+            String::from("id,v\n") + &(100_000..100_000 + rows).map(row).collect::<String>()
+        };
+        let (short, long) = (text(20_000, 92), text(20, 100_000));
+        let (a, b) = (input("short.csv", &short), input("long.csv", &long));
+        let opt = Options {
+            row_lists: true,
+            ..Options::with_key(["id"])
+        };
+        let names = ["id", "v"].map(String::from);
+        let unread = unread_rows([&a, &b], &[&names[0], &names[1]], &opt).unwrap();
+        let list = unread.expect("a report's rows").few[0].1[0];
+        assert_eq!((list.rows, list.longest), (200, 100_006 + 98 + 48));
+        let hundredth = 20_000 + 100_006;
+        assert!(
+            (hundredth..hundredth + 200 * 60).contains(&(list.rows * list.row)),
+            "{list:?}"
+        );
+    }
+
+    /// The text a Parquet file's rows are reckoned at is what they decode to,
+    /// a dictionary's entries as often as they are used.
+    #[test]
+    fn a_parquet_file_s_text_counts_a_dictionary_s_entries_as_used() {
+        use crate::gendata::{Compression, Format, generate_as};
+        let dir = std::env::temp_dir().join(format!("compara-pq-text-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.parquet"), dir.join("b.parquet"));
+        generate_as(5_000, &a, &b, 7, Format::Parquet, Compression::None).unwrap();
+        let input = Input::open(&a, &Options::with_key(["account_id"])).unwrap();
+        let Input::Parquet { reader, header } = &input else {
+            panic!("a Parquet file");
+        };
+        let places: Vec<_> = (0..header.len()).map(Some).collect();
+        let (reckoned, once) = (reader.text(&places), reader.need(&places).held);
+        let names: Vec<_> = header.iter().map(|name| Some(name.as_str())).collect();
+        let (fields, _) = reader.project(&names, 1, usize::MAX, None).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let words = (fields.len() * size_of::<Field>()) as u64;
+        let real = fields.iter().filter(|&&f| field::is_real(f));
+        let text = real.map(|&f| field::len_of(f) as u64).sum::<u64>();
+        assert!(
+            once - words < text * 9 / 10,
+            "no dictionary: {once}, {text}"
+        );
+        assert!(
+            (text * 9 / 10..text * 3 / 2).contains(&reckoned),
+            "{reckoned} reckoned, {text} decoded"
+        );
     }
 }

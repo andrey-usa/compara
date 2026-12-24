@@ -344,7 +344,7 @@ impl Reader {
             let (column, known) = self
                 .row_groups
                 .iter()
-                .map(|g| self.decoded_bound(&g.chunks[leaf], info))
+                .map(|g| self.decoded_bound(&g.chunks[leaf], info, false))
                 .fold((0u64, 0u64), |(c, k), (b, l)| {
                     (c.saturating_add(b), k.saturating_add(l))
                 });
@@ -365,6 +365,17 @@ impl Reader {
             per_column: in_flight(widest),
             least_per_column: in_flight(widest_known),
         }
+    }
+
+    /// About how many bytes the text of `leaves`' values comes to, a
+    /// dictionary's entries as often as they are used: what rows copied out
+    /// of the arena take, where [`Reader::need`] counts the arena.
+    pub(super) fn text(&self, leaves: &[Option<usize>]) -> u64 {
+        let chunks = leaves.iter().flatten().flat_map(|&leaf| {
+            let groups = self.row_groups.iter();
+            groups.map(move |g| self.decoded_bound(&g.chunks[leaf], &self.columns[leaf], true))
+        });
+        chunks.fold(0, |sum, (bytes, _)| sum.saturating_add(bytes))
     }
 
     /// Decodes the wanted columns into row-major field words and the arena they
@@ -571,8 +582,10 @@ impl Reader {
     /// at what it expands to (text, less a length a value where every value
     /// is there) or its values at their widest (typed). Then how many of
     /// those bytes are certain: the pages whose size is their text's, a
-    /// dictionary of text and a plain page of text with no nulls.
-    fn decoded_bound(&self, chunk: &Chunk, info: &ColumnInfo) -> (u64, u64) {
+    /// dictionary of text and a plain page of text with no nulls. With `each`,
+    /// a dictionary counts at its mean entry for every index instead
+    /// ([`Reader::text`]).
+    fn decoded_bound(&self, chunk: &Chunk, info: &ColumnInfo, each: bool) -> (u64, u64) {
         let data = self.slab.data();
         let start = match chunk.dictionary_page_offset {
             Some(dict) if dict < chunk.data_page_offset => dict,
@@ -594,6 +607,7 @@ impl Reader {
             (header.uncompressed as u64).saturating_sub(lengths)
         };
         let (mut at, mut seen, mut bound, mut exact) = (start, 0i64, 0u64, 0u64);
+        let mut entry = 0;
         while at < end && seen < chunk.num_values {
             let Ok(header) = read_page_head(data, at, &self.path) else {
                 return (footer_bound(chunk, info), 0);
@@ -609,7 +623,7 @@ impl Reader {
                 0 | 3 => {
                     seen += header.num_values as i64;
                     match (header.encoding, widest) {
-                        (2 | 8, _) => (0, true),
+                        (2 | 8, _) => (values.saturating_mul(entry), true),
                         (_, Some(w)) => (values.saturating_mul(w), false),
                         // PLAIN text with no nulls: no levels, every value whole.
                         (0, None) if info.max_def_level == 0 => (text(&header), true),
@@ -618,6 +632,10 @@ impl Reader {
                 }
                 _ => (0, true),
             };
+            if each && header.ty == 2 {
+                entry = page.div_ceil(values.max(1));
+                continue;
+            }
             bound = bound.saturating_add(page);
             if certain {
                 exact = exact.saturating_add(page);

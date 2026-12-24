@@ -301,6 +301,92 @@ fn an_export_of_long_rows_holds_the_budget_it_answers_under() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The first refusal of a pair of long rows names a budget that answers where
+/// 1 row in 100 differs, whichever way it does, and says that the rows decide
+/// once they are read; beside it a smaller one for a pair the export or the
+/// report holds none or little of, which answers such a pair. Before, the
+/// first counted no row the lists hold, and was refused again.
+#[test]
+fn a_first_refusal_counts_a_few_long_rows() {
+    let dir = std::env::temp_dir().join(format!("compara-few-long-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a temp directory");
+    let long = "k".repeat(1_000_000);
+    // 40 rows, the 21st with another key or another cell where `how` says.
+    let write = |name: &str, how: &str| {
+        let mut text = String::new();
+        let json = name.ends_with("ndjson");
+        if !json {
+            text.push_str("account_id,txn_id,v\n");
+        }
+        for r in 0..40 {
+            let id = if r == 20 && how == "apart" { 99 } else { r };
+            let cell = if r == 20 && how == "changed" {
+                "z"
+            } else {
+                "y"
+            };
+            text.push_str(&if json {
+                format!("{{\"account_id\":\"{id}\",\"txn_id\":\"{id}\",\"v\":\"{long}{cell}\"}}\n")
+            } else {
+                format!("{id},{id},{long}{cell}\n")
+            });
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, text).expect("a fixture");
+        path
+    };
+    let html = dir.join("r.html");
+    let html = html.to_str().expect("a UTF-8 path");
+    let out = dir.join("out");
+    for ext in ["csv", "ndjson"] {
+        let a = write(&format!("a.{ext}"), "same");
+        let [same, changed, apart] =
+            ["same", "changed", "apart"].map(|how| write(&format!("{how}.{ext}"), how));
+        for threads in ["1", "4"] {
+            for report in [&[][..], &["-o", html]] {
+                let at = |b: &Path, memory: &str| {
+                    let args = [
+                        "--engine",
+                        "turbo",
+                        "--threads",
+                        threads,
+                        "--memory",
+                        memory,
+                    ];
+                    run(&a, b, &out, &[&args[..], report].concat())
+                };
+                for (b, how) in [(&apart, "apart"), (&changed, "changed"), (&same, "same")] {
+                    let case = format!("{ext}, {how}, {threads} threads, {report:?}");
+                    let (code, said) = at(b, "1M");
+                    assert_eq!(code, 2, "{case}: answered under 1M: {said}");
+                    let first = named_memory(&said).unwrap_or_else(|| panic!("{case}: {said}"));
+                    let (code, again) = at(b, first);
+                    let want = i32::from(how != "same");
+                    assert_eq!(code, want, "{case} at --memory {first}: {again}");
+                    assert!(said.contains("may be refused again"), "{case}: {said}");
+                    let (_, rest) = said
+                        .split_once(" or more, or ")
+                        .unwrap_or_else(|| panic!("{case}: {said}"));
+                    let holds = if report.is_empty() {
+                        assert!(rest.contains("where no row was added or removed"), "{said}");
+                        how != "apart"
+                    } else {
+                        assert!(rest.contains("where no row differs"), "{said}");
+                        how == "same"
+                    };
+                    if holds {
+                        let smaller = named_memory(rest).expect("a second budget");
+                        let (code, again) = at(b, smaller);
+                        assert_eq!(code, want, "{case} at the smaller {smaller}: {again}");
+                    }
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Every thread that decodes rows for a list may have the longest one in its
 /// buffer, so a long row among enough short ones for two threads is counted
 /// there twice where the run has two, and once where it has one.

@@ -36,6 +36,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `turbo`'s refusal of a budget (`--memory`) before the files are read counts
+  the rows a report or an export will hold where 1 row in 100 differs, as long
+  as a sample of the files' rows, so the first `--memory` it names answers.
+  With rows of 2 KB and more it named one that was refused again once they were
+  read. It says so where more or longer rows that differ may still need more,
+  and names a smaller budget beside it with the pairs that one answers. The
+  same runs are refused.
 - A directory, a pattern or a Delta table of so many files that their list
   does not fit in the memory the process may use is refused with a message that
   says so, where the run was aborted.
