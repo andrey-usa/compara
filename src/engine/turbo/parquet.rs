@@ -26,6 +26,7 @@
 //! and timestamps ISO 8601. A Parquet file compares against a CSV of the same
 //! data exactly when the CSV spells its values that way.
 
+use std::ops::Range;
 use std::path::Path;
 
 use super::codec::{Codec, decompress};
@@ -33,13 +34,13 @@ use super::encoding::{Hybrid, bit_width, delta_binary_packed};
 use super::field::{ABSENT, Field, MAX_FIELD_LEN, TOO_LONG, is_real, pack};
 use super::slab::Slab;
 use super::thrift::{self, kind};
-use crate::alloc;
-use crate::columns::Typed;
+use crate::alloc::{self, Small};
+use crate::columns::{SHOWN_NAME, Typed};
 use crate::error::{Error, Result};
 use crate::parquet::{
     CHUNK_FIELDS, COLUMN_FIELDS, ChunkEnd, DECIMAL_FIELDS, FILE_FIELDS, GROUP_FIELDS,
-    INTEGER_FIELDS, LOGICAL_FIELDS, PageHead, SCHEMA_FIELDS, TIME_FIELDS, length_prefixed,
-    read_page_head,
+    INTEGER_FIELDS, LISTED, LOGICAL_FIELDS, PageHead, SCHEMA_FIELDS, TIME_FIELDS, length_prefixed,
+    read_page_head, schema_name,
 };
 
 const MAGIC: &[u8; 4] = b"PAR1";
@@ -115,7 +116,9 @@ enum Render {
 
 /// One leaf column of the schema.
 struct ColumnInfo {
-    name: String,
+    /// Where the file has its name: left there, since a footer of long names
+    /// is most of its bytes, and a reader of the columns' kinds needs none.
+    name: Range<usize>,
     physical: Physical,
     render: Render,
     /// Bytes per value for `FIXED_LEN_BYTE_ARRAY`, 0 for any other type.
@@ -187,15 +190,27 @@ pub(crate) fn value_kinds(data: &[u8]) -> Result<Vec<ValueKind>> {
     let from = end
         .checked_sub(8 + footer_len)
         .ok_or_else(|| Error::new("the Parquet footer is longer than the file"))?;
-    let (columns, _, _) = read_metadata(&data[from..end - 8])?;
-    Ok(columns
-        .iter()
-        .map(|c| ValueKind {
-            physical: c.physical,
-            render: c.render,
-            type_length: c.type_length,
-        })
-        .collect())
+    // The row groups are held to the schema one at a time and not kept: in a
+    // footer of many they are most of what reading it takes.
+    let (mut columns, mut held) = (Vec::new(), 0usize);
+    let (schema, rows) = read_footer(data, from..end - 8, &mut None, |schema, group| {
+        if columns.is_empty() {
+            columns = leaf_columns(schema, data)?;
+        }
+        held = held.saturating_add(group.num_rows);
+        group.fits(&columns, data)
+    })?;
+    if columns.is_empty() {
+        columns = leaf_columns(&schema, data)?;
+    }
+    rows_agree(rows, held)?;
+    let mut kinds = alloc::sized(columns.len(), LISTED)?;
+    kinds.extend(columns.iter().map(|c| ValueKind {
+        physical: c.physical,
+        render: c.render,
+        type_length: c.type_length,
+    }));
+    Ok(kinds)
 }
 
 impl ValueKind {
@@ -263,7 +278,7 @@ impl Reader {
             ))
         })?;
         // The footer's refusals say "this Parquet file": which one, said first.
-        let (columns, row_groups, rows) = read_metadata(&data[from..end - 8])
+        let (columns, row_groups, rows) = read_metadata(data, from..end - 8)
             .map_err(|e| e.context(format!("{}: ", path.display())))?;
         Ok(Reader {
             slab,
@@ -275,8 +290,65 @@ impl Reader {
     }
 
     /// The column names, in schema order: this file's header.
-    pub(super) fn column_names(&self) -> Vec<String> {
-        self.columns.iter().map(|c| c.name.clone()).collect()
+    pub(super) fn column_names(&self) -> Result<Vec<String>> {
+        let long = self.columns.iter().map(|c| c.name.len()).sum::<usize>() > Small::BLOCK / 4;
+        let mut room = long.then(|| Small::new(LISTED));
+        let mut names = alloc::sized(self.columns.len(), LISTED)?;
+        for c in &self.columns {
+            if let Some(room) = &mut room {
+                room.take(c.name.len())?;
+            }
+            names.push(schema_name(self.stored_name(c))?);
+        }
+        Ok(names)
+    }
+
+    /// A column's name as the file has it, which need not be UTF-8.
+    fn stored_name(&self, column: &ColumnInfo) -> &[u8] {
+        &self.slab.data()[column.name.clone()]
+    }
+
+    /// The first column that [`Reader::column_names`] calls `name`.
+    fn leaf(&self, name: &str) -> Option<usize> {
+        let (data, wanted) = (self.slab.data(), name.as_bytes());
+        // Only a name that is not UTF-8 differs from what the file has.
+        if !name.contains(char::REPLACEMENT_CHARACTER) {
+            return self
+                .columns
+                .iter()
+                .position(|c| data[c.name.clone()] == *wanted);
+        }
+        self.columns
+            .iter()
+            .position(|c| String::from_utf8_lossy(self.stored_name(c)) == name)
+    }
+
+    /// [`Reader::leaf`] of each of `wanted`. A search of every name for each is
+    /// the square of a wide table's width, so past a few the names are put in
+    /// order once and each is found by halves, as [`crate::columns::places`]
+    /// finds them.
+    fn leaves(&self, wanted: &[Option<&str>]) -> Result<Vec<Option<usize>>> {
+        const FEW: usize = 8;
+        let mut leaves = alloc::sized(wanted.len(), alloc::COLUMN_LOOKUP)?;
+        if wanted.len() <= FEW {
+            leaves.extend(wanted.iter().map(|name| self.leaf((*name)?)));
+            return Ok(leaves);
+        }
+        let stored = |leaf: usize| self.stored_name(&self.columns[leaf]);
+        let mut order: Vec<usize> = alloc::sized(self.columns.len(), alloc::COLUMN_LOOKUP)?;
+        order.extend(0..self.columns.len());
+        // Equal names stay in the schema's order, so the first is found.
+        order.sort_unstable_by(|&x, &y| stored(x).cmp(stored(y)).then(x.cmp(&y)));
+        leaves.extend(wanted.iter().map(|name| {
+            let name = (*name)?;
+            if name.contains(char::REPLACEMENT_CHARACTER) {
+                return self.leaf(name);
+            }
+            let at = order.partition_point(|&leaf| stored(leaf) < name.as_bytes());
+            let found = order.get(at).copied();
+            found.filter(|&leaf| stored(leaf) == name.as_bytes())
+        }));
+        Ok(leaves)
     }
 
     pub(super) fn rows(&self) -> usize {
@@ -304,12 +376,7 @@ impl Reader {
     /// typed values are rendered in one canonical spelling (see the module
     /// notes), so only their value can be compared.
     pub(super) fn typed(&self, name: &str) -> Typed {
-        match self
-            .columns
-            .iter()
-            .find(|c| c.name == name)
-            .map(|c| c.render)
-        {
+        match self.leaf(name).map(|at| self.columns[at].render) {
             Some(Render::Int { .. } | Render::Float | Render::Double | Render::Decimal { .. }) => {
                 Typed::Number
             }
@@ -406,15 +473,10 @@ impl Reader {
     ) -> Result<(Vec<Field>, Vec<u8>)> {
         let width = wanted.len();
         let rows = self.rows.min(limit);
-        let jobs: Vec<(usize, usize)> = wanted
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, name)| {
-                let name = (*name)?;
-                let leaf = self.columns.iter().position(|c| c.name == name)?;
-                Some((slot, leaf))
-            })
-            .collect();
+        let mut jobs: Vec<(usize, usize)> = alloc::sized(width, alloc::COLUMN_LOOKUP)?;
+        let leaves = self.leaves(wanted)?;
+        jobs.extend((leaves.iter().enumerate()).filter_map(|(slot, leaf)| Some((slot, (*leaf)?))));
+        drop(leaves);
 
         let mut fields = alloc::filled(ABSENT, rows.saturating_mul(width), "one field per cell")?;
         let mut arena: Vec<u8> = Vec::new();
@@ -655,18 +717,44 @@ struct Decoded {
 // The footer
 // ---------------------------------------------------------------------------
 
-fn read_metadata(data: &[u8]) -> Result<(Vec<ColumnInfo>, Vec<RowGroup>, usize)> {
-    let mut r = thrift::Reader::new(data);
-    let mut schema: Vec<SchemaElement> = Vec::new();
+/// Reads the footer that is `at` this place in the file, `data`. What is kept
+/// of it is as long as the footer makes it, so its lists are taken with
+/// checks; those of the row groups, small ones that add up in a long footer,
+/// have room asked for a block at a time ([`Small`]), as the columnar path
+/// takes them.
+fn read_metadata(data: &[u8], at: Range<usize>) -> Result<(Vec<ColumnInfo>, Vec<RowGroup>, usize)> {
+    let mut room = (at.len() > Small::BLOCK / 4).then(|| Small::new(LISTED));
     let mut row_groups: Vec<RowGroup> = Vec::new();
-    let mut rows = 0usize;
+    let (schema, rows) = read_footer(data, at, &mut room, |_, group| {
+        alloc::push(&mut row_groups, group, LISTED)
+    })?;
+    let columns = leaf_columns(&schema, data)?;
+    for group in &row_groups {
+        group.fits(&columns, data)?;
+    }
+    let held = (row_groups.iter()).fold(0usize, |sum, g| sum.saturating_add(g.num_rows));
+    rows_agree(rows, held)?;
+    Ok((columns, row_groups, rows))
+}
 
+/// Reads the schema and the row count of the footer `at` its place in `data`,
+/// and hands each row group to `each` with the schema read before it. `room`
+/// is for the groups' lists, where they are kept.
+fn read_footer(
+    data: &[u8],
+    at: Range<usize>,
+    room: &mut Option<Small>,
+    mut each: impl FnMut(&[SchemaElement], RowGroup) -> Result<()>,
+) -> Result<(Vec<SchemaElement>, usize)> {
+    let mut r = thrift::Reader::within(data, at);
+    let mut schema: Vec<SchemaElement> = Vec::new();
+    let mut rows = 0usize;
     r.read_fields(&FILE_FIELDS, |r, f| match f.id {
         2 => {
-            r.read_list(|r| {
-                schema.push(read_schema_element(r)?);
-                Ok(())
-            })?;
+            for _ in 0..r.structs()? {
+                let element = read_schema_element(r)?;
+                alloc::push(&mut schema, element, LISTED)?;
+            }
             Ok(true)
         }
         3 => {
@@ -674,51 +762,74 @@ fn read_metadata(data: &[u8]) -> Result<(Vec<ColumnInfo>, Vec<RowGroup>, usize)>
             Ok(true)
         }
         4 => {
-            r.read_list(|r| {
-                row_groups.push(read_row_group(r)?);
-                Ok(())
-            })?;
+            for _ in 0..r.structs()? {
+                let group = read_row_group(r, schema.len().saturating_sub(1), room)?;
+                each(&schema, group)?;
+            }
             Ok(true)
         }
         _ => Ok(false),
     })?;
+    Ok((schema, rows))
+}
 
-    let columns = leaf_columns(&schema)?;
-    for group in &row_groups {
-        if group.chunks.len() != columns.len() {
+impl RowGroup {
+    /// Whether it has a chunk of each column, of the type the schema gives.
+    fn fits(&self, columns: &[ColumnInfo], data: &[u8]) -> Result<()> {
+        if self.chunks.len() != columns.len() {
             return Err(Error::new(
                 "this Parquet file has a row group with a different column count from its schema",
             ));
         }
-        for (chunk, column) in group.chunks.iter().zip(&columns) {
+        for (chunk, column) in self.chunks.iter().zip(columns) {
             if !matches!(Physical::from_id(chunk.physical), Ok(p) if p == column.physical) {
                 return Err(Error::new(format!(
                     "column {}: its type in a row group is not the one the schema gives",
-                    column.name
+                    shown_name(&data[column.name.clone()], false)
                 )));
             }
         }
+        Ok(())
     }
-    let counted: usize = row_groups.iter().map(|g| g.num_rows).sum();
-    if counted != rows {
-        // The footer's own row count is the one every reader trusts; a
-        // disagreement means the file is not what it says it is.
+}
+
+/// The footer's own row count is the one every reader trusts; one that is not
+/// what its row groups hold means the file is not what it says it is.
+fn rows_agree(rows: usize, held: usize) -> Result<()> {
+    if held != rows {
         return Err(Error::new(format!(
-            "this Parquet file says it has {rows} rows and its row groups hold {counted}"
+            "this Parquet file says it has {rows} rows and its row groups hold {held}"
         )));
     }
-    Ok((columns, row_groups, rows))
+    Ok(())
 }
 
 struct SchemaElement {
     physical: Option<i32>,
     type_length: i32,
     repetition: i32,
-    name: String,
+    /// Where the file has it.
+    name: Range<usize>,
     num_children: i32,
     converted: Option<i32>,
     scale: i32,
     logical: Option<Render>,
+}
+
+/// A stored name as an error shows it ([`crate::columns::shown_name`]), a long
+/// one cut short before a copy of it is made.
+fn shown_name(stored: &[u8], quoted: bool) -> String {
+    let start = String::from_utf8_lossy(&stored[..stored.len().min(SHOWN_NAME)]);
+    if stored.len() <= SHOWN_NAME {
+        return crate::columns::shown_name(&start, quoted);
+    }
+    // The cut may leave the first bytes of a character.
+    let start = start.trim_end_matches(char::REPLACEMENT_CHARACTER);
+    format!(
+        "{}… ({} bytes)",
+        crate::columns::shown_name(start, quoted),
+        stored.len()
+    )
 }
 
 fn read_schema_element(r: &mut thrift::Reader) -> Result<SchemaElement> {
@@ -726,7 +837,7 @@ fn read_schema_element(r: &mut thrift::Reader) -> Result<SchemaElement> {
         physical: None,
         type_length: 0,
         repetition: 0,
-        name: String::new(),
+        name: 0..0,
         num_children: 0,
         converted: None,
         scale: 0,
@@ -747,7 +858,7 @@ fn read_schema_element(r: &mut thrift::Reader) -> Result<SchemaElement> {
             Ok(true)
         }
         4 => {
-            out.name = r.string()?;
+            out.name = r.span()?;
             Ok(true)
         }
         5 => {
@@ -860,29 +971,30 @@ fn read_time_type(r: &mut thrift::Reader) -> Result<(bool, Unit)> {
 }
 
 /// The schema's leaves, refusing anything that is not a flat table.
-fn leaf_columns(schema: &[SchemaElement]) -> Result<Vec<ColumnInfo>> {
+fn leaf_columns(schema: &[SchemaElement], data: &[u8]) -> Result<Vec<ColumnInfo>> {
     if schema.is_empty() {
         return Err(Error::new("this Parquet file has no schema"));
     }
-    let mut out = Vec::new();
+    let mut out = alloc::sized(schema.len() - 1, LISTED)?;
     for element in &schema[1..] {
+        let shown = || shown_name(&data[element.name.clone()], false);
         if element.num_children > 0 {
             return Err(Error::new(format!(
                 "this Parquet file nests a group under {}; a comparison needs a flat table of cells",
-                element.name
+                shown()
             )));
         }
         if element.repetition == 2 {
             return Err(Error::new(format!(
                 "this Parquet file repeats {}; a comparison needs one value per row",
-                element.name
+                shown()
             )));
         }
         let physical = Physical::from_id(element.physical.unwrap_or(-1))?;
         if physical == Physical::FixedLen && element.type_length <= 0 {
             return Err(Error::new(format!(
                 "{} is of fixed-length values, and the parquet schema gives it no length",
-                element.name
+                shown()
             )));
         }
         out.push(ColumnInfo {
@@ -947,15 +1059,28 @@ fn render_for(physical: Physical, element: &SchemaElement) -> Render {
     }
 }
 
-fn read_row_group(r: &mut thrift::Reader) -> Result<RowGroup> {
+/// Reads one row group of a table of `columns` columns.
+fn read_row_group(
+    r: &mut thrift::Reader,
+    columns: usize,
+    room: &mut Option<Small>,
+) -> Result<RowGroup> {
     let mut chunks = Vec::new();
     let mut num_rows = 0usize;
     r.read_fields(&GROUP_FIELDS, |r, f| match f.id {
         1 => {
-            r.read_list(|r| {
-                chunks.push(read_column_chunk(r)?);
-                Ok(())
-            })?;
+            let n = r.structs()?;
+            // A chunk a column, and no more room than that on the word of a
+            // count that says otherwise.
+            let sound = n.min(columns);
+            if let Some(room) = room {
+                room.take(sound * size_of::<Chunk>())?;
+            }
+            chunks = alloc::sized(sound, LISTED)?;
+            for _ in 0..n {
+                let chunk = read_column_chunk(r)?;
+                alloc::push(&mut chunks, chunk, LISTED)?;
+            }
             Ok(true)
         }
         3 => {
@@ -981,7 +1106,7 @@ fn read_column_chunk(r: &mut thrift::Reader) -> Result<Chunk> {
     let mut external = false;
     r.read_fields(&CHUNK_FIELDS, |r, f| match f.id {
         1 => {
-            external = !r.string()?.is_empty();
+            external = !r.binary()?.is_empty();
             Ok(true)
         }
         3 => {
@@ -1090,7 +1215,7 @@ impl Reader {
                     e.context(format!(
                         "{}: column {}: ",
                         self.path,
-                        crate::columns::shown_name(&info.name, true)
+                        shown_name(self.stored_name(info), true)
                     ))
                 } else {
                     e
@@ -1145,7 +1270,8 @@ impl Reader {
             if !truncated && got != group.num_rows {
                 return Err(Error::new(format!(
                     "column {} yielded {got} values for a row group of {} rows",
-                    info.name, group.num_rows
+                    shown_name(self.stored_name(info), false),
+                    group.num_rows
                 )));
             }
         }
@@ -1853,7 +1979,7 @@ mod tests {
             let Ok(reader) = Reader::open(&path) else {
                 continue;
             };
-            let names = reader.column_names();
+            let names = reader.column_names().unwrap();
             let wanted: Vec<Option<&str>> = names.iter().map(|n| Some(n.as_str())).collect();
             let leaves: Vec<Option<usize>> = (0..names.len()).map(Some).collect();
             let need = reader.need(&leaves);
@@ -1913,7 +2039,7 @@ mod tests {
         for len in [MAX_FIELD_LEN as usize, MAX_FIELD_LEN as usize + 1] {
             let value = vec![b'x'; len];
             let text = ColumnInfo {
-                name: "v".to_string(),
+                name: 0..0,
                 physical: Physical::ByteArray,
                 render: Render::Text,
                 type_length: 0,
@@ -1922,7 +2048,7 @@ mod tests {
             let fixed = ColumnInfo {
                 physical: Physical::FixedLen,
                 type_length: len,
-                name: "v".to_string(),
+                name: 0..0,
                 render: Render::Text,
                 max_def_level: 0,
             };

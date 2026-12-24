@@ -7151,7 +7151,7 @@ impl Input {
         if parquet::looks_like_parquet(probe.data()) {
             drop(probe);
             let reader = parquet::Reader::open(path)?;
-            let header = reader.column_names();
+            let header = reader.column_names()?;
             return Ok(Input::Parquet { reader, header });
         }
         // A file that begins with the magic and does not end with it is a

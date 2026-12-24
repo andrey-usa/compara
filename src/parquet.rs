@@ -192,9 +192,9 @@ impl Column {
 
 /// What a file says about itself, before any column is read.
 #[derive(Default)]
-pub struct Meta {
-    /// Leaf columns, in file order.
-    pub names: Vec<String>,
+pub struct Meta<'f> {
+    /// Leaf columns, in file order: the footer's own, not a copy of them.
+    pub names: &'f [String],
     pub rows: i64,
     pub row_groups: usize,
     /// About how many bytes [`read_column`] holds for each column while it is
@@ -755,10 +755,10 @@ fn read_row_group(
 }
 
 /// What a refused list out of a footer says it was for.
-const LISTED: &str = "the list of a parquet footer's columns and row groups";
+pub(crate) const LISTED: &str = "the list of a parquet footer's columns and row groups";
 
 /// A name in the schema: [`String::from_utf8_lossy`], taken with a check.
-fn schema_name(bytes: &[u8]) -> Result<String> {
+pub(crate) fn schema_name(bytes: &[u8]) -> Result<String> {
     if let Ok(name) = std::str::from_utf8(bytes) {
         return alloc::string(name, LISTED);
     }
@@ -2298,39 +2298,45 @@ fn plain_slices(
 // ---------------------------------------------------------------------------
 
 /// Builds the column table from an already-parsed footer.
-pub(crate) fn read_meta(fm: &FileMeta) -> Meta {
-    let rows = fm.rows.max(0) as u64;
-    let held = (0..fm.names.len())
-        .map(|c| {
-            let owned = if expands(fm, c) {
-                fm.groups
-                    .iter()
-                    .filter_map(|g| g.columns.get(c))
-                    .filter(|m| m.ty == TYPE_BYTE_ARRAY)
-                    .map(|m| m.total_uncompressed_size.max(0) as u64)
-                    .fold(0u64, u64::saturating_add)
-            } else {
-                0
-            };
-            rows.saturating_mul(8).saturating_add(owned)
-        })
-        .collect();
-    let expanded = (0..fm.names.len())
-        .map(|c| {
-            fm.groups
-                .iter()
-                .filter_map(|g| g.columns.get(c))
-                .map(|m| m.total_uncompressed_size.max(0) as u64)
-                .fold(0u64, u64::saturating_add)
-        })
-        .collect();
-    Meta {
-        names: fm.names.clone(),
+pub(crate) fn read_meta(fm: &FileMeta) -> Result<Meta<'_>> {
+    let columns = 0..fm.names.len();
+    let mut held = alloc::sized(columns.len(), LISTED)?;
+    held.extend(columns.clone().map(|c| held_by(fm, c)));
+    let mut expanded = alloc::sized(columns.len(), LISTED)?;
+    expanded.extend(columns.map(|c| expanded_by(fm, c)));
+    Ok(Meta {
+        names: &fm.names,
         rows: fm.rows,
         row_groups: fm.groups.len(),
         held,
         expanded,
-    }
+    })
+}
+
+/// [`Meta::held`] of column `which`.
+fn held_by(fm: &FileMeta, which: usize) -> u64 {
+    let owned = if expands(fm, which) {
+        fm.groups
+            .iter()
+            .filter_map(|g| g.columns.get(which))
+            .filter(|m| m.ty == TYPE_BYTE_ARRAY)
+            .map(|m| m.total_uncompressed_size.max(0) as u64)
+            .fold(0u64, u64::saturating_add)
+    } else {
+        0
+    };
+    (fm.rows.max(0) as u64)
+        .saturating_mul(8)
+        .saturating_add(owned)
+}
+
+/// [`Meta::expanded`] of column `which`.
+fn expanded_by(fm: &FileMeta, which: usize) -> u64 {
+    fm.groups
+        .iter()
+        .filter_map(|g| g.columns.get(which))
+        .map(|m| m.total_uncompressed_size.max(0) as u64)
+        .fold(0u64, u64::saturating_add)
 }
 
 /// Whether any chunk of column `which` is compressed. Its values are then read
@@ -3898,13 +3904,27 @@ pub fn figures(path: &std::path::Path) -> Option<Figures> {
     whole[..4].copy_from_slice(b"PAR1");
     f.seek(SeekFrom::Start(size - 8 - len)).ok()?;
     f.read_exact(&mut whole[4..]).ok()?;
-    let fm = read_file_meta(&whole, &path.to_string_lossy()).ok()?;
-    let meta = read_meta(&fm);
+    let fm = match read_file_meta(&whole, &path.to_string_lossy()) {
+        Ok(fm) => fm,
+        Err(e) => {
+            // The run goes on without the estimate, and what a refusal gave
+            // up of the reserve is put back for it, once there is room.
+            drop(whole);
+            if e.is_out_of_memory() {
+                drop(e);
+                alloc::hold_reserve();
+            }
+            return None;
+        }
+    };
+    let over = |of: fn(&FileMeta, usize) -> u64| {
+        (0..fm.names.len()).fold(0u64, |sum, c| sum.saturating_add(of(&fm, c)))
+    };
     Some(Figures {
         rows: fm.rows.max(0) as u64,
-        columns: meta.names.len() as u64,
-        held: meta.held.iter().fold(0u64, |a, &h| a.saturating_add(h)),
-        expanded: meta.expanded.iter().fold(0u64, |a, &e| a.saturating_add(e)),
+        columns: fm.names.len() as u64,
+        held: over(held_by),
+        expanded: over(expanded_by),
     })
 }
 
@@ -4341,7 +4361,7 @@ mod tests {
         for (files, data) in joined() {
             let name = files.join(" + ");
             let fm = read_file_meta(&data, &name).unwrap();
-            let held = read_meta(&fm).held;
+            let held = read_meta(&fm).unwrap().held;
             for which in 0..fm.names.len() {
                 let what = format!("{name} {}", fm.names[which]);
                 let want: Vec<_> = files

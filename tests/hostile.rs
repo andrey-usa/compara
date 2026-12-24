@@ -1854,6 +1854,89 @@ fn a_list_of_files_too_long_for_the_heap_limit_is_refused() {
     });
 }
 
+/// A Parquet file of four rows: `id`, the texts 1 to 4, and as many columns
+/// of the text `value` as `names` has.
+#[cfg(target_os = "linux")]
+fn four_wide_rows(names: &[String], value: u8) -> Vec<u8> {
+    let page = |texts: [u8; 4]| {
+        let body: Vec<u8> = texts.iter().flat_map(|&c| [1, 0, 0, 0, c]).collect();
+        data_page(4, body.len() as i64, &body)
+    };
+    let columns: Vec<(&str, Vec<u8>)> = std::iter::once(("id", page(*b"1234")))
+        .chain(names.iter().map(|n| (n.as_str(), page([value; 4]))))
+        .collect();
+    let count = |n: usize| [vec![0xFC], varint(n as u64)].concat();
+    let text = |field: u8, s: &str| [&[field][..], &varint(s.len() as u64), s.as_bytes()].concat();
+    // What [`four_rows`] has, with the lists' counts after their headers.
+    let mut meta = [vec![0x15, 2, 0x19], count(columns.len() + 1)].concat();
+    meta.extend(
+        [
+            text(0x48, "schema"),
+            vec![0x15],
+            zigzag(columns.len() as i64),
+            vec![0],
+        ]
+        .concat(),
+    );
+    for (name, _) in &columns {
+        meta.extend([vec![0x15, 6 * 2, 0x25, 0], text(0x18, name), vec![0]].concat());
+    }
+    meta.extend([vec![0x16, 8, 0x19, 0x1C, 0x19], count(columns.len())].concat());
+    let mut file = b"PAR1".to_vec();
+    for (name, page) in &columns {
+        meta.extend([0x26, 0, 0x1C, 0x15, 6 * 2, 0x19, 0x15, 0, 0x19]);
+        meta.extend([text(0x18, name), vec![0x15, 0, 0x16, 8]].concat());
+        for (field, n) in [(0x16, page.len()), (0x16, page.len()), (0x26, file.len())] {
+            meta.push(field);
+            meta.extend(zigzag(n as i64));
+        }
+        meta.extend([0x00, 0x00]);
+        file.extend(page);
+    }
+    meta.extend([0x16, 0, 0x16, 8, 0x00, 0x00]);
+    file.extend_from_slice(&with_footer(&meta)[4..]);
+    file
+}
+
+/// A Parquet pair of thousands of columns with long names is compared or
+/// refused under a heap limit, by either engine: each reading of a footer
+/// copied every name, a small allocation that nothing checked, and ended the
+/// run on signal 6 where one failed. Linux alone: it has the limit.
+#[cfg(target_os = "linux")]
+#[test]
+fn many_long_column_names_are_read_or_refused_under_a_heap_limit() {
+    let names: Vec<String> = (0..2_000)
+        .map(|i| format!("c{i:04}{}", "n".repeat(995)))
+        .collect();
+    let a = Scratch::new("long-names-a.parquet", &four_wide_rows(&names, b'x'));
+    let b = Scratch::new("long-names-b.parquet", &four_wide_rows(&names, b'y'));
+    let limits = |engine: &str| {
+        let mut refusals = 0;
+        for mb in (3..=16).chain([64]) {
+            let out = under_heap_limit(mb)
+                .args([Path::new("compare"), &a.0, &b.0])
+                .args(["-k", "id", "-c", &names[1_000], "--engine", engine])
+                .output()
+                .expect("run compara");
+            let err = String::from_utf8_lossy(&out.stderr);
+            let short = out.status.code() == Some(2)
+                && err.contains("out of memory")
+                && err.contains("raise it");
+            assert!(
+                out.status.code() == Some(1) || (short && mb < 64),
+                "{engine}, {mb} MB: {:?} {err}",
+                out.status
+            );
+            refusals += usize::from(short);
+        }
+        assert!(refusals > 0, "{engine}");
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| limits("auto"));
+        s.spawn(|| limits("turbo"));
+    });
+}
+
 /// A checkpoint is mostly nulls -- a row is one action, and every column of
 /// the other kinds is null in it -- and a run of nulls is a few bytes however
 /// long. So a file of 200 bytes can honestly stand for a billion rows, and

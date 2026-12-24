@@ -7,6 +7,8 @@
 //! writers add fields, and a reader that cannot step over an unknown one breaks
 //! on files it has never seen.
 
+use std::ops::Range;
+
 use crate::error::{Error, Result};
 use crate::parquet::Fields;
 
@@ -53,10 +55,17 @@ fn short(what: &str) -> Error {
 }
 
 impl<'a> Reader<'a> {
+    #[cfg(test)]
     pub(super) fn new(data: &'a [u8]) -> Self {
+        Reader::within(data, 0..data.len())
+    }
+
+    /// A reader of the message at `at` in `data`, whose places
+    /// ([`Reader::span`]) are places in `data`.
+    pub(super) fn within(data: &'a [u8], at: Range<usize>) -> Self {
         Reader {
-            data,
-            at: 0,
+            data: &data[..at.end],
+            at: at.start,
             last_id: 0,
             stack: Vec::new(),
         }
@@ -128,6 +137,11 @@ impl<'a> Reader<'a> {
     }
 
     pub(super) fn binary(&mut self) -> Result<&'a [u8]> {
+        Ok(&self.data[self.span()?])
+    }
+
+    /// A string or bytes, as where they are.
+    pub(super) fn span(&mut self) -> Result<Range<usize>> {
         let len = self.varint()? as usize;
         let from = self.at;
         let to = from
@@ -135,11 +149,7 @@ impl<'a> Reader<'a> {
             .filter(|&to| to <= self.data.len())
             .ok_or_else(|| short("a string"))?;
         self.at = to;
-        Ok(&self.data[from..to])
-    }
-
-    pub(super) fn string(&mut self) -> Result<String> {
-        Ok(String::from_utf8_lossy(self.binary()?).into_owned())
+        Ok(from..to)
     }
 
     /// A list header: how many elements, and of what.
@@ -257,11 +267,8 @@ impl<'a> Reader<'a> {
         fields.whole(seen).map_err(Error::new)
     }
 
-    /// Reads a list of structs, handing each to `each`.
-    pub(super) fn read_list<F>(&mut self, mut each: F) -> Result<()>
-    where
-        F: FnMut(&mut Self) -> Result<()>,
-    {
+    /// The header of a list of structs: how many.
+    pub(super) fn structs(&mut self) -> Result<usize> {
         let (n, element) = self.list_begin()?;
         // An empty list's element type says nothing.
         if n > 0 && element != kind::STRUCT {
@@ -269,10 +276,7 @@ impl<'a> Reader<'a> {
                 "a list in the Parquet metadata is not of structs",
             ));
         }
-        for _ in 0..n {
-            each(self)?;
-        }
-        Ok(())
+        Ok(n)
     }
 }
 
@@ -298,7 +302,7 @@ mod tests {
         r.read_struct(|r, f| {
             match f.id {
                 1 => seen.push(format!("i32 {}", r.i32()?)),
-                2 => seen.push(format!("str {}", r.string()?)),
+                2 => seen.push(format!("str {}", r.binary()?.escape_ascii())),
                 3 => {
                     let (n, _) = r.list_begin()?;
                     let mut all = Vec::new();

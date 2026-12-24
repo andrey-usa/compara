@@ -471,7 +471,12 @@ fn code<'v>(col: &'v Col<'_>, ids: &mut Ids<'v>, opt: &Options) -> Result<Vec<i3
 // ---------------------------------------------------------------------------
 
 /// One file's mapping, footer, column table and name.
-type FileParts<'f> = (&'f [u8], &'f parquet::FileMeta, &'f parquet::Meta, &'f str);
+type FileParts<'f> = (
+    &'f [u8],
+    &'f parquet::FileMeta,
+    &'f parquet::Meta<'f>,
+    &'f str,
+);
 
 /// What [`column_costs`] weighs.
 struct ColumnSizes<'f> {
@@ -2129,10 +2134,10 @@ pub(crate) fn compare_staged(
     let b_fm = parquet::read_file_meta(&b_map, &b_name)?;
     parquet::codecs_read(&a_fm, &a_name)?;
     parquet::codecs_read(&b_fm, &b_name)?;
-    let a_meta = parquet::read_meta(&a_fm);
-    let b_meta = parquet::read_meta(&b_fm);
+    let a_meta = parquet::read_meta(&a_fm)?;
+    let b_meta = parquet::read_meta(&b_fm)?;
 
-    let resolved = resolve(&a_meta.names, &b_meta.names, opt)?;
+    let resolved = resolve(a_meta.names, b_meta.names, opt)?;
     let key_size = opt.key.len();
     let nc = resolved.compared.len();
     let cap = opt.max_rows;
@@ -2148,14 +2153,17 @@ pub(crate) fn compare_staged(
     let kinds = |data: &[u8], names: &[String]| -> Result<Vec<ValueKind>> {
         match value_kinds(data) {
             Ok(k) if k.len() == names.len() => Ok(k),
+            Err(e) if e.is_out_of_memory() => Err(e),
             _ => Err(Error::unsupported(
                 "the parquet schema is not one this path reads",
             )),
         }
     };
-    let (a_kinds, b_kinds) = (kinds(&a_map, &a_meta.names)?, kinds(&b_map, &b_meta.names)?);
-    let a_kind = |n: &str| a_kinds[slot_of(&a_meta.names, n)];
-    let b_kind = |n: &str| b_kinds[slot_of(&b_meta.names, n)];
+    let (a_kinds, b_kinds) = (kinds(&a_map, a_meta.names)?, kinds(&b_map, b_meta.names)?);
+    // Both footers are read, and with them the most of the small lists.
+    alloc::halve_reserve();
+    let a_kind = |n: &str| a_kinds[slot_of(a_meta.names, n)];
+    let b_kind = |n: &str| b_kinds[slot_of(b_meta.names, n)];
     for name in opt.key.iter().chain(&resolved.compared) {
         let (ka, kb) = (a_kind(name), b_kind(name));
         let same_text = ka.is_text() && kb.is_text();
@@ -2178,7 +2186,7 @@ pub(crate) fn compare_staged(
     // someone stated that cannot hold even one is refused before anything is
     // read, rather than taken as a suggestion.
     let (a_rows, b_rows) = (a_meta.rows.max(0) as u64, b_meta.rows.max(0) as u64);
-    let held = |meta: &parquet::Meta, n: &str| meta.held[slot_of(&meta.names, n)];
+    let held = |meta: &parquet::Meta, n: &str| meta.held[slot_of(meta.names, n)];
     // Weighed from the footers ([`Need`]): the key columns, read in runs and
     // coded, their index and the matched pairs, then each compared column in
     // flight, the costliest first, or the report's rows once they are gone.
@@ -2266,7 +2274,7 @@ pub(crate) fn compare_staged(
             };
             mine.push((
                 at,
-                parquet::read_column(data, fm, slot_of(&meta.names, &opt.key[j]), name, key_ways),
+                parquet::read_column(data, fm, slot_of(meta.names, &opt.key[j]), name, key_ways),
             ));
         }
     };
@@ -2643,7 +2651,7 @@ pub(crate) fn compare_staged(
     // The work of a column is the bytes its pages expand to, not what it
     // holds: a dictionary column holds a handle per row and decodes almost
     // nothing.
-    let expanded = |meta: &parquet::Meta, n: &str| meta.expanded[slot_of(&meta.names, n)];
+    let expanded = |meta: &parquet::Meta, n: &str| meta.expanded[slot_of(meta.names, n)];
     let mut order: Vec<usize> = (0..nc).collect();
     order.sort_by_key(|&c| {
         let n = &resolved.compared[c];
@@ -2676,7 +2684,7 @@ pub(crate) fn compare_staged(
         parquet::read_column(
             &a_map,
             &a_fm,
-            slot_of(&a_meta.names, &compared[c]),
+            slot_of(a_meta.names, &compared[c]),
             &a_name,
             ways,
         )
@@ -2685,7 +2693,7 @@ pub(crate) fn compare_staged(
         parquet::read_column(
             &b_map,
             &b_fm,
-            slot_of(&b_meta.names, &compared[c]),
+            slot_of(b_meta.names, &compared[c]),
             &b_name,
             ways,
         )
@@ -3515,7 +3523,7 @@ mod tests {
         for path in [&a, &b] {
             let data = std::fs::read(path).unwrap();
             let fm = parquet::read_file_meta(&data, "a file").unwrap();
-            let ours = figures(&parquet::read_meta(&fm));
+            let ours = figures(&parquet::read_meta(&fm).unwrap());
             assert_eq!(Ok(ours), memory::input(&path.to_string_lossy()));
         }
         std::fs::remove_dir_all(&dir).unwrap();

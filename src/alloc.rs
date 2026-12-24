@@ -161,6 +161,21 @@ pub fn release_reserve() -> bool {
     false
 }
 
+/// Gives the run what the reserve has over half of itself, where the heap
+/// limit leaves less than the whole of it takes. [`Small`] has it whole for a
+/// stage of many small allocations; once those are made and what is left to
+/// take is checked, a run that fits beside half of it need not be refused for
+/// the rest. A reserve already down to half keeps that.
+pub(crate) fn halve_reserve() {
+    const WHOLE: usize = RESERVE_CHUNK * RESERVE.len();
+    if crate::memory::headroom().is_some_and(|room| room < WHOLE as u64) {
+        let there = |s: &&AtomicPtr<u8>| !s.load(Ordering::Acquire).is_null();
+        for _ in RESERVE.len() / 2..RESERVE.iter().filter(there).count() {
+            release_reserve();
+        }
+    }
+}
+
 /// Whether a failed allocation of `size` bytes is one the reserve is for:
 /// small enough that a chunk covers it. A large one fails as it would have,
 /// and the checked helpers here turn that into a refusal; spending the

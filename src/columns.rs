@@ -217,7 +217,7 @@ pub fn places<'a>(
 /// beside a 6 MB name made a 6 MB message, two of them a 12 MB one, and
 /// their copies aborted a run under a heap limit that the comparison itself
 /// fitted in. The start of a name and its length tell it apart in a message.
-const SHOWN_NAME: usize = 64;
+pub(crate) const SHOWN_NAME: usize = 64;
 
 /// `name` as a message shows it, quoted (as `{:?}` writes it) or not: whole
 /// up to [`SHOWN_NAME`] bytes, else its first [`SHOWN_NAME`] bytes or less,
