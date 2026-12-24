@@ -16,6 +16,11 @@ All notable changes to this project are documented here. The format follows
   compressed column are read too, and booleans stored as runs, as pyarrow
   stores them in these pages. The delta encodings still go to `turbo`. The
   answers are the same.
+- `turbo` copies the values of a Parquet page without nulls at once, not one at
+  a time: 200,000 rows a side of 20 columns compare with 9% fewer
+  instructions from dictionary pages and 11% fewer from plain ones. `auto`
+  takes that path for a Parquet file against a text one, and for the pairs the
+  columnar path does not read.
 - `turbo` formats the export's `added.csv` and `removed.csv` on the threads, as
   it does `changed.csv`, and no longer starts them anew for every block of
   rows of the three files. The files are the same.

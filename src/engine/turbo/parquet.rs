@@ -587,20 +587,10 @@ impl Reader {
                     arena.len() as u64
                 };
                 arena.extend_from_slice(&column.arena);
-                // Written a block of rows at a time: the destination is
-                // row-major, so a whole column in one pass would touch every
-                // cache line of the output once per column.
-                const BLOCK: usize = 1024;
                 // A limited decode stops on a page boundary, so a column can
-                // hold fewer rows than `rows` only if the file itself does.
-                let have = rows.min(column.fields.len());
-                for from in (0..have).step_by(BLOCK) {
-                    let to = (from + BLOCK).min(have);
-                    for row in from..to {
-                        let f = column.fields[row];
-                        fields[row * width + slot] = if is_real(f) { f + base } else { f };
-                    }
-                }
+                // hold more rows than are wanted, and fewer only if the file
+                // itself does.
+                place(&mut fields, width, slot, &column.fields, base);
             }
         }
         // What the last column's text left of the room taken for it goes back.
@@ -608,6 +598,16 @@ impl Reader {
             arena.shrink_to_fit();
         }
         Ok((fields, arena))
+    }
+}
+
+/// Writes a column's fields to `slot` of each row of `fields`, which are
+/// `width` wide, with the offset in each moved up by `base`. Out of line: the
+/// loop runs once a cell, and what is around it cost it registers.
+#[inline(never)]
+fn place(fields: &mut [Field], width: usize, slot: usize, column: &[Field], base: u64) {
+    for (row, &f) in fields.chunks_exact_mut(width).zip(column) {
+        row[slot] = if is_real(f) { f + base } else { f };
     }
 }
 
@@ -1647,7 +1647,7 @@ impl Reader {
         }
 
         arena.take(wanted, size_of::<Field>() + read_by(header.encoding))?;
-        let mut values = decode_values(
+        let values = decode_values(
             values,
             header.encoding,
             wanted,
@@ -1655,19 +1655,25 @@ impl Reader {
             dictionary,
             arena,
             scratch,
-        )?
-        .into_iter();
+        )?;
+        let values = values.get(..wanted).ok_or_else(|| {
+            Error::new("a Parquet page holds fewer values than its levels promise")
+        })?;
         // Sized from the footer's row count, so this only grows for a file
         // whose pages hold more values than its row groups say.
-        alloc::room(out, present.len(), FIELDS)?;
-        for slot in present {
-            out.push(if slot {
-                values.next().ok_or_else(|| {
-                    Error::new("a Parquet page holds fewer values than its levels promise")
-                })?
-            } else {
-                ABSENT
-            });
+        alloc::room(out, count, FIELDS)?;
+        if wanted == count {
+            // No nulls, as in most pages: a field a row as they are.
+            out.extend_from_slice(values);
+        } else {
+            let mut values = values.iter();
+            let field = |slot| if slot { values.next() } else { None };
+            out.extend(
+                present
+                    .into_iter()
+                    .map(field)
+                    .map(|f| f.copied().unwrap_or(ABSENT)),
+            );
         }
         Ok(())
     }
