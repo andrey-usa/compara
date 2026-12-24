@@ -83,6 +83,14 @@ All notable changes to this project are documented here. The format follows
 - `compara head` of such a file, or of a CSV one as wide, is shown or refused
   under a heap limit too. It copied the names and made each line it
   printed in one piece; now it writes a cell at a time.
+- A JSON file of many columns is compared, shown by `compara head` or refused
+  under a heap limit by `auto` and `turbo`, where it could end the run on a
+  signal, and its names are read in time in line with their number: each was
+  looked for among those before it, and names that begin and end alike
+  (`customer_000017_amount_usd`) were told apart one by one. `head` of 60,000
+  names took 4 seconds, or 14 where they were alike, and takes under 0.1.
+  Objects that leave columns out, or give them in another order than the
+  first, are read for their names in fewer instructions too.
 - `compara head -n` takes any number for a text file. Room was taken for that
   many rows before one was read, so `-n 999999999999999` ended on a signal and
   the largest number there is in an internal error.

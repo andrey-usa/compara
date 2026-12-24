@@ -400,7 +400,8 @@ pub(super) struct LogicalBytes<'a> {
 /// The characters of a JSON string with its escapes undone, `raw` being its
 /// bytes between the quotes: what [`Slab::logical`] reads a string field as,
 /// for a string that is not a field. The row parser reads a member name that
-/// holds a backslash through this, so it finds the column [`text_of`] named.
+/// holds a backslash through this, so it finds the column [`key_name_of`]
+/// named.
 pub(super) fn json_string(raw: &[u8]) -> LogicalBytes<'_> {
     LogicalBytes::new(raw, Mode::Json)
 }
@@ -1917,13 +1918,10 @@ fn unshown(text: &str) -> std::borrow::Cow<'_, [u8]> {
     out.into()
 }
 
-/// The field decoded, for a column name. A name is looked up as it reads
-/// here, so it keeps the replacement character for a byte that is not UTF-8;
-/// a value is read by [`cell_text`].
+/// The field decoded as [`name_of`] decodes it, with no check: the reference it
+/// is tested against.
+#[cfg(test)]
 pub(super) fn text_of(slab: &Slab, f: Field) -> String {
-    // Asked of the field word, not of a `LogicalBytes` built to answer it: a
-    // plain field, every column name the key walk reads among them, is the
-    // common case.
     let mode = slab.mode(f);
     if mode == Mode::Raw {
         return String::from_utf8_lossy(slab.raw(f)).into_owned();
@@ -1935,9 +1933,11 @@ pub(super) fn text_of(slab: &Slab, f: Field) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// [`text_of`] for a header's column name, checked: a name is a field of the
-/// header and can be megabytes long, and its copy is taken as the heap limit
-/// allows, or refused. Once per name, not per row.
+/// The field decoded, for a column name. A name is looked up as it reads
+/// here, so it keeps the replacement character for a byte that is not UTF-8;
+/// a value is read by [`cell_text`]. Checked: a name is a field of the header
+/// and can be megabytes long, and its copy is taken as the heap limit allows,
+/// or refused. Once per name, not per row.
 pub(super) fn name_of(slab: &Slab, f: Field) -> crate::Result<String> {
     name_from(slab.raw(f), slab.mode(f))
 }

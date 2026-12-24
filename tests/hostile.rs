@@ -1989,6 +1989,76 @@ fn a_preview_of_many_long_column_names_is_shown_or_refused_under_a_heap_limit() 
     });
 }
 
+/// Two newline-delimited JSON files of the columns `names` and two rows each,
+/// their last value different.
+fn wide_json(stem: &str, names: &[String]) -> [Scratch; 2] {
+    ["1", "2"].map(|last| {
+        let members: Vec<String> = names.iter().map(|n| format!(",\"{n}\":\"v\"")).collect();
+        let row =
+            |id: u8, last: &str| format!("{{\"id\":{id}{},\"z\":{last}}}\n", members.concat());
+        let text = format!("{}{}", row(1, "0"), row(2, last));
+        Scratch::new(&format!("{stem}{last}.ndjson"), text.as_bytes())
+    })
+}
+
+/// A JSON file of many long names is shown, compared or refused under a heap
+/// limit: each thread reading a piece of it for its names spelled every one of
+/// them again, and took that, its lookup of them and its counts unchecked.
+#[cfg(target_os = "linux")]
+#[test]
+fn many_long_json_names_are_read_or_refused_under_a_heap_limit() {
+    let names: Vec<String> = (0..2_000)
+        .map(|i| format!("c{i:04}{}", "n".repeat(995)))
+        .collect();
+    let [a, b] = wide_json("wide", &names);
+    let (a, b) = (a.0.as_os_str(), b.0.as_os_str());
+    let [compare, key, id] = ["compare", "-k", "id"].map(std::ffi::OsStr::new);
+    for args in [&["head".as_ref(), a][..], &[compare, a, b, key, id]] {
+        let mut answered = 0;
+        for mb in (3..=24).chain([64]) {
+            let out = under_heap_limit(mb).args(args).output();
+            let out = out.expect("run compara");
+            let err = String::from_utf8_lossy(&out.stderr);
+            match out.status.code() {
+                Some(0 | 1) => answered += 1,
+                Some(2) if err.contains("out of memory") && mb < 64 => {}
+                _ => panic!("{args:?}, {mb} MB: {:?} {err}", out.status),
+            }
+        }
+        assert!((1..23).contains(&answered), "{args:?}: {answered}");
+    }
+}
+
+/// Reading a JSON file's names takes time in line with how many there are,
+/// also where they begin and end alike: each was looked for in the list of
+/// those before it, and names of one beginning and end shared a hash.
+#[test]
+fn a_json_file_of_many_names_is_read_in_line_with_their_number() {
+    for (stem, end) in [("plain", ""), ("alike", "_amount_usd")] {
+        let took = [30_000, 120_000].map(|count| {
+            let names: Vec<String> = (0..count)
+                .map(|i| format!("customer_{i:06}{end}"))
+                .collect();
+            let [a, b] = wide_json(&format!("{stem}{count}"), &names);
+            let since = Instant::now();
+            for args in [vec!["head"], vec!["compare", "-k", "id"]] {
+                let out = Command::new(BIN)
+                    .args(&args)
+                    .args([&a.0, &b.0].into_iter().take(args.len()))
+                    .output()
+                    .expect("run compara");
+                let code = i32::from(args.len() > 1);
+                assert_eq!(out.status.code(), Some(code), "{stem} {count} {args:?}");
+            }
+            since.elapsed()
+        });
+        // Four times the names: sixteen times the work, were each looked for
+        // among the others.
+        let most = took[0] * 8 + Duration::from_secs(2);
+        assert!(took[1] < most, "{stem}: {took:?}");
+    }
+}
+
 /// A column whose name is not UTF-8 is called what the name reads as with its
 /// damage marked, and is found by that among a few or among many, by either
 /// engine.

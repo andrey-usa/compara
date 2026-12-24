@@ -17,11 +17,13 @@ use super::field::{
     next_of1_with, next_of2, next_of2_or_control, next_of2_with, next_of3_with, pack, skip_quoted,
     skip_quoted_with,
 };
-use super::slab::{Dialect, LogicalBytes, Slab, json_string, key_name_of, name_of, text_of};
+use super::slab::{Dialect, LogicalBytes, Slab, json_string, key_name_of, name_of};
 use crate::alloc;
 use crate::error::{Error, Result};
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Newline-delimited JSON if the first thing that is not whitespace is a brace
@@ -250,9 +252,39 @@ fn shown_long(raw: &[u8]) -> String {
 /// keys only later objects carry. A top-level array of objects answers the
 /// same way; an empty one has no object to take the names from.
 pub(super) fn json_header(slab: &Slab, path: &Path) -> Result<Vec<String>> {
+    // Walked twice, to count the names first: grown as they come, their list
+    // and table would be up to twice as large and leave holes among them.
+    let mut count = 0usize;
+    first_members(slab, path, |_, _, _| {
+        count += 1;
+        Ok(())
+    })?;
+    let mut names = Names::sized(count.min(NAMES_SIZED))?;
+    let mut room = NameRoom::new();
+    first_members(slab, path, |from, to, escaped| {
+        room.take(to - from)?;
+        // A name repeated in the object is one column (its last value wins),
+        // not two.
+        names.add(key_name_of(slab, from, to, escaped)?).map(|_| ())
+    })?;
+    // An empty first object names no column, and is no error yet: the
+    // objects after it may (`json_later_keys`).
+    Ok(names.list)
+}
+
+/// The most names a list is sized for before they are read: more members than
+/// that are likely few names, repeated.
+const NAMES_SIZED: usize = 1 << 20;
+
+/// Gives `name` where each name of the first object's members is, from its
+/// first byte to past its last, and whether it holds an escape.
+fn first_members(
+    slab: &Slab,
+    path: &Path,
+    mut name: impl FnMut(usize, usize, bool) -> Result<()>,
+) -> Result<()> {
     let data = slab.data();
     let end = data.len();
-    let mut names: Vec<String> = Vec::new();
     let mut pos = 0usize;
     while pos < end && json_space(data[pos]) {
         pos += 1;
@@ -307,13 +339,8 @@ pub(super) fn json_header(slab: &Slab, path: &Path) -> Result<Vec<String>> {
         // A key is a column with its colon and a value, as it is a member to
         // the row parser: one with no colon ends the object above, and one
         // with no value (a comma or the closing brace next) is passed over.
-        // A name repeated in the object is one column (its last value wins),
-        // not two.
         if !matches!(data[pos], b',' | b'}') {
-            let name = key_name_of(slab, from, close - 1, escaped)?;
-            if !names.contains(&name) {
-                names.push(name);
-            }
+            name(from, close - 1, escaped)?;
         }
         pos = match data[pos] {
             b'"' => skip_json_string(Swar, data, pos, end).0,
@@ -327,9 +354,169 @@ pub(super) fn json_header(slab: &Slab, path: &Path) -> Result<Vec<String>> {
             }
         };
     }
-    // An empty first object names no column, and is no error yet: the
-    // objects after it may (`json_later_keys`).
-    Ok(names)
+    Ok(())
+}
+
+/// Where each name of a list is, found by the name: a file's names are looked
+/// up, not searched for, so a header costs its length and a file built to
+/// carry a new key in every row does not cost the square of its rows.
+///
+/// The names stay in their list, and a name costs a word here, two at most
+/// while the table is no more than doubled: a map of the names would hold each
+/// again, or a reference and a place.
+struct Places {
+    /// A power of two of slots, a quarter of them free: 0 for a free one, or
+    /// half of the name's hash over its place plus one. A name goes in the
+    /// first free slot from the one its hash gives.
+    slots: Vec<u64>,
+    held: usize,
+    /// Seeded, so no file can be written to have its names share a hash.
+    hasher: RandomState,
+}
+
+impl Places {
+    fn new() -> Places {
+        Places {
+            slots: Vec::new(),
+            held: 0,
+            hasher: RandomState::new(),
+        }
+    }
+
+    /// A table with room for `names`.
+    fn sized(names: usize) -> Result<Places> {
+        let slots = alloc::filled(0, Places::slots_for(names), alloc::COLUMN_LOOKUP)?;
+        Ok(Places {
+            slots,
+            ..Places::new()
+        })
+    }
+
+    /// The slots a table of `names` has.
+    fn slots_for(names: usize) -> usize {
+        (names.saturating_mul(4) / 3 + 1)
+            .next_power_of_two()
+            .max(16)
+    }
+
+    /// The place of `name` in `first` followed by `then`, whose names are all
+    /// held; or `None`, with the place past them all held for it now.
+    #[inline(never)]
+    fn place(&mut self, name: &str, first: &[String], then: &[String]) -> Result<Option<usize>> {
+        if (self.held + 1) * 4 > self.slots.len() * 3 {
+            self.grow()?;
+        }
+        let hash = self.hasher.hash_one(name) >> 32;
+        let mask = self.slots.len() - 1;
+        let mut at = hash as usize & mask;
+        loop {
+            let slot = self.slots[at];
+            if slot == 0 {
+                break;
+            }
+            if slot >> 32 == hash {
+                let place = (slot as u32 - 1) as usize;
+                let held = first.get(place).or_else(|| then.get(place - first.len()));
+                if held.is_some_and(|n| n == name) {
+                    return Ok(Some(place));
+                }
+            }
+            at = (at + 1) & mask;
+        }
+        let Ok(place) = u32::try_from(self.held + 1) else {
+            return Err(alloc::refuse(alloc::COLUMN_LOOKUP, usize::MAX));
+        };
+        self.slots[at] = hash << 32 | u64::from(place);
+        self.held += 1;
+        Ok(None)
+    }
+
+    /// The places of `known`, names all different.
+    #[cold]
+    #[inline(never)]
+    fn of(known: &[String]) -> Result<Places> {
+        let mut places = Places::sized(known.len())?;
+        for name in known {
+            places.place(name, known, &[])?;
+        }
+        Ok(places)
+    }
+
+    /// Twice the slots, each name put in again by the half of its hash held.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) -> Result<()> {
+        let more = Places::slots_for(self.held + 1);
+        let mut slots = alloc::filled(0u64, more, alloc::COLUMN_LOOKUP)?;
+        for &slot in self.slots.iter().filter(|&&slot| slot != 0) {
+            let mut at = (slot >> 32) as usize & (more - 1);
+            while slots[at] != 0 {
+                at = (at + 1) & (more - 1);
+            }
+            slots[at] = slot;
+        }
+        self.slots = slots;
+        Ok(())
+    }
+}
+
+/// Names, each once, in the order they are added.
+struct Names {
+    list: Vec<String>,
+    places: Places,
+}
+
+impl Names {
+    fn new() -> Names {
+        Names {
+            list: Vec::new(),
+            places: Places::new(),
+        }
+    }
+
+    /// Room for `count` names, taken once.
+    fn sized(count: usize) -> Result<Names> {
+        Ok(Names {
+            places: Places::sized(count)?,
+            list: alloc::sized(count, alloc::COLUMN_NAMES)?,
+        })
+    }
+
+    /// Adds `name`, or drops it where it is held already; whether it was new.
+    fn add(&mut self, name: String) -> Result<bool> {
+        let new = self.places.place(&name, &self.list, &[])?.is_none();
+        if new {
+            alloc::push(&mut self.list, name, alloc::COLUMN_NAMES)?;
+        }
+        Ok(new)
+    }
+}
+
+/// Room for a file's names as they are copied one by one, small allocations
+/// that add up in a wide table ([`alloc::Small`]). Nothing is asked for the
+/// first block of them: a run at its limit has a chunk of the reserve for those,
+/// and a table of a few thousand short names answers there.
+struct NameRoom {
+    taken: usize,
+    small: alloc::Small,
+}
+
+impl NameRoom {
+    fn new() -> NameRoom {
+        NameRoom {
+            taken: 0,
+            small: alloc::Small::new(alloc::COLUMN_NAMES),
+        }
+    }
+
+    /// Room for a name of `bytes`, about to be copied.
+    fn take(&mut self, bytes: usize) -> Result<()> {
+        self.taken = self.taken.saturating_add(bytes).saturating_add(32);
+        if self.taken > alloc::Small::BLOCK {
+            self.small.take(bytes)?;
+        }
+        Ok(())
+    }
 }
 
 /// The most the names of the columns found past the first object may come to.
@@ -624,33 +811,26 @@ fn later_keys<S: Scan, const LINES: bool>(
     };
     // Each of the first object's members as this piece's rows spell it, so
     // the common row is asked one comparison a member.
-    let spelled = spellings::<LINES>(slab, lo, end, open, known);
+    let mut made = Vec::new();
+    let spelled = spellings::<LINES>(slab, lo, end, open, known, &mut made)?;
     // The same, a register apiece, for the members a row's bytes tell
     // wholly (`spelled_run`). Wide scans only: a register is what they compare.
     let packed = if S::WIDE {
-        Packed::new(&spelled, S::STEP)
+        Packed::new(&spelled, S::STEP)?
     } else {
         Packed::default()
     };
-    // Names are looked up, not searched for: a file built to carry a new key
-    // in every row would otherwise cost the square of its rows. Each to its
-    // place in the first object.
-    let seen: HashMap<&str, usize> = known
-        .iter()
-        .enumerate()
-        .map(|(at, n)| (n.as_str(), at))
-        .collect();
-    // Each new name once, with the place it was first met: a list beside a
-    // set held every name twice.
-    let mut later: HashMap<String, usize> = HashMap::new();
+    // For the names a row's bytes alone do not tell (see the walk below),
+    // made when the first is met: a table whose every row gives its columns
+    // in one order has none. Where each name is, the first object's and then
+    // the new ones (`later`, in the order they are met); the rows each was
+    // told in; and this row's such names, by place.
+    let mut places: Option<Places> = None;
+    let mut later: Vec<String> = Vec::new();
+    let mut room = NameRoom::new();
     let mut rows = 0usize;
     let mut repeats = false;
-    // For the names a row's bytes alone do not tell (see the walk below):
-    // the row each name (`known` then `later`, by place) was last met in,
-    // the row each place of the first object was last passed by such a
-    // name in, and this row's such names.
-    let mut met_in: Vec<usize> = vec![0; known.len()];
-    let mut told_at: Vec<usize> = vec![0; spelled.len()];
+    let mut told_in: Vec<Told> = Vec::new();
     let mut told: Vec<usize> = Vec::new();
     let mut pos = lo;
     'rows: while pos < end && rows < max_rows {
@@ -776,46 +956,54 @@ fn later_keys<S: Scan, const LINES: bool>(
             if !escaped && known.get(member).map(String::as_bytes) == Some(key) {
                 place = Some(member);
             } else {
-                if !key.is_ascii() && std::str::from_utf8(key).is_err() {
+                let Ok(written) = std::str::from_utf8(key) else {
                     return Err(name_not_utf8(data, key_from));
-                }
+                };
                 if valued {
                     // Copied with a check: a key is as long as its file allows.
-                    let name = key_name_of(slab, key_from, key_end - 1, escaped)?;
-                    if let Some(&at) = seen.get(name.as_str()) {
-                        place = Some(at);
-                    } else if let Some(&at) = later.get(&name) {
-                        place = Some(known.len() + at);
+                    let undone;
+                    let name = if escaped {
+                        undone = key_name_of(slab, key_from, key_end - 1, true)?;
+                        undone.as_str()
                     } else {
+                        written
+                    };
+                    let places = match &mut places {
+                        Some(places) => places,
+                        none => none.insert(Places::of(known)?),
+                    };
+                    place = places.place(name, known, &later)?;
+                    if place.is_none() {
                         // The names are the one thing here that grows with a
                         // hostile file, so they have a ceiling of their own.
-                        let room = budget.take(name.len());
-                        if !room && !budget.pieces {
+                        let fits = budget.take(name.len());
+                        if !fits && !budget.pieces {
                             return Err(budget.refusal());
                         }
-                        let at = later.len();
-                        later.insert(name, at);
-                        place = Some(known.len() + at);
+                        place = Some(known.len() + later.len());
+                        room.take(name.len())?;
+                        alloc::push(&mut later, alloc::name(name)?, alloc::COLUMN_NAMES)?;
                         // A piece keeps the name that did not fit, so the
                         // names the pieces hand back, counted once each, pass
                         // the ceiling where the file's own do.
-                        if !room {
+                        if !fits {
                             break 'rows;
                         }
                     }
                 }
             }
             if !repeats {
-                if let Some(t) = told_at.get_mut(member) {
-                    *t = rows;
+                let most = known.len().max(place.map_or(0, |at| at + 1));
+                if told_in.len() < most {
+                    more_told(&mut told_in, most)?;
+                }
+                if member < known.len() {
+                    told_in[member].member = rows;
                 }
                 if let Some(at) = place {
-                    if at >= met_in.len() {
-                        met_in.resize(at + 1, 0);
-                    }
-                    repeats = met_in[at] == rows;
-                    met_in[at] = rows;
-                    told.push(at);
+                    repeats = told_in[at].name == rows;
+                    told_in[at].name = rows;
+                    alloc::push(&mut told, at, alloc::COLUMN_LOOKUP)?;
                 }
             }
             member += 1;
@@ -831,7 +1019,7 @@ fn later_keys<S: Scan, const LINES: bool>(
         if !told.is_empty() {
             repeats |= told
                 .iter()
-                .any(|&at| at < member && told_at.get(at).is_some_and(|&t| t != rows));
+                .any(|&at| at < member.min(known.len()) && told_in[at].member != rows);
             told.clear();
         }
         if LINES {
@@ -897,10 +1085,29 @@ fn later_keys<S: Scan, const LINES: bool>(
         pos = at;
     }
     Ok(LaterKeys {
-        names: in_order(later),
+        names: later,
         rows,
         repeats,
     })
+}
+
+/// The rows last met, counted from 1, of what a row's bytes alone did not
+/// tell ([`later_keys`]), by place among the file's names.
+#[derive(Clone, Copy, Default)]
+struct Told {
+    /// The row this name was so met in.
+    name: usize,
+    /// The row this place of the first object was passed in by such a name.
+    member: usize,
+}
+
+/// `told` grown to hold `most` places.
+#[cold]
+#[inline(never)]
+fn more_told(told: &mut Vec<Told>, most: usize) -> Result<()> {
+    alloc::room(told, most - told.len(), alloc::COLUMN_LOOKUP)?;
+    told.resize(most, Told::default());
+    Ok(())
 }
 
 /// The first object's member spellings (`spellings`) laid out for a
@@ -923,26 +1130,30 @@ struct Spell {
 }
 
 impl Packed {
-    fn new(spelled: &[Vec<u8>], step: usize) -> Packed {
+    fn new(spelled: &[&[u8]], step: usize) -> Result<Packed> {
         debug_assert!(step <= 64);
-        let spells = spelled
+        let fits = |text: &[u8]| text.len() + 2 <= step;
+        // None past the last that fits: a table of long names has none.
+        let last = spelled
             .iter()
-            .map(|text| {
-                let mut spell = Spell {
-                    bytes: [0; 64],
-                    n: 0,
-                    bits: 0,
-                };
-                let n = text.len();
-                if n + 2 <= step {
-                    spell.bytes[..n].copy_from_slice(text);
-                    spell.n = n;
-                    spell.bits = (1u64 << n) - 1;
-                }
-                spell
-            })
-            .collect();
-        Packed { spells, step }
+            .rposition(|text| !text.is_empty() && fits(text));
+        let spelled = &spelled[..last.map_or(0, |at| at + 1)];
+        let mut spells = alloc::sized(spelled.len(), alloc::COLUMN_LOOKUP)?;
+        spells.extend(spelled.iter().map(|text| {
+            let mut spell = Spell {
+                bytes: [0; 64],
+                n: 0,
+                bits: 0,
+            };
+            let n = text.len();
+            if fits(text) {
+                spell.bytes[..n].copy_from_slice(text);
+                spell.n = n;
+                spell.bits = (1u64 << n) - 1;
+            }
+            spell
+        }));
+        Ok(Packed { spells, step })
     }
 }
 
@@ -1122,20 +1333,23 @@ fn spelled_run<S: Scan, const LINES: bool>(
 /// read them. A member the first row does not give so is spelled as the
 /// row spaces the ones it gives (`json.dumps` by default writes `, ` and
 /// `: `; compact writers neither), unless its name needs an escape: then it
-/// has no spelling and takes the walk. Out of line: once a piece.
+/// has no spelling and takes the walk. What the row writes is read where it
+/// stands; the rest are written one after another into `made`, so the names of
+/// a wide table are not copied for each piece of it. Out of line: once a piece.
 #[inline(never)]
-fn spellings<const LINES: bool>(
-    slab: &Slab,
+fn spellings<'t, const LINES: bool>(
+    slab: &'t Slab,
     lo: usize,
     end: usize,
     open: Option<usize>,
     known: &[String],
-) -> Vec<Vec<u8>> {
+    made: &'t mut Vec<u8>,
+) -> Result<Vec<&'t [u8]>> {
     let data = slab.data();
-    let mut spelled: Vec<Vec<u8>> = vec![Vec::new(); known.len()];
+    let mut spelled: Vec<&[u8]> = alloc::filled(&[][..], known.len(), alloc::COLUMN_LOOKUP)?;
     #[cfg(test)]
     if NO_SPELLINGS.with(std::cell::Cell::get) {
-        return spelled;
+        return Ok(spelled);
     }
     let mut at = lo;
     while at < end && json_space(data[at]) {
@@ -1145,29 +1359,43 @@ fn spellings<const LINES: bool>(
         at += 1;
     }
     let (comma, colon) = first_row_spellings::<LINES>(slab, at, end, known, &mut spelled);
-    for (place, (name, text)) in known.iter().zip(spelled.iter_mut()).enumerate() {
-        if !text.is_empty()
-            || name.len() > SPELLING_MAX
-            || name.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20)
-        {
-            continue;
+    let spells = |place: usize| {
+        (
+            if place > 0 { comma } else { &[][..] },
+            &known[place],
+            colon,
+        )
+    };
+    let given = |(place, text): &(usize, &mut &[u8])| {
+        let name = &known[*place];
+        text.is_empty()
+            && name.len() <= SPELLING_MAX
+            && !name.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20)
+    };
+    let written = |(comma, name, colon): (&[u8], &String, &[u8])| {
+        comma.len() + 1 + name.len() + 1 + colon.len()
+    };
+    let more = spelled.iter_mut().enumerate().filter(given);
+    let bytes = more.map(|(place, _)| written(spells(place))).sum();
+    alloc::grow(made, bytes, alloc::COLUMN_NAMES)?;
+    for (place, _) in spelled.iter_mut().enumerate().filter(given) {
+        let (comma, name, colon) = spells(place);
+        for part in [comma, b"\"", name.as_bytes(), b"\"", colon] {
+            made.extend_from_slice(part);
         }
-        if place > 0 {
-            text.extend_from_slice(comma);
-        }
-        text.push(b'"');
-        text.extend_from_slice(name.as_bytes());
-        text.push(b'"');
-        text.extend_from_slice(colon);
     }
-    spelled
+    let mut made: &[u8] = made;
+    for (place, text) in spelled.iter_mut().enumerate().filter(given) {
+        (*text, made) = made.split_at(written(spells(place)));
+    }
+    Ok(spelled)
 }
 
 /// The longest spelling a member is given ([`spellings`]); a longer one
 /// takes the walk, which compares the name where it stands. Each piece of a
-/// file keeps its own spellings, and a 6 MB name spelled in each of four
-/// aborted a run under a heap limit that the comparison fitted in; the
-/// comparison of a spelling that long costs what the walk's does.
+/// file keeps its own of those its first row does not write, and a 6 MB name
+/// spelled in each of four would hold 24 MB; the comparison of a spelling that
+/// long costs what the walk's does.
 const SPELLING_MAX: usize = 4096;
 
 #[cfg(test)]
@@ -1196,7 +1424,7 @@ fn first_row_spellings<'d, const LINES: bool>(
     mut at: usize,
     end: usize,
     known: &[String],
-    spelled: &mut [Vec<u8>],
+    spelled: &mut [&'d [u8]],
 ) -> (&'d [u8], &'d [u8]) {
     let data = slab.data();
     let scan = Swar;
@@ -1244,22 +1472,17 @@ fn first_row_spellings<'d, const LINES: bool>(
             // Decoded to be told from the name, which a name too long to
             // spell is not worth: the members after it keep the spellings
             // `spellings` gives them.
-            if key.len() > SPELLING_MAX || std::str::from_utf8(key).is_err() {
-                break;
-            }
-            let spells = text_of(
-                slab,
-                pack(key_from as u64, (key_end - 1 - key_from) as u64, true),
-            );
-            if spells != *name {
+            if key.len() > SPELLING_MAX
+                || std::str::from_utf8(key).is_err()
+                || !json_string(key).eq(name.bytes())
+            {
                 break;
             }
         } else if key != name.as_bytes() {
             break;
         }
-        text.clear();
         if value - from <= SPELLING_MAX {
-            text.extend_from_slice(&data[from..value]);
+            *text = &data[from..value];
         }
         if place > 0 {
             comma = &data[from..key_from - 1];
@@ -1284,21 +1507,19 @@ pub(super) struct LaterKeys {
 }
 
 impl LaterKeys {
-    /// The bytes a walk holds of the `known` names ([`later_keys`]): a member's
-    /// spelling and its place in the list and in a register's record, the map
-    /// the names are looked up in, and two rows a name.
+    /// The most bytes a walk holds of the `known` names ([`later_keys`]): a
+    /// member's spelling where the piece's first row does not write it, its
+    /// place in the list and in a register's record, the table the names are
+    /// looked up in, and two rows a name.
     pub(super) fn held(known: &[String]) -> u64 {
-        // As the map sizes itself: a power of two, an eighth of it free, a
-        // byte a slot beside the entry.
-        let slots = (known.len() * 8).div_ceil(7).next_power_of_two();
-        let map = slots * (size_of::<(&str, usize)>() + 1);
-        let member = size_of::<Vec<u8>>() + size_of::<Spell>() + 2 * size_of::<usize>();
-        known.iter().fold(map as u64, |sum, name| {
-            // A spelling's block: the name, two quotes, a colon and a comma.
+        let table = Places::slots_for(known.len()) * size_of::<u64>();
+        let member = size_of::<&[u8]>() + size_of::<Spell>() + size_of::<Told>();
+        known.iter().fold(table as u64, |sum, name| {
+            // A spelling: the name, two quotes, a colon and a comma.
             let spelled = if name.len() > SPELLING_MAX {
                 0
             } else {
-                (name.len() + 4).next_multiple_of(16) + 16
+                name.len() + 4
             };
             sum.saturating_add((member + spelled) as u64)
         })
@@ -2176,6 +2397,9 @@ pub(super) enum RowParser {
         /// Open-addressed name to slot, so a key costs one hash.
         slots: Vec<i32>,
         slot_mask: usize,
+        /// Names are hashed by all their bytes ([`whole_name_hash`]), as
+        /// [`name_hash`] does not tell these apart.
+        whole: bool,
         /// Slots below this are key columns. Once every slot is a filled key
         /// column the rest of the object is skipped, where that cannot change
         /// a value: see `early`.
@@ -2218,7 +2442,8 @@ const PARSER: &str = "the parser's map of columns";
 /// A word at a time rather than a byte at a time: the first and last eight
 /// bytes (four, or three single bytes, for a shorter name) and the length. A
 /// byte loop is a serial multiply per byte, twenty names a row; collisions are
-/// settled by comparing the name, so this only has to spread them.
+/// settled by comparing the name, so this only has to spread them, and a table
+/// whose names it does not is hashed whole ([`whole_name_hash`]).
 fn name_hash(s: &[u8]) -> u64 {
     let n = s.len();
     let (a, b) = if n >= 8 {
@@ -2249,6 +2474,40 @@ fn name_hash_of(a: u64, b: u64, n: usize) -> u64 {
     let h =
         (a ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ n as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     h ^ (h >> 31)
+}
+
+/// The bytes [`whole_name_hash`] takes at a time.
+const HASHED: usize = 64;
+
+/// The hash of `name` by all its bytes, seeded: for the names of a table that
+/// begin and end alike (`customer_000017_amount_usd` for thousands of
+/// customers), which are one name to [`name_hash`] and made a lookup a search.
+#[cold]
+#[inline(never)]
+fn whole_name_hash(name: impl Iterator<Item = u8>) -> u64 {
+    static SEED: OnceLock<RandomState> = OnceLock::new();
+    let mut hasher = SEED.get_or_init(RandomState::new).build_hasher();
+    let (mut held, mut n) = ([0u8; HASHED], 0);
+    for b in name {
+        held[n % HASHED] = b;
+        n += 1;
+        if n % HASHED == 0 {
+            hasher.write(&held);
+        }
+    }
+    hasher.write(&held[..n % HASHED]);
+    hasher.finish()
+}
+
+/// The hash a parser finds `name` by: of its first and last bytes, or of all
+/// of them where those did not tell its columns apart (`whole`).
+#[inline(always)]
+fn name_hash_by(whole: bool, name: &[u8]) -> u64 {
+    if whole {
+        whole_name_hash(name.iter().copied())
+    } else {
+        name_hash(name)
+    }
 }
 
 /// The longest escaped member name, as written, that
@@ -2829,13 +3088,28 @@ impl RowParser {
         }
         let mut slots = vec![-1i32; n];
         let slot_mask = n - 1;
-        for (i, name) in wanted.iter().enumerate() {
-            let Some(name) = name else { continue };
-            let mut at = (name_hash(name.as_bytes()) as usize) & slot_mask;
-            while slots[at] >= 0 {
-                at = (at + 1) & slot_mask;
+        let mut whole = false;
+        // Slots found taken. A quarter of the slots fill at most, so names the
+        // hash spreads pass one now and then; those it does not would pass
+        // all before them each, here and for every member looked up.
+        let mut taken = 0;
+        let mut i = 0;
+        while i < wanted.len() {
+            if let Some(name) = &wanted[i] {
+                let mut at = (name_hash_by(whole, name.as_bytes()) as usize) & slot_mask;
+                while slots[at] >= 0 {
+                    at = (at + 1) & slot_mask;
+                    taken += 1;
+                }
+                slots[at] = i as i32;
+                if !whole && taken > 64 + 4 * wanted.len() {
+                    whole = true;
+                    slots.fill(-1);
+                    i = 0;
+                    continue;
+                }
             }
-            slots[at] = i as i32;
+            i += 1;
         }
         let mut parser = RowParser::Json {
             key_size: key_size.min(wanted.len()),
@@ -2844,6 +3118,7 @@ impl RowParser {
             wanted,
             slots,
             slot_mask,
+            whole,
             canon: Vec::new(),
             array,
         };
@@ -3271,7 +3546,7 @@ impl RowParser {
 
     /// [`Self::slot_for`] for a member name that holds a backslash: the slot
     /// of the name its escapes spell, as the header and the later-key walk
-    /// read it ([`text_of`]). Looked up as written, `caf\u00e9` (how Python's
+    /// read it ([`key_name_of`]). Looked up as written, `caf\u00e9` (how Python's
     /// `json.dumps` writes `café` by default) named no column, and that
     /// column's values were read on neither side.
     ///
@@ -3321,13 +3596,18 @@ impl RowParser {
             n += 1;
         }
         // At least as long as the stack, so its hash is of words.
-        self.slot_by(name_hash_of(first, last, n), |w| {
-            w.len() == n && w.iter().copied().eq(spelled())
-        })
+        let hash = |whole| {
+            if whole {
+                whole_name_hash(spelled())
+            } else {
+                name_hash_of(first, last, n)
+            }
+        };
+        self.slot_by(hash, |w| w.len() == n && w.iter().copied().eq(spelled()))
     }
 
     /// A decoded name's slot. One that is not UTF-8 (an escaped lone
-    /// surrogate) is looked up as [`text_of`] made it a column name: with
+    /// surrogate) is looked up as [`key_name_of`] made it a column name: with
     /// the replacement character.
     fn slot_for_name(&self, name: &[u8]) -> Option<usize> {
         match std::str::from_utf8(name) {
@@ -3337,22 +3617,24 @@ impl RowParser {
     }
 
     pub(super) fn slot_for(&self, key: &[u8]) -> Option<usize> {
-        self.slot_by(name_hash(key), |w| w == key)
+        self.slot_by(|whole| name_hash_by(whole, key), |w| w == key)
     }
 
-    /// The slot of the wanted name of `hash` that `is` holds for.
+    /// The slot of the wanted name that `is` holds for, whose hash is `hash`
+    /// of how this parser hashes.
     #[inline(always)]
-    fn slot_by(&self, hash: u64, is: impl Fn(&[u8]) -> bool) -> Option<usize> {
+    fn slot_by(&self, hash: impl Fn(bool) -> u64, is: impl Fn(&[u8]) -> bool) -> Option<usize> {
         let RowParser::Json {
             wanted,
             slots,
             slot_mask,
+            whole,
             ..
         } = self
         else {
             return None;
         };
-        let mut at = (hash as usize) & slot_mask;
+        let mut at = (hash(*whole) as usize) & slot_mask;
         loop {
             let i = slots[at];
             if i < 0 {
@@ -5053,6 +5335,84 @@ mod tests {
         assert!(!found.repeats);
     }
 
+    /// The spellings ([`spellings`]) of `known` that a walk of all of `slab`
+    /// goes by.
+    fn spelled<const LINES: bool>(
+        slab: &Slab,
+        open: Option<usize>,
+        known: &[String],
+    ) -> Vec<Vec<u8>> {
+        let mut made = Vec::new();
+        let end = slab.data().len();
+        spellings::<LINES>(slab, 0, end, open, known, &mut made)
+            .expect("room")
+            .iter()
+            .map(|text| text.to_vec())
+            .collect()
+    }
+
+    /// Names are held once each, in the order they came, and found where they
+    /// are, as a search of the list finds them, however often the table grew.
+    #[test]
+    fn names_are_found_where_a_search_finds_them() {
+        let mut state = 7u64;
+        let mut next = |n: u64| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11);
+            (state >> 33) % n
+        };
+        for most in [3u64, 40, 700] {
+            let (mut names, mut listed) = (Names::new(), Vec::<String>::new());
+            for _ in 0..2 * most {
+                let name = format!("n{}", next(most));
+                let new = !listed.contains(&name);
+                assert_eq!(names.add(name.clone()).expect("room"), new, "{name}");
+                if new {
+                    listed.push(name);
+                }
+            }
+            assert_eq!(names.list, listed);
+            // The same names as a first object's and those found after it.
+            let (first, then) = listed.split_at(listed.len() / 3);
+            let mut places = Places::of(first).expect("room");
+            for (at, name) in listed.iter().enumerate() {
+                let held = at.checked_sub(first.len()).map_or(&[][..], |n| &then[..n]);
+                let got = places.place(name, first, held).expect("room");
+                assert_eq!(got, (at < first.len()).then_some(at), "{name}");
+            }
+            for (at, name) in listed.iter().enumerate() {
+                assert_eq!(places.place(name, first, then).expect("room"), Some(at));
+            }
+        }
+    }
+
+    /// Names that begin and end alike, as many as a wide table has, are told
+    /// apart by all their bytes: each gives its own column, written plainly or
+    /// escaped, copied to be looked up or read as it stands, and one the table
+    /// does not have gives none.
+    #[test]
+    fn names_that_begin_and_end_alike_are_their_own_columns() {
+        for (count, middle) in [(3_000, 0), (10, 0), (300, 200)] {
+            let middle = "-".repeat(middle);
+            let name = |i: usize| format!("customer_{middle}{i:06}_amount_usd");
+            let wanted: Vec<_> = (0..count).map(|i| Some(name(i))).collect();
+            let parser = RowParser::json(wanted, 0, false);
+            let RowParser::Json { whole, .. } = &parser else {
+                panic!("a JSON parser");
+            };
+            assert_eq!(*whole, count > 10);
+            for i in (0..count + 5).step_by(if cfg!(miri) { 97 } else { 1 }) {
+                let slot = (i < count).then_some(i);
+                assert_eq!(parser.slot_for(name(i).as_bytes()), slot);
+                let escaped = format!("\\u0063{}", &name(i)[1..]);
+                for read in [false, true] {
+                    NAMES_AS_READ.with(|c| c.set(read));
+                    assert_eq!(parser.slot_for_escaped(escaped.as_bytes()), slot);
+                }
+                NAMES_AS_READ.with(|c| c.set(false));
+            }
+        }
+    }
+
     /// A name longer than a spelling may be has none, as written or escaped,
     /// and is told by the walk where it stands; the members after it keep
     /// theirs. The walk finds what it finds with no spellings at all.
@@ -5066,7 +5426,7 @@ mod tests {
                  {{\"v\":7,\"{written}\":8,\"k\":9,\"w\":0}}\n"
             );
             let slab = json_slab(&text);
-            let taught: Vec<Vec<u8>> = spellings::<true>(&slab, 0, text.len(), None, &known);
+            let taught = spelled::<true>(&slab, None, &known);
             assert_eq!(
                 taught,
                 [b"\"k\":".to_vec(), Vec::new(), b",\"v\":".to_vec()]
@@ -5165,7 +5525,7 @@ mod tests {
             .collect();
         let taught = |row: &str| -> Vec<String> {
             let slab = json_slab(row);
-            spellings::<true>(&slab, 0, row.len(), None, &known)
+            spelled::<true>(&slab, None, &known)
                 .iter()
                 .map(|t| String::from_utf8_lossy(t).into_owned())
                 .collect()
@@ -5229,21 +5589,15 @@ mod tests {
         // A raw line feed in the name, and bytes that are not UTF-8.
         let mut bytes = b"{\"k\":1,\"caf\\u00e9\n\":2}\n".to_vec();
         let slab = Slab::owned(bytes.clone(), Dialect::Json);
-        assert_eq!(
-            spellings::<true>(&slab, 0, bytes.len(), None, &known)[1],
-            plain[1].as_bytes()
-        );
+        assert_eq!(spelled::<true>(&slab, None, &known)[1], plain[1].as_bytes());
         bytes = b"{\"k\":1,\"caf\\u00e9\xff\":2}\n".to_vec();
         let slab = Slab::owned(bytes.clone(), Dialect::Json);
-        assert_eq!(
-            spellings::<true>(&slab, 0, bytes.len(), None, &known)[1],
-            plain[1].as_bytes()
-        );
+        assert_eq!(spelled::<true>(&slab, None, &known)[1], plain[1].as_bytes());
         // A framed file's first row, past its `[`.
         let text = "[{\"k\":1,\"caf\\u00e9\":2}]\n";
         let slab = json_slab(text);
         assert_eq!(
-            spellings::<false>(&slab, 0, text.len(), Some(0), &known)[1],
+            spelled::<false>(&slab, Some(0), &known)[1],
             b",\"caf\\u00e9\":"
         );
     }
