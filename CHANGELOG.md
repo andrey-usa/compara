@@ -43,6 +43,15 @@ All notable changes to this project are documented here. The format follows
   read. It says so where more or longer rows that differ may still need more,
   and names a smaller budget beside it with the pairs that one answers. The
   same runs are refused.
+- `turbo` answers a Parquet file against a CSV one of long rows under a budget
+  (`--memory`) that holds the pair. A CSV file's key index is planned from a
+  sample of its rows, and beside a Parquet file it was given that plan and none
+  of what the budget had left: where the sample gave too few rows the pair was
+  refused under every budget, each refusal naming a megabyte or so more. The
+  first budget named now holds as many rows as so short a sample is likely to
+  miss, and where a file has more still, the second answers; two CSV files with
+  more rows than their samples gave are told that budget at once too, where
+  they could be refused four times.
 - A directory, a pattern or a Delta table of so many files that their list
   does not fit in the memory the process may use is refused with a message that
   says so, where the run was aborted.

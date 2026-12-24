@@ -1891,6 +1891,7 @@ mod tests {
                 budget: need.held + (1 << 20),
                 least: 0,
                 flag: true,
+                shared: None,
             };
             match reader.project(&wanted, 1, usize::MAX, Some(&room)) {
                 Ok(_) => assert!(held <= need.held, "{}: {held} held", path.display()),

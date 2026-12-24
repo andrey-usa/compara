@@ -97,7 +97,9 @@ file in flight is refused before a page is decoded, with the budget that
 would do; the budget left over sets how many columns are decoded at once.
 A Parquet file against a text one is refused only a budget under what its
 decode holds for certain (a word per cell, and the text of pages that give
-its length), and stopped only once its decode holds more than the budget.
+its length), and stopped only once its decode holds more than the budget, or
+once the text file is found to have more rows than a sample of it gave and
+their index needs more than the budget has left.
 
 Under every engine, a stated budget also counts the rows a report (`-o`) and
 an export (`--export-dir`) hold, which are known only once the inputs are

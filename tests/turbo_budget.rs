@@ -6,6 +6,11 @@
 //! files' columns, were in no count: 200,000 repeated keys a side were
 //! answered at 73 MB under a budget of 33, and 20,000 columns at 14 MB under
 //! one of 5.
+//!
+//! A text file's key index is planned from a sample of its rows. Beside a
+//! Parquet file it was given that plan and nothing of what the budget had
+//! left, so a file with more rows than the sample gave was refused under every
+//! budget, each time naming a larger one.
 #![cfg(target_os = "linux")]
 
 use std::path::PathBuf;
@@ -244,4 +249,92 @@ fn a_wide_table_holds_the_budget_it_answers_under() {
         "answered over budget:\n{}",
         over.join("\n")
     );
+}
+
+/// `rows` as CSV at `path`, and as Parquet, plain pages, beside it.
+fn both_formats(path: &str, rows: &[(usize, String)], last: char) -> [String; 2] {
+    use compara::gendata::parquet::{Compression, Writer};
+    let paths = ["csv", "parquet"].map(|format| format!("{path}.{format}"));
+    let mut text = String::from("id,t,v\n");
+    let names = ["id", "t", "v"];
+    let mut parquet = Writer::create(paths[1].as_ref(), &names, Compression::None, 1 << 20)
+        .expect("a writer")
+        .with_dictionary_limit(0);
+    for (id, t) in rows {
+        let (id, v) = (
+            id.to_string(),
+            if id % 100 == 3 { last } else { 'v' }.to_string(),
+        );
+        text.push_str(&format!("{id},{t},{v}\n"));
+        let row = [id.as_str(), t, v.as_str()];
+        parquet.write_row(row.into_iter()).expect("a row");
+    }
+    parquet.finish().expect("the footer");
+    std::fs::write(&paths[0], text).expect("a fixture");
+    paths
+}
+
+/// A Parquet file against a text one with more rows than a sample gives,
+/// either one first. Of rows of exponential length, few of them in the
+/// sample's windows, the first budget named answers; of a file laid out to
+/// hide its rows from the windows, the second.
+#[test]
+fn a_parquet_file_against_more_text_rows_than_sampled_answers_at_a_named_budget() {
+    let scratch = Scratch::new("sampled");
+    // The sample reads 32 windows of 64 KB, evenly spread.
+    let (count, window) = (32, 64 << 10);
+    let mut seed = 5u64;
+    let mut long = || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let part = ((seed >> 33) + 1) as f64 / (1u64 << 31) as f64;
+        20 + (-part.ln() * 100_000.0) as usize
+    };
+    let long: Vec<_> = (0..100).map(|id| (id, "x".repeat(long()))).collect();
+    let size = 4_000_000;
+    let step = (size - window) / (count - 1);
+    let (mut hidden, mut at) = (Vec::new(), 0);
+    while at < size {
+        // A row over each window, and short ones up to the next.
+        let left = step - at % step;
+        let row = if at == 0 || left < 4_000 {
+            left % step + window + 2_000
+        } else {
+            1
+        };
+        let id = hidden.len();
+        hidden.push((id, "x".repeat(row)));
+        at += row + id.to_string().len() + 4;
+    }
+    let mut wrong = Vec::new();
+    for (name, rows, most) in [("long", long, 1), ("hidden", hidden, 2)] {
+        let [a, b] = ['a', 'b']
+            .map(|last| both_formats(&scratch.path(&format!("{name}-{last}")), &rows, last));
+        for pair in [[a[1].clone(), b[0].clone()], [a[0].clone(), b[1].clone()]] {
+            for threads in ["1", "4", "16"] {
+                let case = format!("{} {}, t{threads}", pair[0], pair[1]);
+                let mut budgets = vec![1];
+                let mut refused = String::new();
+                while budgets.len() <= 5 {
+                    let memory = format!("{}M", budgets[budgets.len() - 1]);
+                    let args = ["--threads", threads, "--memory", &memory].map(String::from);
+                    let (code, said, held) = watched(compare(&pair, &args, None));
+                    if code != 2 {
+                        assert_eq!(code, 1, "{case} at {memory}: {said}");
+                        if held > budgets[budgets.len() - 1] * 1024 {
+                            wrong.push(format!("{case}: --memory {memory} held {held} KB"));
+                        }
+                        break;
+                    }
+                    budgets.push(named(&said).unwrap_or_else(|| panic!("{case}: {said}")));
+                    refused = said;
+                }
+                if budgets.len() - 1 > most {
+                    wrong.push(format!(
+                        "{case}: refused at {budgets:?} MB, last: {refused}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

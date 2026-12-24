@@ -7337,7 +7337,7 @@ struct Plan {
     /// Per file, A then B: what its decode may hold, under a stated budget.
     rooms: [Option<Room>; 2],
     /// Per file, A then B: what a text file's key index may hold, under a
-    /// stated budget, beside a Parquet file ([`TextRoom`]).
+    /// stated budget ([`TextRoom`]).
     texts: [Option<TextRoom>; 2],
     /// What both files' repeated keys may hold while they are indexed, under
     /// a stated budget ([`DupRoom`]).
@@ -7356,20 +7356,21 @@ pub(super) struct Room {
     least: u64,
     /// The budget came from `--memory`, not `COMPARA_MEMORY`.
     flag: bool,
+    /// Beside a text file, what its index takes past its plan ([`Shared`]).
+    shared: Option<Arc<Shared>>,
 }
 
 impl Room {
     /// Refuses a decode `holding` more than was planned for it.
     pub(super) fn check(&self, path: &str, holding: u64) -> Result<()> {
-        if holding <= self.most {
+        let index = self.shared.as_ref().map_or(0, |s| s.decoded(holding));
+        let most = self.most.saturating_sub(index);
+        if holding <= most {
             return Ok(());
         }
-        let least = self
-            .budget
-            .saturating_add(holding - self.most)
-            .max(self.least);
+        let least = self.budget.saturating_add(holding - most).max(self.least);
         let human = crate::source::human;
-        let said = if self.most >= self.budget {
+        let said = if most >= self.budget {
             // The whole budget was this decode's: it alone is past it.
             format!(
                 "{path}: its decoded columns took {}, more than the {} budget",
@@ -7382,7 +7383,7 @@ impl Room {
                 "{path}: its decoded columns took {}, more than the {} of the {} budget left \
                  beside both files' key indexes",
                 human(holding),
-                human(self.most),
+                human(most),
                 human(self.budget)
             )
         } else {
@@ -7390,7 +7391,7 @@ impl Room {
                 "{path}: its decoded columns took {}, more than the {} of the {} budget \
                  planned for them (this file's pages decode to more than their size)",
                 human(holding),
-                human(self.most),
+                human(most),
                 human(self.budget)
             )
         };
@@ -7398,37 +7399,144 @@ impl Room {
     }
 }
 
-/// What a text file's key index was planned to hold beside a Parquet file
-/// under a stated budget: its rows are estimated from a sample before it is
-/// read ([`text_rows_planned`]), and counted once its sweep has found them,
-/// before the index takes its memory ([`TextRoom::check`]).
+/// What a Parquet file's decode and the key index of the text file beside it
+/// took of what a stated budget leaves the two. Each says what it takes, then
+/// reads what the other took, so whichever is second sees both, and a pair is
+/// refused or not the same on every run.
+#[derive(Default)]
+struct Shared {
+    /// The most the decode held at a check ([`Room::check`]).
+    decoded: AtomicU64,
+    /// What the index takes past its plan ([`TextRoom::check`]).
+    index: AtomicU64,
+}
+
+impl Shared {
+    /// Counts a decode `holding`, and answers what the index took.
+    fn decoded(&self, holding: u64) -> u64 {
+        self.decoded.fetch_max(holding, Ordering::SeqCst);
+        self.index.load(Ordering::SeqCst)
+    }
+
+    /// Counts an index `more` than planned, and answers the most decoded.
+    fn indexed(&self, more: u64) -> u64 {
+        self.index.store(more, Ordering::SeqCst);
+        self.decoded.load(Ordering::SeqCst)
+    }
+}
+
+/// What a text file's key index may take past its plan, of what a budget has
+/// over the least the pair is planned to need: all of it up to `first`, and
+/// half of what is over `first` and `then`. A larger budget never gives it
+/// less, but where one gives each thread an arena of its own, which
+/// [`Spare::budget`] weighs.
+#[derive(Clone, Copy, Debug)]
+struct Spare {
+    /// The least the pair is planned to need, but for its threads.
+    from: u64,
+    first: u64,
+    then: u64,
+    /// The threads counted, and the estimate their arenas are chosen by
+    /// ([`crate::memory::thread_need_planned`]).
+    threads: u64,
+    plan: u64,
+}
+
+impl Spare {
+    fn threads(&self, budget: u64) -> u64 {
+        crate::memory::thread_need_planned(budget, self.plan).saturating_mul(self.threads)
+    }
+
+    /// What the index may take past its plan under `budget`.
+    fn share(&self, budget: u64) -> u64 {
+        let needs = self.from.saturating_add(self.threads(budget));
+        let spare = budget.saturating_sub(needs);
+        let more = spare.saturating_sub(self.first.saturating_add(self.then));
+        spare.min(self.first).saturating_add(more / 2)
+    }
+
+    /// The least budget whose share is `more`, in whole megabytes: with an
+    /// arena shared by every thread, or where a budget that large gives each
+    /// its own, with those.
+    fn budget(&self, more: u64) -> u64 {
+        let spare = match more.checked_sub(self.first) {
+            None | Some(0) => more,
+            Some(past) => self
+                .first
+                .saturating_add(self.then)
+                .saturating_add(past.saturating_mul(2)),
+        };
+        let at = |budget: u64| {
+            let needs = self.from.saturating_add(self.threads(budget));
+            needs
+                .saturating_add(spare)
+                .checked_next_multiple_of(1 << 20)
+                .unwrap_or(u64::MAX)
+        };
+        let shared = at(0);
+        if self.share(shared) >= more {
+            shared
+        } else {
+            at(u64::MAX)
+        }
+    }
+}
+
+/// What a text file's key index may hold under a stated budget: its rows are
+/// estimated from a sample before it is read ([`text_rows_planned`]), and
+/// counted once its sweep has found them, before the index takes its memory
+/// ([`TextRoom::check`]).
 struct TextRoom {
-    most: u64,
+    planned: u64,
+    spare: Spare,
     budget: u64,
     flag: bool,
+    /// Beside a Parquet file, what its decode may hold with what the index
+    /// takes past its plan ([`Room`]), and what the two took of it.
+    decode: Option<(u64, Arc<Shared>)>,
 }
 
 impl TextRoom {
-    /// Refuses a text file of `rows` rows whose key index needs more than
-    /// was planned for it.
+    /// Refuses a text file of `rows` rows whose key index needs more than its
+    /// plan and its share of what the budget has left.
     fn check(&self, path: &str, rows: usize, width: u8) -> Result<()> {
         let need = index_bytes(rows as u64, width);
-        if need <= self.most {
+        let more = need.saturating_sub(self.planned);
+        if more == 0 {
+            return Ok(());
+        }
+        let share = self.spare.share(self.budget);
+        // What the two hold over what is theirs, where a decode outgrew its
+        // bound. An index refused for its own share is not counted: a decode
+        // that saw it was refused too, naming a budget too small for it, on
+        // the runs where the index came first.
+        let taken = self.decode.as_ref().filter(|_| more <= share);
+        let over = taken.map_or(0, |(most, shared)| {
+            shared
+                .indexed(more)
+                .saturating_add(more)
+                .saturating_sub(*most)
+        });
+        if more <= share && over == 0 {
             return Ok(());
         }
         let human = crate::source::human;
+        let most = self
+            .planned
+            .saturating_add(share.min(more - over.min(more)));
+        let least = self
+            .spare
+            .budget(more)
+            .max(self.budget.saturating_add(over.max(1)));
         Err(Error::input(format!(
             "{path}: the key index of its {} rows needs {}, more than the {} of the {} budget \
              planned for it (its rows were estimated from a sample of the file)",
             grouped(rows as u64),
             human(need),
-            human(self.most),
+            human(most),
             human(self.budget)
         ))
-        .with_hint(budget_hint(
-            self.budget.saturating_add(need - self.most),
-            self.flag,
-        )))
+        .with_hint(budget_hint(least, self.flag)))
     }
 }
 
@@ -7460,6 +7568,24 @@ fn text_rows_planned(input: &Input, windows: usize, size: usize) -> Option<u64> 
         }),
         Input::Parquet { .. } => None,
     }
+}
+
+/// The most rows a file planned for `rows` of them ([`text_rows_planned`]) is
+/// likely to have: with few rows in the windows, as where they are long, the
+/// count of them is off by its square root and more, so three of those over
+/// it, and three rows where none was seen.
+fn text_rows_likely(input: &Input, rows: u64, windows: usize, size: usize) -> u64 {
+    let Input::Text { slab, objects, .. } = input else {
+        return rows;
+    };
+    let (len, read) = (slab.data().len() as u64, (windows * size) as u64);
+    if *objects > 0 || len <= read {
+        return rows;
+    }
+    // The rows of the file for each one seen.
+    let each = len.div_ceil(read);
+    let off = rows.saturating_mul(each).isqrt().saturating_add(each);
+    rows.max((rows - rows / 17).saturating_add(off.saturating_mul(3)))
 }
 
 /// What the names of the files' columns hold, counted from the names.
@@ -7528,7 +7654,8 @@ fn opening_held(inputs: [&Input; 2]) -> u64 {
 /// the decode's bound needs ([`parquet::Need::held`]), which a typed column
 /// can need, so that budget answers. Run, the decode may hold what the rest
 /// leaves, checked as it goes ([`Room`]), and the text file's index what was
-/// planned for it, checked once its rows are counted ([`TextRoom`]).
+/// planned for it and a share of what the budget has over the decode's bound
+/// ([`Spare`]), checked once its rows are counted ([`TextRoom`]).
 fn plan_parquet(
     inputs: [&Input; 2],
     wanted: &[&String],
@@ -7623,6 +7750,7 @@ fn plan_parquet(
             budget,
             least: 0,
             flag,
+            shared: None,
         })
     });
     Ok(plan)
@@ -7796,14 +7924,17 @@ fn plan_one_sided(
             "a one-sided Parquet plan without its Parquet file",
         ));
     };
+    // The text file's index as planned, and as large as it is likely to be.
     let texts = inputs.map(|input| {
         let Input::Text { slab, .. } = input else {
             return None;
         };
         let rows = text_rows_planned(input, LINE_WINDOWS, LINE_WINDOW)?;
-        Some(index_bytes(rows, Offsets::width(slab.data().len() as u64)))
+        let likely = text_rows_likely(input, rows, LINE_WINDOWS, LINE_WINDOW);
+        let width = Offsets::width(slab.data().len() as u64);
+        Some((index_bytes(rows, width), index_bytes(likely, width)))
     });
-    let text = texts.iter().flatten().sum::<u64>();
+    let (text, likely) = texts.iter().flatten().next().copied().unwrap_or_default();
     // What the run holds beside the Parquet file's decoded values: the
     // program's own, both key indexes, the columns' names.
     let beside = [room::PROGRAM, index, text, names]
@@ -7826,6 +7957,30 @@ fn plan_one_sided(
     let threads = crate::memory::thread_need_planned(budget, plan).saturating_mul(count as u64);
     let floor = certain(1).saturating_add(threads);
     let named = bound(1).saturating_add(threads);
+    // The most columns decoded at once: the threads, or the columns there are.
+    let mut columns = 0;
+    for input in inputs {
+        if let Input::Parquet { header, .. } = input {
+            columns = crate::columns::places(header, wanted.iter().copied())?
+                .iter()
+                .flatten()
+                .count();
+        }
+    }
+    let all = columns.min(per_file).max(1) as u64;
+    // What the budget has over the decode's bound goes to the text file's
+    // index first, up to as much again as its plan: its sample may be short,
+    // and with nothing over the plan such a file was refused under every
+    // budget. Then to the columns decoded at once, up to all of them, and what
+    // is left to the index and the repeated keys, half each.
+    let spare = Spare {
+        from: bound(1),
+        first: text,
+        then: need.per_column.saturating_mul(all - 1),
+        threads: count as u64,
+        plan,
+    };
+    let least = spare.budget(likely.saturating_sub(text));
     if floor > budget {
         // As for two Parquet files: the rows a report and an export hold
         // ([`unread_rows`]), beside what the run holds joined.
@@ -7835,7 +7990,7 @@ fn plan_one_sided(
             plan,
             ..Default::default()
         };
-        let (least, smaller) = joined_budgets(named, base, unread, opt);
+        let (least, smaller) = joined_budgets(least, base, unread, opt);
         let what = lists_named(opt);
         return Err(Error::new(format!(
             "comparing these files with the turbo engine needs about {} MB here (the Parquet \
@@ -7849,25 +8004,38 @@ fn plan_one_sided(
     let lanes = match (budget.checked_sub(named), need.per_column) {
         // Under the decode's bound: a column at a time.
         (None, _) => 1,
-        (Some(_), 0) => per_file as u64,
-        (Some(spare), per) => 1 + spare / per,
+        (Some(_), 0) => all,
+        (Some(over), per) => 1 + over.saturating_sub(text) / per,
     }
-    .clamp(1, per_file.max(1) as u64);
-    // The decode may hold what the rest leaves; the text file's index what
-    // was planned for it.
+    .clamp(1, all);
+    // The decode may hold what the rest leaves, the text file's index what was
+    // planned for it, and past that what the decode does not take.
     let most = budget.saturating_sub(beside.saturating_add(threads));
+    let shared = Arc::new(Shared::default());
+    let held = bound(lanes)
+        .saturating_add(threads)
+        .saturating_add(spare.share(budget));
     Ok(Plan {
         lanes: lanes as usize,
         rooms: needs.map(|n| {
             n.map(|_| Room {
                 most,
                 budget,
-                least: bound(lanes).saturating_add(threads),
+                least: least.max(bound(lanes).saturating_add(threads)),
                 flag,
+                shared: Some(shared.clone()),
             })
         }),
-        texts: texts.map(|t| t.map(|most| TextRoom { most, budget, flag })),
-        dups: Some(budget.saturating_sub(named)),
+        texts: texts.map(|t| {
+            t.map(|(planned, _)| TextRoom {
+                planned,
+                spare,
+                budget,
+                flag,
+                decode: Some((most, shared.clone())),
+            })
+        }),
+        dups: Some(budget.saturating_sub(held)),
     })
 }
 
@@ -7980,13 +8148,23 @@ fn plan_text(
     let need = room::ReportRoom::floor(opt, base, others, kept, &what, unread)?;
     // Each index may take what was planned for it and half of what the
     // budget has left.
-    let spare = budget.saturating_sub(need) / 2;
+    let spare = Spare {
+        from: need.saturating_sub(
+            crate::memory::thread_need_planned(budget, base.plan).saturating_mul(others),
+        ),
+        first: 0,
+        then: 0,
+        threads: others,
+        plan: base.plan,
+    };
     let flag = opt.memory.is_some();
     let texts = planned.map(|p| {
-        p.map(|index| TextRoom {
-            most: index.saturating_add(spare),
+        p.map(|planned| TextRoom {
+            planned,
+            spare,
             budget,
             flag,
+            decode: None,
         })
     });
     // The repeated keys may take that, and the room the lists start in: no
@@ -9768,5 +9946,79 @@ mod reckoned_tests {
             (text * 9 / 10..text * 3 / 2).contains(&reckoned),
             "{reckoned} reckoned, {text} decoded"
         );
+    }
+
+    /// A refusal's budget gives a text file's index what it asked for, a
+    /// megabyte less does not, and a larger one never gives it less.
+    #[test]
+    fn a_budget_named_for_an_index_gives_it_that() {
+        for threads in [0, 1, 16] {
+            for (from, first, then) in [(5, 0, 0), (300, 2, 0), (300, 2, 400), (40, 9, 24)] {
+                let spare = Spare {
+                    from: (from << 20) + 12_345,
+                    first: first << 20,
+                    then: then << 20,
+                    threads,
+                    // Every budget here gives each thread an arena, or none does.
+                    plan: if from == 40 { u64::MAX } else { 0 },
+                };
+                for more in [1, 1_700, 1 << 20, (2 << 20) + 1, 50 << 20] {
+                    let named = spare.budget(more);
+                    assert!(spare.share(named) >= more, "{spare:?} {more} {named}");
+                    assert!(spare.share(named - (1 << 20)) < more, "{spare:?} {more}");
+                }
+                let shares = (0..900).map(|mb| spare.share(mb << 20));
+                assert!(shares.is_sorted(), "{spare:?}");
+            }
+        }
+    }
+
+    /// A Parquet file's decode and the index of the text file beside it are
+    /// refused together what a budget leaves the two, whichever is counted
+    /// first.
+    #[test]
+    fn a_decode_and_an_index_share_what_is_left() {
+        // Rows that need `more` than an index planned for none.
+        let rows = 10_000;
+        let more = index_bytes(rows as u64, 4) - index_bytes(0, 4);
+        let budget = 100 << 20;
+        let made = |shared: Arc<Shared>| {
+            let room = Room {
+                most: (50 << 20) + more,
+                budget,
+                least: 1,
+                flag: true,
+                shared: Some(shared.clone()),
+            };
+            let text = TextRoom {
+                planned: index_bytes(0, 4),
+                spare: Spare {
+                    from: 0,
+                    first: more,
+                    then: 0,
+                    threads: 0,
+                    plan: 0,
+                },
+                budget,
+                flag: true,
+                decode: Some((room.most, shared)),
+            };
+            (room, text)
+        };
+        for (decoded, fits) in [(50 << 20, true), ((50 << 20) + 1, false)] {
+            for text_first in [false, true] {
+                let (room, text) = made(Arc::new(Shared::default()));
+                let index = || text.check("b.csv", rows, 4).is_ok();
+                let before = !text_first || index();
+                let decode = room.check("a.parquet", decoded).is_ok();
+                let both = before && decode && (text_first || index());
+                assert_eq!(both, fits, "{decoded}, text first {text_first}");
+                // An index past its share is refused alone.
+                let (room, mut text) = made(Arc::new(Shared::default()));
+                (text.spare.first, text.spare.then) = (more - 1, budget);
+                assert!(text.check("b.csv", rows, 4).is_err());
+                assert!(room.check("a.parquet", room.most).is_ok());
+            }
+        }
     }
 }
