@@ -2540,6 +2540,10 @@ mod tests {
 
     /// A name is looked up by the bytes it is shown as, not copied.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "safe code only: the native run covers it, and it takes minutes here"
+    )]
     fn a_name_reads_as_the_column_is_called() {
         let mut state = 7u32;
         for len in (0..12).cycle().take(4_000) {
@@ -2561,6 +2565,10 @@ mod tests {
     /// A decimal of more bytes than an `i128` has: as the `i128` reads where it
     /// holds the value, the widest ones, and those that are too wide.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "safe code only: the native run covers it, and it outlasts the night's run here"
+    )]
     fn a_wide_decimal_is_written_whole() {
         let wide = |bytes: &[u8], scale| text(|o| write_wide_decimal(o, bytes, scale).unwrap());
         let mut state = 9u64;
@@ -2714,8 +2722,9 @@ mod tests {
         // The upper one where it is the even one.
         assert_eq!(single(1_721_133.75), "1721133.8");
         // As a power of two is, whose even digit reads back as the float under it.
-        assert_eq!(double(2f64.powi(-24)), "5.960464477539063e-8");
-        assert_eq!(double(-2f64.powi(-24)), "-5.960464477539063e-8");
+        let power = 1.0 / f64::from(1 << 24);
+        assert_eq!(double(power), "5.960464477539063e-8");
+        assert_eq!(double(-power), "-5.960464477539063e-8");
         // An odd last digit that is the nearest one stays.
         assert_eq!(single(324.328_16), "324.32816");
         assert_eq!(double(0.3), "0.3");
@@ -2726,13 +2735,15 @@ mod tests {
     /// by, and none written longer than its column counts.
     #[test]
     fn a_half_precision_float_is_the_number_its_bits_are() {
-        for bits in 0..=u16::MAX {
+        // Not `powi`, which no platform has to get right to the last bit.
+        let two_to = |n: i32| f64::from_bits(((1023 + n) as u64) << 52);
+        for bits in (0..=u16::MAX).step_by(if cfg!(miri) { 251 } else { 1 }) {
             let (exponent, fraction) = (i32::from(bits >> 10 & 31), f64::from(bits & 1023));
             let magnitude = match exponent {
-                0 => fraction * 2f64.powi(-24),
+                0 => fraction * two_to(-24),
                 31 if fraction == 0.0 => f64::INFINITY,
                 31 => f64::NAN,
-                _ => (1024.0 + fraction) * 2f64.powi(exponent - 25),
+                _ => (1024.0 + fraction) * two_to(exponent - 25),
             };
             let want = if bits >> 15 == 1 {
                 -magnitude
@@ -3002,6 +3013,10 @@ mod tests {
     /// A budget may leave more than the process can have (`ulimit -d`, a
     /// container): the text may still fit, so the arena grows as it fills.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri stops at an allocation this large instead of failing it"
+    )]
     fn room_ahead_of_text_that_is_not_to_be_had_is_done_without() {
         let room = super::super::Room {
             most: u64::MAX,

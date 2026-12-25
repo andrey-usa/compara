@@ -4097,6 +4097,10 @@ mod tests {
     /// The table and the mask a struct's fields are held to, against a search
     /// of the lists they are made from.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "safe code only: the native run covers it, and it outlasts the night's run here"
+    )]
     fn a_field_is_held_as_a_search_of_the_list_holds_it() {
         fn meet(f: &Fields, seen: &mut u32, id: i16, ty: u8) -> std::result::Result<(), String> {
             let Some(&(_, want, name)) = f.known.iter().find(|k| k.0 == id) else {
