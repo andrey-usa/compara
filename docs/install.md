@@ -5,7 +5,7 @@
 <!-- run -->
 ```console
 $ compara --version
-compara 0.10.0
+compara 0.11.0
 ```
 
 Next: [your first comparison](tutorial.md), about three minutes long.

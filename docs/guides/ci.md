@@ -21,7 +21,7 @@ This is a good check for a program that writes a file: keep one correct result i
 | `args` | Any other option of `compara compare` |
 | `report` | Where to write the report, such as `out/diff.html` |
 | `fail-on-differences` | `false` only tells you about differences. The step passes |
-| `version` | The release to use, such as `0.10.0`. The newest one if you leave it out |
+| `version` | The release to use, such as `0.11.0`. The newest one if you leave it out |
 
 ## Use the numbers in a later step
 
