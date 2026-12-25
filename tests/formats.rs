@@ -402,6 +402,18 @@ fn uuids_and_half_precision_floats_read_as_their_text() {
     );
 }
 
+/// A float halfway between its two shortest spellings was written with the upper
+/// one, and every other writer takes the even one: equal cells were changes, and
+/// a key of floats did not match.
+#[test]
+fn a_float_halfway_between_two_spellings_equals_its_text() {
+    for key in ["id", "single", "double"] {
+        let mut opt = options(&[key]);
+        let same = run(&fixture("ties.parquet"), &fixture("ties.csv"), &mut opt).counts;
+        assert_eq!((same.matched, same.changed), (60, 0), "by {key}");
+    }
+}
+
 /// A file with quoted newlines and doubled quotes, big enough that the engine
 /// splits it into chunks.
 ///

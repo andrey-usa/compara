@@ -24,6 +24,7 @@ import datetime as dt
 import decimal
 import json
 import os
+import random
 import struct
 import sys
 import uuid
@@ -151,19 +152,20 @@ def uuid_sides():
     return a, b
 
 
-def shortest(value):
+def shortest(value, text=None):
     """A float as the ports render it: the shortest digits that read back the
     same, laid out the way JavaScript's number-to-string does it.
 
     The rule has to be stated somewhere, because "the shortest round trip" does
     not say whether 1e-10 is written out in full. Every port implements this one,
-    so a float column compares equal across all of them.
+    so a float column compares equal across all of them. `text` is a spelling
+    to take the digits from in place of Python's own.
     """
     if value != value or value in (float("inf"), float("-inf")):
         return {float("inf"): "Infinity", float("-inf"): "-Infinity"}.get(value, "NaN")
     if value == 0:
         return "0"
-    text = repr(abs(value))
+    text = text.lstrip("-") if text else repr(abs(value))
     if "e" in text:
         digits, exponent = text.split("e")
         exponent = int(exponent)
@@ -392,10 +394,10 @@ def main(argv):
               1e-3, 2049.0, float("nan"), float("inf"), float("-inf"), None]
     halves = [None if v is None else struct.unpack("<e", struct.pack("<e", v))[0] for v in halves]
 
-    def single(v):
-        """The shortest digits that read back as the same 32-bit float."""
-        near = (float(f"{v:.{n}g}") for n in range(1, 10))
-        return shortest(next((d for d in near if struct.pack("<f", d) == struct.pack("<f", v)), v))
+    def spelled(values, kind):
+        """The text of floats of a type, by the digits pyarrow writes."""
+        texts = pa.array(values, kind).cast(pa.string()).to_pylist()
+        return [None if v is None else shortest(v, t) for v, t in zip(values, texts)]
 
     table = pa.table({"id": [f"h{i}" for i in range(len(halves))],
                       "half": pa.array(halves, pa.float16()),
@@ -405,8 +407,26 @@ def main(argv):
           column_encoding={"id": "DELTA_BYTE_ARRAY", "half": "DELTA_BYTE_ARRAY"})
     write_csv(record(os.path.join(out_dir, "half.csv")),
               {"id": table["id"].to_pylist(),
-               "half": [None if v is None else single(v) for v in halves],
-               "single": [None if v is None else single(v) for v in halves]})
+               "half": spelled(halves, pa.float32()),
+               "single": spelled(halves, pa.float32())})
+
+    # Floats halfway between their two shortest spellings: the exact number has
+    # one digit more than they do. Every writer takes the even one of the two.
+    def ties(kind, bits, count=60):
+        some = random.Random(bits)
+        values = [some.choice((1, -1)) * (some.getrandbits(bits) | 1) * 2.0**-some.randint(2, 30)
+                  for _ in range(20000)]
+        digits = lambda text: len(text.lower().split("e")[0].replace(".", "").strip("-0"))
+        both = zip(values, spelled(values, kind))
+        return [v for v, t in both if digits(f"{decimal.Decimal(v):f}") == digits(t) + 1][:count]
+
+    halfway = {"single": ties(pa.float32(), 24), "double": ties(pa.float64(), 53)}
+    names = [f"t{i}" for i in range(60)]
+    write("ties.parquet", pa.table({"id": names, "single": pa.array(halfway["single"], pa.float32()),
+                                    "double": pa.array(halfway["double"], pa.float64())}))
+    write_csv(record(os.path.join(out_dir, "ties.csv")),
+              {"id": names, "single": spelled(halfway["single"], pa.float32()),
+               "double": spelled(halfway["double"], pa.float64())})
 
     # A pair stored as words: every word-sized type the columnar path keeps as
     # one integer per row, with nulls, both zeros, NaN and infinities, and drift

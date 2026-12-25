@@ -28,8 +28,10 @@
 //! that way.
 
 use std::borrow::Cow;
+use std::fmt::LowerExp;
 use std::ops::Range;
 use std::path::Path;
+use std::str::FromStr;
 
 use super::codec::{Codec, decompress};
 use super::encoding::{Hybrid, bit_width, delta_binary_packed};
@@ -267,8 +269,8 @@ impl ValueKind {
                 }
             }
             Physical::Int64 | Physical::FixedLen => write_number(out, raw as i64, self.render),
-            Physical::Float => write_f32(out, f32::from_bits(raw as u32)),
-            Physical::Double => write_f64(out, f64::from_bits(raw)),
+            Physical::Float => write_float(out, f32::from_bits(raw as u32)),
+            Physical::Double => write_float(out, f64::from_bits(raw)),
             Physical::Int96 | Physical::ByteArray => {}
         }
     }
@@ -1932,7 +1934,7 @@ fn plain(
                 at += 4;
                 let v = f32::from_le_bytes(bytes.try_into().expect("four bytes"));
                 scratch.clear();
-                write_f32(scratch, v);
+                write_float(scratch, v);
                 out.push(push_bytes(arena, scratch)?);
             }
             Physical::Double => {
@@ -1940,7 +1942,7 @@ fn plain(
                 at += 8;
                 let v = f64::from_le_bytes(bytes.try_into().expect("eight bytes"));
                 scratch.clear();
-                write_f64(scratch, v);
+                write_float(scratch, v);
                 out.push(push_bytes(arena, scratch)?);
             }
         }
@@ -2052,7 +2054,7 @@ fn push_rendered(
         }
         Render::Float => {
             scratch.clear();
-            write_f32(scratch, half(*exactly(bytes)?));
+            write_float(scratch, half(*exactly(bytes)?));
             push_bytes(arena, scratch)
         }
         _ => push_bytes(arena, bytes),
@@ -2125,35 +2127,44 @@ fn itoa(value: i64) -> Vec<u8> {
 /// two ports that answer that differently would report a column as changed when
 /// it is not. So the layout is stated: plain decimal while the exponent is
 /// between -6 and 21, scientific outside it. Every port implements this one rule.
-fn write_float(
-    out: &mut Vec<u8>,
-    negative: bool,
-    zero: bool,
-    nan: bool,
-    infinite: bool,
-    sci: &str,
-) {
-    if nan {
+///
+/// An `f32` is written from its own digits rather than from the `f64` it widens
+/// to, whose shortest ones are others: 0.1f32 would print as
+/// 0.10000000149011612.
+fn write_float<F: Copy + Into<f64> + LowerExp + FromStr + PartialEq>(out: &mut Vec<u8>, v: F) {
+    let x: f64 = v.into();
+    if x.is_nan() {
         out.extend_from_slice(b"NaN");
         return;
     }
-    if infinite {
-        out.extend_from_slice(if negative { b"-Infinity" } else { b"Infinity" });
+    if x.is_infinite() {
+        out.extend_from_slice(if x < 0.0 { b"-Infinity" } else { b"Infinity" });
         return;
     }
-    if zero {
+    if x == 0.0 {
         out.push(b'0');
         return;
     }
     // `{:e}` gives the shortest digits as `d.ddde±X`, so the value is those
     // digits with the point after position `n`.
-    let (mantissa, exponent) = sci.split_once('e').unwrap_or((sci, "0"));
-    let digits: String = mantissa.chars().filter(|c| c.is_ascii_digit()).collect();
-    let digits = digits.trim_end_matches('0');
-    let digits = if digits.is_empty() { "0" } else { digits };
+    let sci = format!("{v:e}");
+    let (mantissa, exponent) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let mut digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
     let k = digits.len() as i32;
     let n = exponent.parse::<i32>().unwrap_or(0) + 1;
-    if negative {
+    // Halfway between two last digits it gives the upper one, and every other
+    // writer the even one, unless that does not read back: under a power of two
+    // the floats are closer.
+    if is_halfway(x, n - k) {
+        let last = digits.pop().unwrap_or('0');
+        let sign = if x < 0.0 { "-" } else { "" };
+        let even = char::from(last as u8 & !1);
+        let reads_back = format!("{sign}{digits}{even}e{}", n - k)
+            .parse()
+            .is_ok_and(|e: F| e == v);
+        digits.push(if reads_back { even } else { last });
+    }
+    if x < 0.0 {
         out.push(b'-');
     }
     if k <= n && n <= 21 {
@@ -2179,29 +2190,22 @@ fn write_float(
     }
 }
 
-fn write_f64(out: &mut Vec<u8>, v: f64) {
-    write_float(
-        out,
-        v.is_sign_negative() && v != 0.0,
-        v == 0.0,
-        v.is_nan(),
-        v.is_infinite(),
-        &format!("{:e}", v.abs()),
-    );
-}
-
-/// Formatted from the `f32` rather than from a widened `f64`, because the
-/// shortest digits that round-trip a `f32` are not the ones that round-trip the
-/// double it widens to: 0.1f32 would otherwise print as 0.10000000149011612.
-fn write_f32(out: &mut Vec<u8>, v: f32) {
-    write_float(
-        out,
-        v.is_sign_negative() && v != 0.0,
-        v == 0.0,
-        v.is_nan(),
-        v.is_infinite(),
-        &format!("{:e}", v.abs()),
-    );
+/// Whether `x`, whose shortest digits end at `10^q`, lies halfway between two
+/// multiples of `10^q`.
+///
+/// It is some odd number of `2^t`. An odd number of `2^(q-1)`, for a `q` under 0,
+/// is a number of `10^(q-1)` that ends in a five, so halfway; and no other is.
+/// With `q` at 0 or over, a tie would take floats further apart than the ones
+/// around it are.
+fn is_halfway(x: f64, q: i32) -> bool {
+    let bits = x.to_bits();
+    let (exponent, fraction) = ((bits >> 52 & 0x7FF) as i32, bits & ((1 << 52) - 1));
+    let whole = if exponent == 0 {
+        fraction
+    } else {
+        fraction | 1 << 52
+    };
+    q < 0 && exponent.max(1) - 1075 + whole.trailing_zeros() as i32 == q - 1
 }
 
 /// A half-precision float, which an `f32` holds whole. It is written as that
@@ -2570,7 +2574,7 @@ mod tests {
 
     #[test]
     fn floats_take_the_layout_every_port_agrees_on() {
-        let f = |v: f64| text(|o| write_f64(o, v));
+        let f = |v: f64| text(|o| write_float(o, v));
         assert_eq!(f(0.0), "0");
         assert_eq!(f(3.0), "3");
         assert_eq!(f(0.5), "0.5");
@@ -2581,7 +2585,33 @@ mod tests {
         assert_eq!(f(0.000001), "0.000001");
         assert_eq!(f(f64::NAN), "NaN");
         assert_eq!(f(f64::NEG_INFINITY), "-Infinity");
-        assert_eq!(text(|o| write_f32(o, 0.1f32)), "0.1");
+        assert_eq!(text(|o| write_float(o, 0.1f32)), "0.1");
+    }
+
+    /// The upper of two last digits as near was written, and a CSV of the same
+    /// numbers has the even one.
+    #[test]
+    fn a_float_halfway_between_two_spellings_takes_the_even_one() {
+        let single = |v: f64| text(|o| write_float(o, v as f32));
+        let double = |v: f64| text(|o| write_float(o, v));
+        assert_eq!(single(324.328_125), "324.32812");
+        assert_eq!(single(-2.457_031_25), "-2.4570312");
+        assert_eq!(single(1_721_133.25), "1721133.2");
+        assert_eq!(single(5.003_906_25), "5.0039062");
+        assert_eq!(double(-4_729_343_230_341.0 / 64.0), "-73895987974.07812");
+        assert_eq!(
+            double(-4_694_777_949_325_041.0 / 4.0),
+            "-1173694487331260.2"
+        );
+        // The upper one where it is the even one.
+        assert_eq!(single(1_721_133.75), "1721133.8");
+        // As a power of two is, whose even digit reads back as the float under it.
+        assert_eq!(double(2f64.powi(-24)), "5.960464477539063e-8");
+        assert_eq!(double(-2f64.powi(-24)), "-5.960464477539063e-8");
+        // An odd last digit that is the nearest one stays.
+        assert_eq!(single(324.328_16), "324.32816");
+        assert_eq!(double(0.3), "0.3");
+        assert_eq!(double(f64::from_bits(1)), "5e-324");
     }
 
     /// Every half-precision value against the arithmetic the format defines it
@@ -2607,7 +2637,7 @@ mod tests {
             } else {
                 assert_eq!(f64::from(got).to_bits(), want.to_bits(), "{bits:#x}");
             }
-            assert!(text(|o| write_f32(o, got)).len() <= 24, "{bits:#x}");
+            assert!(text(|o| write_float(o, got)).len() <= 24, "{bits:#x}");
         }
     }
 

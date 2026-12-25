@@ -41,6 +41,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A float in a Parquet file that lies halfway between its two shortest
+  spellings is written with the even one, as pyarrow, Polars, Python and
+  JavaScript write it. A FLOAT of 324.328125 read as `324.32813` where they have
+  `324.32812`, so against a CSV or a JSON file of the same table equal cells
+  were reported as changed, and a float key did not match.
 - UUID columns in Parquet files read as their text
   (`01234567-89ab-cdef-fedc-ba9876543210`), as DuckDB, Polars and pyarrow write
   it, and half-precision floats (FLOAT16) as numbers. Both were read as the
