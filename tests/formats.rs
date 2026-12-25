@@ -326,6 +326,35 @@ fn typed_columns_render_as_the_csv_of_the_same_data() {
     assert_eq!(result.counts.matched, 8);
 }
 
+/// A decimal of more than 38 digits is stored in more than 16 bytes, and was
+/// read as the first 16: values that differ after them were the same, in a
+/// comparison and in a key. An unsigned number of 2^63 and more was read as a
+/// negative one.
+#[test]
+fn the_widest_decimals_and_unsigned_numbers_are_read_whole() {
+    let text = fs::read_to_string(fixture("wide.csv")).expect("the fixture");
+    let last = text.replace("123456.7890123456", "123456.7890123457");
+    let other = std::env::temp_dir().join(format!("compara-wide-{}.csv", std::process::id()));
+    fs::write(&other, last).expect("a temp file");
+    for name in ["wide.parquet", "wide_delta.parquet"] {
+        for key in ["id", "wide", "unsigned"] {
+            let to = |b: &Path| run(&fixture(name), b, &mut options(&[key])).counts;
+            let same = to(&fixture("wide.csv"));
+            assert_eq!((same.matched, same.changed), (14, 0), "{name} by {key}");
+            assert_eq!(
+                (same.a_dup_keys, same.b_dup_keys),
+                (0, 0),
+                "{name} by {key}"
+            );
+        }
+        let changed = run(&fixture(name), &other, &mut options(&["id"]))
+            .counts
+            .changed;
+        assert_eq!(changed, 2, "{name}");
+    }
+    let _ = fs::remove_file(&other);
+}
+
 /// A file with quoted newlines and doubled quotes, big enough that the engine
 /// splits it into chunks.
 ///

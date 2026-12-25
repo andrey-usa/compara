@@ -816,7 +816,8 @@ fn widest(info: &ColumnInfo) -> Option<u64> {
             let digits = match info.physical {
                 Physical::Int32 => 10,
                 Physical::Int64 => 19,
-                _ => 39,
+                Physical::FixedLen if info.type_length <= 16 => 39,
+                _ => 78,
             };
             digits + 3 + u64::from(scale.unsigned_abs())
         }
@@ -1331,6 +1332,7 @@ fn leaf_columns(schema: &[SchemaElement], data: &[u8]) -> Result<Vec<ColumnInfo>
             )));
         }
         let physical = Physical::from_id(element.physical.unwrap_or(-1))?;
+        let render = render_for(physical, element);
         if physical == Physical::FixedLen && element.type_length <= 0 {
             return Err(Error::new(format!(
                 "{} is of fixed-length values, and the parquet schema gives it no length",
@@ -1340,7 +1342,7 @@ fn leaf_columns(schema: &[SchemaElement], data: &[u8]) -> Result<Vec<ColumnInfo>
         out.push(ColumnInfo {
             name: element.name.clone(),
             physical,
-            render: render_for(physical, element),
+            render,
             type_length: match physical {
                 Physical::FixedLen => element.type_length.max(0) as usize,
                 // It says nothing of any other type, whose kinds are compared
@@ -1954,15 +1956,19 @@ fn push_scalar(
 ) -> Result<Field> {
     match info.render {
         Render::Decimal { scale } => {
+            scratch.clear();
+            if bytes.len() > 16 {
+                write_wide_decimal(scratch, bytes, scale)?;
+                return push_bytes(arena, scratch);
+            }
             let mut unscaled: i128 = if bytes.first().is_some_and(|&b| b & 0x80 != 0) {
                 -1
             } else {
                 0
             };
-            for &b in bytes.iter().take(16) {
+            for &b in bytes {
                 unscaled = (unscaled << 8) | b as i128;
             }
-            scratch.clear();
             write_decimal(scratch, unscaled, scale);
             push_bytes(arena, scratch)
         }
@@ -1997,6 +2003,10 @@ fn write_number(out: &mut Vec<u8>, value: i64, render: Render) {
         Render::Date => write_date(out, value),
         Render::Time { unit } => write_time(out, value, unit),
         Render::Timestamp { unit, utc } => write_timestamp(out, value, unit, utc),
+        // Past 2^63 an unsigned value has the bits of a negative one.
+        Render::Int { signed: false } => {
+            out.extend_from_slice((value as u64).to_string().as_bytes());
+        }
         _ => {
             let mut buffer = itoa(value);
             out.append(&mut buffer);
@@ -2103,19 +2113,78 @@ fn write_f32(out: &mut Vec<u8>, v: f32) {
 /// An unscaled integer and a scale, written out in full: `12345` at scale 2 is
 /// `123.45`, which is what a CSV of the same column holds.
 fn write_decimal(out: &mut Vec<u8>, unscaled: i128, scale: i32) {
+    let digits = unscaled.unsigned_abs().to_string();
+    write_scaled(out, unscaled < 0, &digits, scale);
+}
+
+/// The most digits a decimal is read with, before its point or after it, and
+/// the bytes they take: those of the widest decimals the readers of Parquet
+/// have (256 bits).
+const DECIMAL_DIGITS: u32 = 76;
+const DECIMAL_BYTES: usize = 32;
+
+/// [`write_decimal`] of a value stored in more bytes than an `i128` has:
+/// two's complement, its highest byte first.
+#[cold]
+#[inline(never)]
+fn write_wide_decimal(out: &mut Vec<u8>, bytes: &[u8], scale: i32) -> Result<()> {
+    let negative = bytes[0] & 0x80 != 0;
+    // The bytes before the value that only repeat its sign.
+    let sign = if negative { 0xFF } else { 0 };
+    let (above, bytes) = bytes.split_at(bytes.len().saturating_sub(DECIMAL_BYTES));
+    if above.iter().any(|&b| b != sign) || (bytes[0] & 0x80 != 0) != negative {
+        return Err(Error::input(format!(
+            "a decimal of {} bytes is wider than compara reads ({DECIMAL_BYTES} bytes, \
+             {DECIMAL_DIGITS} digits)",
+            above.len() + bytes.len()
+        ))
+        .with_hint("; no engine reads it: leave the column out of the comparison (--ignore)"));
+    }
+    // Its magnitude, the lowest word first.
+    let mut words = [0u32; DECIMAL_BYTES / 4];
+    for (i, &b) in bytes.iter().rev().enumerate() {
+        words[i / 4] |= u32::from(b ^ sign) << (i % 4 * 8);
+    }
+    if negative {
+        for w in &mut words {
+            let (more, carried) = w.overflowing_add(1);
+            *w = more;
+            if !carried {
+                break;
+            }
+        }
+    }
+    // Nine digits at a time, the lowest first.
+    let mut nines = Vec::with_capacity(9);
+    while nines.is_empty() || words.iter().any(|&w| w != 0) {
+        let rest = words.iter_mut().rev().fold(0u64, |rest, w| {
+            let v = rest << 32 | u64::from(*w);
+            *w = (v / 1_000_000_000) as u32;
+            v % 1_000_000_000
+        });
+        nines.push(rest);
+    }
+    let mut digits = nines.pop().unwrap_or(0).to_string();
+    for nine in nines.iter().rev() {
+        digits.push_str(&format!("{nine:09}"));
+    }
+    write_scaled(out, negative, &digits, scale);
+    Ok(())
+}
+
+/// `digits` with the decimal point `scale` places from their end.
+fn write_scaled(out: &mut Vec<u8>, negative: bool, digits: &str, scale: i32) {
+    if negative {
+        out.push(b'-');
+    }
     if scale <= 0 {
-        out.extend_from_slice(unscaled.to_string().as_bytes());
+        out.extend_from_slice(digits.as_bytes());
         for _ in 0..-scale {
             out.push(b'0');
         }
         return;
     }
-    let negative = unscaled < 0;
-    let digits = unscaled.unsigned_abs().to_string();
     let scale = scale as usize;
-    if negative {
-        out.push(b'-');
-    }
     if digits.len() > scale {
         out.extend_from_slice(&digits.as_bytes()[..digits.len() - scale]);
         out.push(b'.');
@@ -2132,7 +2201,7 @@ fn write_decimal(out: &mut Vec<u8>, unscaled: i128, scale: i32) {
 /// The civil date `days` after 1970-01-01, by the shift-the-year-to-March
 /// algorithm that makes the leap rule a division rather than a table.
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
+    let z = days.wrapping_add(719_468);
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -2243,6 +2312,61 @@ mod tests {
             assert_eq!(read, shown.as_bytes(), "{name:?}");
             assert_eq!(shown, String::from_utf8_lossy(&name));
         }
+    }
+
+    /// A decimal of more bytes than an `i128` has: as the `i128` reads where it
+    /// holds the value, the widest ones, and those that are too wide.
+    #[test]
+    fn a_wide_decimal_is_written_whole() {
+        let wide = |bytes: &[u8], scale| text(|o| write_wide_decimal(o, bytes, scale).unwrap());
+        let mut state = 9u64;
+        for i in 0..4_000 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let value = ((i128::from(state as i64) << 64) | i128::from(state >> 3)) >> (i % 128);
+            for value in [value, -value, i128::MIN, i128::MAX, 0] {
+                let sign = if value < 0 { 0xFF } else { 0 };
+                let bytes = [&[sign; 24][..1 + i % 24], &value.to_be_bytes()].concat();
+                for scale in [0, 2, 40, -3] {
+                    let want = text(|o| write_decimal(o, value, scale));
+                    assert_eq!(wide(&bytes, scale), want, "{value} {scale}");
+                }
+            }
+        }
+        let most = "57896044618658097711785492504343953926634992332820282019728792003956564819967";
+        let mut bytes = [0xFF; 32];
+        bytes[0] = 0x7F;
+        assert_eq!(wide(&bytes, 0), most);
+        assert_eq!(wide(&[&[0; 9][..], &bytes].concat(), 0), most);
+        bytes = [0; 32];
+        bytes[0] = 0x80;
+        assert_eq!(wide(&bytes, 0), format!("-{}8", &most[..76]));
+        assert_eq!(
+            wide(&bytes, 76),
+            format!("-{}.{}8", &most[..1], &most[1..76])
+        );
+        for above in [0, 1, 0x7F, 0x80] {
+            let said = write_wide_decimal(&mut Vec::new(), &[&[above][..], &bytes].concat(), 0);
+            let said = said.unwrap_err().to_string();
+            assert!(said.starts_with("a decimal of 33 bytes is wider"), "{said}");
+        }
+    }
+
+    #[test]
+    fn an_unsigned_number_is_written_without_a_sign() {
+        let kind = |physical, signed| ValueKind {
+            physical,
+            render: Render::Int { signed },
+            type_length: 0,
+        };
+        let written = |kind: ValueKind, raw: i64| text(|o| kind.write(raw as u64, o));
+        let of_64 = kind(Physical::Int64, false);
+        assert_eq!(written(of_64, -1), "18446744073709551615");
+        assert_eq!(written(of_64, i64::MIN), "9223372036854775808");
+        assert_eq!(written(of_64, i64::MAX), "9223372036854775807");
+        assert_eq!(written(kind(Physical::Int64, true), -1), "-1");
+        assert_eq!(written(kind(Physical::Int32, false), -1), "4294967295");
     }
 
     #[test]

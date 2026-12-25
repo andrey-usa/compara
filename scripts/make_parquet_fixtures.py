@@ -319,6 +319,27 @@ def main(argv):
     write_csv(record(os.path.join(out_dir, "typed.csv")),
               {name: [as_text(name, v) for v in values] for name, values in typed.items()})
 
+    # Decimals of more than 38 digits, which a file holds in more than 16 bytes
+    # each, beside the text they are.
+    with decimal.localcontext() as whole:
+        whole.prec = 76
+        digits = "1234567890" * 8
+        values = [decimal.Decimal(f"{sign}{digits[:n]}.{digits[n:n + 10]}")
+                  for n in (1, 27, 28, 29, 40, 66) for sign in ("", "-")]
+        values += [decimal.Decimal("0E-10"), None]
+    # And unsigned numbers on both sides of 2^63, where the sign bit is set.
+    wide = {"id": [f"r{i}" for i in range(len(values))], "wide": values,
+            "unsigned": [2**63 + (i - 7) * 2**60 for i in range(len(values))]}
+    table = pa.table({"id": wide["id"], "wide": pa.array(values, pa.decimal256(76, 10)),
+                      "unsigned": pa.array(wide["unsigned"], pa.uint64())})
+    write("wide.parquet", table)
+    write("wide_delta.parquet", table, compression="none", use_dictionary=False,
+          column_encoding={"id": "DELTA_BYTE_ARRAY", "wide": "DELTA_BYTE_ARRAY",
+                           "unsigned": "DELTA_BINARY_PACKED"})
+    write_csv(record(os.path.join(out_dir, "wide.csv")),
+              {name: ["" if v is None else f"{v:f}" if name == "wide" else v for v in values]
+               for name, values in wide.items()})
+
     # A pair stored as words: every word-sized type the columnar path keeps as
     # one integer per row, with nulls, both zeros, NaN and infinities, and drift
     # between the sides, so a test can hold its answer to the row-by-row one.

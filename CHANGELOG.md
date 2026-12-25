@@ -41,6 +41,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Decimals of more than 38 digits in Parquet files are read whole. Such a
+  value takes more than 16 bytes, and all after the first 16 was left out:
+  values that differ there were reported the same, and two keys as one. Those
+  of up to 76 digits are read, and a longer one is refused.
+- Unsigned 64-bit numbers of 2^63 and more in Parquet files read as they are,
+  not as negative ones: against a CSV of the same table each was reported as
+  changed, and a report or an export had the negative number.
 - `turbo`'s refusal of a budget (`--memory`) before the files are read counts
   the rows a report or an export will hold where 1 row in 100 differs, as long
   as a sample of the files' rows, so the first `--memory` it names answers.
