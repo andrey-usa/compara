@@ -47,7 +47,7 @@ They can only be read by you, and compara deletes them at the end. It checks the
 <!-- not run -->
 ```console
 $ compara env
-compara 0.10.0
+compara 0.11.0
 cloud inputs: s3://, gs://, az://, http(s):// (credentials from the environment)
 cpus: 4
 memory: 13673 MB limit, 13673 MB available
