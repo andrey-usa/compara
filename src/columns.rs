@@ -484,10 +484,11 @@ fn decimal(s: &str) -> Option<(bool, Vec<u8>, i64)> {
 
 /// A date, time or timestamp in one spelling: `T` between date and time, no
 /// trailing zeros in the fraction, no UTC marker (`Z`, `+00:00`). `None` for
-/// text that is not one.
+/// text that is not one. The letters may be small, as `--ignore-case` makes
+/// them.
 fn instant(s: &str) -> Option<String> {
     let s = s
-        .strip_suffix('Z')
+        .strip_suffix(['Z', 'z'])
         .or_else(|| s.strip_suffix("+00:00"))
         .unwrap_or(s);
     if s.is_empty() {
@@ -502,7 +503,7 @@ fn instant(s: &str) -> Option<String> {
         && digits_in(b, 8..10);
     let (date_part, time_part) = if date && b.len() == 10 {
         (&s[..10], "")
-    } else if date && b.len() >= 19 && (b[10] == b' ' || b[10] == b'T') {
+    } else if date && b.len() >= 19 && matches!(b[10], b' ' | b'T' | b't') {
         (&s[..10], &s[11..])
     } else if !date {
         ("", s)
@@ -1107,6 +1108,7 @@ mod tests {
             ("2026-09-01 02:15:00.000", "2026-09-01T02:15:00"),
             ("2026-09-01 02:15:00.250", "2026-09-01T02:15:00.25"),
             ("02:15:00.0", "02:15:00"),
+            ("2026-09-01t02:15:00z", "2026-09-01 02:15:00"),
         ];
         for (a, b) in same {
             assert!(

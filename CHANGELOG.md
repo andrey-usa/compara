@@ -60,6 +60,9 @@ All notable changes to this project are documented here. The format follows
   read as a day in the year 57974, with nothing said, and equal rows were
   reported as changed. Such a column sends the pair to `turbo`, where it is
   compared or a key.
+- `--ignore-case` compares the times of a Parquet file by value too:
+  `2026-01-02 03:04:05` in a CSV against the timestamp it is was reported as
+  changed under it.
 - A Parquet file with a schema and no row group, as Spark writes for a partition
   with no rows, is a file of no rows in a directory. The directory was refused,
   every column of the file being "stored as another type".
