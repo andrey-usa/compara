@@ -7,7 +7,7 @@
 :root{--ink:#1c2026;--mute:#6a7180;--rule:#e3e6ea;--bg:#fff;--soft:#f5f6f8;--focus:#2f5bd8;
 --unch:#c9ced6;--chg:#b7791f;--chg-bg:#fff4dc;--rem:#c0392b;--rem-bg:#fde8e6;--add:#237a48;--add-bg:#e4f4ea;--rh:34px}
 @media (prefers-color-scheme:dark){:root{--ink:#e6e8ec;--mute:#9aa1ad;--rule:#2b3038;--bg:#15181c;--soft:#1d2126;
---unch:#3b414b;--chg:#e2a640;--chg-bg:#3a2d12;--rem:#ef6b5b;--rem-bg:#40201c;--add:#5dc487;--add-bg:#193524}}
+--unch:#3b414b;--chg:#e2a640;--chg-bg:#3a2d12;--rem:#ef6b5b;--rem-bg:#40201c;--add:#5dc487;--add-bg:#193524;--focus:#8fabff}}
 *{box-sizing:border-box}html,body{margin:0;height:100%}
 body{font:14px/1.45 "Segoe UI",system-ui,-apple-system,Roboto,sans-serif;color:var(--ink);background:var(--bg);
 font-variant-numeric:tabular-nums;display:flex;flex-direction:column;height:100vh;overflow:hidden}
@@ -154,8 +154,10 @@ function build(){
   const same=rows.length===t.rows.length;
   cnt.textContent=same?pl(rows.length,'row'):`${fmt(rows.length)} of ${pl(t.rows.length,'row')}`;
   note.innerHTML=t.trunc?`<div class="note">Showing the first ${fmt(t.rows.length)} of ${fmt(t.n)} rows. Run with --export-dir for the full list.</div>`:'';
-  const smp=rows.slice(0,300),widths=t.cols.map((c,i)=>{if(t.id==='changed'&&i>=NK)return 'minmax(360px,1fr)';
-    let L=String(c).length;for(const r of smp){const v=r[i];if(v!=null)L=Math.max(L,String(v).length);}return Math.min(360,Math.max(96,Math.round(L*7.5)+26))+'px';});
+  const smp=rows.slice(0,300),kn=t.id==='dups'?NK+1:NK,cs=getComputedStyle(vp),cx=document.createElement('canvas').getContext('2d');
+  const px=(s,k)=>{cx.font=`${k?600:500} ${cs.fontSize} ${cs.fontFamily}`;return cx.measureText(String(s).slice(0,99)).width;};
+  const widths=t.cols.map((c,i)=>{if(t.id==='changed'&&i>=NK)return 'minmax(360px,1fr)';
+    let w=px(c)+14;for(const r of smp)if(r[i]!=null)w=Math.max(w,px(r[i],i<kn));return Math.min(360,Math.max(96,Math.ceil(w)+26))+'px';});
   if(t.id==='dups')widths[0]='64px';
   vp.style.setProperty('--cols',widths.join(' '));
   vp.innerHTML=`<div class="hd">${t.cols.map((c,i)=>`<button data-s="${i}" class="${S.sort===i?(S.dir>0?'asc':'desc'):''}"${t.id==='changed'&&i>=NK?' disabled':''}>${esc(c)}</button>`).join('')}</div><div class="sp" style="height:${rows.length*RH}px"><div class="rows" id="rows"></div></div>${rows.length?'':'<div class="empty">'+(t.rows.length?'No rows match the filter.':'Nothing here.')+'</div>'}`;
