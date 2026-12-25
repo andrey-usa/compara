@@ -60,6 +60,9 @@ VARIES = (
     (re.compile(r"\(\d+(?:\.\d+)? [KMG]?B/s\)"), r"\(\d+(?:\.\d+)? [KMG]?B/s\)"),
     (re.compile(r"\b\d+(?:\.\d+)? [KMG]B\b"), r"\d+(?:\.\d+)? [KMG]B"),
     (re.compile(r"--(?:memory|max-rows) \d+[KMG]?`"), r"--(?:memory|max-rows) \d+[KMG]?`"),  # what an error advises
+    # A container has a memory limit, and most machines have none.
+    (re.compile(r"\((?:no memory limit is set|this pair fits the limit set)\)"),
+     r"\((?:no memory limit is set|this pair fits the limit set)\)"),
     (re.compile(r'"(?:generated)": "[^"]*"'), r'"generated": "[^"]*"'),
     (re.compile(r'"seconds": [\d.]+'), r'"seconds": [\d.]+'),
 )

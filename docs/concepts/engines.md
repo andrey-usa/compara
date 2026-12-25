@@ -17,7 +17,7 @@ Naming an engine doesn't make a comparison faster or more exact. compara tells y
 <!-- run -->
 ```console
 $ compara compare examples/orders_2026-08.csv examples/orders_2026-09.csv -k order_id,line_no -i updated_at --engine sortmerge
-note: every engine gives the same answer, and the default (turbo) is the fastest: leave --engine out here (this pair fits the limit set); sortmerge is only for a pair whose index does not fit the memory limit
+note: every engine gives the same answer, and the default (turbo) is the fastest: leave --engine out here (no memory limit is set); sortmerge is only for a pair whose index does not fit the memory limit
 A 800 rows | B 799 rows | matched 787 (changed 102) | added 10 | removed 12 | duplicate keys A 1, B 1 | engine sortmerge, 0.007s
 note: column only in B, not compared: carrier
 ```
