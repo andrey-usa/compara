@@ -52,6 +52,8 @@ CSV, as newline-delimited JSON, or as any of the Parquet encodings a writer migh
 | `tiny_dict_v1.parquet`, `tiny_dict_v2.parquet`, `tiny_plain_v1.parquet`, `tiny_plain_v2.parquet` | one table of 48 rows, uncompressed and with no statistics, dictionary and plain pages of both versions: files of a few dozen bytes a page, for `tests/damaged.rs` to change a byte of |
 | `typed.parquet` + `typed.csv` | every non-string type, against the text it is required to render as |
 | `wide.parquet`, `wide_delta.parquet` + `wide.csv` | decimals of more than 38 digits, which take more than 16 bytes each, and unsigned numbers either side of 2^63, on dictionary pages and delta-encoded, against their text |
+| `uuid_a.parquet`, `uuid_b.parquet`, `uuid_a_plain.parquet`, `uuid_b_plain.parquet`, `uuid_a_delta.parquet` + `uuid_a.csv`, `uuid_b.csv` | a pair keyed by a UUID, on dictionary, plain and delta-encoded pages, against its text; some of the UUIDs are bytes that `--trim`, `--ignore-case` or `--tolerance` would change if they were taken for text |
+| `half.parquet`, `half_delta.parquet` + `half.csv` | half-precision floats beside 32-bit floats of the same values, against the text both have |
 | `words_a.parquet`, `words_b.parquet` | a pair of numbers, dates, times and booleans, with nulls, both zeros, NaN and infinities, on dictionary pages: the columnar path compares these a word per value and must give the row-by-row answer |
 | `words_a_plain.parquet`, `words_b_plain.parquet` | the same pair on plain uncompressed pages, with the decimals stored as integers, as DuckDB writes them |
 | `words_a_v2.parquet`, `words_b_v2.parquet`, `words_a_plain_v2.parquet`, `words_b_plain_v2.parquet` | the same pair on version-2 pages, dictionary and plain, where pyarrow stores booleans as runs |
@@ -64,8 +66,9 @@ CSV, as newline-delimited JSON, or as any of the Parquet encodings a writer migh
 They are written by pyarrow (`scripts/make_parquet_fixtures.py`), not by this project: a reader
 tested only against files its own writer produced tests nothing. `typed.csv` is the stated
 expectation for how a typed column becomes text (integers and decimals in full, floats in the
-shortest round-trip form, dates `YYYY-MM-DD`, timestamps ISO 8601), so a change to that rule fails
-a test rather than passing quietly.
+shortest round-trip form, dates `YYYY-MM-DD`, timestamps ISO 8601), and `uuid_a.csv` and `half.csv`
+are for UUIDs and half-precision floats, so a change to that rule fails a test rather than passing
+quietly.
 
 # Budget
 

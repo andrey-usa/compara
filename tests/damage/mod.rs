@@ -20,18 +20,21 @@ const TINY: [&str; 4] = [
 
 /// Each other fixture damaged, compressed or of several row groups or types,
 /// and the one it is compared with.
-const PAIRS: [(&str, &str); 11] = [
+const PAIRS: [(&str, &str); 14] = [
     ("a_dict_gzip", "b_dict_snappy"),
     ("a_dict_row_groups", "b_dict_snappy"),
     ("a_dict_snappy", "b_dict_snappy"),
     ("a_dict_v2", "b_dict_snappy"),
     ("a_plain_lz4", "b_dict_snappy"),
     ("a_plain_zstd", "b_dict_snappy"),
+    ("half_delta", "half"),
     ("mix_b", "mix_none"),
     ("mix_none", "mix_b"),
     ("mix_snappy", "mix_b"),
     ("mix_zstd", "mix_b"),
     ("typed", "typed"),
+    ("uuid_a_delta", "uuid_b"),
+    ("uuid_a_plain", "uuid_b_plain"),
 ];
 
 /// A sound file to damage.

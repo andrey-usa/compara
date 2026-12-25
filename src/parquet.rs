@@ -2,12 +2,13 @@
 //!
 //! This is the Rust twin of `cpp/src/parquet.cpp`, and it makes the same
 //! bargain: it reads exactly what this job needs and refuses the rest by name.
-//! `BYTE_ARRAY` columns and the word-sized types (BOOLEAN, INT32, INT64, FLOAT,
-//! DOUBLE, a decimal in up to eight fixed bytes), PLAIN and dictionary
-//! encodings and booleans as runs, uncompressed, snappy, gzip, zstd and LZ4
-//! pages, data pages v1 and v2. That covers what DuckDB, polars, pyarrow and
-//! this project's own generator write for string and numeric columns by
-//! default, and it is the shape the comparison actually meets.
+//! `BYTE_ARRAY` columns, the word-sized types (BOOLEAN, INT32, INT64, FLOAT,
+//! DOUBLE, a decimal in up to eight fixed bytes) and longer fixed-length
+//! values, PLAIN and dictionary encodings and booleans as runs, uncompressed,
+//! snappy, gzip, zstd and LZ4 pages, data pages v1 and v2. That covers what
+//! DuckDB, polars, pyarrow and this project's own generator write for string
+//! and numeric columns by default, and it is the shape the comparison actually
+//! meets.
 //!
 //! Two things it does that a general reader would not.
 //!
@@ -198,8 +199,8 @@ pub struct Meta<'f> {
     pub rows: i64,
     pub row_groups: usize,
     /// About how many bytes [`read_column`] holds for each column while it is
-    /// in memory: a word or a handle per row, and for a compressed byte-array
-    /// column the expanded pages its handles point into.
+    /// in memory: a word or a handle per row, and for a compressed column read
+    /// as handles the expanded pages they point into.
     pub held: Vec<u64>,
     /// What the footer says each column's pages expand to, every row group
     /// together: the bytes a read of it decodes, so a measure of its work.
@@ -570,6 +571,7 @@ pub(crate) const LOGICAL_FIELDS: Fields = Fields::new(
         (12, T_STRUCT, "JSON"),
         (13, T_STRUCT, "BSON"),
         (14, T_STRUCT, "UUID"),
+        (15, T_STRUCT, "FLOAT16"),
     ],
     &[],
 );
@@ -2304,6 +2306,28 @@ fn plain_slices(
     Ok(())
 }
 
+/// [`plain_slices`] of fixed-length values, which are their bytes alone, of
+/// `length` each.
+fn fixed_slices(
+    page: &[u8],
+    base: u64,
+    count: i32,
+    length: usize,
+    out: &mut Vec<Slice>,
+    path: &str,
+) -> Result<()> {
+    if length > Slice::MAX_LENGTH as usize {
+        return Err(crate::engine::turbo::parquet::too_long(length));
+    }
+    if count < 0 || count as usize > page.len() / length {
+        return fail("a parquet page holds fewer values than it says", path);
+    }
+    alloc::room(out, count as usize, "one handle per value in the page")?;
+    let at = |i: usize| Slice::at(base + (i * length) as u64, length as u32);
+    out.extend((0..count as usize).map(at));
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // The two entry points
 // ---------------------------------------------------------------------------
@@ -2337,13 +2361,20 @@ fn listed_by(fm: &FileMeta) -> u64 {
     names.chain(groups).fold(0, |sum, n| sum + n as u64)
 }
 
+/// Whether column `which`, of physical type `ty`, is read as slices of its
+/// bytes: byte arrays, and fixed-length values longer than a word. Any other
+/// is read as words ([`read_words`]).
+fn sliced(fm: &FileMeta, which: usize, ty: i64) -> bool {
+    ty == TYPE_BYTE_ARRAY || fm.type_length[which] > size_of::<u64>()
+}
+
 /// [`Meta::held`] of column `which`.
 fn held_by(fm: &FileMeta, which: usize) -> u64 {
     let owned = if expands(fm, which) {
         fm.groups
             .iter()
             .filter_map(|g| g.columns.get(which))
-            .filter(|m| m.ty == TYPE_BYTE_ARRAY)
+            .filter(|m| sliced(fm, which, m.ty))
             .map(|m| m.total_uncompressed_size.max(0) as u64)
             .fold(0u64, u64::saturating_add)
     } else {
@@ -2373,9 +2404,9 @@ fn expands(fm: &FileMeta, which: usize) -> bool {
         .any(|c| c.codec != CODEC_UNCOMPRESSED)
 }
 
-/// How many values the dictionary pages of byte-array column `which` hold,
-/// every row group together; 0 for a column stored without them, or one of
-/// another type, which is read as words whatever its pages. The footer does
+/// How many values the dictionary pages of column `which` hold, every row
+/// group together; 0 for a column stored without them, or one that is not
+/// [`sliced`], which is read as words whatever its pages. The footer does
 /// not say, so each chunk's first page header is read: a header and no more,
 /// from the mapping. A header that cannot be read counts as every value of
 /// its chunk, the most its dictionary could hold.
@@ -2384,7 +2415,7 @@ pub(crate) fn dictionary_values(data: &[u8], fm: &FileMeta, which: usize, path: 
         .iter()
         .filter_map(|g| g.columns.get(which))
         .map(|c| {
-            if c.ty != TYPE_BYTE_ARRAY {
+            if !sliced(fm, which, c.ty) {
                 return 0;
             }
             // Where `read_column` starts: some writers leave the offset of
@@ -2432,7 +2463,7 @@ pub(crate) fn read_column(
         .first()
         .and_then(|g| g.columns.get(which))
         .map_or(TYPE_BYTE_ARRAY, |c| c.ty);
-    if ty != TYPE_BYTE_ARRAY {
+    if !sliced(fm, which, ty) {
         return read_words(data, fm, which, ty, path, ways);
     }
 
@@ -2648,7 +2679,7 @@ struct ByteRun {
     values: Vec<Slice>,
 }
 
-/// The page walk of a byte-array column over `groups`, expanding compressed
+/// The page walk of a [`sliced`] column over `groups`, expanding compressed
 /// pages into `owned`, and copying there the uncompressed ones that hold
 /// values when any chunk of the column, in `groups` or not, is compressed
 /// ([`expands`]). `rows` sizes the per-row vectors and `uncompressed`
@@ -2666,6 +2697,10 @@ fn byte_run<A: Arena>(
     path: &str,
 ) -> Result<Option<ByteRun>> {
     let optional = fm.optional[which];
+    let slices = |page: &[u8], base, count, out: &mut Vec<Slice>| match fm.type_length[which] {
+        0 => plain_slices(page, base, count, out, path),
+        length => fixed_slices(page, base, count, length, out, path),
+    };
     // A value too long for a field is the one input refusal a page gives, and
     // only here is the column known: named as `turbo` names it.
     let said = |e: Error| {
@@ -2710,8 +2745,8 @@ fn byte_run<A: Arena>(
 
     for rg in &fm.groups[groups] {
         let c = &rg.columns[which];
-        if c.ty != TYPE_BYTE_ARRAY {
-            return unsupported("only BYTE_ARRAY parquet columns are read here", path);
+        if !sliced(fm, which, c.ty) {
+            return fail("a parquet column changes type between row groups", path);
         }
         let chunk_codec = codec_of(c.codec, path)?;
         let mut at = if c.dictionary_page_offset > 0 {
@@ -2760,7 +2795,7 @@ fn byte_run<A: Arena>(
                 if h.encoding != ENC_PLAIN && h.encoding != ENC_PLAIN_DICTIONARY {
                     return unsupported("only PLAIN parquet dictionaries are read here", path);
                 }
-                plain_slices(body, page_base, h.num_values, &mut dict, path).map_err(said)?;
+                slices(body, page_base, h.num_values, &mut dict).map_err(said)?;
             } else if h.ty == PAGE_DATA || h.ty == PAGE_DATA_V2 {
                 let n_vals = h.num_values as usize;
                 let mut vat = 0usize;
@@ -2869,14 +2904,8 @@ fn byte_run<A: Arena>(
                         dictionary = false;
                     }
                     got.clear();
-                    plain_slices(
-                        &body[vat..],
-                        page_base + vat as u64,
-                        real as i32,
-                        &mut got,
-                        path,
-                    )
-                    .map_err(said)?;
+                    let base = page_base + vat as u64;
+                    slices(&body[vat..], base, real as i32, &mut got).map_err(said)?;
                     if real == n_vals {
                         values.extend_from_slice(&got);
                     } else {
@@ -2914,7 +2943,7 @@ fn byte_run<A: Arena>(
     }))
 }
 
-/// A byte-array column read as `runs`, one thread each, or `None` for the
+/// A [`sliced`] column read as `runs`, one thread each, or `None` for the
 /// single pass to read it instead (see [`read_column`]).
 fn bytes_in_runs(
     data: &[u8],
@@ -4476,7 +4505,7 @@ mod tests {
                     let Some(runs) = runs(&fm, which, ways) else {
                         continue;
                     };
-                    let by_runs = if ty == TYPE_BYTE_ARRAY {
+                    let by_runs = if sliced(&fm, which, ty) {
                         bytes_in_runs(&data, &fm, which, &runs, &name)
                     } else {
                         let width = match ty {
@@ -4523,7 +4552,7 @@ mod tests {
                 if fm
                     .groups
                     .iter()
-                    .any(|g| g.columns[which].ty != TYPE_BYTE_ARRAY)
+                    .any(|g| !sliced(&fm, which, g.columns[which].ty))
                 {
                     assert_eq!(got, 0, "{name} {}", fm.names[which]);
                     continue;

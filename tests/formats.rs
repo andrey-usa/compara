@@ -355,6 +355,53 @@ fn the_widest_decimals_and_unsigned_numbers_are_read_whole() {
     let _ = fs::remove_file(&other);
 }
 
+/// A UUID and a half-precision float were read as the bytes they are stored in:
+/// against a CSV of the same table every one was a change and no key matched,
+/// and a report or an export had lost them.
+#[test]
+fn uuids_and_half_precision_floats_read_as_their_text() {
+    let auto = |a: &str, b: &str, key: &str| {
+        let mut opt = options(&[key]);
+        opt.engine = "auto".to_string();
+        run(&fixture(a), &fixture(b), &mut opt)
+    };
+    for (a, b, rows, keys) in [
+        ("uuid_a.parquet", "uuid_a.csv", 120, &["id", "n"][..]),
+        ("uuid_a_plain.parquet", "uuid_a.csv", 120, &["id", "n"]),
+        ("uuid_a_delta.parquet", "uuid_a.csv", 120, &["id", "n"]),
+        ("uuid_a_delta.parquet", "uuid_a.parquet", 120, &["id", "n"]),
+        ("half.parquet", "half.csv", 16, &["id"]),
+        ("half_delta.parquet", "half.csv", 16, &["id"]),
+        ("half.parquet", "half_delta.parquet", 16, &["id"]),
+    ] {
+        for key in keys {
+            let same = auto(a, b, key).counts;
+            assert_eq!(
+                (same.matched, same.changed, same.added, same.removed),
+                (rows, 0, 0, 0),
+                "{a} against {b} by {key}"
+            );
+        }
+    }
+    // The pair's drift, as the text files have it, in every encoding.
+    let want = answer(&auto("uuid_a.csv", "uuid_b.csv", "id"));
+    for a in [
+        "uuid_a.parquet",
+        "uuid_a_plain.parquet",
+        "uuid_a_delta.parquet",
+    ] {
+        for b in ["uuid_b.parquet", "uuid_b_plain.parquet", "uuid_b.csv"] {
+            assert_eq!(answer(&auto(a, b, "id")), want, "{a} against {b}");
+        }
+    }
+    // And a cell as the report shows it.
+    let report = whole(&auto("uuid_a.parquet", "uuid_b.parquet", "id"));
+    assert!(
+        report.contains("41424344-4546-4748-494a-4b4c4d4e4f50"),
+        "{report}"
+    );
+}
+
 /// A file with quoted newlines and doubled quotes, big enough that the engine
 /// splits it into chunks.
 ///
@@ -573,6 +620,10 @@ fn a_parquet_pair_of_word_columns_is_compared_without_making_rows() {
         ("words_a_v2.parquet", "words_b_v2.parquet"),
         ("words_a_plain_v2.parquet", "words_b_plain_v2.parquet"),
         ("words_a.parquet", "words_b_v2.parquet"),
+        // UUIDs, compared as the 16 bytes they are stored as.
+        ("uuid_a.parquet", "uuid_b.parquet"),
+        ("uuid_a_plain.parquet", "uuid_b_plain.parquet"),
+        ("uuid_a.parquet", "uuid_b_plain.parquet"),
     ] {
         for (label, tweak) in tweaks {
             let got = columnar(a, b, tweak);
@@ -918,6 +969,11 @@ fn a_parquet_pair_exports_what_the_row_reader_exports() {
         (
             fixture("a_dict_snappy.parquet"),
             fixture("b_dict_snappy.parquet"),
+            &["id"],
+        ),
+        (
+            fixture("uuid_a.parquet"),
+            fixture("uuid_b_plain.parquet"),
             &["id"],
         ),
     ];

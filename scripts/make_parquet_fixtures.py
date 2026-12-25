@@ -24,7 +24,9 @@ import datetime as dt
 import decimal
 import json
 import os
+import struct
 import sys
+import uuid
 
 ROWS = 300
 
@@ -117,6 +119,34 @@ def word_sides():
     for column in b:
         b[column].append(99_999_999_999 if column == "id" else b[column][7])
         b[column].append(b[column][3])
+        del b[column][5]
+    return a, b
+
+
+def uuid_sides():
+    """A pair keyed by a UUID, with a UUID of few values and nulls beside it.
+
+    A UUID is stored as 16 bytes, and some here are bytes that would read as
+    something else if they were taken for text: spaces, which --trim takes
+    away, letters that differ only in case, and numbers a small --tolerance
+    apart. B changes `ref` between those in some rows, drops a row, adds one
+    and repeats a key.
+    """
+    as_text = [b" " * 16, b"ABCDEFGHIJKLMNOP", b"abcdefghijklmnop", b"0000000000000.10",
+               b"0000000000000.20", b"  padded  value ", b"padded  value   "]
+    ids = as_text + [bytes(16), b"\xff" * 16, bytes(15) + b"\x01"]
+    ids += [((i * 0x9E3779B97F4A7C15F39CC0605CEDC835) % 2**128).to_bytes(16, "big")
+            for i in range(1, 111)]
+    a = {
+        "id": ids,
+        "ref": [None if i % 11 == 0 else as_text[i % 7] for i in range(len(ids))],
+        "n": list(range(len(ids))),
+    }
+    b = {k: list(v) for k, v in a.items()}
+    for i in range(0, len(ids), 3):
+        b["ref"][i] = None if i % 9 == 0 else as_text[(i + 1) % 7]
+    for column, extra in (("id", b"added in B only."), ("ref", as_text[0]), ("n", 500)):
+        b[column] += [extra, b[column][3]]
         del b[column][5]
     return a, b
 
@@ -339,6 +369,44 @@ def main(argv):
     write_csv(record(os.path.join(out_dir, "wide.csv")),
               {name: ["" if v is None else f"{v:f}" if name == "wide" else v for v in values]
                for name, values in wide.items()})
+
+    # UUIDs, on dictionary and on plain pages, several row groups of each, and
+    # delta-encoded; and as the text DuckDB, Polars and pyarrow write.
+    ids = pa.schema([("id", pa.uuid()), ("ref", pa.uuid()), ("n", pa.int32())])
+    for side, columns in zip("ab", uuid_sides()):
+        columns = {name: [uuid.UUID(bytes=v) if isinstance(v, bytes) else v for v in values]
+                   for name, values in columns.items()}
+        table = pa.table(columns, schema=ids)
+        write(f"uuid_{side}.parquet", table, compression="snappy", row_group_size=40)
+        write(f"uuid_{side}_plain.parquet", table, compression="none", use_dictionary=False,
+              data_page_version="2.0", row_group_size=40)
+        write_csv(record(os.path.join(out_dir, f"uuid_{side}.csv")), columns)
+        if side == "a":
+            write("uuid_a_delta.parquet", table, compression="none", use_dictionary=False,
+                  column_encoding={"id": "DELTA_BYTE_ARRAY", "ref": "DELTA_BYTE_ARRAY",
+                                   "n": "DELTA_BINARY_PACKED"})
+
+    # Half-precision floats beside the 32-bit floats of the same values, as
+    # which they are written: the least and the largest, both zeros, no number.
+    halves = [0.0, -0.0, 1.5, -0.1, 1 / 3, 65504.0, -65504.0, 2.0**-24, 1023 * 2.0**-24, 2.0**-14,
+              1e-3, 2049.0, float("nan"), float("inf"), float("-inf"), None]
+    halves = [None if v is None else struct.unpack("<e", struct.pack("<e", v))[0] for v in halves]
+
+    def single(v):
+        """The shortest digits that read back as the same 32-bit float."""
+        near = (float(f"{v:.{n}g}") for n in range(1, 10))
+        return shortest(next((d for d in near if struct.pack("<f", d) == struct.pack("<f", v)), v))
+
+    table = pa.table({"id": [f"h{i}" for i in range(len(halves))],
+                      "half": pa.array(halves, pa.float16()),
+                      "single": pa.array(halves, pa.float32())})
+    write("half.parquet", table)
+    write("half_delta.parquet", table, compression="none", use_dictionary=False,
+          column_encoding={"id": "DELTA_BYTE_ARRAY", "half": "DELTA_BYTE_ARRAY"})
+    write_csv(record(os.path.join(out_dir, "half.csv")),
+              {"id": table["id"].to_pylist(),
+               "half": [None if v is None else single(v) for v in halves],
+               "single": [None if v is None else single(v) for v in halves]})
 
     # A pair stored as words: every word-sized type the columnar path keeps as
     # one integer per row, with nulls, both zeros, NaN and infinities, and drift

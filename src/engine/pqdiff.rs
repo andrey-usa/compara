@@ -68,8 +68,8 @@ pub fn is_parquet(path: &Path) -> bool {
 
 /// One cell. Parquet values carry no escaping -- a byte array is its own bytes
 /// -- so where the CSV path has to read a field through its escape decoder,
-/// here a cell is already a span. A word-sized value is its eight bytes, with
-/// `kind` saying how they read as text.
+/// here a cell is already a span. A word-sized value is its eight bytes and a
+/// UUID its sixteen, with `kind` saying how they read as text.
 #[derive(Clone, Copy)]
 struct Look<'a> {
     bytes: &'a [u8],
@@ -85,12 +85,12 @@ impl<'a> Look<'a> {
     };
 }
 
-/// A present cell as text: its bytes, or its word written out.
+/// A present cell as text: its bytes, or its value written out.
 fn text_of(c: Look<'_>) -> Cow<'_, str> {
     match c.kind {
         Some(kind) => {
-            let mut out = Vec::with_capacity(24);
-            kind.write(u64::from_le_bytes(c.bytes.try_into().unwrap()), &mut out);
+            let mut out = Vec::with_capacity(kind.written_most());
+            kind.write(c.bytes, &mut out);
             Cow::Owned(String::from_utf8(out).unwrap_or_default())
         }
         None => String::from_utf8_lossy(c.bytes),
@@ -145,8 +145,8 @@ fn value_checked(c: Look<'_>, opt: &Options, what: &str) -> Result<Val> {
     }
     let mut text = match c.kind {
         Some(kind) => {
-            let mut out: Vec<u8> = alloc::sized(24, what)?;
-            kind.write(u64::from_le_bytes(c.bytes.try_into().unwrap()), &mut out);
+            let mut out: Vec<u8> = alloc::sized(kind.written_most(), what)?;
+            kind.write(c.bytes, &mut out);
             String::from_utf8(out).unwrap_or_default()
         }
         None => match std::str::from_utf8(c.bytes) {
@@ -260,6 +260,57 @@ fn cell_differs(x: Look<'_>, y: Look<'_>, opt: &Options) -> bool {
     !same(x, y, opt)
 }
 
+/// Marks in `neq` the pairs of rows whose cells differ as text.
+fn cells_differ(a: &Col<'_>, xs: &[i32], b: &Col<'_>, ys: &[i32], opt: &Options, neq: &mut [u8]) {
+    for ((ne, &x), &y) in neq.iter_mut().zip(xs).zip(ys) {
+        *ne = cell_differs(a.at(x as usize), b.at(y as usize), opt) as u8;
+    }
+}
+
+/// Marks in `neq` the pairs of rows whose cells differ as they are stored.
+///
+/// The two buffers are found once rather than per cell: which one a slice
+/// belongs to is a property of the column, and asking per access costs a branch
+/// and a bounds check on every one of ten million rows. A function of its own
+/// because inside its caller, among the loops of the other ways, each cell took
+/// up to 5 more instructions.
+#[inline(never)]
+fn bytes_differ(a: &Col<'_>, xs: &[i32], b: &Col<'_>, ys: &[i32], neq: &mut [u8]) {
+    let (ab, bb) = (a.base(), b.base());
+    // B's rows come in no order, and each costs two misses: its handle, then
+    // its bytes. Both are fetched ahead, the bytes a stage behind the handle,
+    // by when the handle is in cache.
+    let handle = |row: usize| -> *const u8 {
+        if b.c.dictionary {
+            b.c.index.as_ptr().wrapping_add(row).cast()
+        } else {
+            b.c.values.as_ptr().wrapping_add(row).cast()
+        }
+    };
+    for (i, ((ne, &x), &y)) in neq.iter_mut().zip(xs).zip(ys).enumerate() {
+        if let Some(&soon) = ys.get(i + PREFETCH_AHEAD) {
+            prefetch_at(handle(soon as usize));
+        }
+        if let Some(&near) = ys.get(i + PREFETCH_AHEAD / 2) {
+            let y = b.slice_at(near as usize);
+            if !y.is_null() {
+                prefetch_at(bb.as_ptr().wrapping_add(y.offset()));
+            }
+        }
+        let x = a.slice_at(x as usize);
+        let y = b.slice_at(y as usize);
+        let (xa, ya) = (
+            x.is_null() || x.length() == 0,
+            y.is_null() || y.length() == 0,
+        );
+        *ne = ((xa != ya)
+            || (!xa
+                && !ya
+                && ab[x.offset()..x.offset() + x.length()]
+                    != bb[y.offset()..y.offset() + y.length()])) as u8;
+    }
+}
+
 /// FNV-1a, eight bytes at a time.
 ///
 /// A hash here is internal in exactly the sense the CSV engine's is: nothing
@@ -306,13 +357,13 @@ fn fold_id(h: u64, id: i32, mul: u64) -> u64 {
 struct Col<'m> {
     c: parquet::Column,
     map: &'m [u8],
-    /// Set for a column held as words.
+    /// Set for a column whose values are not text: held as words, or UUIDs.
     kind: Option<ValueKind>,
 }
 
 impl<'m> Col<'m> {
     fn new(c: parquet::Column, map: &'m [u8], kind: ValueKind) -> Self {
-        let kind = c.words.as_ref().map(|_| kind);
+        let kind = (c.words.is_some() || kind.is_uuid()).then_some(kind);
         Col { c, map, kind }
     }
     #[inline]
@@ -325,29 +376,40 @@ impl<'m> Col<'m> {
     }
     #[inline]
     fn at(&self, row: usize) -> Look<'_> {
-        if let Some(w) = &self.c.words {
-            return Look {
+        let cell = match &self.c.words {
+            Some(w) => Look {
                 bytes: &w.values[row],
                 null: w.is_null(row),
-                kind: self.kind,
-            };
+                kind: None,
+            },
+            None => look(self.base(), self.slice_at(row)),
+        };
+        Look {
+            kind: self.kind,
+            ..cell
         }
-        look(self.base(), self.slice_at(row))
     }
     /// The bytes its cells are written in at the most, in all and in the
-    /// longest one: a word counts as the longest any of its kind is.
+    /// longest one: a value of a kind counts as the longest any of it is.
     fn written_most(&self, opt: &Options) -> (u64, u64) {
         if let Some(kind) = self.kind {
-            let word = kind.written_most() as u64;
-            return (self.rows() as u64 * word, word);
+            let one = kind.written_most() as u64;
+            return (self.rows() as u64 * one, one);
         }
         (0..self.rows()).fold((0, 0), |(all, longest), row| {
             let len = text_most(self.at(row).bytes, opt);
             (all + len, longest.max(len))
         })
     }
+    /// A dictionary's value as it is stored.
     fn dict_at(&self, k: usize) -> Look<'_> {
         look(self.base(), self.c.dict[k])
+    }
+    /// Whether the options may change how a value of this column, held as
+    /// slices, compares: no UUID's, whose text has no space, no upper case and
+    /// is no number.
+    fn normalises(&self, opt: &Options) -> bool {
+        needs_normalising(opt) && self.kind.is_none()
     }
     /// The row's slice, without resolving it. Hot loops take this and the base
     /// separately, so neither the "which buffer" branch nor its bounds check
@@ -414,7 +476,7 @@ impl<'v> Ids<'v> {
             normalised: HashMap::default(),
         };
         let most = a.c.dict.len().max(b.c.dict.len());
-        if needs_normalising(opt) {
+        if a.normalises(opt) {
             alloc::map_room(&mut ids.normalised, most, "the interned dictionary values")?;
         } else {
             alloc::map_room(&mut ids.stored, most, "the interned dictionary values")?;
@@ -470,13 +532,14 @@ impl Hasher for FoldHasher {
 /// Codes one column's dictionary into `ids`, with -1 for an absent value.
 fn code<'v>(col: &'v Col<'_>, ids: &mut Ids<'v>, opt: &Options) -> Result<Vec<i32>> {
     let mut out = alloc::sized(col.c.dict.len(), "one id per dictionary entry")?;
+    let normalises = col.normalises(opt);
     for k in 0..col.c.dict.len() {
         let cell = col.dict_at(k);
-        if absent(cell, opt) {
+        if cell.null || cell.bytes.is_empty() || (normalises && absent(cell, opt)) {
             out.push(-1);
             continue;
         }
-        if needs_normalising(opt) {
+        if normalises {
             let v = value_of(cell, opt).unwrap_or_default();
             out.push(ids.of_normalised(v.as_bytes())?);
         } else {
@@ -971,6 +1034,20 @@ struct KeySide<'m> {
     rows: usize,
 }
 
+/// Folds in a key column the options may change the text of. Apart from
+/// [`hash_rows`], whose loop over plain text it cost 3 instructions a cell.
+#[inline(never)]
+fn hash_normalised(col: &Col<'_>, from: usize, out: &mut [u64], opt: &Options, mul: u64) {
+    for (h, r) in out.iter_mut().zip(from..) {
+        let c = col.at(r);
+        *h = if absent(c, opt) {
+            fold_absent(*h, mul)
+        } else {
+            fold_bytes(*h, value_of(c, opt).unwrap_or_default().as_bytes(), mul)
+        };
+    }
+}
+
 /// The key hash of rows `from..from + out.len()` of `s`, into `out`.
 ///
 /// A column at a time rather than a row at a time: the per-row form paid for
@@ -1019,16 +1096,7 @@ fn hash_rows(as_id: &[bool], s: &KeySide<'_>, from: usize, out: &mut [u64], opt:
             }
             continue;
         }
-        for (h, r) in out.iter_mut().zip(rows.clone()) {
-            let c = s.col[j].at(r);
-            *h = if absent(c, opt) {
-                fold_absent(*h, mul)
-            } else if !needs_normalising(opt) {
-                fold_bytes(*h, c.bytes, mul)
-            } else {
-                fold_bytes(*h, value_of(c, opt).unwrap_or_default().as_bytes(), mul)
-            };
-        }
+        hash_normalised(&s.col[j], from, out, opt, mul);
     }
 }
 
@@ -1709,7 +1777,7 @@ fn render(c: Look<'_>, opt: &Options, out: &mut Vec<u8>, what: &str) -> Result<b
     match c.kind {
         Some(kind) => {
             alloc::room(out, kind.written_most(), what)?;
-            kind.write(u64::from_le_bytes(c.bytes.try_into().unwrap()), out);
+            kind.write(c.bytes, out);
         }
         // As `text_of` reads it: the bytes, unless they are not UTF-8. A string
         // of its own for those had several threads wait for each other.
@@ -2298,10 +2366,10 @@ pub(crate) fn compare_staged(
     let exporting = opt.export_dir.is_some();
 
     // What each column holds. Two columns are compared here only when both
-    // files store them the same way -- as text, or as words of one kind -- since
-    // a word's eight bytes and another file's text, or a FLOAT and a DOUBLE, are
-    // not comparable by their bytes. Anything else goes to `turbo`, which
-    // compares every value as the text it reads as.
+    // files store them the same way -- as text, as UUIDs, or as words of one
+    // kind -- since a word's eight bytes and another file's text, or a FLOAT
+    // and a DOUBLE, are not comparable by their bytes. Anything else goes to
+    // `turbo`, which compares every value as the text it reads as.
     let kinds = |data: &[u8], names: &[String]| -> Result<Vec<ValueKind>> {
         match value_kinds(data) {
             Ok(k) if k.len() == names.len() => Ok(k),
@@ -2320,9 +2388,9 @@ pub(crate) fn compare_staged(
     for ((name, &at_a), &at_b) in named().zip(&a_slots).zip(&b_slots) {
         let (ka, kb) = (a_kinds[at_a], b_kinds[at_b]);
         let same_text = ka.is_text() && kb.is_text();
-        if !same_text && !(ka == kb && ka.is_word()) {
+        if !same_text && !(ka == kb && (ka.is_word() || ka.is_uuid())) {
             return Err(Error::unsupported(format!(
-                "{name} is not stored as text or as one word-sized type in both files"
+                "{name} is not stored as text, as UUIDs or as one word-sized type in both files"
             )));
         }
     }
@@ -2924,22 +2992,12 @@ pub(crate) fn compare_staged(
                     aw: &'c parquet::Words,
                     bw: &'c parquet::Words,
                 },
-                // Words under --trim, --ignore-case or
+                // Words or byte arrays under --trim, --ignore-case or
                 // --tolerance: each cell is compared as the text it reads as,
                 // the way the CSV path compares it.
-                WordsAsText,
-                // Byte arrays, with the two buffers found once rather than per
-                // cell: which one a slice belongs to is a property of the
-                // column, and asking per access costs a branch and a bounds
-                // check on every one of ten million rows.
-                Bytes {
-                    ab: &'c [u8],
-                    bb: &'c [u8],
-                },
-                BytesNormalised {
-                    ab: &'c [u8],
-                    bb: &'c [u8],
-                },
+                AsText,
+                // Byte arrays, compared as they are stored.
+                Bytes,
             }
             let way = if a_col.c.dictionary && b_col.c.dictionary && opt.tolerance == 0.0 {
                 let mut ids = Ids::for_dicts(&a_col, &b_col, opt)?;
@@ -2951,18 +3009,10 @@ pub(crate) fn compare_staged(
                 (&a_col.c.words, &b_col.c.words, needs_normalising(opt))
             {
                 Way::Words { aw, bw }
-            } else if a_col.c.words.is_some() || b_col.c.words.is_some() {
-                Way::WordsAsText
-            } else if !needs_normalising(opt) {
-                Way::Bytes {
-                    ab: a_col.base(),
-                    bb: b_col.base(),
-                }
+            } else if a_col.c.words.is_some() || b_col.c.words.is_some() || a_col.normalises(opt) {
+                Way::AsText
             } else {
-                Way::BytesNormalised {
-                    ab: a_col.base(),
-                    bb: b_col.base(),
-                }
+                Way::Bytes
             };
 
             // One block of pairs from `base`: a byte per pair, set where the
@@ -3013,60 +3063,8 @@ pub(crate) fn compare_staged(
                             }
                         }
                     }
-                    Way::WordsAsText => {
-                        for i in 0..m {
-                            neq[i] = cell_differs(
-                                a_col.at(xs[i] as usize),
-                                b_col.at(ys[i] as usize),
-                                opt,
-                            ) as u8;
-                        }
-                    }
-                    Way::Bytes { ab, bb } => {
-                        // B's rows come in no order, and each costs two
-                        // misses: its handle, then its bytes. Both are
-                        // fetched ahead, the bytes a stage behind the handle,
-                        // by when the handle is in cache.
-                        let handle = |row: usize| -> *const u8 {
-                            if b_col.c.dictionary {
-                                b_col.c.index.as_ptr().wrapping_add(row).cast()
-                            } else {
-                                b_col.c.values.as_ptr().wrapping_add(row).cast()
-                            }
-                        };
-                        for i in 0..m {
-                            if let Some(&soon) = ys.get(i + PREFETCH_AHEAD) {
-                                prefetch_at(handle(soon as usize));
-                            }
-                            if let Some(&near) = ys.get(i + PREFETCH_AHEAD / 2) {
-                                let y = b_col.slice_at(near as usize);
-                                if !y.is_null() {
-                                    prefetch_at(bb.as_ptr().wrapping_add(y.offset()));
-                                }
-                            }
-                            let x = a_col.slice_at(xs[i] as usize);
-                            let y = b_col.slice_at(ys[i] as usize);
-                            let (xa, ya) = (
-                                x.is_null() || x.length() == 0,
-                                y.is_null() || y.length() == 0,
-                            );
-                            neq[i] = ((xa != ya)
-                                || (!xa
-                                    && !ya
-                                    && ab[x.offset()..x.offset() + x.length()]
-                                        != bb[y.offset()..y.offset() + y.length()]))
-                                as u8;
-                        }
-                    }
-                    Way::BytesNormalised { ab, bb } => {
-                        for i in 0..m {
-                            neq[i] = cell_differs(
-                                look(ab, a_col.slice_at(xs[i] as usize)),
-                                look(bb, b_col.slice_at(ys[i] as usize)),
-                                opt,
-                            ) as u8;
-                        }
-                    }
+                    Way::AsText => cells_differ(&a_col, xs, &b_col, ys, opt, neq),
+                    Way::Bytes => bytes_differ(&a_col, xs, &b_col, ys, neq),
                 }
             };
             // The pairs in `lo..hi`, a block at a time: where the column

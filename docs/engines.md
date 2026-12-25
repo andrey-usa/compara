@@ -86,8 +86,10 @@ name, nested or repeated schemas, `BYTE_STREAM_SPLIT`, LZO and Brotli.
 
 A typed Parquet value is rendered to text by a fixed rule: byte arrays as their
 bytes, booleans `true`/`false`, integers and decimals in full, floats in the
-shortest round-trip form, dates `YYYY-MM-DD`, timestamps ISO 8601.
-`tests/fixtures/formats/typed.csv` is that rule written down.
+shortest round-trip form (a half-precision one as the 32-bit float it is),
+dates `YYYY-MM-DD`, timestamps ISO 8601, UUIDs in their 36 lower-case
+characters. `tests/fixtures/formats/typed.csv`, `uuid_a.csv` and `half.csv` are
+that rule written down.
 
 Every compared column of a Parquet file is decoded into memory, a word per
 cell and its values' text, before the join. Under a stated budget

@@ -22,9 +22,10 @@
 //! different unless a tolerance is set — so a typed Parquet value has to be
 //! rendered, and the rule is fixed rather than clever: byte arrays are their
 //! bytes, booleans are `true` and `false`, integers and decimals are written out
-//! in full, floats take their shortest round-trip form, dates are `YYYY-MM-DD`
-//! and timestamps ISO 8601. A Parquet file compares against a CSV of the same
-//! data exactly when the CSV spells its values that way.
+//! in full, floats take their shortest round-trip form, dates are `YYYY-MM-DD`,
+//! timestamps ISO 8601 and UUIDs lower-case hex in groups. A Parquet file
+//! compares against a CSV of the same data exactly when the CSV spells its values
+//! that way.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -113,6 +114,8 @@ enum Render {
         unit: Unit,
         utc: bool,
     },
+    /// Of 16 fixed bytes, and no other type ([`render_for`]).
+    Uuid,
 }
 
 /// One leaf column of the schema.
@@ -237,11 +240,23 @@ impl ValueKind {
         }
     }
 
-    /// Writes a word-sized value out as text, as [`plain`] would have. `raw` is
-    /// what the columnar reader keeps: an INT32 sign-extended, an INT64 as it
-    /// is, a float as its bits, a boolean as 0 or 1, a fixed-length decimal as
-    /// its unscaled value sign-extended.
-    pub(crate) fn write(self, raw: u64, out: &mut Vec<u8>) {
+    /// A UUID, whose 16 bytes the columnar path keeps and compares as they
+    /// are: two are the same exactly when their texts are, whatever the
+    /// options, and in the same order.
+    pub(crate) fn is_uuid(self) -> bool {
+        self.render == Render::Uuid
+    }
+
+    /// Writes a value that is no text out as text, as [`plain`] would have.
+    /// `stored` is what the columnar reader keeps: of a UUID its bytes, of any
+    /// other the eight of a word: an INT32 sign-extended, an INT64 as it is, a
+    /// float as its bits, a boolean as 0 or 1, a fixed-length decimal as its
+    /// unscaled value sign-extended.
+    pub(crate) fn write(self, stored: &[u8], out: &mut Vec<u8>) {
+        if self.is_uuid() {
+            return write_uuid(out, stored.try_into().expect("a UUID's 16 bytes"));
+        }
+        let raw = u64::from_le_bytes(stored.try_into().expect("a word"));
         match self.physical {
             Physical::Boolean => out.extend_from_slice(if raw != 0 { b"true" } else { b"false" }),
             Physical::Int32 => {
@@ -267,6 +282,7 @@ impl ValueKind {
             (_, Render::Decimal { scale }) => 22 + scale.unsigned_abs() as usize,
             (_, Render::Timestamp { .. }) => 40,
             (_, Render::Date | Render::Time { .. }) => 26,
+            (_, Render::Uuid) => UUID_TEXT,
             _ => 20,
         }
     }
@@ -840,6 +856,7 @@ fn widest(info: &ColumnInfo) -> Option<u64> {
         },
         Render::Time { .. } => 18,
         Render::Timestamp { .. } => 40,
+        Render::Uuid => UUID_TEXT as u64,
     })
 }
 
@@ -1242,15 +1259,25 @@ fn read_schema_element(r: &mut thrift::Reader) -> Result<SchemaElement> {
     Ok(out)
 }
 
-/// The logical type union, of which this reader needs the six that change how a
-/// value reads as text.
+/// The logical type union, of which this reader needs the ones that change how
+/// a value reads as text.
 fn read_logical_type(r: &mut thrift::Reader) -> Result<Option<Render>> {
     let mut out = None;
     r.read_fields(&LOGICAL_FIELDS, |r, f| match f.id {
-        1 | 12 | 13 | 14 => {
-            // STRING, JSON, BSON, UUID: all of them are their bytes.
+        1 | 12 | 13 => {
+            // STRING, JSON, BSON: all of them are their bytes.
             r.skip(f.kind)?;
             out = Some(Render::Text);
+            Ok(true)
+        }
+        14 => {
+            r.skip(f.kind)?;
+            out = Some(Render::Uuid);
+            Ok(true)
+        }
+        15 => {
+            r.skip(f.kind)?;
+            out = Some(Render::Float);
             Ok(true)
         }
         5 => {
@@ -1386,8 +1413,15 @@ fn leaf_columns(schema: &[SchemaElement], data: &[u8]) -> Result<Vec<ColumnInfo>
 fn render_for(physical: Physical, element: &SchemaElement) -> Render {
     if let Some(render) = element.logical {
         // An INTEGER logical type still renders as an integer; the rest say
-        // something the physical type does not.
-        if !matches!(render, Render::Int { .. }) || physical != Physical::ByteArray {
+        // something the physical type does not. A UUID or a FLOAT16 of
+        // another size than the format gives them is its bytes.
+        let holds = match render {
+            Render::Int { .. } => physical != Physical::ByteArray,
+            Render::Uuid => physical == Physical::FixedLen && element.type_length == 16,
+            Render::Float => physical == Physical::FixedLen && element.type_length == 2,
+            _ => true,
+        };
+        if holds {
             return render;
         }
     }
@@ -1966,12 +2000,28 @@ fn push_bool(arena: &mut Arena, value: bool) -> Result<Field> {
 }
 
 /// A byte-array or fixed-length value, which is its bytes unless the column says
-/// those bytes are a decimal.
+/// those bytes are something else ([`push_rendered`]).
 ///
 /// Inlined into [`plain`]'s loop, which calls it once per value: with the
 /// checks [`push_bytes`] makes, it is past what the compiler inlines unasked.
 #[inline(always)]
 fn push_scalar(
+    arena: &mut Arena,
+    scratch: &mut Vec<u8>,
+    bytes: &[u8],
+    info: &ColumnInfo,
+) -> Result<Field> {
+    match info.render {
+        Render::Text => push_bytes(arena, bytes),
+        _ => push_rendered(arena, scratch, bytes, info),
+    }
+}
+
+/// A byte-array or fixed-length value that is a decimal, a UUID or a
+/// half-precision float, written out. Out of line: in [`plain`]'s loop these
+/// took five instructions more for every value of text.
+#[inline(never)]
+fn push_rendered(
     arena: &mut Arena,
     scratch: &mut Vec<u8>,
     bytes: &[u8],
@@ -1995,8 +2045,29 @@ fn push_scalar(
             write_decimal(scratch, unscaled, scale);
             push_bytes(arena, scratch)
         }
+        Render::Uuid => {
+            scratch.clear();
+            write_uuid(scratch, exactly(bytes)?);
+            push_bytes(arena, scratch)
+        }
+        Render::Float => {
+            scratch.clear();
+            write_f32(scratch, half(*exactly(bytes)?));
+            push_bytes(arena, scratch)
+        }
         _ => push_bytes(arena, bytes),
     }
+}
+
+/// The bytes of a value whose column has them at a fixed length: a delta
+/// encoding stores a length for each, and in a damaged file another one.
+fn exactly<const N: usize>(bytes: &[u8]) -> Result<&[u8; N]> {
+    bytes.try_into().map_err(|_| {
+        Error::new(format!(
+            "a Parquet page holds a value of {} bytes in a column of {N}",
+            bytes.len()
+        ))
+    })
 }
 
 /// The number an INT32 holds: of an unsigned column, its bits as they are.
@@ -2131,6 +2202,44 @@ fn write_f32(out: &mut Vec<u8>, v: f32) {
         v.is_infinite(),
         &format!("{:e}", v.abs()),
     );
+}
+
+/// A half-precision float, which an `f32` holds whole. It is written as that
+/// `f32`, as DuckDB and Polars write it, so it also reads as the same value a
+/// FLOAT column has.
+fn half(bytes: [u8; 2]) -> f32 {
+    let bits = u32::from(u16::from_le_bytes(bytes));
+    let (sign, rest) = ((bits & 0x8000) << 16, (bits & 0x7FFF) << 13);
+    let magnitude = if bits & 0x7C00 == 0x7C00 {
+        // Infinity and the NaNs.
+        f32::from_bits(rest | 0x7F80_0000)
+    } else {
+        // The exponent's bias is 127 in place of 15; a product, so that the
+        // values under the least normal one come out right too.
+        f32::from_bits(rest) * f32::from_bits((127 + 112) << 23)
+    };
+    f32::from_bits(magnitude.to_bits() | sign)
+}
+
+/// How long a UUID's text is.
+const UUID_TEXT: usize = 36;
+
+/// A UUID's 16 bytes in lower-case hex, in groups of 8, 4, 4, 4 and 12 digits,
+/// as every writer of its text has it.
+fn write_uuid(out: &mut Vec<u8>, bytes: &[u8; 16]) {
+    // By arithmetic, not a table, so that the sixteen go at once.
+    let digit = |n: u8| n + b'0' + u8::from(n > 9) * (b'a' - b'0' - 10);
+    let mut hex = [0u8; 32];
+    for (two, &b) in hex.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+        *two = [digit(b >> 4), digit(b & 15)];
+    }
+    let mut text = [b'-'; UUID_TEXT];
+    text[..8].copy_from_slice(&hex[..8]);
+    text[9..13].copy_from_slice(&hex[8..12]);
+    text[14..18].copy_from_slice(&hex[12..16]);
+    text[19..23].copy_from_slice(&hex[16..20]);
+    text[24..].copy_from_slice(&hex[20..]);
+    out.extend_from_slice(&text);
 }
 
 /// An unscaled integer and a scale, written out in full: `12345` at scale 2 is
@@ -2383,7 +2492,7 @@ mod tests {
             render: Render::Int { signed },
             type_length: 0,
         };
-        let written = |kind: ValueKind, raw: i64| text(|o| kind.write(raw as u64, o));
+        let written = |kind: ValueKind, raw: i64| text(|o| kind.write(&raw.to_le_bytes(), o));
         let of_64 = kind(Physical::Int64, false);
         assert_eq!(written(of_64, -1), "18446744073709551615");
         assert_eq!(written(of_64, i64::MIN), "9223372036854775808");
@@ -2428,7 +2537,7 @@ mod tests {
                     type_length: 0,
                 };
                 for word in words.into_iter().chain(floats) {
-                    let long = text(|o| kind.write(word, o));
+                    let long = text(|o| kind.write(&word.to_le_bytes(), o));
                     assert!(long.len() <= kind.written_most(), "{kind:?} {long}");
                 }
             }
@@ -2473,6 +2582,75 @@ mod tests {
         assert_eq!(f(f64::NAN), "NaN");
         assert_eq!(f(f64::NEG_INFINITY), "-Infinity");
         assert_eq!(text(|o| write_f32(o, 0.1f32)), "0.1");
+    }
+
+    /// Every half-precision value against the arithmetic the format defines it
+    /// by, and none written longer than its column counts.
+    #[test]
+    fn a_half_precision_float_is_the_number_its_bits_are() {
+        for bits in 0..=u16::MAX {
+            let (exponent, fraction) = (i32::from(bits >> 10 & 31), f64::from(bits & 1023));
+            let magnitude = match exponent {
+                0 => fraction * 2f64.powi(-24),
+                31 if fraction == 0.0 => f64::INFINITY,
+                31 => f64::NAN,
+                _ => (1024.0 + fraction) * 2f64.powi(exponent - 25),
+            };
+            let want = if bits >> 15 == 1 {
+                -magnitude
+            } else {
+                magnitude
+            };
+            let got = half(bits.to_le_bytes());
+            if want.is_nan() {
+                assert!(got.is_nan(), "{bits:#x}");
+            } else {
+                assert_eq!(f64::from(got).to_bits(), want.to_bits(), "{bits:#x}");
+            }
+            assert!(text(|o| write_f32(o, got)).len() <= 24, "{bits:#x}");
+        }
+    }
+
+    #[test]
+    fn a_uuid_is_written_in_its_five_groups() {
+        let uuid = |v: u128| text(|o| write_uuid(o, &v.to_be_bytes()));
+        assert_eq!(uuid(0), "00000000-0000-0000-0000-000000000000");
+        assert_eq!(
+            uuid(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210),
+            "01234567-89ab-cdef-fedc-ba9876543210"
+        );
+        assert_eq!(uuid(u128::MAX), "ffffffff-ffff-ffff-ffff-ffffffffffff");
+    }
+
+    /// The logical types of a length of their own, on a column of another
+    /// type or length, say nothing of its values: they are what they are.
+    #[test]
+    fn a_uuid_or_a_float16_of_another_length_is_its_bytes() {
+        let read = |physical, type_length, logical| {
+            let element = SchemaElement {
+                physical: None,
+                type_length,
+                repetition: 0,
+                name: 0..0,
+                num_children: 0,
+                converted: None,
+                scale: 0,
+                logical: Some(logical),
+            };
+            render_for(physical, &element)
+        };
+        use Physical::{ByteArray, Double, FixedLen};
+        assert_eq!(read(FixedLen, 16, Render::Uuid), Render::Uuid);
+        assert_eq!(read(FixedLen, 2, Render::Float), Render::Float);
+        assert_eq!(read(FixedLen, 8, Render::Uuid), Render::Text);
+        assert_eq!(read(FixedLen, 16, Render::Float), Render::Text);
+        assert_eq!(read(ByteArray, 16, Render::Uuid), Render::Text);
+        assert_eq!(read(Double, 2, Render::Float), Render::Double);
+        // A page of a delta encoding has a length for each value.
+        assert_eq!(exactly::<2>(b"ab").unwrap(), b"ab");
+        for wrong in [&b"a"[..], b"", b"abc"] {
+            assert!(exactly::<2>(wrong).is_err());
+        }
     }
 
     #[test]

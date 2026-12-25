@@ -41,6 +41,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- UUID columns in Parquet files read as their text
+  (`01234567-89ab-cdef-fedc-ba9876543210`), as DuckDB, Polars and pyarrow write
+  it, and half-precision floats (FLOAT16) as numbers. Both were read as the
+  bytes they are stored in: against a CSV or a JSON file of the same table no
+  such key matched and every such value was a change, and a report or an export
+  had replacement characters in their place. `auto` compares the UUIDs of two
+  Parquet files by their bytes, on the columnar path, where a pair with one went
+  to `turbo`: 200,000 rows a side keyed by a UUID take 70% fewer instructions.
 - Decimals of more than 38 digits in Parquet files are read whole. Such a
   value takes more than 16 bytes, and all after the first 16 was left out:
   values that differ there were reported the same, and two keys as one. Those
