@@ -1505,6 +1505,17 @@ fn a_file_without_a_field_its_readers_use_is_refused() {
         holder(footer, &[2, 2, 2]).retain(|f| f.0 != 2);
     });
     refused_by_name(&no_length, "gives it no length");
+    // Each decimal written out with two billion zeros, or minus as many.
+    for scale in [77, 2_000_000_000, -2_000_000_000] {
+        let zeros = file(&pages, &|footer| {
+            for field in holder(footer, &[2, 2, 10, 5, 1]) {
+                if field.0 == 1 {
+                    field.1 = I32(scale);
+                }
+            }
+        });
+        refused_by_name(&zeros, &format!("v is of decimals of scale {scale}"));
+    }
     let more = file(&pages, &|footer| footer[2].1 = I64(5));
     refused_by_name(&more, "5 rows");
 }

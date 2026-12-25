@@ -48,6 +48,10 @@ All notable changes to this project are documented here. The format follows
 - Unsigned 64-bit numbers of 2^63 and more in Parquet files read as they are,
   not as negative ones: against a CSV of the same table each was reported as
   changed, and a report or an export had the negative number.
+- A Parquet file whose footer gives a decimal column a scale no decimal has is
+  refused by the column's name. Each value was written out with as many zeros
+  as the scale says: a file of four rows ended the run on a signal, or kept it
+  busy for minutes.
 - `turbo`'s refusal of a budget (`--memory`) before the files are read counts
   the rows a report or an export will hold where 1 row in 100 differs, as long
   as a sample of the files' rows, so the first `--memory` it names answers.

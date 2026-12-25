@@ -1333,6 +1333,16 @@ fn leaf_columns(schema: &[SchemaElement], data: &[u8]) -> Result<Vec<ColumnInfo>
         }
         let physical = Physical::from_id(element.physical.unwrap_or(-1))?;
         let render = render_for(physical, element);
+        // Written out in full, a scale is that many digits a value.
+        if let Render::Decimal { scale } = render
+            && scale.unsigned_abs() > DECIMAL_DIGITS
+        {
+            return Err(Error::new(format!(
+                "{} is of decimals of scale {scale}, and compara reads a scale of up to \
+                 {DECIMAL_DIGITS}",
+                shown()
+            )));
+        }
         if physical == Physical::FixedLen && element.type_length <= 0 {
             return Err(Error::new(format!(
                 "{} is of fixed-length values, and the parquet schema gives it no length",
