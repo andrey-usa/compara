@@ -56,6 +56,7 @@ CSV, as newline-delimited JSON, or as any of the Parquet encodings a writer migh
 | `half.parquet`, `half_delta.parquet` + `half.csv` | half-precision floats beside 32-bit floats of the same values, against the text both have |
 | `ties.parquet` + `ties.csv` | floats of both sizes that lie halfway between their two shortest spellings, against the even one, in the digits pyarrow writes |
 | `kinds_1.parquet`, `kinds_2.parquet` + `kinds.csv` | two files of one table that store its columns in the same physical types and mean other things by them (a unit, a zone, a scale, a date, a sign, a UUID, a FLOAT16, a decimal against digits, a timestamp against whole numbers), against the text of both, the first one's rows first |
+| `kinds_3.parquet` | `kinds_2.parquet` with the digits of `total` written another way, as text another value and as a number the same |
 | `words_a.parquet`, `words_b.parquet` | a pair of numbers, dates, times and booleans, with nulls, both zeros, NaN and infinities, on dictionary pages: the columnar path compares these a word per value and must give the row-by-row answer |
 | `words_a_plain.parquet`, `words_b_plain.parquet` | the same pair on plain uncompressed pages, with the decimals stored as integers, as DuckDB writes them |
 | `words_a_v2.parquet`, `words_b_v2.parquet`, `words_a_plain_v2.parquet`, `words_b_plain_v2.parquet` | the same pair on version-2 pages, dictionary and plain, where pyarrow stores booleans as runs |

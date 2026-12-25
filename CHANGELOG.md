@@ -69,7 +69,8 @@ All notable changes to this project are documented here. The format follows
   to `turbo`, where it is compared or a key.
 - `--ignore-case` compares the times of a Parquet file by value too:
   `2026-01-02 03:04:05` in a CSV against the timestamp it is was reported as
-  changed under it.
+  changed under it. With or without it, the `T` and the `Z` of such a time may
+  be lowercase, as RFC 3339 allows: `2026-01-02t03:04:05z` is the same time.
 - A Parquet file with a schema and no row group, as Spark writes for a partition
   with no rows, is a file of no rows in a directory. The directory was refused,
   every column of the file being "stored as another type".
