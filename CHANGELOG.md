@@ -43,6 +43,11 @@ All notable changes to this project are documented here. The format follows
   as they filled and could take twice their rows; the rows are put in order on
   every thread. A budget (`--memory`) weighs a listed row half as much, so it
   answers from smaller ones. The files and the report are the same.
+- The release binaries are built by rustc 1.101.0; those of 0.10.0 were by
+  1.100.1. On the code of 0.10.0 the new compiler alone moves the perf gate's
+  counts by -0.4% to +0.9%, most on Parquet files with plain pages under
+  `auto`: 727.7M instructions became 734.5M
+  ([run 51758602544](https://github.com/andrey-usa/compara/actions/runs/51758602544)).
 
 ### Fixed
 
