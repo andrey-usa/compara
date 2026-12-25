@@ -144,6 +144,10 @@ jobs:
                       sys.exit(f"{e} {section} differ from {engines[0]}: {n[section]} vs {ref[section]}")
           print(f"all {len(engines)} engines agree:", json.dumps(ref["counts"]))
           PY
+      # Every command in the docs prints what the page shows, and the reference
+      # names every option, setting and field.
+      - name: The docs' examples
+        run: python3 docs-site/examples.py --binary target/release/compara --reference docs README.md
       - name: The report is self-contained
         run: |
           python3 - <<'PY'

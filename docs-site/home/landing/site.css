@@ -1,0 +1,43 @@
+/* compara's colours and type, and what every page has: the header, the footer, a terminal
+   block and its copy button. The docs' own styles are in theme/docs.css, which is the
+   same file for every tool and takes its colours from here. */
+@font-face{font-family:Poppins;font-weight:500;font-display:swap;src:url(poppins-500.woff2) format("woff2")}
+:root{color-scheme:light dark;
+--paper:light-dark(#fff,#0f1322);--tile:light-dark(#f0eee6,#171d33);--ink:light-dark(#161c38,#eceffa);--soft:light-dark(#50576f,#aab2cf);
+--teal:light-dark(#2e4fc6,#9fb4ff);--on-teal:light-dark(#fff,#0f1322);--line:light-dark(#d3d1c6,#313a5c);
+--note:light-dark(#edf1fd,#1a2342);--warn:light-dark(#fdf0e9,#37231a);--warn-edge:light-dark(#d9541f,#f08a62);
+--signal:#ee6c3e;--term:#161c38;--term-ink:#e4e8f6;--term-soft:#a2abc9;--term-new:#8fd8ad;--term-word:#f2b48f;--term-line:#465077;--term-over:#263056;
+--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:24px;-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--paper);color:var(--ink);font:17px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:Poppins,system-ui,sans-serif;font-weight:500;line-height:1.1;letter-spacing:-.015em;text-wrap:balance;margin:0}
+h3{font-size:19px;line-height:1.3;letter-spacing:0}
+p{margin:0;max-width:62ch;text-wrap:pretty}a{color:var(--teal);text-underline-offset:3px;text-decoration-thickness:1px}a:hover{text-decoration-thickness:2px}
+img,video{max-width:100%;height:auto;display:block}
+:focus-visible{outline:3px solid var(--signal);outline-offset:3px;border-radius:3px}
+.skip{position:absolute;left:-999px;background:var(--paper);padding:12px 16px;z-index:9}.skip:focus{left:16px;top:8px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.wrap{max-width:1272px;margin:0 auto;padding-inline:max(16px,3vw)}
+code{font:.9em/1.5 var(--mono);overflow-wrap:anywhere}
+.btn{display:inline-flex;align-items:center;min-height:46px;padding:0 22px;border-radius:6px;border:1.5px solid var(--teal);font-weight:600;text-decoration:none}
+/* the header */
+.hero{background:var(--tile)}
+.top{display:flex;flex-wrap:wrap;align-items:center;gap:4px 26px;padding-block:18px}
+.top .logo{margin-right:auto;display:block}.logo img{width:176px}
+.top nav{display:flex;gap:2px 24px;flex-wrap:wrap}.top nav a{color:var(--ink);text-decoration:none;padding:10px 0;font-size:16px}.top nav a:hover{text-decoration:underline}
+/* a terminal block and its copy button */
+.copy{background:var(--term);color:var(--term-ink);border-radius:8px;border:1px solid light-dark(var(--term),var(--term-line));overflow:hidden}
+.copy button{cursor:pointer}
+html:not(.js) .copy button{display:none}
+/* tables */
+table{border-collapse:collapse;width:100%}
+th,td{padding:11px 0 11px 14px;border-top:1px solid var(--line);vertical-align:top}thead th{font-weight:600;color:var(--soft);border:0}
+/* the footer */
+.foot{background:var(--tile);padding-block:36px;font-size:16px}.foot .wrap{display:grid;grid-template-columns:auto minmax(0,1fr);gap:16px 56px;align-items:start}.foot nav{display:flex;flex-wrap:wrap;gap:0 24px}.foot nav a{padding:8px 0;color:var(--ink)}.foot p{grid-column:1/-1;color:var(--soft);font-size:15px}
+/* the logo for a light page and for a dark one */
+.dark{display:none}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]) .dark{display:block}:root:not([data-theme=light]) .lite{display:none}}
+:root[data-theme=dark] .dark{display:block}:root[data-theme=dark] .lite{display:none}
+@media(max-width:560px){body{font-size:16.5px}.foot .wrap{grid-template-columns:minmax(0,1fr)}.top nav{gap:0 20px}}

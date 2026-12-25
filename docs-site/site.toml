@@ -1,141 +1,248 @@
 # The docs site: its parts, its pages, and where each page's text comes from.
 # docs-site/build.py writes every page from this (python3 docs-site/build.py --help).
 # The parts and their order are the same for every tool; the pages in them differ.
+# A part's `about` is its line in the README. A page with no title or `about` here
+# takes them from its first heading and its opening line.
 
 name = "compara"
 repo = "andrey-usa/compara"
 branch = "main"
 binary = "compara"
+front = "docs/front.md"
 summary = """
-compara compares two tables on a composite key, extremely fast: CSV, TSV, JSON
-and Parquet, local or in object storage, with counts, per-column statistics, a
-JSON summary and a self-contained HTML report. One Rust binary.
+compara compares two tables by a key, and tells you which rows changed, which are
+new and which are gone. It reads CSV, TSV, JSON and Parquet files, on your disk,
+on the web or in object storage, and ten million rows take about a second.
 """
 
 [coverage.ignore]
-# README sections that point at the site rather than hold text of their own.
-"README.md" = ["Benchmarks", "Documentation", "Contributing", "License"]
+# README sections that say in short what pages of the site say in full.
+"README.md" = ["Quick start", "For AI agents", "Benchmarks", "Documentation", "Contributing", "License"]
+
+# How much text a page may put in one place, in words: past this a reader skims or leaves.
+[reading]
+paragraph = 60
+item = 45
+cell = 32
+sentence = 35
+stretch = 220
+examples = ["Guides", "Concepts", "Reference"]
 
 [[part]]
 title = "Start"
+about = "install it, and make your first comparison."
 
 [[part.page]]
 title = "Install"
 path = "start/install.md"
-about = "Every way to install compara: prebuilt binaries, package managers and the container image."
-source = { file = "README.md", section = "Install" }
+about = "Every way to install it, and how to check that it works."
+source = [{ file = "README.md", section = "Install" }, "docs/install.md"]
 
 [[part.page]]
-title = "Quick start"
-path = "start/quick-start.md"
-about = "Two example exports compared, from the counts to the HTML report."
-source = { file = "README.md", section = "Quick start" }
-
-[[part.page]]
-title = "Everyday comparisons"
+title = "Your first comparison"
 path = "start/tutorial.md"
-about = "The comparisons people run most, and what compare writes and when."
-source = { file = "docs/tutorial.md" }
+about = "Two price lists, and what changed between them."
+source = "docs/tutorial.md"
 
 [[part]]
 title = "Guides"
+about = "one for each task, such as choosing the key, reading from the cloud or running in CI."
 
 [[part.page]]
-title = "Compare tables in object storage and on the web"
-path = "guides/cloud.md"
-about = "Compare tables on S3, GCS, Azure or a web server, with each cloud's own credentials, partitioned tables and Delta versions."
-source = { file = "docs/guides/cloud.md" }
+path = "guides/choose-the-key.md"
+about = "Find the columns that make a row unique."
+source = "docs/guides/choose-the-key.md"
 
 [[part.page]]
-title = "Run compara in a container, in CI or in Kubernetes"
-path = "guides/containers.md"
-about = "The container image, how compara keeps to a container's limits, the GitHub Action and a Kubernetes Job."
-source = { file = "docs/guides/containers.md" }
+path = "guides/small-differences.md"
+about = "Leave out a column, a rounding or a space."
+source = "docs/guides/small-differences.md"
 
 [[part.page]]
-title = "Name a recurring comparison"
+path = "guides/see-the-rows.md"
+about = "A report, the rows as CSV, or a count for each column."
+source = "docs/guides/see-the-rows.md"
+
+[[part.page]]
+path = "guides/scripts.md"
+about = "Exit codes, and a limit of your own."
+source = "docs/guides/scripts.md"
+
+[[part.page]]
 path = "guides/profiles.md"
-about = "Give a comparison you run often a name in compara.toml, and the example pair the repository ships."
-source = { file = "docs/examples.md" }
+about = "Its options in one file, for a comparison you repeat."
+source = "docs/guides/profiles.md"
+
+[[part.page]]
+path = "guides/mixed-formats.md"
+about = "A CSV export against a Parquet file, or JSON."
+source = "docs/guides/mixed-formats.md"
+
+[[part.page]]
+path = "guides/many-files.md"
+about = "A folder, a pattern, and dates in the names of folders."
+source = "docs/guides/many-files.md"
+
+[[part.page]]
+path = "guides/object-storage.md"
+about = "S3, Google Cloud Storage and Azure."
+source = "docs/guides/object-storage.md"
+
+[[part.page]]
+path = "guides/web-and-pipes.md"
+about = "A link, or what a database prints."
+source = "docs/guides/web-and-pipes.md"
+
+[[part.page]]
+path = "guides/delta.md"
+about = "What did the last write change?"
+source = "docs/guides/delta.md"
+
+[[part.page]]
+path = "guides/large-files.md"
+about = "What compara does by itself, and how to set a limit."
+source = "docs/guides/large-files.md"
+
+[[part.page]]
+path = "guides/ci.md"
+about = "A finished step for GitHub Actions."
+source = "docs/guides/ci.md"
+
+[[part.page]]
+path = "guides/container.md"
+about = "The image, and a Kubernetes Job."
+source = "docs/guides/container.md"
 
 [[part]]
 title = "Concepts"
+about = "how a comparison works, what counts as equal, and what it needs in memory."
 
 [[part.page]]
-title = "Engines and formats"
+path = "concepts/how-it-works.md"
+about = "From two files to the counts."
+source = "docs/concepts/how-it-works.md"
+
+[[part.page]]
+path = "concepts/equal.md"
+about = "Texts, numbers, dates and empty values."
+source = "docs/concepts/equal.md"
+
+[[part.page]]
 path = "concepts/engines.md"
-about = "The three engines and their shared result contract, and how each input format is read."
-source = { file = "docs/engines.md" }
+about = "Three ways to compare, and one answer."
+source = "docs/concepts/engines.md"
+
+[[part.page]]
+path = "concepts/memory.md"
+about = "What is held where, and what happens at the limit."
+source = "docs/concepts/memory.md"
 
 [[part]]
 title = "Reference"
+about = "every option, format, address, variable and exit code."
 
 [[part.page]]
-title = "compare options"
-path = "reference/options.md"
-about = "Every option of compare, duplicate keys and profiles."
-source = { file = "docs/options.md" }
+title = "compara compare"
+path = "reference/compare.md"
+about = "Every option of the main command."
+source = "docs/reference/compare.md"
 
 [[part.page]]
-title = "The JSON summary"
+path = "reference/commands.md"
+about = "`columns`, `head`, `env` and `skill`."
+source = "docs/reference/commands.md"
+
+[[part.page]]
+path = "reference/formats.md"
+about = "What compara reads, and what it refuses."
+source = "docs/reference/formats.md"
+
+[[part.page]]
+path = "reference/addresses.md"
+about = "Files, folders, versions and clouds, and how to sign in."
+source = "docs/reference/addresses.md"
+
+[[part.page]]
+path = "reference/output.md"
+about = "The line of counts, piece by piece."
+source = "docs/reference/output.md"
+
+[[part.page]]
 path = "reference/json-summary.md"
-about = "The shape of the summary `--json` writes, as a JSON Schema."
-source = { file = "docs/json-summary.md" }
+about = "The result for programs, field by field."
+source = "docs/reference/json-summary.md"
+
+[[part.page]]
+path = "reference/config.md"
+about = "Every setting of a profile."
+source = "docs/reference/config.md"
+
+[[part.page]]
+path = "reference/environment.md"
+about = "For slow servers, proxies and limits."
+source = "docs/reference/environment.md"
 
 [[part.page]]
 title = "compara --help"
 path = "reference/help.md"
-about = "The commands and options exactly as this build prints them."
+about = "Every option, as this version prints it."
 source = { run = ["--help"] }
+reading = false
 
 [[part]]
 title = "Agents"
+about = "give your AI agent a guide to compara."
 
 [[part.page]]
-title = "For AI agents"
 path = "agents/overview.md"
-about = "What an agent gets: a JSON result, exit codes it can branch on, a read-only default, and these docs as markdown."
-source = { file = "README.md", section = "For AI agents" }
+about = "How an agent compares two tables."
+source = "docs/agents/overview.md"
 
 [[part.page]]
-title = "Skill"
 path = "agents/skill.md"
-about = "The guide `compara skill` gives an agent, as this version prints it."
-source = { file = "skills/compara/SKILL.md" }
+about = "The guide that teaches your agent."
+source = "docs/agents/skill.md"
 
 [[part]]
 title = "Benchmarks"
+about = "time and memory beside DuckDB, Polars, qsv and ClickHouse."
 
 [[part.page]]
 title = "Results"
 path = "benchmarks/results.md"
-about = "compara against DuckDB and Polars on the same comparisons, local and on object storage, each number with its CI run."
-source = [{ file = "docs/benchmarks.md" }, { file = "docs/benchmarks-s3.md", demote = true }]
+about = "Time, processor time and memory of five tools."
+source = "docs/benchmarks.md"
 
 [[part.page]]
-title = "Where compara is not ahead"
 path = "benchmarks/losses.md"
-about = "Each measure on which another tool beat compara in the same run."
-source = { file = "docs/losses.md" }
+about = "Less memory, and things compara doesn't do."
+source = "docs/losses.md"
+
+[[part.page]]
+path = "benchmarks/object-storage.md"
+about = "The same comparison, read from S3."
+source = "docs/benchmarks-s3.md"
 
 [[part]]
 title = "Project"
+about = "what changed, how to build and test it, and how to report a security problem."
 
 [[part.page]]
 title = "Changelog"
 path = "project/changelog.md"
-about = "What changed in each release, and what is on the way."
-source = { file = "CHANGELOG.md" }
+about = "What changed in each release."
+source = "CHANGELOG.md"
 long = true
+reading = false
 
 [[part.page]]
 title = "Contributing"
 path = "project/contributing.md"
-about = "How to build, test and benchmark compara, and the performance gate every change passes."
-source = { file = "CONTRIBUTING.md" }
+about = "How to build compara, and test a change."
+source = "CONTRIBUTING.md"
 
 [[part.page]]
 title = "Security"
 path = "project/security.md"
-about = "What compara protects and how, and how to report a problem."
-source = { file = "SECURITY.md" }
+about = "What protects you, and how to report a problem."
+source = "SECURITY.md"

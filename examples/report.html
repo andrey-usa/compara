@@ -1,12 +1,13 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>orders_2026-08.csv → orders_2026-09.csv</title>
 <style>
 :root{--ink:#1c2026;--mute:#6a7180;--rule:#e3e6ea;--bg:#fff;--soft:#f5f6f8;--focus:#2f5bd8;
 --unch:#c9ced6;--chg:#b7791f;--chg-bg:#fff4dc;--rem:#c0392b;--rem-bg:#fde8e6;--add:#237a48;--add-bg:#e4f4ea;--rh:34px}
 @media (prefers-color-scheme:dark){:root{--ink:#e6e8ec;--mute:#9aa1ad;--rule:#2b3038;--bg:#15181c;--soft:#1d2126;
---unch:#3b414b;--chg:#e2a640;--chg-bg:#3a2d12;--rem:#ef6b5b;--rem-bg:#40201c;--add:#5dc487;--add-bg:#193524}}
+--unch:#3b414b;--chg:#e2a640;--chg-bg:#3a2d12;--rem:#ef6b5b;--rem-bg:#40201c;--add:#5dc487;--add-bg:#193524;--focus:#8fabff}}
 *{box-sizing:border-box}html,body{margin:0;height:100%}
 body{font:14px/1.45 "Segoe UI",system-ui,-apple-system,Roboto,sans-serif;color:var(--ink);background:var(--bg);
 font-variant-numeric:tabular-nums;display:flex;flex-direction:column;height:100vh;overflow:hidden}
@@ -83,7 +84,7 @@ kbd{font:12px inherit;color:var(--mute)}
 <body>
 <div id="app" class="loading">Loading…</div>
 <aside id="dr" hidden></aside>
-<script id="payload" type="application/gzip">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</script>
+<script id="payload" type="application/gzip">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</script>
 <script>
 (async function(){
 const el=document.getElementById('payload'),mode=el.type.split('/')[1];
@@ -153,8 +154,10 @@ function build(){
   const same=rows.length===t.rows.length;
   cnt.textContent=same?pl(rows.length,'row'):`${fmt(rows.length)} of ${pl(t.rows.length,'row')}`;
   note.innerHTML=t.trunc?`<div class="note">Showing the first ${fmt(t.rows.length)} of ${fmt(t.n)} rows. Run with --export-dir for the full list.</div>`:'';
-  const smp=rows.slice(0,300),widths=t.cols.map((c,i)=>{if(t.id==='changed'&&i>=NK)return 'minmax(360px,1fr)';
-    let L=String(c).length;for(const r of smp){const v=r[i];if(v!=null)L=Math.max(L,String(v).length);}return Math.min(360,Math.max(96,Math.round(L*7.5)+26))+'px';});
+  const smp=rows.slice(0,300),kn=t.id==='dups'?NK+1:NK,cs=getComputedStyle(vp),cx=document.createElement('canvas').getContext('2d');
+  const px=(s,k)=>{cx.font=`${k?600:500} ${cs.fontSize} ${cs.fontFamily}`;return cx.measureText(String(s).slice(0,99)).width;};
+  const widths=t.cols.map((c,i)=>{if(t.id==='changed'&&i>=NK)return 'minmax(360px,1fr)';
+    let w=px(c)+14;for(const r of smp)if(r[i]!=null)w=Math.max(w,px(r[i],i<kn));return Math.min(360,Math.max(96,Math.ceil(w)+26))+'px';});
   if(t.id==='dups')widths[0]='64px';
   vp.style.setProperty('--cols',widths.join(' '));
   vp.innerHTML=`<div class="hd">${t.cols.map((c,i)=>`<button data-s="${i}" class="${S.sort===i?(S.dir>0?'asc':'desc'):''}"${t.id==='changed'&&i>=NK?' disabled':''}>${esc(c)}</button>`).join('')}</div><div class="sp" style="height:${rows.length*RH}px"><div class="rows" id="rows"></div></div>${rows.length?'':'<div class="empty">'+(t.rows.length?'No rows match the filter.':'Nothing here.')+'</div>'}`;
@@ -190,7 +193,7 @@ function openDrawer(i){const t=tab(),r=S.view[i];if(!r||t.id==='columns')return;
   dr.innerHTML=`<h2><span>${esc(keyv)}</span><button id="cp" title="Copy key">Copy key</button><button id="cl" title="Close (Esc)">Close</button></h2>${body}`;dr.hidden=false;
   dr.querySelector('#cl').onclick=closeDrawer;dr.querySelector('#cp').onclick=()=>navigator.clipboard&&navigator.clipboard.writeText(keyv);}
 function closeDrawer(){dr.hidden=true;if(S.sel>=0){S.sel=-1;paint();}}
-function download(){const t=tab();if(t.id==='columns')return;const cq=v=>{v=v==null?'':String(v);return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v;};
+function download(){const t=tab();if(t.id==='columns')return;const cq=v=>{v=v==null?'':String(v);return /[",\r\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v;};
   let lines=[];
   if(t.id==='changed'){lines.push([...K,'column','A','B'].map(cq).join(','));S.view.forEach(r=>r[NK].forEach(c=>lines.push([...r.slice(0,NK),CMP[c[0]],c[1],c[2]].map(cq).join(','))));}
   else{lines.push(t.cols.map(cq).join(','));S.view.forEach(r=>lines.push(r.map(cq).join(',')));}

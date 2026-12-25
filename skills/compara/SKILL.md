@@ -37,7 +37,7 @@ compara compare a.csv b.csv -k account_id,txn_id -i updated_at --json -
 | `--tolerance 0.005` | numbers may differ by rounding; without it `1.0` and `1` differ in CSV |
 | `--trim`, `--ignore-case` | whitespace or case should not count; under `--trim` a cell of only spaces equals an empty or missing one |
 | `--delimiter ';'` | the separator is not found from the header (`'\t'` for a tab) |
-| `--encoding latin1` | the file is not UTF-8 |
+| `--encoding latin1` | both files are in that encoding; if only one is, convert it to UTF-8 with `iconv` first |
 
 A column only one file has is not compared and does not change the exit
 code: a note on standard error names it, and the JSON lists such columns as
