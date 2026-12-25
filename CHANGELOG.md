@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-26
+
 ### Changed
 
 - The report measures its columns in the font it uses, so a key or a value
@@ -13,19 +15,20 @@ All notable changes to this project are documented here. The format follows
 - The report's link to download the shown rows can be read in dark mode.
 - The docs are new: a short page for each task, with examples that CI runs,
   and the benchmarks as small tables.
-- `auto` compares Parquet files with version-2 data pages on the columnar
-  path, where it handed every one of them to `turbo`: pyarrow 27 writes them
-  by default. A pair of pyarrow's with a million rows a side takes 2.7 times
-  (text) to 10 times (dates and timestamps) fewer instructions, what the same
-  pair with version-1 pages takes. Pages a writer leaves uncompressed in a
+- `auto` compares Parquet files with version-2 data pages on the columnar path,
+  where it handed every one of them to `turbo`: pyarrow 27 writes them by
+  default. Such a pair takes what the same pair with version-1 pages takes, far
+  fewer instructions than before. Pages a writer leaves uncompressed in a
   compressed column are read too, and booleans stored as runs, as pyarrow
   stores them in these pages. The delta encodings still go to `turbo`. The
   answers are the same.
 - `turbo` copies the values of a Parquet page without nulls at once, not one at
-  a time: 200,000 rows a side of 20 columns compare with 9% fewer
-  instructions from dictionary pages and 11% fewer from plain ones. `auto`
-  takes that path for a Parquet file against a text one, and for the pairs the
-  columnar path does not read.
+  a time: with the rest of this release, 200,000 rows a side take 1,537.2M
+  instructions from dictionary pages where 0.10.0 took 1,744.4M, and 1,240.7M
+  from plain ones where it took 1,412.1M
+  ([run 51862682184](https://github.com/andrey-usa/compara/actions/runs/51862682184)).
+  `auto` takes that path for a Parquet file against a text one, and for the
+  pairs the columnar path does not read.
 - `turbo` formats the export's `added.csv` and `removed.csv` on the threads, as
   it does `changed.csv`, and no longer starts them anew for every block of
   rows of the three files. The files are the same.
@@ -33,8 +36,12 @@ All notable changes to this project are documented here. The format follows
   faster. Parts of up to 64 KB are joined through one buffer and written
   together, where each took system calls of its own; a compressed or a
   partitioned part no longer clears buffers of a megabyte each; and in a
-  container, a directory of more than 128 Parquet parts no longer waits for
-  the disk after every one. The answers are the same.
+  container, a directory of more than 128 Parquet parts no longer waits for the
+  disk after every one. 400 gzipped CSV files of 28 rows a side take 309.9M
+  instructions where 0.10.0 took 2,831.0M, and as many Parquet files 332.3M
+  where it took 379.0M
+  ([run 51862682184](https://github.com/andrey-usa/compara/actions/runs/51862682184)).
+  The answers are the same.
 - `turbo` orders the added and removed rows of an export or a report by a word
   a row, most rows' keys compared once, and reads the rows through that order
   where it copied every one into a second list: less time and less memory for
@@ -77,8 +84,8 @@ All notable changes to this project are documented here. The format follows
   bytes they are stored in: against a CSV or a JSON file of the same table no
   such key matched and every such value was a change, and a report or an export
   had replacement characters in their place. `auto` compares the UUIDs of two
-  Parquet files by their bytes, on the columnar path, where a pair with one went
-  to `turbo`: 200,000 rows a side keyed by a UUID take 70% fewer instructions.
+  Parquet files by their bytes, on the columnar path, where a pair with one
+  went to `turbo`.
 - Decimals of more than 38 digits in Parquet files are read whole. Such a
   value takes more than 16 bytes, and all after the first 16 was left out:
   values that differ there were reported the same, and two keys as one. Those
@@ -93,10 +100,10 @@ All notable changes to this project are documented here. The format follows
 - `turbo`'s refusal of a budget (`--memory`) before the files are read counts
   the rows a report or an export will hold where 1 row in 100 differs, as long
   as a sample of the files' rows, so the first `--memory` it names answers.
-  With rows of 2 KB and more it named one that was refused again once they were
-  read. It says so where more or longer rows that differ may still need more,
-  and names a smaller budget beside it with the pairs that one answers. The
-  same runs are refused.
+  With long rows it named one that was refused again once they were read. It
+  says so where more or longer rows that differ may still need more, and names
+  a smaller budget beside it with the pairs that one answers. The same runs are
+  refused.
 - `turbo` answers a Parquet file against a CSV one of long rows under a budget
   (`--memory`) that holds the pair. A CSV file's key index is planned from a
   sample of its rows, and beside a Parquet file it was given that plan and none
@@ -109,30 +116,27 @@ All notable changes to this project are documented here. The format follows
 - `turbo` holds the budget (`--memory`) it answers under where a Parquet file
   has a long text column. Such a column was held twice as it was read, in room
   that had doubled, and its pages, as long as 1,000 of its rows, were in no
-  count: 2,000 rows of 50 KB against their CSV file held 153 MB under
-  `--memory 103M`, and now hold 102. Under a budget each block is counted
-  before it is taken, so a pair is refused while it holds no more than its
-  budget, and two such Parquet files answer from smaller ones.
+  count, so a run could hold well over its budget. Under a budget each block is
+  counted before it is taken, so a pair is refused while it holds no more than
+  its budget, and two such Parquet files answer from smaller ones.
 - `turbo` takes room under a budget for as many rows of a CSV file as it was
   planned for. A file whose first rows are its shortest took it for as many of
-  those as its bytes would make: 3,000 rows a side held 9.7 MB under
-  `--memory 8M`, and now hold 5.1.
+  those as its bytes would make, and could hold more than its budget.
 - `auto` holds the budget (`--memory`) it answers under for two Parquet files
   of many columns, and for an export of rows that change in few of their
-  columns. What it holds of each column whatever its rows was in no count:
-  20,000 integer columns by 100 rows held 38 MB under `--memory 6M`. An
+  columns. What it holds of each column whatever its rows was in no count: a
+  few rows of thousands of columns could hold several times their budget. An
   export counted a changed row's cells in the columns that differ, where
-  `changed.csv` has every compared one: 200,000 rows of 20 columns, one of
-  them changed in each row, held 164 MB under `--memory 54M`. Such a budget is
-  refused now, with one that holds the pair. Under a heap limit an export of
-  thousands of columns is answered or refused, where it could end the run on a
-  signal.
+  `changed.csv` has every compared one, and could hold several times its budget
+  too. Such a budget is refused now, with one that holds the pair. Under a heap
+  limit an export of thousands of columns is answered or refused, where it
+  could end the run on a signal.
 - So is a Parquet pair with plain pages of numbers, dates or times under
   `auto`: the values of a page were taken room for with no check.
 - An export under a budget gathers as many columns at once as it has room for
   with their cells as they are written. Text that is not UTF-8 takes up to
-  three times what the file holds, and four such columns held up to 1.1 times
-  their budget.
+  three times what the file holds, and such columns could hold a little more
+  than their budget.
 - The refusal of a directory whose Parquet files differ in their columns lists
   the first twelve of them, control characters escaped, and how many there are.
 - A directory, a pattern or a Delta table of so many files that their list
@@ -141,12 +145,11 @@ All notable changes to this project are documented here. The format follows
 - So is one of so many Parquet files that the footer they are joined under does
   not fit.
 - A Parquet file of many columns with long names is compared or refused under a
-  heap limit (a container's, `ulimit -d`), by `auto` and `turbo`, where it could
-  end the run on a signal. Its names are read where the file has them instead of
-  being copied at each step, so such a file answers from smaller limits: one
-  column of two files of 2,000 with names of 1,000 bytes from 8 MB, where it
-  took 15 MB (`auto`) and 13 MB (`turbo`). What `auto` keeps of each column it
-  compares is checked too, which ended the run when all of them were compared.
+  heap limit (a container's, `ulimit -d`), by `auto` and `turbo`, where it
+  could end the run on a signal. Its names are read where the file has them
+  instead of being copied at each step, so such a file answers from smaller
+  limits. What `auto` keeps of each column it compares is checked too, which
+  ended the run when all of them were compared.
 - `compara head` of such a file, or of a CSV one as wide, is shown or refused
   under a heap limit too. It copied the names and made each line it
   printed in one piece; now it writes a cell at a time.
@@ -154,18 +157,17 @@ All notable changes to this project are documented here. The format follows
   under a heap limit by `auto` and `turbo`, where it could end the run on a
   signal, and its names are read in time in line with their number: each was
   looked for among those before it, and names that begin and end alike
-  (`customer_000017_amount_usd`) were told apart one by one. `head` of 60,000
-  names took 4 seconds, or 14 where they were alike, and takes under 0.1.
-  Objects that leave columns out, or give them in another order than the
-  first, are read for their names in fewer instructions too.
+  (`customer_000017_amount_usd`) were told apart one by one. Objects that leave
+  columns out, or give them in another order than the first, are read for their
+  names in fewer instructions too.
 - A table of many columns is compared, or refused, in time in line with their
   number. For two Parquet files `auto` searched the header some ten times for
-  each compared column: 40,000 integer columns by 100 rows took 13 seconds,
-  and take 0.23. A search for each column is gone too from `turbo` where
-  Parquet names are not UTF-8, from the refusals of names the files do not
-  have and of a directory whose Parquet files differ in their columns, from
-  the note on columns only one file has, and from the choice of what to fetch
-  of a remote Parquet file.
+  each compared column, so tens of thousands of columns took seconds however
+  few the rows. A search for each column is gone too from `turbo` where Parquet
+  names are not UTF-8, from the refusals of names the files do not have and of
+  a directory whose Parquet files differ in their columns, from the note on
+  columns only one file has, and from the choice of what to fetch of a remote
+  Parquet file.
 - `compara head -n` takes any number for a text file. Room was taken for that
   many rows before one was read, so `-n 999999999999999` ended on a signal and
   the largest number there is in an internal error.
@@ -207,12 +209,12 @@ All notable changes to this project are documented here. The format follows
 - Such a file at a URL, compared with some of its columns left out, was
   fetched only as far as that size says, and the last values of a column
   could be read as others. What the size leaves out is now fetched too.
-- A `type_length` on a Parquet column that is not of fixed-length values,
-  which means nothing and which fastparquet writes on its integers, is no
-  longer taken for part of the column's type. A directory of parts by
-  fastparquet and by another writer was refused, a column in it being "stored
-  as another type", and a pair by the two went to `turbo` where the columnar
-  path reads both, a million rows of numbers in a sixth of the instructions.
+- A `type_length` on a Parquet column that is not of fixed-length values, which
+  means nothing and which fastparquet writes on its integers, is no longer
+  taken for part of the column's type. A directory of parts by fastparquet and
+  by another writer was refused, a column in it being "stored as another type",
+  and a pair by the two went to `turbo` where the columnar path reads both, in
+  far fewer instructions.
 - `auto` and `turbo` on Parquet files under a stated budget (`--memory`,
   `COMPARA_MEMORY`) counted each thread an arena of its own from a budget
   twice what the run holds, where the command line keeps one arena for every
@@ -258,27 +260,25 @@ All notable changes to this project are documented here. The format follows
   naming one that does: before the files are sorted where their first rows
   tell, and as soon as they do otherwise. The same files, budget and threads
   answer or are refused the same on every machine and in a library call.
-- Writing a report (`-o`) of long rows took several times what a stated
-  budget counts for it, under every engine: a row was written with room for
-  the most its JSON can be, six times its text, and its compressed blocks
-  were held until the whole row was compressed. One changed cell of 4 MB took
-  64 MB under `--memory 44M`. A row is now written in pieces, and the writer
-  holds the same whatever the length of a row, with or without a budget. The
-  report is the same, byte for byte. A list of a few such rows is now
-  counted at the room it doubles into: `sortmerge` could hold 3% over.
+- Writing a report (`-o`) of long rows took several times what a stated budget
+  counts for it, under every engine: a row was written with room for the most
+  its JSON can be, six times its text, and its compressed blocks were held
+  until the whole row was compressed. A row is now written in pieces, and the
+  writer holds the same whatever the length of a row, with or without a budget.
+  The report is the same, byte for byte. A list of a few such rows is now
+  counted at the room it doubles into: `sortmerge` could hold a little over its
+  budget.
 - Writing a report (`-o`) under a stated budget compressed it on a lane for
-  every core of the machine, which the budget does not count: a pair answered
-  within it on 4 cores and over it on 16 or more. Under a stated budget the
-  report is now compressed on one lane for each 8 MB of it, up to
-  `--threads`, or 8 where that is not given, whatever the machine's cores.
-  The report is the same whatever the lanes.
-- A report on standard output (`-o -`), or at a name written in place (a
-  pipe, a device), is made whole before any of it goes out, and was made in
-  memory, which a stated budget did not count: 2,200 changed rows of 4 KB held
-  69 MB under the 48 that a report in a file answers under and holds. Under a
-  stated budget it is now made in a file in `TMPDIR`, removed with the run;
-  where there can be none, `-o -` is refused before the files are compared.
-  Without a budget nothing changes.
+  every core of the machine, which the budget does not count: a pair could
+  answer within it on one machine and over it on another with more cores. Under
+  a stated budget the report is now compressed on one lane for each 8 MB of it,
+  up to `--threads`, or 8 where that is not given, whatever the machine's
+  cores. The report is the same whatever the lanes.
+- A report on standard output (`-o -`), or at a name written in place (a pipe,
+  a device), is made whole before any of it goes out, and was made in memory,
+  which a stated budget did not count. Under a stated budget it is now made in
+  a file in `TMPDIR`, removed with the run; where there can be none, `-o -` is
+  refused before the files are compared. Without a budget nothing changes.
 - Under a stated budget, whether each thread gets a malloc arena of its own
   was decided for as many gzip lanes as the machine has cores, where the
   report has the lanes the budget gives it: the same run could take another
@@ -374,9 +374,8 @@ All notable changes to this project are documented here. The format follows
   library: `Source::open_both` opens a pair this way.
 - A prefix, a pattern or a Delta table in object storage whose list of objects
   did not fit a heap limit (`ulimit -d`, a container's) ended the run on signal
-  6. It is refused, as a directory's list is, at all but the lowest limits
-  (about 3 MB, by a first thousand of long names), and a prefix's takes less
-  memory: 3,000 names of 850 bytes are listed from 11 MB, not 21 MB.
+  6. It is refused, as a directory's list is, at all but the lowest limits, and
+  a prefix's takes less memory.
 - A Parquet file at a URL or in object storage, alone or under a prefix, whose
   footer does not fit in the memory the process may use is refused, before the
   footer is fetched, where the run was aborted. It took twice the footer and
@@ -440,17 +439,16 @@ All notable changes to this project are documented here. The format follows
   sets the bound for both.
 - What the files of a directory, a glob, a Delta table or an object storage
   prefix came to together in `TMPDIR` had no bound: 3 MB of gzip in three
-  parts, each within the limit above, wrote 3 GB there, and a path's
-  partition value, added to every row, made 200 MB of a 4 MB file. The disk
-  was filled, and the file that met its end was then said to be unreadable
-  ("cannot read part.gz: No space left on device"); so were a standard input
-  and a decompressed copy too large for it. All of a run's inputs written
-  there, A's and B's, downloads included, now share the room the disk had
-  when the first was made: each is counted as it is written, and one that
-  would pass that room is refused before the write (exit 2), naming the
-  file, the room and `TMPDIR`, with what to do. The room is what `df` calls
-  available: what ext4 keeps for root is left to it, where a run as root
-  could fill that too.
+  parts, each within the limit above, wrote 3 GB there, and a path's partition
+  value, added to every row, could make a file many times as long. The disk was
+  filled, and the file that met its end was then said to be unreadable ("cannot
+  read part.gz: No space left on device"); so were a standard input and a
+  decompressed copy too large for it. All of a run's inputs written there, A's
+  and B's, downloads included, now share the room the disk had when the first
+  was made: each is counted as it is written, and one that would pass that room
+  is refused before the write (exit 2), naming the file, the room and `TMPDIR`,
+  with what to do. The room is what `df` calls available: what ext4 keeps for
+  root is left to it, where a run as root could fill that too.
 - A page of a Delta table's Parquet checkpoint sized its buffers from what its
   header claims, so a small file could end the run by a signal instead of a
   refusal. It is now held to the limit every other Parquet page is.
@@ -462,17 +460,14 @@ All notable changes to this project are documented here. The format follows
   is read in memory that grows with its paths rather than its rows: a row used
   to take 72 bytes, null or not. One too large for the heap limit is refused
   where it aborted.
-- `auto` and `turbo` did not count the names of the files' columns in a
-  stated budget (`--memory`, `COMPARA_MEMORY`): a pair of 20,000 columns was
-  answered at 14 MB under a budget of 5. They are counted now, 0.6 KB a
-  compared column with a short name, and such a budget is refused, naming one
-  that answers.
+- `auto` and `turbo` did not count the names of the files' columns in a stated
+  budget (`--memory`, `COMPARA_MEMORY`), so a pair of many columns could hold
+  more than twice its budget. They are counted now, and such a budget is
+  refused, naming one that answers.
 - `auto` and `turbo` did not count a report's list of repeated keys in a stated
-  budget: with 200,000 repeated keys a side, a report was answered at 73 MB
-  under a budget of 33. Every such key is held packed now, 16 bytes beside its
-  text where it took about 125, and counted: the same pair is answered from
-  46 MB, holding 44. Long keys that repeat may need a larger budget than one
-  that answered over itself.
+  budget, so a report with many could hold more than twice its budget. Every
+  such key is held packed now, in less memory, and counted. Long keys that
+  repeat may need a larger budget than one that answered over itself.
 
 ## [0.10.0] - 2026-12-21
 
