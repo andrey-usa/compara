@@ -1,10 +1,29 @@
-# Where compara is not ahead
+# Where others do better
 
-Numbers: [bench-contenders run 46510343218](https://github.com/andrey-usa/compara/actions/runs/46510343218), 2026-11-30.
+In our benchmark no other tool was faster than compara. Some needed less memory:
 
-Each measure of the benchmarks on which another tool beat compara in this run by more than 2%, read from its results: wall time, CPU time, peak memory and, where the run sampled it, peak private memory, on each input, with unique keys or repeated. Closer than that is a tie. Peak memory counts the input files compara maps, which the kernel can drop; private memory is what the tool holds itself.
+<!-- written by scripts/gen_bench_docs.py -->
 
-- Peak memory on 1M rows, CSV, 368 MB: qsv 142 MB, compara 411 MB.
-- Peak memory on 1M rows, CSV, repeated keys, 368 MB: qsv 145 MB, compara 411 MB.
-- Peak memory on 10M rows, CSV, 3,679 MB: qsv 1,042 MB, compara 4,030 MB.
-- Peak memory on 10M rows, CSV, repeated keys, 3,679 MB: qsv 1,025 MB, compara 4,030 MB.
+From [one run](https://github.com/andrey-usa/compara/actions/runs/50859480077) on 2026-12-21. Less than 2% apart is a tie, and isn't listed.
+
+| What | On | Other tool | compara |
+|---|---|---|---|
+| Peak memory | One million rows, CSV, 0.4 GB | qsv 0.29 GB | 0.41 GB |
+| Peak memory | One million rows, CSV, 0.4 GB, repeated keys | qsv 0.29 GB | 0.41 GB |
+| Peak memory | Ten million rows, CSV, 3.7 GB | qsv 1.5 GB | 4.0 GB |
+| Peak memory | Ten million rows, Parquet by DuckDB, 1.0 GB | DuckDB 3.4 GB | 3.6 GB |
+| Peak memory | Ten million rows, CSV, 3.7 GB, repeated keys | qsv 2.1 GB | 4.0 GB |
+
+<!-- end -->
+
+This is the most memory a tool held at any moment. For compara it includes the pages of the input files, which the system can take back when it needs the room. [Memory](benchmarks.md#memory) has both numbers.
+
+## Choose another tool if you need
+
+| What | Who has it | compara |
+|---|---|---|
+| Sums, groups and other questions about your data | DuckDB, Polars and ClickHouse, which are made for them | Only finds differences |
+| A table inside a database | DuckDB and ClickHouse read PostgreSQL and MySQL directly | Files only. You can [pipe a table in](guides/web-and-pipes.md) |
+| Excel, Avro or Iceberg | DuckDB, with its extensions | CSV, TSV, JSON, Parquet and Delta |
+| Work inside Python | DuckDB and Polars are Python libraries | A program that you call |
+| The least memory for CSV | qsv | More, see above |

@@ -1,43 +1,62 @@
 # compara
 
-> compara compares two tables on a composite key, extremely fast: CSV, TSV, JSON and Parquet, local or in object storage, with counts, per-column statistics, a JSON summary and a self-contained HTML report. One Rust binary.
+> compara compares two tables by a key, and tells you which rows changed, which are new and which are gone. It reads CSV, TSV, JSON and Parquet files, on your disk, on the web or in object storage, and ten million rows take about a second.
 
 Each page below is markdown. The whole site in one file: https://andrey-usa.github.io/compara/llms-full.txt
 
 ## Start
 
-- [Install](https://andrey-usa.github.io/compara/start/install.md): Every way to install compara: prebuilt binaries, package managers and the container image.
-- [Quick start](https://andrey-usa.github.io/compara/start/quick-start.md): Two example exports compared, from the counts to the HTML report.
-- [Everyday comparisons](https://andrey-usa.github.io/compara/start/tutorial.md): The comparisons people run most, and what compare writes and when.
+- [Install](https://andrey-usa.github.io/compara/start/install.md): Every way to install it, and how to check that it works.
+- [Your first comparison](https://andrey-usa.github.io/compara/start/tutorial.md): Two price lists, and what changed between them.
 
 ## Guides
 
-- [Compare tables in object storage and on the web](https://andrey-usa.github.io/compara/guides/cloud.md): Compare tables on S3, GCS, Azure or a web server, with each cloud's own credentials, partitioned tables and Delta versions.
-- [Run compara in a container, in CI or in Kubernetes](https://andrey-usa.github.io/compara/guides/containers.md): The container image, how compara keeps to a container's limits, the GitHub Action and a Kubernetes Job.
-- [Name a recurring comparison](https://andrey-usa.github.io/compara/guides/profiles.md): Give a comparison you run often a name in compara.toml, and the example pair the repository ships.
+- [Choose the key](https://andrey-usa.github.io/compara/guides/choose-the-key.md): Find the columns that make a row unique.
+- [Ignore differences that don't matter](https://andrey-usa.github.io/compara/guides/small-differences.md): Leave out a column, a rounding or a space.
+- [See what changed](https://andrey-usa.github.io/compara/guides/see-the-rows.md): A report, the rows as CSV, or a count for each column.
+- [Use the answer in a script](https://andrey-usa.github.io/compara/guides/scripts.md): Exit codes, and a limit of your own.
+- [Give a comparison a name](https://andrey-usa.github.io/compara/guides/profiles.md): Its options in one file, for a comparison you repeat.
+- [Compare files of different kinds](https://andrey-usa.github.io/compara/guides/mixed-formats.md): A CSV export against a Parquet file, or JSON.
+- [Compare a table made of many files](https://andrey-usa.github.io/compara/guides/many-files.md): A folder, a pattern, and dates in the names of folders.
+- [Compare files in the cloud](https://andrey-usa.github.io/compara/guides/object-storage.md): S3, Google Cloud Storage and Azure.
+- [Compare a file from the web or a pipe](https://andrey-usa.github.io/compara/guides/web-and-pipes.md): A link, or what a database prints.
+- [Compare two versions of a Delta table](https://andrey-usa.github.io/compara/guides/delta.md): What did the last write change?
+- [Compare files larger than memory](https://andrey-usa.github.io/compara/guides/large-files.md): What compara does by itself, and how to set a limit.
+- [Compare in CI](https://andrey-usa.github.io/compara/guides/ci.md): A finished step for GitHub Actions.
+- [Run in a container](https://andrey-usa.github.io/compara/guides/container.md): The image, and a Kubernetes Job.
 
 ## Concepts
 
-- [Engines and formats](https://andrey-usa.github.io/compara/concepts/engines.md): The three engines and their shared result contract, and how each input format is read.
+- [How a comparison works](https://andrey-usa.github.io/compara/concepts/how-it-works.md): From two files to the counts.
+- [What counts as equal](https://andrey-usa.github.io/compara/concepts/equal.md): Texts, numbers, dates and empty values.
+- [Engines](https://andrey-usa.github.io/compara/concepts/engines.md): Three ways to compare, and one answer.
+- [Memory and disk](https://andrey-usa.github.io/compara/concepts/memory.md): What is held where, and what happens at the limit.
 
 ## Reference
 
-- [compare options](https://andrey-usa.github.io/compara/reference/options.md): Every option of compare, duplicate keys and profiles.
-- [The JSON summary](https://andrey-usa.github.io/compara/reference/json-summary.md): The shape of the summary `--json` writes, as a JSON Schema.
-- [compara --help](https://andrey-usa.github.io/compara/reference/help.md): The commands and options exactly as this build prints them.
+- [compara compare](https://andrey-usa.github.io/compara/reference/compare.md): Every option of the main command.
+- [Other commands](https://andrey-usa.github.io/compara/reference/commands.md): `columns`, `head`, `env` and `skill`.
+- [Input formats](https://andrey-usa.github.io/compara/reference/formats.md): What compara reads, and what it refuses.
+- [Addresses and credentials](https://andrey-usa.github.io/compara/reference/addresses.md): Files, folders, versions and clouds, and how to sign in.
+- [Output and exit codes](https://andrey-usa.github.io/compara/reference/output.md): The line of counts, piece by piece.
+- [The JSON summary](https://andrey-usa.github.io/compara/reference/json-summary.md): The result for programs, field by field.
+- [compara.toml](https://andrey-usa.github.io/compara/reference/config.md): Every setting of a profile.
+- [Environment variables](https://andrey-usa.github.io/compara/reference/environment.md): For slow servers, proxies and limits.
+- [compara --help](https://andrey-usa.github.io/compara/reference/help.md): Every option, as this version prints it.
 
 ## Agents
 
-- [For AI agents](https://andrey-usa.github.io/compara/agents/overview.md): What an agent gets: a JSON result, exit codes it can branch on, a read-only default, and these docs as markdown.
-- [Skill](https://andrey-usa.github.io/compara/agents/skill.md): The guide `compara skill` gives an agent, as this version prints it.
+- [For AI agents](https://andrey-usa.github.io/compara/agents/overview.md): How an agent compares two tables.
+- [The skill](https://andrey-usa.github.io/compara/agents/skill.md): The guide that teaches your agent.
 
 ## Benchmarks
 
-- [Results](https://andrey-usa.github.io/compara/benchmarks/results.md): compara against DuckDB and Polars on the same comparisons, local and on object storage, each number with its CI run.
-- [Where compara is not ahead](https://andrey-usa.github.io/compara/benchmarks/losses.md): Each measure on which another tool beat compara in the same run.
+- [Results](https://andrey-usa.github.io/compara/benchmarks/results.md): Time, processor time and memory of five tools.
+- [Where others do better](https://andrey-usa.github.io/compara/benchmarks/losses.md): Less memory, and things compara doesn't do.
+- [On object storage](https://andrey-usa.github.io/compara/benchmarks/object-storage.md): The same comparison, read from S3.
 
 ## Project
 
-- [Changelog](https://andrey-usa.github.io/compara/project/changelog.md): What changed in each release, and what is on the way.
-- [Contributing](https://andrey-usa.github.io/compara/project/contributing.md): How to build, test and benchmark compara, and the performance gate every change passes.
-- [Security](https://andrey-usa.github.io/compara/project/security.md): What compara protects and how, and how to report a problem.
+- [Changelog](https://andrey-usa.github.io/compara/project/changelog.md): What changed in each release.
+- [Contributing](https://andrey-usa.github.io/compara/project/contributing.md): How to build compara, and test a change.
+- [Security](https://andrey-usa.github.io/compara/project/security.md): What protects you, and how to report a problem.

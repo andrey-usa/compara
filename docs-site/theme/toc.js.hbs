@@ -1,0 +1,42 @@
+// The page list, in one file rather than in every page. Each part of the docs folds;
+// the one that holds the page you are on is open. In place of mdBook's own script.
+customElements.define("mdbook-sidebar-scrollbox", class extends HTMLElement {
+  connectedCallback() {
+    this.innerHTML = '{{#toc}}{{/toc}}';
+    const here = location.pathname.replace(/\/$/, "/index.html").replace(/(\/[^./]+)$/, "$1.html");
+    let active = null;
+    for (const a of this.querySelectorAll("a[href]")) {
+      const href = a.getAttribute("href");
+      if (/^(?:[a-z][a-z0-9+.-]*:|#)/i.test(href)) continue;
+      a.href = path_to_root + href;
+      if (a.pathname === here && !active) {
+        active = a;
+        a.classList.add("active");
+        a.setAttribute("aria-current", "page");
+      }
+    }
+    // mdBook lists parts and pages one after another: put each part's pages inside it.
+    const all = this.querySelector("ol");
+    let pages = null;
+    for (const li of [...all.children]) {
+      const title = li.matches(".part-title") ? li : li.querySelector(".part-title");
+      if (title) {
+        const part = document.createElement("details");
+        const name = document.createElement("summary");
+        name.textContent = title.textContent;
+        pages = document.createElement("ol");
+        part.append(name, pages);
+        const item = document.createElement("li");
+        item.append(part);
+        li.replaceWith(item);
+      } else if (!li.textContent.trim()) {
+        li.remove();
+      } else if (pages) {
+        pages.append(li);
+      }
+    }
+    const parts = [...this.querySelectorAll("details")];
+    const mine = active?.closest("details");
+    for (const part of mine ? [mine] : parts.slice(0, 2)) part.open = true;
+  }
+});

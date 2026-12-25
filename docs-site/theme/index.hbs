@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="{{ language }}" dir="{{ text_direction }}">
+<head>
+{{!-- Every page. Its colours and type are in docs-site/home/landing/site.css. --}}
+<meta charset="utf-8">
+<title>{{ title }}</title>
+{{#if is_print}}<meta name="robots" content="noindex">{{/if}}
+{{#if base_url}}<base href="{{ base_url }}">{{/if}}
+<meta name="description" content="{{ description }}">
+<meta property="og:title" content="{{ title }}">
+<meta property="og:description" content="{{ description }}">
+<meta property="og:image" content="https://andrey-usa.github.io/compara/landing/social-card.png">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="{{ path_to_root }}landing/mark.svg" type="image/svg+xml">
+<link rel="preload" href="{{ path_to_root }}landing/poppins-500.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="{{ path_to_root }}landing/site.css">
+{{#each additional_css}}
+<link rel="stylesheet" href="{{ resource this }}">
+{{/each}}
+<script>
+document.documentElement.classList.add("js");
+const path_to_root = "{{ path_to_root }}";
+{{#if search_js}}window.path_to_searchindex_js = "{{ resource "searchindex.js" }}";{{/if}}
+</script>
+<script src="{{ resource "toc.js" }}"></script>
+</head>
+<body class="docs">
+<a class="skip" href="{{#if base_url}}404.html{{/if}}#mdbook-content">Skip to the content</a>
+<header class="hero"><div class="wrap top"><a class="logo" href="{{ path_to_root }}index.html"><img class="lite" src="{{ path_to_root }}landing/wordmark.svg" alt="compara" width="584" height="100"><img class="dark" src="{{ path_to_root }}landing/wordmark-dark.svg" alt="compara" width="584" height="100"></a>
+{{#if search_enabled}}<button id="mdbook-search-toggle" class="find" type="button" aria-expanded="false" aria-controls="mdbook-search-wrapper" aria-keyshortcuts="/ s">Search <kbd>/</kbd></button>{{/if}}
+<nav aria-label="Main"><a href="{{ path_to_root }}index.html">Docs</a><a href="{{ path_to_root }}benchmarks/results.html">Benchmarks</a><a href="{{ git_repository_url }}">GitHub</a></nav></div>
+{{#if search_enabled}}
+<div id="mdbook-search-wrapper" class="wrap hidden">
+<form id="mdbook-searchbar-outer" role="search"><input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search the docs" aria-label="Search the docs" aria-controls="mdbook-searchresults-outer" aria-describedby="mdbook-searchresults-header" autocomplete="off"></form>
+<div id="mdbook-searchresults-outer" class="hidden"><div id="mdbook-searchresults-header" role="status"></div><ul id="mdbook-searchresults"></ul></div>
+</div>
+{{/if}}
+</header>
+<div class="wrap shell">
+<button id="pages-toggle" class="btn" type="button" aria-expanded="false" aria-controls="mdbook-sidebar">All pages</button>
+<nav id="mdbook-sidebar" aria-label="All pages"><mdbook-sidebar-scrollbox></mdbook-sidebar-scrollbox><noscript><a href="{{ path_to_root }}index.html">All pages</a></noscript></nav>
+<div id="mdbook-content">
+<!--part-->
+<main>
+{{{ content }}}
+</main>
+<!--source-->
+<nav class="turn" aria-label="Next and previous page">
+{{#if previous}}<a rel="prev" href="{{ path_to_root }}{{ previous.link }}"><span>Previous</span> {{ previous.title }}</a>{{/if}}
+{{#if next}}<a rel="next" href="{{ path_to_root }}{{ next.link }}"><span>Next</span> {{ next.title }}</a>{{/if}}
+</nav>
+</div>
+<details id="toc" hidden><summary>On this page</summary></details>
+</div>
+<footer class="foot"><div class="wrap"><a class="logo" href="{{ path_to_root }}index.html"><img class="lite" src="{{ path_to_root }}landing/wordmark.svg" alt="compara" width="584" height="100"><img class="dark" src="{{ path_to_root }}landing/wordmark-dark.svg" alt="compara" width="584" height="100"></a>
+<nav aria-label="More"><a href="{{ path_to_root }}start/install.html">Install</a><a href="{{ path_to_root }}reference/compare.html">Options</a><a href="{{ path_to_root }}reference/formats.html">Formats</a><a href="{{ path_to_root }}guides/object-storage.html">Cloud</a><a href="{{ path_to_root }}guides/ci.html">CI</a><a href="{{ path_to_root }}agents/overview.html">AI agents</a><a href="{{ path_to_root }}project/changelog.html">Changelog</a><a href="{{ path_to_root }}project/security.html">Security</a><a href="{{ git_repository_url }}">GitHub</a></nav>
+<p>MIT license. compara is an independent open-source project. Product names belong to their owners.</p></div></footer>
+<div id="said" class="sr" role="status"></div>
+<script src="{{ resource "book.js" }}"></script>
+{{#if search_js}}
+<script src="{{ resource "elasticlunr.min.js" }}"></script>
+<script src="{{ resource "mark.min.js" }}"></script>
+<script src="{{ resource "searcher.js" }}"></script>
+{{/if}}
+{{#if is_print}}<script>addEventListener("load", () => setTimeout(print, 100));</script>{{/if}}
+{{#if fragment_map}}
+<script>
+document.addEventListener("DOMContentLoaded", () => {
+  const target = ({{{ fragment_map }}})[location.hash];
+  if (target) location.replace(new URL(target, location.href).href);
+});
+</script>
+{{/if}}
+</body>
+</html>

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-32 -876 1064 1064" width="64" height="64" role="img" aria-label="compara">
+  <title>compara</title>
+  <g transform="scale(1 -1)">
+    <path d="M236 512 L918 512 M66 176 L700 176" fill="none" stroke="#2E4FC6" stroke-width="112" stroke-linecap="round"/>
+    <circle cx="122" cy="512" r="80" fill="none" stroke="#2E4FC6" stroke-width="40"/>
+    <circle cx="846" cy="176" r="92" fill="#EE6C3E"/>
+  </g>
+</svg>

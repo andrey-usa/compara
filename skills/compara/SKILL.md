@@ -37,7 +37,7 @@ compara compare a.csv b.csv -k account_id,txn_id -i updated_at --json -
 | `--tolerance 0.005` | numbers may differ by rounding; without it `1.0` and `1` differ in CSV |
 | `--trim`, `--ignore-case` | whitespace or case should not count; under `--trim` a cell of only spaces equals an empty or missing one |
 | `--delimiter ';'` | the separator is not found from the header (`'\t'` for a tab) |
-| `--encoding latin1` | the file is not UTF-8 |
+| `--encoding latin1` | both files are in that encoding; if only one is, convert it to UTF-8 with `iconv` first |
 
 A column only one file has is not compared and does not change the exit
 code: a note on standard error names it, and the JSON lists such columns as
@@ -51,10 +51,12 @@ Don't pass `--engine`, and don't run a pair a second time under another
 engine to compare: every engine gives the same answer, and the default
 (`auto`, which runs `turbo`) is the fastest. `auto` moves a CSV or TSV pair
 to `sortmerge` by itself, with a note on standard error, only when `turbo`'s
-indexes don't fit the memory limit (a container's, `ulimit -d` or
-`--memory`) or `turbo` declines the file (lines ending in a carriage return
-alone, a column name over 8 MB). Name `--engine sortmerge` only to skip
-that first attempt when you know the indexes won't fit.
+indexes don't fit the heap limit (a container's or `ulimit -d`) or `turbo`
+declines the file (lines ending in a carriage return alone, a column name
+over 8 MB). `--memory` alone never moves a pair: a budget too small for
+`turbo` is refused with one that does. Name `--engine sortmerge` only to skip
+that first attempt when you know the indexes won't fit, or to compare under
+a budget `turbo` refuses.
 
 ## Safe by default
 
