@@ -257,6 +257,19 @@ impl ValueKind {
             Physical::Int96 | Physical::ByteArray => {}
         }
     }
+
+    /// The most bytes [`ValueKind::write`] writes a value in.
+    pub(crate) fn written_most(self) -> usize {
+        match (self.physical, self.render) {
+            (Physical::Boolean, _) => 5,
+            (Physical::Float | Physical::Double, _) => 26,
+            // Nineteen digits, a sign and a point, or the zeros a scale adds.
+            (_, Render::Decimal { scale }) => 22 + scale.unsigned_abs() as usize,
+            (_, Render::Timestamp { .. }) => 40,
+            (_, Render::Date | Render::Time { .. }) => 26,
+            _ => 20,
+        }
+    }
 }
 
 impl Reader {
@@ -2377,6 +2390,49 @@ mod tests {
         assert_eq!(written(of_64, i64::MAX), "9223372036854775807");
         assert_eq!(written(kind(Physical::Int64, true), -1), "-1");
         assert_eq!(written(kind(Physical::Int32, false), -1), "4294967295");
+    }
+
+    /// No value of a word is written longer than [`ValueKind::written_most`].
+    #[test]
+    fn a_word_is_written_no_longer_than_its_kind_says() {
+        let (utc, signed) = (true, true);
+        let mut renders = vec![
+            Render::Date,
+            Render::Int { signed },
+            Render::Int { signed: false },
+        ];
+        renders.extend([-76, -1, 0, 1, 18, 19, 76].map(|scale| Render::Decimal { scale }));
+        for unit in [Unit::Millis, Unit::Micros, Unit::Nanos] {
+            renders.extend([Render::Time { unit }, Render::Timestamp { unit, utc }]);
+        }
+        use Physical::{Boolean, Double, Float, Int32, Int64};
+        let floats = [
+            -1.234_567_890_123_456_7e-6,
+            -1.797_693_134_862_315_7e308,
+            -5e-324,
+        ]
+        .map(f64::to_bits);
+        let words = [
+            0,
+            1,
+            i64::MIN as u64,
+            i64::MAX as u64,
+            i64::MIN as u64 / 7 * 9,
+            u64::MAX,
+        ];
+        for physical in [Boolean, Int32, Int64, Float, Double] {
+            for &render in &renders {
+                let kind = ValueKind {
+                    physical,
+                    render,
+                    type_length: 0,
+                };
+                for word in words.into_iter().chain(floats) {
+                    let long = text(|o| kind.write(word, o));
+                    assert!(long.len() <= kind.written_most(), "{kind:?} {long}");
+                }
+            }
+        }
     }
 
     #[test]

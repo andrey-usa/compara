@@ -97,6 +97,14 @@ fn text_of(c: Look<'_>) -> Cow<'_, str> {
     }
 }
 
+/// The bytes a value stored as `bytes` is written in at the most ([`render`]):
+/// a byte that is no UTF-8 is written as a character of three, and a character
+/// lowercased can take more bytes than it had, no more than that.
+fn text_most(bytes: &[u8], opt: &Options) -> u64 {
+    let as_it_is = bytes.is_ascii() || (!opt.ignore_case && std::str::from_utf8(bytes).is_ok());
+    bytes.len() as u64 * if as_it_is { 1 } else { 3 }
+}
+
 fn needs_normalising(opt: &Options) -> bool {
     opt.trim || opt.ignore_case || opt.tolerance > 0.0
 }
@@ -327,14 +335,14 @@ impl<'m> Col<'m> {
         look(self.base(), self.slice_at(row))
     }
     /// The bytes its cells are written in at the most, in all and in the
-    /// longest one: a word counts as the longest any is written.
-    fn written_most(&self) -> (u64, u64) {
-        const WORD: u64 = 32;
-        if self.c.words.is_some() {
-            return (self.rows() as u64 * WORD, WORD);
+    /// longest one: a word counts as the longest any of its kind is.
+    fn written_most(&self, opt: &Options) -> (u64, u64) {
+        if let Some(kind) = self.kind {
+            let word = kind.written_most() as u64;
+            return (self.rows() as u64 * word, word);
         }
         (0..self.rows()).fold((0, 0), |(all, longest), row| {
-            let len = self.at(row).bytes.len() as u64;
+            let len = text_most(self.at(row).bytes, opt);
             (all + len, longest.max(len))
         })
     }
@@ -1700,16 +1708,26 @@ fn render(c: Look<'_>, opt: &Options, out: &mut Vec<u8>, what: &str) -> Result<b
     }
     match c.kind {
         Some(kind) => {
-            // Every word writes out in fewer than forty-eight bytes.
-            alloc::room(out, 48, what)?;
+            alloc::room(out, kind.written_most(), what)?;
             kind.write(u64::from_le_bytes(c.bytes.try_into().unwrap()), out);
         }
-        // As `text_of` reads it: the bytes, unless they are not UTF-8.
-        None => {
-            let text = String::from_utf8_lossy(c.bytes);
-            alloc::room(out, text.len(), what)?;
-            out.extend_from_slice(text.as_bytes());
-        }
+        // As `text_of` reads it: the bytes, unless they are not UTF-8. A string
+        // of its own for those had several threads wait for each other.
+        None => match std::str::from_utf8(c.bytes) {
+            Ok(text) => {
+                alloc::room(out, text.len(), what)?;
+                out.extend_from_slice(text.as_bytes());
+            }
+            Err(_) => {
+                for part in c.bytes.utf8_chunks() {
+                    let (valid, wrong) = (part.valid(), part.invalid());
+                    let instead = if wrong.is_empty() { "" } else { "\u{FFFD}" };
+                    alloc::room(out, valid.len() + instead.len(), what)?;
+                    out.extend_from_slice(valid.as_bytes());
+                    out.extend_from_slice(instead.as_bytes());
+                }
+            }
+        },
     }
     Ok(true)
 }
@@ -3183,7 +3201,7 @@ pub(crate) fn compare_staged(
                 let_go,
             );
             if gathering {
-                let ((a, long_a), (b, long_b)) = (a_col.written_most(), b_col.written_most());
+                let ((a, long_a), (b, long_b)) = (a_col.written_most(opt), b_col.written_most(opt));
                 (out.written, out.longest) = (a + b, long_a.max(long_b));
             }
             if !fits {
@@ -3682,6 +3700,50 @@ mod tests {
             other.add(cells, 0, || ());
         }
         assert_eq!(other.check(&opt).unwrap_err().to_string(), said);
+    }
+
+    /// A cell of any bytes is written as [`text_of`] reads it, normalised, and
+    /// in no more than [`text_most`] says.
+    #[test]
+    fn a_cell_is_written_as_it_reads_and_no_longer_than_counted() {
+        let mut opt = Options::with_key(["id"]);
+        // ASCII, characters of two to four bytes, two that lowercase to more,
+        // and bytes that are no UTF-8, whole characters among them or not.
+        const PARTS: [&[u8]; 10] = [
+            b"aZ ",
+            b"\xC3\x89",
+            "\u{130}".as_bytes(),
+            "\u{23A}".as_bytes(),
+            "\u{20AC}".as_bytes(),
+            b"\xF0\x9F\x98\x80",
+            b"\xFF",
+            b"\xE2\x82",
+            b"\xF0\x9F\x98",
+            b"\x80",
+        ];
+        let mut state = 1u32;
+        for i in 0..20_000 {
+            (opt.ignore_case, opt.trim) = (i % 2 == 0, i % 3 == 0);
+            let bytes: Vec<u8> = (0..i % 9)
+                .flat_map(|_| {
+                    state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    PARTS[(state >> 16) as usize % PARTS.len()]
+                })
+                .copied()
+                .collect();
+            let cell = Look {
+                bytes: &bytes,
+                null: false,
+                kind: None,
+            };
+            let mut out = Vec::new();
+            let there = render(cell, &opt, &mut out, "a cell").unwrap();
+            assert_eq!(
+                there.then(|| String::from_utf8(out.clone()).unwrap()),
+                value_of(cell, &opt)
+            );
+            assert!(out.len() as u64 <= text_most(&bytes, &opt), "{bytes:?}");
+        }
     }
 
     /// The columns an export keeps from the first pass are held where the cells

@@ -91,6 +91,10 @@ All notable changes to this project are documented here. The format follows
   signal.
 - So is a Parquet pair with plain pages of numbers, dates or times under
   `auto`: the values of a page were taken room for with no check.
+- An export under a budget gathers as many columns at once as it has room for
+  with their cells as they are written. Text that is not UTF-8 takes up to
+  three times what the file holds, and four such columns held up to 1.1 times
+  their budget.
 - The refusal of a directory whose Parquet files differ in their columns lists
   the first twelve of them, control characters escaped, and how many there are.
 - A directory, a pattern or a Delta table of so many files that their list
