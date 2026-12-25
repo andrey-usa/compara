@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The report measures its columns in the font it uses, so a key or a value
+  that fits is shown whole. A key as short as `SO-00001` could be cut off.
+- The report's link to download the shown rows can be read in dark mode.
+- The docs are new: a short page for each task, with examples that CI runs,
+  and the benchmarks as small tables.
+
 ## [0.10.0] - 2026-12-21
 
 ### Changed

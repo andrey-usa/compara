@@ -3,16 +3,18 @@
 
     gen_bench_docs.py RUN_ID | results.json [--readme README.md]
                       [--page docs/benchmarks.md] [--losses docs/losses.md]
+                      [--runs docs/benchmark-runs.csv]
 
 RUN_ID: the run's `bench json i/N` notices are joined back into its
 results through the checks API (no token, no artifact download). A path
 reads a file scripts/bench_contenders.py --json wrote instead.
 
-Writes README.md's `## Benchmarks` (one table and the measures another tool
-won), the full page (every run, the machine, the versions and the method)
-and the losses page. No number in them is typed by hand: rerun this on a
-newer run to update them all.
+Writes README.md's `## Benchmarks` (one table), the page of results (a table
+for each measure, how it was measured, the versions), the table of the losses
+page (what others did better) and every single run as a CSV file. No number in
+them is typed by hand: rerun this on a newer run to update them all.
 """
+import csv
 import json
 import os
 import re
@@ -102,62 +104,113 @@ def normalise(doc):
     return doc
 
 
-def mb(n):
-    return f"{n / 1e6:,.0f} MB"
-
-
 def size(rows):
-    return rows.upper() if isinstance(rows, str) else f"{rows:,}"
+    """"10m", or 10000000, as words."""
+    n = rows if not isinstance(rows, str) else (
+        float(rows.lower().rstrip("km")) * (1e6 if rows.lower().endswith("m") else 1e3 if rows.lower().endswith("k") else 1))
+    words = {1: "One", 2: "Two", 5: "Five", 10: "Ten", 20: "Twenty", 50: "Fifty", 100: "A hundred"}
+    million = n / 1e6
+    return f"{words[int(million)]} million rows" if million in words else f"{int(n):,} rows"
 
 
-def memory(r):
-    """Peak RSS, and the private part of it where the run sampled it (results before it did not)."""
-    own = r.get("peak_private_mb")
-    return f"{r['peak_rss_mb']:,} MB" + (f" ({own:,} private)" if own is not None else "")
+def gb(n):
+    return f"{n / 1e9:.1f} GB" if n >= 1e8 else f"{n / 1e6:.0f} MB"
 
 
-def spread(r):
-    """A median wall with the fastest and slowest run beside it."""
-    return f"{r['wall_s']:.2f} s ({r['wall_min_s']:.2f}-{r['wall_max_s']:.2f})"
+def memory(mb):
+    return f"{mb / 1000:.1f} GB" if mb >= 950 else f"{mb / 1000:.2f} GB"
 
 
-def cell(r, best, states):
-    if r.get("failed"):
-        return f"{r['failed']} after {r['wall_s']:.0f} s, at {r['peak_rss_mb']:,} MB"
-    head = spread(r)
-    rest = "".join(f" · {st} {spread(r['cache'][st])}" for st in states[1:] if st in r.get("cache", {}))
-    return f"{'**' + head + '**' if best else head}{rest} · {r['cpu_s']:.1f} s · {memory(r)}"
-
-
-def label(inp):
-    """An input as the tables name it: its size, format, who wrote a Parquet pair
-    (results before there was more than one writer name none), whether its keys
-    repeat, and its bytes."""
+def pair(inp):
+    """An input as a column's head: its format, who wrote it, its bytes on both sides."""
     fmt = FORMATS.get(inp["format"], inp["format"])
     if inp["format"] == "parquet" and inp.get("writer"):
         fmt += f" by {WRITERS.get(inp['writer'], inp['writer'])}"
-    keys = ", repeated keys" if inp.get("keys") == "repeated" else ""
-    return f"{size(inp['rows'])} rows, {fmt}{keys}, {mb(inp['bytes'])}"
+    return f"{fmt}, " + gb(inp["bytes"]).replace(" ", "\u00a0")  # the number stays with its unit
 
 
 def layout(inp):
     """What a Parquet file of the pair holds, as the run read it from file A."""
-    f = inp.get("file")
-    if not f:
-        return ""
-    by_type = {}
-    for col, t in f["types"].items():
-        by_type.setdefault(t, []).append(col)
-    typed = "; ".join(f"{', '.join(cols)} {t}" for t, cols in by_type.items() if t != "VARCHAR")
+    f = inp["file"]
+    typed = sorted({t.lower().replace("(18,2)", "") for t in f["types"].values() if t != "VARCHAR"})
     groups = f"{f['row_groups']} row group{'s' if f['row_groups'] != 1 else ''}"
-    return (f"{', '.join(c.lower() for c in f['compression'])}, {groups}, "
-            + (f"typed columns: {typed}, the rest strings" if typed else "every column a string"))
+    return (f"| {WRITERS.get(inp['writer'], inp['writer'])} | {gb(inp['bytes'])} | "
+            f"{', '.join(c.lower() for c in f['compression'])} | {groups} | "
+            + (f"{', '.join(typed)} and text" if typed else "text only") + " |")
+
+
+def table(inputs, names, titles, get, show):
+    """One measure: a row for each tool, a column for each pair of files."""
+    here = [n for n in names if any(n in inp["tools"] for inp in inputs)]
+    rows = ["<!-- bars -->", "| Tool | " + " | ".join(map(pair, inputs)) + " |", "|---|" + "---:|" * len(inputs)]
+    for n in here:
+        cells = []
+        for inp in inputs:
+            r = inp["tools"].get(n)
+            value = None if r is None or r.get("failed") else get(r)
+            cells.append("–" if r is None else r["failed"] if r.get("failed") else "–" if value is None else show(value))
+        rows.append(f"| {titles[n]} | " + " | ".join(cells) + " |")
+    return rows
+
+
+def best_other(inp, get):
+    """The best of the other tools on a pair: (figure, tool)."""
+    found = [(get(r), n) for n, r in inp["tools"].items() if n != "compara" and not r.get("failed") and get(r) is not None]
+    return min(found) if found else None
+
+
+MEASURES = (  # what is compared, how it reads, and how a figure is shown
+    ("wall_s", "Time", lambda x: f"{x:.2f} s"),
+    ("cpu_s", "Processor time", lambda x: f"{x:.1f} s"),
+    ("peak_rss_mb", "Peak memory", memory),
+    ("peak_private_mb", "Peak memory of its own", memory),
+)
+
+
+def lost(inputs, states):
+    """Each measure on which another tool beat compara by more than a tie: (measure, pair, tool, theirs, ours)."""
+    out = []
+    for inp in inputs:
+        where = f"{size(inp['rows'])}, {pair(inp)}" + (", repeated keys" if inp.get("keys") == "repeated" else "")
+        looks = [(name, lambda r, k=key: r.get(k), show) for key, name, show in MEASURES]
+        looks += [(f"Time, {st}", lambda r, s=st: r.get("cache", {}).get(s, {}).get("wall_s"), MEASURES[0][2])
+                  for st in states[1:]]
+        for name, get, show in looks:
+            ours = get(inp["tools"]["compara"])
+            for n, r in inp["tools"].items():
+                if n == "compara" or r.get("failed") or ours is None or get(r) is None:
+                    continue
+                if get(r) < ours * (1 - TIE):
+                    out.append((name, where, NAMES[n], show(get(r)), show(ours)))
+    return out
+
+
+def write_runs(path, inputs):
+    """Every single run, one a line: what the tables' medians are taken from."""
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        out = csv.writer(f, lineterminator="\n")
+        out.writerow(["rows", "format", "writer", "keys", "bytes", "tool", "cache", "wall_s", "cpu_s", "peak_rss_mb",
+                      "peak_private_mb", "major_faults", "stopped_by"])
+        for inp in inputs:
+            about = [inp["rows"], inp["format"], inp.get("writer", ""), inp.get("keys", ""), inp["bytes"]]
+            for n, r in inp["tools"].items():
+                for x in [r] if r.get("failed") else r["runs"]:
+                    out.writerow(about + [n, "" if r.get("failed") else x.get("cache", "")]
+                                 + [x.get(k, "") for k in ("wall_s", "cpu_s", "peak_rss_mb", "peak_private_mb", "major_faults")]
+                                 + [r.get("failed") or ""])
+
+
+def replace_between(path, first, last, text):
+    """Puts `text` between two lines of a file, which stay."""
+    was = open(path, encoding="utf-8").read()
+    i = was.index(first) + len(first)
+    open(path, "w", encoding="utf-8").write(was[:i] + text + was[was.index(last, i):])
 
 
 def main():
     args = sys.argv[1:]
     opts = {}
-    for flag in ("--readme", "--page", "--losses"):
+    for flag in ("--readme", "--page", "--losses", "--runs"):
         if flag in args:
             i = args.index(flag)
             opts[flag] = args[i + 1]
@@ -166,243 +219,137 @@ def main():
         sys.exit(__doc__)
     src = args[0]
     doc = normalise(expand(json.load(open(src)) if os.path.exists(src) else fetch(src)))
-    states = doc["cache"]
-    run = doc.get("run_id")
+    states, run = doc["cache"], doc.get("run_id")
     if not run:
         sys.exit("these results name no run: the docs cite one for every number")
-    link = f"[bench-contenders run {run}](https://github.com/{REPO}/actions/runs/{run})"
-    v, env, inputs = doc["versions"], doc["env"], doc["inputs"]
-    # A tool that reads one format only (qsv: CSV) has a column and "-" where it did not run.
+    url = f"https://github.com/{REPO}/actions/runs/{run}"
+    v, env, inputs, date = doc["versions"], doc["env"], doc["inputs"], doc["generated_utc"][:10]
     names = [n for n in NAMES if any(n in inp["tools"] for inp in inputs)]
 
-    def version(n):  # qsv's and ClickHouse's --version lines go on past the number
-        m = re.search(r"\d+(\.\d+)+", v.get(n, ""))
-        return m.group(0) if m else v.get(n, "")
+    def title(n):  # a tool and its version: 26.3.82.2 is 26.3.82 to a reader
+        m = re.search(r"\d+(?:\.\d+){1,2}", v.get(n) or "")
+        return f"{NAMES[n]} {m.group(0)}" if m else NAMES[n]
 
-    ver = {n: version(n) for n in names}
-    ver["compara"] = v["compara"].split()[-1]
-    date = doc["generated_utc"][:10]
-    machine = f"{env['cpu']}, {env['cores']} cores, {env['memory_gb']} GB"
-    # Runs from before the image was recorded ran on the moving label.
-    runner = env.get("runner") or "ubuntu-latest"
-    what = (f"Two tables of {doc['columns']} columns compared on a composite key "
-            f"(`-k {','.join(doc['key'])} -i {doc['ignore']}`), every tool's unchanged, changed, added "
-            f"and removed counts checked identical")
-    # The headline: pairs with no key twice in a file. Pairs that repeat keys are a
-    # table of their own. Results from before the split are all one table.
-    headline = [inp for inp in inputs if inp.get("keys") != "repeated"]
+    titles = {n: title(n) for n in names}
+    seconds = MEASURES[0][2]
+    once = [inp for inp in inputs if inp.get("keys") != "repeated"]
     repeated = [inp for inp in inputs if inp.get("keys") == "repeated"]
+    sizes = sorted({size(i["rows"]): i["bytes"] for i in once}.items(), key=lambda x: -x[1])
+    most = max(once, key=lambda i: i["bytes"])
+    big = [i for i in once if i["rows"] == most["rows"]]
+    small = [i for i in once if i["rows"] != most["rows"]]
+    counts = most["tools"]["compara"]["counts"]
 
-    def table(inps):
-        here = [n for n in names if any(n in inp["tools"] for inp in inps)]
-        rows = ["| input, both files | " + " | ".join(f"{NAMES[n]} {ver[n]}".strip() for n in here) + " |",
-                "|---|" + "---|" * len(here)]
-        for inp in inps:
-            rs = inp["tools"]
-            done = [n for n in here if n in rs and not rs[n].get("failed")]
-            fastest = min(rs[n]["wall_s"] for n in done)
-            rows.append(f"| {label(inp)} | " + " | ".join(
-                cell(rs[n], rs[n].get("wall_s") == fastest and n in done, states) if n in rs else "not run"
-                for n in here) + " |")
-        return rows
+    def wall(r):
+        return r.get("wall_s")
 
-    losses = []
-    for inp in inputs:
-        rs = inp["tools"]
-        done = [n for n in names if n in rs and not rs[n].get("failed")]
-        head_wall = "wall time" if states == ["unstated"] else f"wall time from a {states[0]} page cache"
-        for key, what_, fmt in (("wall_s", head_wall, lambda x: f"{x:.2f} s"),
-                                ("cpu_s", "CPU time", lambda x: f"{x:.1f} s"),
-                                ("peak_rss_mb", "peak memory", lambda x: f"{x:,} MB"),
-                                ("peak_private_mb", "peak private memory", lambda x: f"{x:,} MB")):
-            mine = rs["compara"].get(key)
-            for n in done[1:] if done and done[0] == "compara" and mine is not None else []:
-                if rs[n].get(key) is not None and rs[n][key] < mine * (1 - TIE):
-                    losses.append(f"{what_} on {label(inp)}: {NAMES[n]} {fmt(rs[n][key])}, compara {fmt(mine)}")
-        # Wall time is compared in every cache state the run measured, each by its median.
-        for st in states[1:]:
-            mine = rs["compara"].get("cache", {}).get(st, {}).get("wall_s")
-            for n in done[1:] if done and done[0] == "compara" and mine is not None else []:
-                theirs = rs[n].get("cache", {}).get(st, {}).get("wall_s")
-                if theirs is not None and theirs < mine * (1 - TIE):
-                    losses.append(f"wall time from a {st} page cache on {label(inp)}: {NAMES[n]} {theirs:.2f} s, "
-                                  f"compara {mine:.2f} s")
-    loss_line = ("Where another tool did better in this run (by more than 2%): " + "; ".join(losses) + "."
-                 if losses else "No other tool did better than compara by more than 2% on any measure in this run.")
-    if states == ["unstated"]:
-        cache_note = ("These runs did not set the page cache before each run, so a run's wall time depends "
-                      "on what the tool before it left in memory. ")
-        first = "wall time"
+    def cold(r):
+        return r.get("cache", {}).get("cold", {}).get("wall_s")
+
+    ours, (theirs, who) = wall(most["tools"]["compara"]), best_other(most, wall)
+    rows = size(most["rows"]).lower()
+    if ours < theirs * (1 - TIE):
+        lead = f"{size(most['rows'])} of CSV on each side, compared in {seconds(ours)}. The next tool takes {seconds(theirs)}."
     else:
-        cache_note = (f"Every run starts from a stated page cache: {states[0]} (its inputs read to the end just "
-                      "before) is the first figure" + (", cold (its inputs dropped from the page cache, so read "
-                      "from the disk) the second" if "cold" in states[1:] else "") + ". ")
-        first = f"wall time from a {states[0]} page cache"
-    floors = "; ".join(f"{label(inp)} {inp['disk_read_s']:.2f} s" for inp in inputs if inp.get("disk_read_s"))
-    floor_note = (f" Reading both inputs from a cold cache alone took (median): {floors}." if floors else "")
-    split = bool(repeated)
-    binaries = [n for n in ("qsv", "clickhouse") if n in names]
-    note = ("Each cell: {first}, median of {runs} runs (fastest-slowest in brackets) · CPU time (user and "
-            "system) · peak memory (RSS, and in brackets the private part of it), of the median run; fastest "
-            "median in bold. {cache_note}DuckDB and Polars run from Python, and their time starts at their first "
-            "read, after the interpreter's start and the import; {binaries}. {qsv}{clickhouse}{order}A tool the "
-            "runner's kernel stopped for lack of memory says so.{floor_note}").format(
-        runs=doc["runs"], first=first, cache_note=cache_note, floor_note=floor_note,
-        binaries=(" and ".join(NAMES[n] for n in binaries) + (" are binaries" if len(binaries) > 1 else " is a binary")
-                  + " timed as a whole process, like compara") if binaries else "compara is timed as a whole process",
-        qsv=("qsv reads CSV only and is given the files with the ignored column"
-             + (" already taken out (and, where keys repeat, each key's first row only)" if split else
-                " and the repeated keys already taken out") + ", untimed (the page says how). ")
-        if "qsv" in names else "",
-        clickhouse=("ClickHouse (clickhouse-local) runs on the pairs with unique keys. " if "clickhouse" in names else ""),
-        order=("The tools run in a different order each round. " if split else ""))
-
-    readme = ["## Benchmarks", "",
-              f"{what}, on GitHub's `{runner}` ({machine}), {link}, {date}"
-              + (", on pairs with no key twice in a file:" if split else ":"), ""]
-    # With more pairs than the README can hold, it shows the largest; the page has every one.
-    def count(rows):  # "10m" -> 10,000,000 (a run names its sizes as given), or a number as it is
-        if not isinstance(rows, str):
-            return rows
-        r = rows.lower()
-        return float(r.rstrip("km")) * (1_000_000 if r.endswith("m") else 1_000 if r.endswith("k") else 1)
-    most = max(count(i["rows"]) for i in headline)
-    top = [inp for inp in headline if count(inp["rows"]) == most] if split else headline
-    readme += table(top)
-    if len(top) < len(headline):
-        readme += ["", f"Smaller pairs, every run and the method: [Benchmarks]({SITE}benchmarks/results.html)."]
-    if split:
-        # The README keeps to the headline: the pairs that repeat keys, and how long the disk alone took,
-        # are on the page, so the README stays short enough to read whole.
-        readme += ["", "Where a file repeats 0.01% of its keys, each compared by its first row as compara does, "
-                   f"DuckDB, Polars and qsv have to be told to keep the first row, which costs them time: "
-                   f"[that table]({SITE}benchmarks/results.html)."]
-    readme += ["", note.replace(floor_note, "") if split else note, "", loss_line, "",
-               f"The method, every run and object storage: [Benchmarks]({SITE}benchmarks/results.html).", ""]
-    if "--readme" in opts:
-        p = opts["--readme"]
-        text = open(p).read()
-        start = text.index("## Benchmarks")
-        nxt = text.find("\n## ", start + 1)
-        text = text[:start] + "\n".join(readme) + ("\n" + text[nxt + 1:] if nxt >= 0 else "")
-        open(p, "w").write(text)
-
-    def one(x):
-        faults = f" · {x['major_faults']:,} major faults" if x.get("major_faults") is not None else ""
-        return f"{x['wall_s']:.2f} s · {x['cpu_s']:.1f} s · {memory(x)}{faults}"
-
-    runs = ["| input | tool | page cache | every run: wall · CPU · peak memory · major page faults |",
-            "|---|---|---|---|"]
-    for inp in inputs:
-        for n in (n for n in names if n in inp["tools"]):
-            r = inp["tools"][n]
-            if r.get("failed"):
-                runs.append(f"| {label(inp)} | {NAMES[n]} | {r.get('cache', '-')} | {cell(r, False, states)} |")
-                continue
-            for st in states:
-                every = "; ".join(one(x) for x in r["runs"] if x.get("cache", "unstated") == st)
-                runs.append(f"| {label(inp)} | {NAMES[n]} | {st} | {every} |")
-    gate = "; ".join(
-        f"{label(inp)}: " + ", ".join(f"{v_:,} {k}" for k, v_ in inp["tools"]["compara"]["counts"].items())
-        for inp in inputs)
-    key = ",".join(doc["key"])
-    if split:
-        files = [f"- {label(inp)}: {layout(inp)}." for inp in inputs if inp.get("file")]
-        pairs = ("Each pair is written by `compara-gen-data` (seed 7). The headline pairs have no key twice in a "
-                 "file (`--unique-keys`); the others are the generator's default, where 0.01% of a file's keys "
-                 "appear twice (rows otherwise the same). Parquet comes from three writers, and every tool reads "
-                 "the same files: compara-gen-data's own (every column a string, uncompressed), and, on the "
-                 "unique-key pairs, the generator's CSV pair as Polars (`pl.read_csv(csv).write_parquet(out)`) "
-                 "and DuckDB (`COPY (SELECT * FROM read_csv(csv)) TO out (FORMAT parquet)`) write it with their "
-                 "defaults: their own type inference, compression and row groups, in a process of their own "
-                 "before any timing. As file A of each pair holds it:\n\n" + "\n".join(files) + "\n\n")
-        queries = ("Each tool computes what compara does: values compared as text in CSV and by value in "
-                   "Parquet (in the file's types), and an empty field equal only to an empty field. Where no key "
-                   "repeats, each runs its plainest query: DuckDB reads each file where it is "
-                   "(`read_csv(..., all_varchar = true)` or `read_parquet`) and counts over a FULL OUTER JOIN on the "
-                   "key; Polars scans both (`scan_csv(infer_schema=False)` or `scan_parquet`) and counts over a "
-                   "full join, on its default engine, which its streaming engine did not beat; "
-                   + (f"qsv runs `qsv diff -k {key}` on the files with the ignored column cut (`qsv select`, "
-                      "untimed), its output written to a file and the counts read back from it, unchanged being "
-                      "the left file's rows (`qsv count`) less the changed and removed; " if "qsv" in names else "")
-                   + ("ClickHouse runs `clickhouse local` with the files read where they are (`file`, CSV as "
-                      "String columns), a FULL OUTER JOIN on the key with `join_use_nulls = 1`, so a row missing "
-                      "from one side has NULLs there, and a NULL counted equal only to a NULL; " if "clickhouse" in names
-                      else "")
-                   + "every tool on every core. Where keys repeat, a key that appears twice in a file is compared "
-                   "by its first row, and the other tools have to be told so: DuckDB loads each CSV into a table "
-                   "once for a row order and keeps each key's first row (`QUALIFY row_number()` by `rowid`; on "
-                   "Parquet by `file_row_number`, read in place), Polars adds `unique(keep=\"first\")`, and qsv, "
-                   "whose keys must be unique, is given each key's first row by `qsv extdedup`, untimed. "
-                   + ("ClickHouse is not run there. " if "clickhouse" in names else ""))
-    else:
-        pairs = ("Each pair is written by `compara-gen-data` (seed 7) in each format, and every tool reads the "
-                 "same files. ")
-        queries = ("Each tool computes what compara does: values compared as text in CSV and "
-                   "by value in Parquet, an empty field equal only to an empty field, and a key that appears "
-                   "twice in a file compared by its first row. DuckDB reads Parquet where it is (`read_parquet`, "
-                   "its row numbers from the file) and loads each CSV into a table once, for a row order to take "
-                   "the first row by; Polars runs its lazy API, which its streaming engine did not beat. "
-                   + ("qsv diff reads CSV only, has no option to leave a column out and says its keys must be "
-                      "unique (these tables repeat a few): the ignored column is cut from both files with `qsv "
-                      "select` and each key's first row is kept with `qsv extdedup`, both before the timing and "
-                      "not charged to qsv, and the timed process is "
-                      f"`qsv diff -k {key} LEFT RIGHT` on every core, its output written to a file; "
-                      "the counts are read back from that output, and unchanged is the left file's rows "
-                      "(`qsv count`) less the changed and removed. " if "qsv" in names else ""))
-    page = ["# Benchmarks", "", f"Numbers: {link}, {date}.", "",
-            f"{what}. Run on GitHub's `{runner}`: {machine}, {env['os']}.", ""] + table(headline)
-    if split:
-        page += ["", "Where a file repeats 0.01% of its keys, each compared by its first row:", ""] + table(repeated)
-    page += ["", note, "",
-             "## Every run", "",
-             f"The runs go round the tools in turn ({doc['runs']} rounds"
-             + (f", each tool once in each page-cache state per round: {', '.join(states)}" if states != ["unstated"] else "")
-             + (", the order turned by one tool each round" if split else "")
-             + "), so a slow minute on the runner falls on all of them.", ""] + runs + ["",
-             "## Versions", "",
-             f"compara built from the run's commit ({v['compara']}"
-             + (f", by {v['compara rustc']}" if v.get("compara rustc") else "")
-             + f"); DuckDB {v.get('duckdb')} and Polars "
-             f"{v.get('polars')} installed from PyPI at their latest in the run, on Python {v.get('python')}."
-             + (f" qsv {ver['qsv']} is its release binary, as downloaded in the run." if v.get("qsv") else "")
-             + (f" ClickHouse {ver['clickhouse']} is its official release binary (`{v['clickhouse']}`), as "
-                "downloaded in the run." if v.get("clickhouse") else ""), "",
-             "## Method", "",
-             pairs
-             + ("Before each run the files that tool reads are put in a stated page-cache state: warm, read "
-                "to the end just before the run; cold, dropped from the page cache (`posix_fadvise` "
-                "DONTNEED), so the tool reads them from the runner's disk. The state is set for every tool "
-                "alike, so no tool starts warmer because of what the one before it did (in runs before this "
-                "was done, a tool killed for memory left the next one's inputs evicted: compara's 10M-row "
-                "CSV took 0.70 s in one round and 9.33 s in the next, run 44629611468). Each run records the "
-                "share of its inputs in the page cache as it starts and its major page faults. Each round "
-                "also times reading both inputs from a cold cache, the least any tool's cold run can take. "
-                if states != ["unstated"] else "")
-             + "Each tool runs in a process of its own; CPU time and peak RSS are that "
-             "process's (`wait4`). Peak RSS counts the pages of files a tool maps, which the kernel can drop "
-             "and read again under memory pressure: compara maps both inputs, so most of its RSS is the "
-             "files themselves. The private part is the tool's own memory (heap, stacks; `RssAnon` of its "
-             "process tree, sampled every 5 ms, so a lower bound), what a container limit has to leave it. "
-             + queries + "The run "
-             f"fails unless every tool that finishes gives the same counts: {gate}.", "",
-             "To run it yourself, from a checkout with compara built and `pip install duckdb polars`:", "",
-             "```sh",
+        lead = f"{size(most['rows'])} of CSV on each side take compara {seconds(ours)}, and {NAMES[who]} {seconds(theirs)}."
+    cores = f"{env['cores']} processor cores and {env['memory_gb']} GB of memory"
+    page = ["# Results", "", lead, "",
+            f"Every tool got the same files and the same key, and had to find the same differences. A machine with {cores} "
+            f"ran them all, in [one benchmark run]({url}) on {date}.", "",
+            f"## {size(most['rows'])}", ""]
+    page += table(big, names, titles, wall, seconds)
+    page += ["", "Programs lay out a Parquet file in different ways, so there are files of three: "
+             "`compara-gen-data`, Polars and DuckDB. The sizes are of both files together. qsv reads CSV only.", ""]
+    if "cold" in states:
+        least = next((i.get("disk_read_s") for i in big if i is most), None)
+        page += ["## From the disk", "",
+                 "In the table above the files were in memory already, as after a first read. Here they come from the disk"
+                 + (f", and reading the two CSV files takes {seconds(least)} by itself" if least else "") + ":", ""]
+        page += table(big, names, titles, cold, seconds) + [""]
+    if small:
+        page += [f"## {size(small[0]['rows'])}", ""] + table(small, names, titles, wall, seconds) + [""]
+    if repeated:
+        most_repeated = max(repeated, key=lambda i: i["bytes"])["rows"]
+        shown = [i for i in repeated if i["rows"] == most_repeated]
+        page += ["## When keys repeat", "",
+                 "In real exports a key can appear twice. compara takes the first row of each key. The other tools have to be "
+                 "told so, which costs them time. Here 1 key in 10,000 repeats, in "
+                 + size(most_repeated).lower() + ":", ""]
+        page += table(shown, names, titles, wall, seconds) + [""]
+        if any(r.get("failed") for i in shown for r in i["tools"].values()):
+            page += [f"Out of memory: the tool needed more than the machine's {env['memory_gb']} GB, and was stopped.", ""]
+    page += ["## Processor time", "", f"The work of all cores together, for {rows}:", ""]
+    page += table(big, names, titles, lambda r: r.get("cpu_s"), MEASURES[1][2])
+    page += ["", "## Memory", "", f"The most memory a tool held at any moment, for {rows}:", ""]
+    page += table(big, names, titles, lambda r: r.get("peak_rss_mb"), memory)
+    page += ["", "compara doesn't copy the files. It maps them, so their pages count here, and the system can take them back "
+             "when memory gets short. What each tool held for itself:", ""]
+    page += table(big, names, titles, lambda r: r.get("peak_private_mb"), memory)
+    page += ["", "[Where others do better](losses.md) lists each figure on which another tool was ahead.", "",
+             "## How it was measured", "",
+             f"- Each figure is the middle one of {doc['runs']} runs. [Every single run](https://github.com/{REPO}/blob/main/"
+             "docs/benchmark-runs.csv) is in a file you can open.",
+             "- The tools take turns, in a different order each round, so a slow minute on the machine falls on all of them.",
+             "- Before each run the files are read into memory, or dropped from it for the runs from the disk.",
+             "- compara, qsv and ClickHouse are timed as whole programs. DuckDB and Polars run in Python, and their time "
+             "starts when Python is ready.",
+             "- The run fails if two tools count differently. For the largest pair all found "
+             + ", ".join(f"{n:,} {k}" for k, n in counts.items()) + " rows.",
+             f"- The tables have {doc['columns']} columns, the key is {' and '.join(f'`{k}`' for k in doc['key'])}, and "
+             f"`{doc['ignore']}` is left out.", "",
+             "## What each tool ran", "",
+             "Values count as text in CSV, and by value in Parquet. Each tool ran its plainest query that gives the right "
+             "answer:", "",
+             "- DuckDB: a full outer join over `read_csv` with `all_varchar`, or over `read_parquet`.",
+             "- Polars: a full join over `scan_csv` without type inference, or over `scan_parquet`. Its streaming engine was "
+             "not faster."]
+    if "qsv" in names:
+        page += [f"- qsv: `qsv diff -k {','.join(doc['key'])}`. It can't leave a column out, so that column was cut from "
+                 "its files before, and the cutting isn't counted."]
+    if "clickhouse" in names:
+        page += ["- ClickHouse: `clickhouse local` with a full outer join over `file`."]
+    if repeated:
+        page += ["- Where keys repeat, DuckDB used `row_number()`, Polars `unique(keep=\"first\")`, and qsv got files that "
+                 "`qsv extdedup` had cleaned before. ClickHouse didn't run there."]
+    wrote = [i for i in big if i.get("file")]
+    if wrote:
+        page += ["", "## The files", "",
+                 "`compara-gen-data` made the rows, and Polars and DuckDB wrote them as Parquet with their own defaults:", "",
+                 "| Written by | Both files | Compression | Parts | Columns |", "|---|---|---|---|---|"]
+        page += [layout(i) for i in wrote]
+    page += ["", "## Versions and machine", "",
+             f"- {v['compara']}, built from the run's commit" + (f" with {v['compara rustc'].split(' (')[0]}" if v.get("compara rustc") else ""),
+             f"- DuckDB {v.get('duckdb')} and Polars {v.get('polars')}, on Python {v.get('python')}"]
+    if "qsv" in names or "clickhouse" in names:
+        page += ["- " + " and ".join(titles[n] for n in ("qsv", "clickhouse") if n in names) + ", as their projects release them"]
+    page += [f"- {env['cpu']}, {env.get('runner') or 'ubuntu-latest'} on GitHub", "",
+             "## Run it yourself", "",
+             "From a checkout of the repository, on Linux:", "",
+             "```sh", "cargo build --release", "pip install duckdb polars",
              "python3 scripts/bench_contenders.py --compara target/release/compara \\",
              "  --gen target/release/compara-gen-data --rows 1m,10m --json results.json",
-             "python3 scripts/gen_bench_docs.py results.json --page bench.md",
-             "```", ""]
+             "python3 scripts/gen_bench_docs.py results.json --page results.md", "```", ""]
     if "--page" in opts:
-        open(opts["--page"], "w").write("\n".join(page))
-    lose = ["# Where compara is not ahead", "", f"Numbers: {link}, {date}.", "",
-            "Each measure of the benchmarks on which another tool beat compara in this run by more than "
-            "2%, read from its results: wall time, CPU time, peak memory and, where the run sampled it, "
-            "peak private memory, on each input, with unique keys or repeated. Closer than that is a tie. "
-            "Peak memory counts the input files compara maps, which the kernel can drop; private memory is "
-            "what the tool holds itself.", ""]
-    lose += [f"- {x[0].upper() + x[1:]}." for x in losses] or ["- None in this run."]
+        open(opts["--page"], "w", encoding="utf-8").write("\n".join(page))
+    if "--runs" in opts:
+        write_runs(opts["--runs"], inputs)
+    losses = lost(inputs, states)
     if "--losses" in opts:
-        open(opts["--losses"], "w").write("\n".join(lose) + "\n")
+        found = [f"From [one run]({url}) on {date}. Less than 2% apart is a tie, and isn't listed.", ""]
+        found += (["| What | On | Other tool | compara |", "|---|---|---|---|"]
+                  + [f"| {name} | {where} | {n} {a} | {b} |" for name, where, n, a, b in losses]
+                  if losses else ["In that run no other tool was ahead on any measure."])
+        replace_between(opts["--losses"], "<!-- written by scripts/gen_bench_docs.py -->\n\n", "\n<!-- end -->",
+                        "\n".join(found) + "\n")
+    if "--readme" in opts:
+        part = ["", f"{size(most['rows'])} on each side, on a machine with {env['cores']} processor cores. Every tool found the "
+                f"same differences ([the run]({url}), {date}):", ""]
+        part += table(big, names, titles, wall, seconds)[1:]
+        part += ["", f"The files were in memory already. From the disk, compara takes {seconds(cold(most['tools']['compara']))} for "
+                 f"the CSV pair, and {NAMES[best_other(most, cold)[1]]} {seconds(best_other(most, cold)[0])}." if "cold" in states else "",
+                 f"[All results]({SITE}benchmarks/results.html) have the memory, the processor time and the method, and "
+                 f"[this page]({SITE}benchmarks/losses.html) says where others do better.", ""]
+        replace_between(opts["--readme"], "## Benchmarks\n", "\n## ", "\n".join(part))
     print(f"benchmark docs from run {run}: {len(inputs)} inputs, {len(names)} tools, {len(losses)} losses")
 
 

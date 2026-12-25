@@ -1,155 +1,143 @@
-# Benchmarks
+# Results
 
-Numbers: [bench-contenders run 46510343218](https://github.com/andrey-usa/compara/actions/runs/46510343218), 2026-11-30.
+Ten million rows of CSV on each side, compared in 0.97 s. The next tool takes 9.95 s.
 
-Two tables of 20 columns compared on a composite key (`-k account_id,txn_id -i updated_at`), every tool's unchanged, changed, added and removed counts checked identical. Run on GitHub's `ubuntu-24.04, image 20261122.23.1`: Intel(R) Xeon(R) 6975P-C, 4 cores, 15 GB, Linux-7.0.0-1018-aws-x86_64-with-glibc2.39.
+Every tool got the same files and the same key, and had to find the same differences. A machine with 4 processor cores and 15 GB of memory ran them all, in [one benchmark run](https://github.com/andrey-usa/compara/actions/runs/50859480077) on 2026-12-21.
 
-| input, both files | compara 0.9.0 | DuckDB 2.0.1 | Polars 2.2.0 | qsv 30.0.0 | ClickHouse 26.3.76.2 |
-|---|---|---|---|---|---|
-| 1M rows, CSV, 368 MB | **0.11 s (0.11-0.14)** · cold 0.23 s (0.23-0.23) · 0.3 s · 411 MB (56 private) | 0.89 s (0.88-1.08) · cold 0.93 s (0.92-1.13) · 2.8 s · 650 MB (587 private) | 0.62 s (0.61-0.81) · cold 0.65 s (0.64-0.84) · 2.5 s · 1,638 MB (1,575 private) | 0.76 s (0.74-0.97) · cold 0.78 s (0.76-0.96) · 2.0 s · 142 MB (112 private) | 1.17 s (1.13-1.33) · cold 1.19 s (1.19-1.53) · 3.3 s · 1,404 MB (1,177 private) |
-| 1M rows, Parquet by compara-gen-data, 161 MB | **0.13 s (0.13-0.17)** · cold 0.17 s (0.16-0.19) · 0.4 s · 310 MB (161 private) | 0.83 s (0.79-0.84) · cold 0.92 s (0.91-0.94) · 1.0 s · 760 MB (700 private) | 0.39 s (0.38-0.51) · cold 0.42 s (0.41-0.52) · 1.6 s · 1,236 MB (1,164 private) | not run | 0.76 s (0.75-0.94) · cold 0.80 s (0.77-0.96) · 2.0 s · 1,207 MB (1,009 private) |
-| 1M rows, Parquet by Polars, 61 MB | **0.20 s (0.20-0.21)** · cold 0.21 s (0.21-0.22) · 0.6 s · 355 MB (302 private) | 0.39 s (0.39-0.39) · cold 0.40 s (0.39-0.40) · 1.4 s · 563 MB (504 private) | 0.38 s (0.38-0.39) · cold 0.40 s (0.40-0.41) · 1.6 s · 986 MB (911 private) | not run | 0.74 s (0.70-0.75) · cold 0.74 s (0.72-0.75) · 1.9 s · 1,045 MB (859 private) |
-| 1M rows, Parquet by DuckDB, 97 MB | **0.18 s (0.17-0.18)** · cold 0.19 s (0.19-0.20) · 0.5 s · 373 MB (287 private) | 0.33 s (0.33-0.33) · cold 0.34 s (0.34-0.34) · 1.2 s · 554 MB (494 private) | 0.36 s (0.35-0.37) · cold 0.38 s (0.37-0.39) · 1.5 s · 1,011 MB (937 private) | not run | 0.70 s (0.69-0.72) · cold 0.71 s (0.68-0.71) · 1.8 s · 1,042 MB (840 private) |
-| 10M rows, CSV, 3,679 MB | **0.88 s (0.86-0.97)** · cold 7.16 s (6.83-7.27) · 2.9 s · 4,030 MB (511 private) | 6.65 s (6.63-6.74) · cold 7.14 s (6.95-7.22) · 25.4 s · 4,148 MB (4,086 private) | 9.01 s (7.50-10.26) · cold 12.27 s (11.33-13.60) · 33.5 s · 9,781 MB (9,706 private) | 7.80 s (7.62-7.88) · cold 8.15 s (7.72-8.41) · 20.5 s · 1,042 MB (1,012 private) | 9.82 s (9.73-9.93) · cold 10.15 s (9.94-10.20) · 32.3 s · 8,025 MB (6,130 private) |
-| 10M rows, Parquet by compara-gen-data, 1,609 MB | **1.06 s (1.06-1.11)** · cold 2.18 s (2.07-2.55) · 3.5 s · 2,639 MB (1,263 private) | 3.43 s (3.43-3.48) · cold 4.16 s (3.74-4.28) · 12.3 s · 4,894 MB (4,835 private) | 4.02 s (3.96-4.09) · cold 5.72 s (5.31-6.00) · 15.5 s · 8,047 MB (7,981 private) | not run | 6.06 s (5.97-6.14) · cold 6.26 s (6.20-6.29) · 19.4 s · 7,771 MB (6,863 private) |
-| 10M rows, Parquet by Polars, 609 MB | **1.95 s (1.89-2.00)** · cold 2.03 s (2.00-2.07) · 6.7 s · 3,032 MB (2,572 private) | 3.30 s (3.28-3.33) · cold 3.36 s (3.34-3.37) · 13.0 s · 3,610 MB (3,556 private) | 4.08 s (4.07-4.24) · cold 4.30 s (4.25-4.46) · 15.8 s · 7,911 MB (7,851 private) | not run | 5.79 s (5.71-5.82) · cold 5.86 s (5.79-6.00) · 17.9 s · 5,783 MB (5,335 private) |
-| 10M rows, Parquet by DuckDB, 964 MB | **1.53 s (1.49-1.58)** · cold 1.75 s (1.71-1.90) · 5.2 s · 3,472 MB (2,651 private) | 2.82 s (2.80-2.83) · cold 2.92 s (2.91-2.93) · 11.2 s · 3,427 MB (3,373 private) | 3.99 s (3.95-4.01) · cold 4.18 s (4.14-4.19) · 15.3 s · 8,236 MB (8,188 private) | not run | 5.24 s (5.16-5.32) · cold 5.42 s (5.36-5.48) · 16.7 s · 6,061 MB (5,446 private) |
+## Ten million rows
 
-Where a file repeats 0.01% of its keys, each compared by its first row:
+<!-- bars -->
+| Tool | CSV, 3.7 GB | Parquet by compara-gen-data, 1.6 GB | Parquet by Polars, 0.6 GB | Parquet by DuckDB, 1.0 GB |
+|---|---:|---:|---:|---:|
+| compara 0.10.0 | 0.97 s | 1.17 s | 2.50 s | 1.67 s |
+| DuckDB 2.0.1 | 9.95 s | 4.86 s | 4.71 s | 3.87 s |
+| Polars 2.2.0 | 12.23 s | 4.70 s | 5.05 s | 4.67 s |
+| qsv 30.0.0 | 10.84 s | – | – | – |
+| ClickHouse 26.3.82 | 15.77 s | 8.34 s | 8.16 s | 7.22 s |
 
-| input, both files | compara 0.9.0 | DuckDB 2.0.1 | Polars 2.2.0 | qsv 30.0.0 |
+Programs lay out a Parquet file in different ways, so there are files of three: `compara-gen-data`, Polars and DuckDB. The sizes are of both files together. qsv reads CSV only.
+
+## From the disk
+
+In the table above the files were in memory already, as after a first read. Here they come from the disk, and reading the two CSV files takes 8.64 s by itself:
+
+<!-- bars -->
+| Tool | CSV, 3.7 GB | Parquet by compara-gen-data, 1.6 GB | Parquet by Polars, 0.6 GB | Parquet by DuckDB, 1.0 GB |
+|---|---:|---:|---:|---:|
+| compara 0.10.0 | 8.80 s | 4.04 s | 3.18 s | 2.77 s |
+| DuckDB 2.0.1 | 10.28 s | 6.02 s | 4.75 s | 3.92 s |
+| Polars 2.2.0 | 15.66 s | 7.74 s | 5.28 s | 5.63 s |
+| qsv 30.0.0 | 11.39 s | – | – | – |
+| ClickHouse 26.3.82 | 16.18 s | 8.65 s | 8.36 s | 7.47 s |
+
+## One million rows
+
+<!-- bars -->
+| Tool | CSV, 0.4 GB | Parquet by compara-gen-data, 0.2 GB | Parquet by Polars, 61 MB | Parquet by DuckDB, 97 MB |
+|---|---:|---:|---:|---:|
+| compara 0.10.0 | 0.12 s | 0.14 s | 0.25 s | 0.20 s |
+| DuckDB 2.0.1 | 1.28 s | 1.16 s | 0.54 s | 0.47 s |
+| Polars 2.2.0 | 0.79 s | 0.45 s | 0.47 s | 0.42 s |
+| qsv 30.0.0 | 0.96 s | – | – | – |
+| ClickHouse 26.3.82 | 1.81 s | 1.10 s | 1.05 s | 0.98 s |
+
+## When keys repeat
+
+In real exports a key can appear twice. compara takes the first row of each key. The other tools have to be told so, which costs them time. Here 1 key in 10,000 repeats, in ten million rows:
+
+<!-- bars -->
+| Tool | CSV, 3.7 GB | Parquet by compara-gen-data, 1.6 GB |
+|---|---:|---:|
+| compara 0.10.0 | 0.98 s | 1.16 s |
+| DuckDB 2.0.1 | 24.81 s | 9.49 s |
+| Polars 2.2.0 | out of memory | out of memory |
+| qsv 30.0.0 | 11.13 s | – |
+
+Out of memory: the tool needed more than the machine's 15 GB, and was stopped.
+
+## Processor time
+
+The work of all cores together, for ten million rows:
+
+<!-- bars -->
+| Tool | CSV, 3.7 GB | Parquet by compara-gen-data, 1.6 GB | Parquet by Polars, 0.6 GB | Parquet by DuckDB, 1.0 GB |
+|---|---:|---:|---:|---:|
+| compara 0.10.0 | 3.2 s | 3.8 s | 8.7 s | 5.6 s |
+| DuckDB 2.0.1 | 37.0 s | 17.3 s | 18.2 s | 15.1 s |
+| Polars 2.2.0 | 43.9 s | 17.8 s | 18.8 s | 17.3 s |
+| qsv 30.0.0 | 26.1 s | – | – | – |
+| ClickHouse 26.3.82 | 48.3 s | 24.7 s | 23.7 s | 21.6 s |
+
+## Memory
+
+The most memory a tool held at any moment, for ten million rows:
+
+<!-- bars -->
+| Tool | CSV, 3.7 GB | Parquet by compara-gen-data, 1.6 GB | Parquet by Polars, 0.6 GB | Parquet by DuckDB, 1.0 GB |
+|---|---:|---:|---:|---:|
+| compara 0.10.0 | 4.0 GB | 2.8 GB | 3.1 GB | 3.6 GB |
+| DuckDB 2.0.1 | 4.2 GB | 5.0 GB | 3.6 GB | 3.4 GB |
+| Polars 2.2.0 | 10.3 GB | 7.4 GB | 7.6 GB | 7.8 GB |
+| qsv 30.0.0 | 1.5 GB | – | – | – |
+| ClickHouse 26.3.82 | 7.8 GB | 7.1 GB | 5.6 GB | 5.9 GB |
+
+compara doesn't copy the files. It maps them, so their pages count here, and the system can take them back when memory gets short. What each tool held for itself:
+
+<!-- bars -->
+| Tool | CSV, 3.7 GB | Parquet by compara-gen-data, 1.6 GB | Parquet by Polars, 0.6 GB | Parquet by DuckDB, 1.0 GB |
+|---|---:|---:|---:|---:|
+| compara 0.10.0 | 0.45 GB | 1.3 GB | 2.5 GB | 2.7 GB |
+| DuckDB 2.0.1 | 4.1 GB | 4.9 GB | 3.5 GB | 3.4 GB |
+| Polars 2.2.0 | 10.3 GB | 7.3 GB | 7.5 GB | 7.8 GB |
+| qsv 30.0.0 | 1.5 GB | – | – | – |
+| ClickHouse 26.3.82 | 6.0 GB | 6.3 GB | 5.2 GB | 5.3 GB |
+
+[Where others do better](losses.md) lists each figure on which another tool was ahead.
+
+## How it was measured
+
+- Each figure is the middle one of 5 runs. [Every single run](https://github.com/andrey-usa/compara/blob/main/docs/benchmark-runs.csv) is in a file you can open.
+- The tools take turns, in a different order each round, so a slow minute on the machine falls on all of them.
+- Before each run the files are read into memory, or dropped from it for the runs from the disk.
+- compara, qsv and ClickHouse are timed as whole programs. DuckDB and Polars run in Python, and their time starts when Python is ready.
+- The run fails if two tools count differently. For the largest pair all found 9,390,680 unchanged, 599,320 changed, 10,000 added, 10,000 removed rows.
+- The tables have 20 columns, the key is `account_id` and `txn_id`, and `updated_at` is left out.
+
+## What each tool ran
+
+Values count as text in CSV, and by value in Parquet. Each tool ran its plainest query that gives the right answer:
+
+- DuckDB: a full outer join over `read_csv` with `all_varchar`, or over `read_parquet`.
+- Polars: a full join over `scan_csv` without type inference, or over `scan_parquet`. Its streaming engine was not faster.
+- qsv: `qsv diff -k account_id,txn_id`. It can't leave a column out, so that column was cut from its files before, and the cutting isn't counted.
+- ClickHouse: `clickhouse local` with a full outer join over `file`.
+- Where keys repeat, DuckDB used `row_number()`, Polars `unique(keep="first")`, and qsv got files that `qsv extdedup` had cleaned before. ClickHouse didn't run there.
+
+## The files
+
+`compara-gen-data` made the rows, and Polars and DuckDB wrote them as Parquet with their own defaults:
+
+| Written by | Both files | Compression | Parts | Columns |
 |---|---|---|---|---|
-| 1M rows, CSV, repeated keys, 368 MB | **0.11 s (0.10-0.12)** · cold 0.23 s (0.23-0.24) · 0.3 s · 411 MB (56 private) | 2.25 s (2.23-2.26) · cold 2.28 s (2.27-2.31) · 6.0 s · 1,148 MB (1,088 private) | 2.25 s (2.20-2.27) · cold 2.29 s (2.21-2.38) · 8.5 s · 2,477 MB (2,411 private) | 0.75 s (0.72-0.77) · cold 0.81 s (0.76-0.82) · 2.0 s · 145 MB (114 private) |
-| 1M rows, Parquet by compara-gen-data, repeated keys, 161 MB | **0.14 s (0.13-0.14)** · cold 0.17 s (0.16-0.17) · 0.4 s · 323 MB (181 private) | 1.23 s (1.21-1.26) · cold 1.29 s (1.26-1.32) · 2.0 s · 1,245 MB (1,185 private) | 2.16 s (2.14-2.21) · cold 2.20 s (2.19-2.25) · 7.9 s · 2,551 MB (2,486 private) | not run |
-| 10M rows, CSV, repeated keys, 3,679 MB | **0.89 s (0.84-1.00)** · cold 6.82 s (6.67-7.37) · 2.9 s · 4,030 MB (511 private) | 16.68 s (16.57-16.77) · cold 17.06 s (16.97-17.12) · 61.6 s · 8,799 MB (8,750 private) | out of memory after 14 s, at 13,320 MB | 8.06 s (7.51-8.24) · cold 8.34 s (8.33-8.55) · 21.1 s · 1,025 MB (1,000 private) |
-| 10M rows, Parquet by compara-gen-data, repeated keys, 1,609 MB | **1.10 s (1.10-1.11)** · cold 2.11 s (1.82-2.58) · 3.6 s · 2,731 MB (1,342 private) | 7.11 s (7.09-7.21) · cold 7.42 s (7.34-7.69) · 25.7 s · 6,748 MB (6,688 private) | out of memory after 12 s, at 13,319 MB | not run |
+| compara-gen-data | 1.6 GB | uncompressed | 10 row groups | text only |
+| Polars | 0.6 GB | zstd | 114 row groups | bigint, double and text |
+| DuckDB | 1.0 GB | snappy | 81 row groups | bigint, date, double, timestamp and text |
 
-Each cell: wall time from a warm page cache, median of 5 runs (fastest-slowest in brackets) · CPU time (user and system) · peak memory (RSS, and in brackets the private part of it), of the median run; fastest median in bold. Every run starts from a stated page cache: warm (its inputs read to the end just before) is the first figure, cold (its inputs dropped from the page cache, so read from the disk) the second. DuckDB and Polars run from Python, and their time starts at their first read, after the interpreter's start and the import; qsv and ClickHouse are binaries timed as a whole process, like compara. qsv reads CSV only and is given the files with the ignored column already taken out (and, where keys repeat, each key's first row only), untimed (the page says how). ClickHouse (clickhouse-local) runs on the pairs with unique keys. The tools run in a different order each round. A tool the runner's kernel stopped for lack of memory says so. Reading both inputs from a cold cache alone took (median): 1M rows, CSV, 368 MB 0.22 s; 1M rows, Parquet by compara-gen-data, 161 MB 0.10 s; 1M rows, Parquet by Polars, 61 MB 0.04 s; 1M rows, Parquet by DuckDB, 97 MB 0.06 s; 1M rows, CSV, repeated keys, 368 MB 0.22 s; 1M rows, Parquet by compara-gen-data, repeated keys, 161 MB 0.10 s; 10M rows, CSV, 3,679 MB 6.79 s; 10M rows, Parquet by compara-gen-data, 1,609 MB 2.20 s; 10M rows, Parquet by Polars, 609 MB 0.38 s; 10M rows, Parquet by DuckDB, 964 MB 0.80 s; 10M rows, CSV, repeated keys, 3,679 MB 6.40 s; 10M rows, Parquet by compara-gen-data, repeated keys, 1,609 MB 2.08 s.
+## Versions and machine
 
-## Every run
+- compara 0.10.0, built from the run's commit with rustc 1.100.1
+- DuckDB 2.0.1 and Polars 2.2.0, on Python 3.13.18
+- qsv 30.0.0 and ClickHouse 26.3.82, as their projects release them
+- AMD EPYC 7763 64-Core Processor, ubuntu-24.04, image 20261129.29.1 on GitHub
 
-The runs go round the tools in turn (5 rounds, each tool once in each page-cache state per round: warm, cold, the order turned by one tool each round), so a slow minute on the runner falls on all of them.
+## Run it yourself
 
-| input | tool | page cache | every run: wall · CPU · peak memory · major page faults |
-|---|---|---|---|
-| 1M rows, CSV, 368 MB | compara | warm | 0.11 s · 0.3 s · 411 MB (56 private) · 1 major faults; 0.11 s · 0.3 s · 411 MB (56 private) · 0 major faults; 0.11 s · 0.3 s · 411 MB (56 private) · 0 major faults; 0.11 s · 0.3 s · 411 MB (56 private) · 0 major faults; 0.14 s · 0.3 s · 411 MB (56 private) · 0 major faults |
-| 1M rows, CSV, 368 MB | compara | cold | 0.23 s · 0.4 s · 411 MB (56 private) · 1,404 major faults; 0.23 s · 0.4 s · 412 MB (56 private) · 1,404 major faults; 0.23 s · 0.4 s · 411 MB (56 private) · 1,404 major faults; 0.23 s · 0.4 s · 411 MB (56 private) · 1,404 major faults; 0.23 s · 0.4 s · 412 MB (56 private) · 1,404 major faults |
-| 1M rows, CSV, 368 MB | DuckDB | warm | 0.88 s · 2.8 s · 655 MB (591 private) · 0 major faults; 0.88 s · 2.7 s · 682 MB (619 private) · 0 major faults; 0.89 s · 2.8 s · 650 MB (587 private) · 0 major faults; 0.90 s · 2.8 s · 711 MB (649 private) · 0 major faults; 1.08 s · 2.8 s · 709 MB (647 private) · 0 major faults |
-| 1M rows, CSV, 368 MB | DuckDB | cold | 0.93 s · 2.8 s · 681 MB (619 private) · 0 major faults; 0.93 s · 2.8 s · 705 MB (642 private) · 0 major faults; 0.93 s · 2.8 s · 710 MB (648 private) · 0 major faults; 0.92 s · 2.8 s · 657 MB (595 private) · 0 major faults; 1.13 s · 2.9 s · 710 MB (647 private) · 0 major faults |
-| 1M rows, CSV, 368 MB | Polars | warm | 0.61 s · 2.5 s · 1,650 MB (1,581 private) · 0 major faults; 0.62 s · 2.5 s · 1,620 MB (1,552 private) · 0 major faults; 0.62 s · 2.5 s · 1,638 MB (1,575 private) · 0 major faults; 0.61 s · 2.5 s · 1,642 MB (1,575 private) · 0 major faults; 0.81 s · 2.5 s · 1,679 MB (1,611 private) · 0 major faults |
-| 1M rows, CSV, 368 MB | Polars | cold | 0.64 s · 2.6 s · 1,640 MB (1,572 private) · 2 major faults; 0.65 s · 2.6 s · 1,650 MB (1,586 private) · 2 major faults; 0.65 s · 2.6 s · 1,645 MB (1,577 private) · 2 major faults; 0.65 s · 2.6 s · 1,631 MB (1,567 private) · 2 major faults; 0.84 s · 2.6 s · 1,626 MB (1,558 private) · 2 major faults |
-| 1M rows, CSV, 368 MB | qsv | warm | 0.74 s · 2.0 s · 133 MB (102 private) · 0 major faults; 0.74 s · 2.0 s · 137 MB (106 private) · 0 major faults; 0.76 s · 2.0 s · 142 MB (112 private) · 0 major faults; 0.76 s · 2.0 s · 147 MB (117 private) · 0 major faults; 0.97 s · 2.4 s · 283 MB (253 private) · 0 major faults |
-| 1M rows, CSV, 368 MB | qsv | cold | 0.80 s · 2.1 s · 164 MB (133 private) · 0 major faults; 0.77 s · 2.0 s · 142 MB (110 private) · 0 major faults; 0.76 s · 2.0 s · 141 MB (110 private) · 0 major faults; 0.78 s · 2.1 s · 135 MB (104 private) · 0 major faults; 0.96 s · 2.4 s · 228 MB (197 private) · 0 major faults |
-| 1M rows, CSV, 368 MB | ClickHouse | warm | 1.17 s · 3.3 s · 1,404 MB (1,177 private) · 0 major faults; 1.13 s · 3.3 s · 1,391 MB (1,080 private) · 0 major faults; 1.19 s · 3.4 s · 1,460 MB (1,158 private) · 0 major faults; 1.16 s · 3.4 s · 1,402 MB (1,130 private) · 0 major faults; 1.33 s · 3.4 s · 1,424 MB (1,135 private) · 0 major faults |
-| 1M rows, CSV, 368 MB | ClickHouse | cold | 1.19 s · 3.4 s · 1,368 MB (1,062 private) · 2 major faults; 1.19 s · 3.4 s · 1,366 MB (1,055 private) · 2 major faults; 1.19 s · 3.4 s · 1,369 MB (1,058 private) · 2 major faults; 1.20 s · 3.4 s · 1,375 MB (1,075 private) · 2 major faults; 1.53 s · 3.4 s · 1,363 MB (1,089 private) · 2 major faults |
-| 1M rows, Parquet by compara-gen-data, 161 MB | compara | warm | 0.17 s · 0.4 s · 315 MB (165 private) · 0 major faults; 0.13 s · 0.4 s · 310 MB (161 private) · 0 major faults; 0.13 s · 0.4 s · 310 MB (165 private) · 0 major faults; 0.14 s · 0.4 s · 310 MB (165 private) · 0 major faults; 0.13 s · 0.4 s · 310 MB (165 private) · 0 major faults |
-| 1M rows, Parquet by compara-gen-data, 161 MB | compara | cold | 0.19 s · 0.4 s · 311 MB (161 private) · 423 major faults; 0.16 s · 0.4 s · 316 MB (165 private) · 467 major faults; 0.17 s · 0.4 s · 316 MB (165 private) · 413 major faults; 0.19 s · 0.4 s · 320 MB (165 private) · 455 major faults; 0.16 s · 0.4 s · 314 MB (165 private) · 436 major faults |
-| 1M rows, Parquet by compara-gen-data, 161 MB | DuckDB | warm | 0.83 s · 1.0 s · 760 MB (700 private) · 0 major faults; 0.84 s · 1.0 s · 744 MB (684 private) · 0 major faults; 0.79 s · 0.9 s · 635 MB (576 private) · 0 major faults; 0.84 s · 1.0 s · 760 MB (700 private) · 0 major faults; 0.83 s · 1.0 s · 698 MB (638 private) · 0 major faults |
-| 1M rows, Parquet by compara-gen-data, 161 MB | DuckDB | cold | 0.91 s · 1.0 s · 760 MB (701 private) · 0 major faults; 0.94 s · 1.0 s · 743 MB (684 private) · 0 major faults; 0.93 s · 1.0 s · 760 MB (700 private) · 0 major faults; 0.92 s · 1.0 s · 760 MB (701 private) · 0 major faults; 0.92 s · 1.0 s · 743 MB (684 private) · 0 major faults |
-| 1M rows, Parquet by compara-gen-data, 161 MB | Polars | warm | 0.51 s · 1.5 s · 1,237 MB (1,165 private) · 0 major faults; 0.50 s · 1.6 s · 1,228 MB (1,156 private) · 0 major faults; 0.38 s · 1.6 s · 1,240 MB (1,168 private) · 0 major faults; 0.38 s · 1.6 s · 1,237 MB (1,164 private) · 0 major faults; 0.39 s · 1.6 s · 1,236 MB (1,164 private) · 0 major faults |
-| 1M rows, Parquet by compara-gen-data, 161 MB | Polars | cold | 0.52 s · 1.6 s · 1,291 MB (1,219 private) · 2 major faults; 0.42 s · 1.7 s · 1,300 MB (1,229 private) · 2 major faults; 0.41 s · 1.7 s · 1,280 MB (1,208 private) · 2 major faults; 0.42 s · 1.6 s · 1,297 MB (1,226 private) · 2 major faults; 0.42 s · 1.7 s · 1,307 MB (1,236 private) · 2 major faults |
-| 1M rows, Parquet by compara-gen-data, 161 MB | ClickHouse | warm | 0.94 s · 2.1 s · 1,275 MB (1,105 private) · 0 major faults; 0.88 s · 2.1 s · 1,289 MB (1,101 private) · 0 major faults; 0.76 s · 2.0 s · 1,207 MB (1,009 private) · 0 major faults; 0.76 s · 2.0 s · 1,134 MB (942 private) · 0 major faults; 0.75 s · 2.0 s · 1,169 MB (971 private) · 0 major faults |
-| 1M rows, Parquet by compara-gen-data, 161 MB | ClickHouse | cold | 0.96 s · 2.1 s · 1,221 MB (1,025 private) · 626 major faults; 0.79 s · 2.0 s · 1,184 MB (974 private) · 642 major faults; 0.77 s · 2.0 s · 1,117 MB (902 private) · 635 major faults; 0.80 s · 2.1 s · 1,199 MB (1,051 private) · 632 major faults; 0.80 s · 2.1 s · 1,232 MB (1,027 private) · 642 major faults |
-| 1M rows, Parquet by Polars, 61 MB | compara | warm | 0.21 s · 0.6 s · 354 MB (302 private) · 0 major faults; 0.20 s · 0.6 s · 355 MB (302 private) · 0 major faults; 0.21 s · 0.6 s · 354 MB (302 private) · 0 major faults; 0.20 s · 0.6 s · 356 MB (303 private) · 0 major faults; 0.20 s · 0.6 s · 360 MB (306 private) · 0 major faults |
-| 1M rows, Parquet by Polars, 61 MB | compara | cold | 0.22 s · 0.7 s · 347 MB (302 private) · 285 major faults; 0.21 s · 0.7 s · 346 MB (301 private) · 290 major faults; 0.21 s · 0.7 s · 351 MB (301 private) · 287 major faults; 0.21 s · 0.7 s · 345 MB (301 private) · 283 major faults; 0.21 s · 0.7 s · 355 MB (303 private) · 279 major faults |
-| 1M rows, Parquet by Polars, 61 MB | DuckDB | warm | 0.39 s · 1.4 s · 564 MB (504 private) · 0 major faults; 0.39 s · 1.4 s · 564 MB (505 private) · 0 major faults; 0.39 s · 1.4 s · 562 MB (502 private) · 0 major faults; 0.39 s · 1.4 s · 562 MB (503 private) · 0 major faults; 0.39 s · 1.4 s · 563 MB (504 private) · 0 major faults |
-| 1M rows, Parquet by Polars, 61 MB | DuckDB | cold | 0.39 s · 1.4 s · 561 MB (502 private) · 0 major faults; 0.40 s · 1.5 s · 572 MB (512 private) · 0 major faults; 0.39 s · 1.4 s · 560 MB (501 private) · 0 major faults; 0.40 s · 1.4 s · 567 MB (508 private) · 0 major faults; 0.40 s · 1.4 s · 560 MB (501 private) · 0 major faults |
-| 1M rows, Parquet by Polars, 61 MB | Polars | warm | 0.38 s · 1.6 s · 1,025 MB (950 private) · 0 major faults; 0.39 s · 1.6 s · 1,030 MB (957 private) · 0 major faults; 0.39 s · 1.6 s · 1,027 MB (952 private) · 0 major faults; 0.38 s · 1.6 s · 986 MB (911 private) · 0 major faults; 0.38 s · 1.6 s · 1,004 MB (929 private) · 0 major faults |
-| 1M rows, Parquet by Polars, 61 MB | Polars | cold | 0.40 s · 1.6 s · 1,083 MB (1,008 private) · 2 major faults; 0.41 s · 1.7 s · 1,073 MB (999 private) · 2 major faults; 0.40 s · 1.6 s · 1,059 MB (984 private) · 2 major faults; 0.40 s · 1.6 s · 1,047 MB (974 private) · 2 major faults; 0.41 s · 1.6 s · 1,065 MB (990 private) · 2 major faults |
-| 1M rows, Parquet by Polars, 61 MB | ClickHouse | warm | 0.73 s · 1.8 s · 1,012 MB (826 private) · 0 major faults; 0.75 s · 1.9 s · 1,025 MB (841 private) · 0 major faults; 0.70 s · 1.8 s · 1,019 MB (832 private) · 0 major faults; 0.74 s · 1.9 s · 1,045 MB (859 private) · 0 major faults; 0.75 s · 1.9 s · 1,037 MB (853 private) · 0 major faults |
-| 1M rows, Parquet by Polars, 61 MB | ClickHouse | cold | 0.75 s · 1.8 s · 1,019 MB (831 private) · 242 major faults; 0.73 s · 1.8 s · 989 MB (802 private) · 218 major faults; 0.74 s · 1.9 s · 1,014 MB (827 private) · 234 major faults; 0.72 s · 1.9 s · 966 MB (779 private) · 208 major faults; 0.74 s · 1.9 s · 1,012 MB (827 private) · 259 major faults |
-| 1M rows, Parquet by DuckDB, 97 MB | compara | warm | 0.18 s · 0.5 s · 370 MB (287 private) · 0 major faults; 0.18 s · 0.5 s · 373 MB (287 private) · 0 major faults; 0.17 s · 0.5 s · 371 MB (287 private) · 0 major faults; 0.17 s · 0.5 s · 371 MB (287 private) · 0 major faults; 0.18 s · 0.5 s · 372 MB (288 private) · 0 major faults |
-| 1M rows, Parquet by DuckDB, 97 MB | compara | cold | 0.20 s · 0.6 s · 367 MB (286 private) · 375 major faults; 0.19 s · 0.6 s · 369 MB (289 private) · 365 major faults; 0.20 s · 0.6 s · 368 MB (289 private) · 363 major faults; 0.19 s · 0.6 s · 366 MB (287 private) · 367 major faults; 0.19 s · 0.6 s · 367 MB (287 private) · 355 major faults |
-| 1M rows, Parquet by DuckDB, 97 MB | DuckDB | warm | 0.33 s · 1.2 s · 554 MB (494 private) · 0 major faults; 0.33 s · 1.2 s · 542 MB (482 private) · 0 major faults; 0.33 s · 1.2 s · 542 MB (483 private) · 0 major faults; 0.33 s · 1.2 s · 537 MB (478 private) · 0 major faults; 0.33 s · 1.2 s · 540 MB (481 private) · 0 major faults |
-| 1M rows, Parquet by DuckDB, 97 MB | DuckDB | cold | 0.34 s · 1.3 s · 546 MB (486 private) · 0 major faults; 0.34 s · 1.3 s · 546 MB (486 private) · 0 major faults; 0.34 s · 1.3 s · 549 MB (490 private) · 0 major faults; 0.34 s · 1.3 s · 543 MB (483 private) · 0 major faults; 0.34 s · 1.3 s · 535 MB (476 private) · 0 major faults |
-| 1M rows, Parquet by DuckDB, 97 MB | Polars | warm | 0.36 s · 1.5 s · 1,018 MB (943 private) · 0 major faults; 0.37 s · 1.5 s · 1,004 MB (929 private) · 0 major faults; 0.36 s · 1.5 s · 1,011 MB (937 private) · 0 major faults; 0.35 s · 1.5 s · 983 MB (908 private) · 0 major faults; 0.36 s · 1.5 s · 983 MB (909 private) · 0 major faults |
-| 1M rows, Parquet by DuckDB, 97 MB | Polars | cold | 0.38 s · 1.6 s · 1,049 MB (975 private) · 2 major faults; 0.38 s · 1.5 s · 1,020 MB (947 private) · 2 major faults; 0.37 s · 1.5 s · 997 MB (924 private) · 2 major faults; 0.39 s · 1.5 s · 1,047 MB (972 private) · 2 major faults; 0.37 s · 1.5 s · 1,033 MB (958 private) · 2 major faults |
-| 1M rows, Parquet by DuckDB, 97 MB | ClickHouse | warm | 0.70 s · 1.7 s · 1,004 MB (802 private) · 0 major faults; 0.70 s · 1.8 s · 1,042 MB (840 private) · 0 major faults; 0.72 s · 1.8 s · 1,086 MB (886 private) · 0 major faults; 0.69 s · 1.7 s · 1,014 MB (813 private) · 0 major faults; 0.71 s · 1.8 s · 1,081 MB (883 private) · 0 major faults |
-| 1M rows, Parquet by DuckDB, 97 MB | ClickHouse | cold | 0.71 s · 1.8 s · 1,023 MB (821 private) · 342 major faults; 0.71 s · 1.8 s · 1,011 MB (818 private) · 314 major faults; 0.70 s · 1.8 s · 984 MB (786 private) · 324 major faults; 0.68 s · 1.8 s · 1,031 MB (830 private) · 339 major faults; 0.71 s · 1.9 s · 1,046 MB (851 private) · 335 major faults |
-| 1M rows, CSV, repeated keys, 368 MB | compara | warm | 0.11 s · 0.3 s · 411 MB (56 private) · 0 major faults; 0.11 s · 0.3 s · 411 MB (56 private) · 0 major faults; 0.11 s · 0.3 s · 411 MB (56 private) · 0 major faults; 0.10 s · 0.3 s · 411 MB (56 private) · 0 major faults; 0.12 s · 0.3 s · 411 MB (56 private) · 0 major faults |
-| 1M rows, CSV, repeated keys, 368 MB | compara | cold | 0.24 s · 0.4 s · 411 MB (56 private) · 1,404 major faults; 0.23 s · 0.4 s · 411 MB (56 private) · 1,404 major faults; 0.23 s · 0.4 s · 411 MB (56 private) · 1,404 major faults; 0.23 s · 0.4 s · 411 MB (56 private) · 1,404 major faults; 0.23 s · 0.4 s · 411 MB (56 private) · 1,404 major faults |
-| 1M rows, CSV, repeated keys, 368 MB | DuckDB | warm | 2.26 s · 6.0 s · 1,184 MB (1,124 private) · 0 major faults; 2.25 s · 6.0 s · 1,148 MB (1,088 private) · 0 major faults; 2.24 s · 5.9 s · 1,136 MB (1,076 private) · 0 major faults; 2.23 s · 6.0 s · 1,254 MB (1,194 private) · 0 major faults; 2.26 s · 6.0 s · 1,158 MB (1,098 private) · 0 major faults |
-| 1M rows, CSV, repeated keys, 368 MB | DuckDB | cold | 2.28 s · 6.0 s · 1,167 MB (1,107 private) · 0 major faults; 2.29 s · 6.0 s · 1,217 MB (1,157 private) · 0 major faults; 2.28 s · 6.0 s · 1,113 MB (1,053 private) · 0 major faults; 2.31 s · 6.1 s · 1,099 MB (1,038 private) · 0 major faults; 2.27 s · 6.0 s · 1,283 MB (1,221 private) · 0 major faults |
-| 1M rows, CSV, repeated keys, 368 MB | Polars | warm | 2.24 s · 8.4 s · 2,219 MB (2,154 private) · 0 major faults; 2.20 s · 8.5 s · 2,305 MB (2,240 private) · 0 major faults; 2.25 s · 8.5 s · 2,477 MB (2,411 private) · 0 major faults; 2.27 s · 8.6 s · 2,475 MB (2,409 private) · 0 major faults; 2.25 s · 8.6 s · 2,367 MB (2,302 private) · 0 major faults |
-| 1M rows, CSV, repeated keys, 368 MB | Polars | cold | 2.21 s · 8.4 s · 2,227 MB (2,163 private) · 2 major faults; 2.30 s · 8.6 s · 2,330 MB (2,266 private) · 2 major faults; 2.28 s · 8.7 s · 2,526 MB (2,462 private) · 2 major faults; 2.29 s · 8.5 s · 2,213 MB (2,148 private) · 2 major faults; 2.38 s · 8.8 s · 2,424 MB (2,360 private) · 2 major faults |
-| 1M rows, CSV, repeated keys, 368 MB | qsv | warm | 0.72 s · 1.9 s · 135 MB (105 private) · 0 major faults; 0.76 s · 2.0 s · 134 MB (103 private) · 0 major faults; 0.72 s · 1.9 s · 136 MB (106 private) · 0 major faults; 0.75 s · 2.0 s · 145 MB (114 private) · 0 major faults; 0.77 s · 2.1 s · 132 MB (103 private) · 0 major faults |
-| 1M rows, CSV, repeated keys, 368 MB | qsv | cold | 0.82 s · 2.2 s · 134 MB (103 private) · 0 major faults; 0.80 s · 2.1 s · 137 MB (106 private) · 0 major faults; 0.76 s · 2.0 s · 146 MB (115 private) · 0 major faults; 0.81 s · 2.0 s · 199 MB (168 private) · 0 major faults; 0.81 s · 2.1 s · 164 MB (133 private) · 0 major faults |
-| 1M rows, Parquet by compara-gen-data, repeated keys, 161 MB | compara | warm | 0.14 s · 0.4 s · 323 MB (181 private) · 0 major faults; 0.14 s · 0.4 s · 324 MB (181 private) · 0 major faults; 0.13 s · 0.4 s · 323 MB (181 private) · 0 major faults; 0.14 s · 0.4 s · 323 MB (181 private) · 0 major faults; 0.13 s · 0.4 s · 323 MB (181 private) · 0 major faults |
-| 1M rows, Parquet by compara-gen-data, repeated keys, 161 MB | compara | cold | 0.17 s · 0.4 s · 333 MB (182 private) · 450 major faults; 0.17 s · 0.4 s · 333 MB (182 private) · 460 major faults; 0.16 s · 0.4 s · 334 MB (182 private) · 448 major faults; 0.17 s · 0.4 s · 332 MB (181 private) · 463 major faults; 0.16 s · 0.4 s · 332 MB (182 private) · 425 major faults |
-| 1M rows, Parquet by compara-gen-data, repeated keys, 161 MB | DuckDB | warm | 1.25 s · 2.0 s · 1,208 MB (1,148 private) · 0 major faults; 1.23 s · 2.0 s · 1,245 MB (1,185 private) · 0 major faults; 1.21 s · 2.0 s · 1,080 MB (1,019 private) · 0 major faults; 1.21 s · 2.0 s · 1,190 MB (1,130 private) · 0 major faults; 1.26 s · 2.0 s · 1,234 MB (1,173 private) · 0 major faults |
-| 1M rows, Parquet by compara-gen-data, repeated keys, 161 MB | DuckDB | cold | 1.29 s · 2.1 s · 1,190 MB (1,129 private) · 0 major faults; 1.29 s · 2.0 s · 1,103 MB (1,043 private) · 0 major faults; 1.32 s · 2.1 s · 1,195 MB (1,135 private) · 0 major faults; 1.31 s · 2.1 s · 1,077 MB (1,013 private) · 0 major faults; 1.26 s · 2.0 s · 1,119 MB (1,059 private) · 0 major faults |
-| 1M rows, Parquet by compara-gen-data, repeated keys, 161 MB | Polars | warm | 2.16 s · 7.9 s · 2,521 MB (2,440 private) · 0 major faults; 2.14 s · 7.9 s · 2,449 MB (2,383 private) · 0 major faults; 2.16 s · 7.9 s · 2,551 MB (2,486 private) · 0 major faults; 2.16 s · 8.0 s · 2,561 MB (2,493 private) · 0 major faults; 2.21 s · 8.0 s · 2,460 MB (2,394 private) · 0 major faults |
-| 1M rows, Parquet by compara-gen-data, repeated keys, 161 MB | Polars | cold | 2.19 s · 8.0 s · 2,628 MB (2,562 private) · 2 major faults; 2.20 s · 8.0 s · 2,568 MB (2,499 private) · 2 major faults; 2.25 s · 8.1 s · 2,548 MB (2,482 private) · 2 major faults; 2.21 s · 7.9 s · 2,470 MB (2,404 private) · 2 major faults; 2.20 s · 7.9 s · 2,586 MB (2,520 private) · 2 major faults |
-| 10M rows, CSV, 3,679 MB | compara | warm | 0.88 s · 2.9 s · 4,030 MB (511 private) · 0 major faults; 0.97 s · 3.2 s · 4,030 MB (511 private) · 0 major faults; 0.88 s · 2.9 s · 4,031 MB (511 private) · 0 major faults; 0.87 s · 2.8 s · 4,030 MB (511 private) · 0 major faults; 0.86 s · 2.8 s · 4,030 MB (511 private) · 0 major faults |
-| 10M rows, CSV, 3,679 MB | compara | cold | 7.27 s · 3.5 s · 4,030 MB (511 private) · 14,035 major faults; 7.16 s · 4.0 s · 4,030 MB (512 private) · 14,035 major faults; 6.83 s · 3.9 s · 4,030 MB (512 private) · 14,035 major faults; 6.92 s · 4.1 s · 4,030 MB (511 private) · 14,035 major faults; 7.21 s · 4.0 s · 4,030 MB (511 private) · 14,037 major faults |
-| 10M rows, CSV, 3,679 MB | DuckDB | warm | 6.74 s · 25.9 s · 4,198 MB (4,136 private) · 0 major faults; 6.63 s · 25.5 s · 4,178 MB (4,115 private) · 5 major faults; 6.67 s · 25.7 s · 4,184 MB (4,121 private) · 3 major faults; 6.64 s · 25.4 s · 4,210 MB (4,148 private) · 0 major faults; 6.65 s · 25.4 s · 4,148 MB (4,086 private) · 6 major faults |
-| 10M rows, CSV, 3,679 MB | DuckDB | cold | 7.22 s · 26.0 s · 4,148 MB (4,085 private) · 5 major faults; 6.95 s · 26.3 s · 4,167 MB (4,104 private) · 6 major faults; 7.14 s · 26.0 s · 4,147 MB (4,084 private) · 6 major faults; 7.14 s · 26.1 s · 4,198 MB (4,135 private) · 6 major faults; 7.10 s · 26.1 s · 4,167 MB (4,104 private) · 31 major faults |
-| 10M rows, CSV, 3,679 MB | Polars | warm | 9.17 s · 33.0 s · 10,342 MB (10,275 private) · 8 major faults; 8.77 s · 32.7 s · 10,211 MB (10,139 private) · 0 major faults; 7.50 s · 28.0 s · 10,239 MB (10,170 private) · 3 major faults; 10.26 s · 37.6 s · 10,274 MB (10,194 private) · 3 major faults; 9.01 s · 33.5 s · 9,781 MB (9,706 private) · 3 major faults |
-| 10M rows, CSV, 3,679 MB | Polars | cold | 12.44 s · 30.8 s · 9,700 MB (9,631 private) · 5 major faults; 12.27 s · 30.4 s · 10,434 MB (10,367 private) · 5 major faults; 13.60 s · 37.0 s · 10,116 MB (10,047 private) · 2 major faults; 11.86 s · 29.0 s · 10,434 MB (10,362 private) · 2 major faults; 11.33 s · 27.4 s · 10,557 MB (10,488 private) · 9 major faults |
-| 10M rows, CSV, 3,679 MB | qsv | warm | 7.79 s · 20.4 s · 1,024 MB (994 private) · 3 major faults; 7.82 s · 20.4 s · 1,075 MB (1,045 private) · 13 major faults; 7.62 s · 20.0 s · 973 MB (943 private) · 0 major faults; 7.80 s · 20.5 s · 1,042 MB (1,012 private) · 0 major faults; 7.88 s · 20.6 s · 1,085 MB (1,055 private) · 38 major faults |
-| 10M rows, CSV, 3,679 MB | qsv | cold | 8.15 s · 21.5 s · 965 MB (934 private) · 3 major faults; 7.72 s · 20.4 s · 955 MB (924 private) · 3 major faults; 8.07 s · 21.2 s · 985 MB (955 private) · 3 major faults; 8.19 s · 21.6 s · 1,010 MB (980 private) · 3 major faults; 8.41 s · 22.2 s · 981 MB (951 private) · 9 major faults |
-| 10M rows, CSV, 3,679 MB | ClickHouse | warm | 9.93 s · 32.7 s · 7,861 MB (6,035 private) · 5 major faults; 9.88 s · 32.6 s · 7,958 MB (6,143 private) · 8 major faults; 9.82 s · 32.3 s · 8,025 MB (6,130 private) · 8 major faults; 9.73 s · 32.4 s · 7,818 MB (5,958 private) · 0 major faults; 9.80 s · 32.3 s · 7,802 MB (5,975 private) · 8 major faults |
-| 10M rows, CSV, 3,679 MB | ClickHouse | cold | 10.20 s · 33.6 s · 7,911 MB (6,010 private) · 10 major faults; 10.15 s · 33.4 s · 7,918 MB (6,082 private) · 10 major faults; 10.14 s · 33.4 s · 7,859 MB (5,957 private) · 10 major faults; 9.94 s · 33.2 s · 7,766 MB (5,923 private) · 10 major faults; 10.17 s · 33.5 s · 7,781 MB (6,007 private) · 10 major faults |
-| 10M rows, Parquet by compara-gen-data, 1,609 MB | compara | warm | 1.11 s · 3.6 s · 2,642 MB (1,264 private) · 2 major faults; 1.09 s · 3.6 s · 2,655 MB (1,263 private) · 0 major faults; 1.06 s · 3.5 s · 2,653 MB (1,265 private) · 0 major faults; 1.06 s · 3.5 s · 2,639 MB (1,263 private) · 0 major faults; 1.06 s · 3.5 s · 2,655 MB (1,263 private) · 0 major faults |
-| 10M rows, Parquet by compara-gen-data, 1,609 MB | compara | cold | 2.50 s · 3.4 s · 2,685 MB (1,214 private) · 4,511 major faults; 2.11 s · 3.6 s · 2,789 MB (1,259 private) · 4,610 major faults; 2.18 s · 3.8 s · 2,763 MB (1,252 private) · 4,552 major faults; 2.07 s · 3.5 s · 2,797 MB (1,259 private) · 4,592 major faults; 2.55 s · 3.4 s · 2,661 MB (1,201 private) · 4,404 major faults |
-| 10M rows, Parquet by compara-gen-data, 1,609 MB | DuckDB | warm | 3.43 s · 12.4 s · 4,864 MB (4,805 private) · 0 major faults; 3.48 s · 12.4 s · 4,949 MB (4,880 private) · 0 major faults; 3.43 s · 12.4 s · 4,860 MB (4,793 private) · 0 major faults; 3.47 s · 12.5 s · 4,916 MB (4,858 private) · 0 major faults; 3.43 s · 12.3 s · 4,894 MB (4,835 private) · 0 major faults |
-| 10M rows, Parquet by compara-gen-data, 1,609 MB | DuckDB | cold | 4.25 s · 12.7 s · 5,014 MB (4,947 private) · 0 major faults; 3.74 s · 13.0 s · 5,144 MB (5,084 private) · 0 major faults; 3.98 s · 12.8 s · 4,872 MB (4,813 private) · 0 major faults; 4.16 s · 12.8 s · 4,928 MB (4,869 private) · 0 major faults; 4.28 s · 13.0 s · 4,912 MB (4,854 private) · 0 major faults |
-| 10M rows, Parquet by compara-gen-data, 1,609 MB | Polars | warm | 3.96 s · 15.4 s · 8,027 MB (7,956 private) · 11 major faults; 4.02 s · 15.5 s · 8,047 MB (7,981 private) · 0 major faults; 4.07 s · 15.7 s · 7,831 MB (7,748 private) · 0 major faults; 4.09 s · 15.8 s · 7,816 MB (7,751 private) · 0 major faults; 3.97 s · 15.4 s · 8,170 MB (8,105 private) · 0 major faults |
-| 10M rows, Parquet by compara-gen-data, 1,609 MB | Polars | cold | 5.31 s · 16.0 s · 7,833 MB (7,766 private) · 2 major faults; 5.72 s · 15.5 s · 7,740 MB (7,674 private) · 2 major faults; 6.00 s · 16.4 s · 7,939 MB (7,873 private) · 2 major faults; 5.99 s · 16.2 s · 7,863 MB (7,798 private) · 2 major faults; 5.39 s · 16.3 s · 7,932 MB (7,865 private) · 2 major faults |
-| 10M rows, Parquet by compara-gen-data, 1,609 MB | ClickHouse | warm | 6.14 s · 19.2 s · 7,692 MB (6,782 private) · 43 major faults; 5.97 s · 19.5 s · 7,980 MB (7,066 private) · 0 major faults; 6.06 s · 19.4 s · 7,771 MB (6,863 private) · 0 major faults; 6.08 s · 19.4 s · 7,771 MB (6,861 private) · 0 major faults; 6.04 s · 19.4 s · 7,957 MB (7,048 private) · 0 major faults |
-| 10M rows, Parquet by compara-gen-data, 1,609 MB | ClickHouse | cold | 6.20 s · 19.8 s · 7,286 MB (6,377 private) · 4,939 major faults; 6.26 s · 20.2 s · 7,810 MB (6,902 private) · 4,839 major faults; 6.29 s · 20.3 s · 7,660 MB (6,749 private) · 4,949 major faults; 6.28 s · 20.2 s · 7,328 MB (6,420 private) · 5,080 major faults; 6.20 s · 20.0 s · 7,271 MB (6,362 private) · 4,770 major faults |
-| 10M rows, Parquet by Polars, 609 MB | compara | warm | 1.95 s · 6.7 s · 3,018 MB (2,590 private) · 0 major faults; 1.89 s · 6.6 s · 3,049 MB (2,585 private) · 0 major faults; 2.00 s · 6.8 s · 3,001 MB (2,599 private) · 0 major faults; 1.91 s · 6.6 s · 3,124 MB (2,635 private) · 0 major faults; 1.95 s · 6.7 s · 3,032 MB (2,572 private) · 0 major faults |
-| 10M rows, Parquet by Polars, 609 MB | compara | cold | 2.00 s · 6.8 s · 2,958 MB (2,552 private) · 2,887 major faults; 2.07 s · 6.9 s · 2,982 MB (2,563 private) · 2,891 major faults; 2.00 s · 6.8 s · 2,980 MB (2,562 private) · 2,841 major faults; 2.05 s · 6.9 s · 2,972 MB (2,592 private) · 2,869 major faults; 2.03 s · 6.8 s · 2,980 MB (2,565 private) · 2,822 major faults |
-| 10M rows, Parquet by Polars, 609 MB | DuckDB | warm | 3.32 s · 13.1 s · 3,589 MB (3,530 private) · 0 major faults; 3.33 s · 13.1 s · 3,596 MB (3,538 private) · 0 major faults; 3.30 s · 13.0 s · 3,586 MB (3,531 private) · 0 major faults; 3.30 s · 13.0 s · 3,610 MB (3,556 private) · 0 major faults; 3.28 s · 12.9 s · 3,590 MB (3,532 private) · 0 major faults |
-| 10M rows, Parquet by Polars, 609 MB | DuckDB | cold | 3.37 s · 13.3 s · 3,592 MB (3,534 private) · 0 major faults; 3.34 s · 13.1 s · 3,607 MB (3,549 private) · 0 major faults; 3.35 s · 13.2 s · 3,608 MB (3,553 private) · 0 major faults; 3.36 s · 13.3 s · 3,588 MB (3,533 private) · 0 major faults; 3.37 s · 13.2 s · 3,586 MB (3,531 private) · 0 major faults |
-| 10M rows, Parquet by Polars, 609 MB | Polars | warm | 4.07 s · 15.8 s · 8,035 MB (7,966 private) · 3 major faults; 4.08 s · 15.9 s · 7,978 MB (7,906 private) · 0 major faults; 4.10 s · 15.8 s · 7,884 MB (7,816 private) · 0 major faults; 4.24 s · 15.9 s · 7,780 MB (7,712 private) · 0 major faults; 4.08 s · 15.8 s · 7,911 MB (7,851 private) · 0 major faults |
-| 10M rows, Parquet by Polars, 609 MB | Polars | cold | 4.28 s · 16.1 s · 7,860 MB (7,790 private) · 4 major faults; 4.33 s · 16.2 s · 7,782 MB (7,708 private) · 4 major faults; 4.46 s · 16.2 s · 7,777 MB (7,718 private) · 4 major faults; 4.25 s · 16.2 s · 7,793 MB (7,733 private) · 4 major faults; 4.30 s · 16.1 s · 7,685 MB (7,623 private) · 4 major faults |
-| 10M rows, Parquet by Polars, 609 MB | ClickHouse | warm | 5.80 s · 17.8 s · 5,799 MB (5,352 private) · 334 major faults; 5.78 s · 17.9 s · 5,841 MB (5,394 private) · 0 major faults; 5.82 s · 17.7 s · 5,833 MB (5,386 private) · 0 major faults; 5.71 s · 17.8 s · 5,758 MB (5,342 private) · 0 major faults; 5.79 s · 17.9 s · 5,783 MB (5,335 private) · 0 major faults |
-| 10M rows, Parquet by Polars, 609 MB | ClickHouse | cold | 5.86 s · 18.1 s · 5,733 MB (5,342 private) · 2,267 major faults; 5.82 s · 18.2 s · 5,824 MB (5,383 private) · 2,271 major faults; 5.86 s · 18.1 s · 5,745 MB (5,314 private) · 2,165 major faults; 5.79 s · 17.9 s · 5,739 MB (5,303 private) · 2,199 major faults; 6.00 s · 18.4 s · 5,818 MB (5,367 private) · 2,121 major faults |
-| 10M rows, Parquet by DuckDB, 964 MB | compara | warm | 1.53 s · 5.2 s · 3,472 MB (2,651 private) · 0 major faults; 1.58 s · 5.2 s · 3,424 MB (2,643 private) · 0 major faults; 1.49 s · 5.1 s · 3,489 MB (2,651 private) · 0 major faults; 1.55 s · 5.2 s · 3,496 MB (2,657 private) · 0 major faults; 1.50 s · 5.2 s · 3,434 MB (2,655 private) · 0 major faults |
-| 10M rows, Parquet by DuckDB, 964 MB | compara | cold | 1.72 s · 5.5 s · 3,386 MB (2,644 private) · 3,547 major faults; 1.71 s · 5.5 s · 3,429 MB (2,674 private) · 3,660 major faults; 1.90 s · 5.7 s · 3,419 MB (2,667 private) · 3,640 major faults; 1.75 s · 5.6 s · 3,418 MB (2,667 private) · 3,578 major faults; 1.75 s · 5.6 s · 3,421 MB (2,671 private) · 3,599 major faults |
-| 10M rows, Parquet by DuckDB, 964 MB | DuckDB | warm | 2.82 s · 11.2 s · 3,427 MB (3,373 private) · 0 major faults; 2.83 s · 11.2 s · 3,422 MB (3,367 private) · 0 major faults; 2.83 s · 11.1 s · 3,426 MB (3,373 private) · 0 major faults; 2.82 s · 11.1 s · 3,450 MB (3,403 private) · 0 major faults; 2.80 s · 11.1 s · 3,422 MB (3,373 private) · 0 major faults |
-| 10M rows, Parquet by DuckDB, 964 MB | DuckDB | cold | 2.91 s · 11.5 s · 3,427 MB (3,372 private) · 0 major faults; 2.91 s · 11.5 s · 3,419 MB (3,366 private) · 0 major faults; 2.92 s · 11.4 s · 3,416 MB (3,368 private) · 0 major faults; 2.92 s · 11.5 s · 3,413 MB (3,366 private) · 0 major faults; 2.93 s · 11.4 s · 3,427 MB (3,380 private) · 0 major faults |
-| 10M rows, Parquet by DuckDB, 964 MB | Polars | warm | 3.98 s · 15.4 s · 8,226 MB (8,161 private) · 1 major faults; 4.01 s · 15.4 s · 8,121 MB (8,065 private) · 0 major faults; 3.95 s · 15.4 s · 8,272 MB (8,216 private) · 0 major faults; 3.99 s · 15.4 s · 8,334 MB (8,292 private) · 0 major faults; 3.99 s · 15.3 s · 8,236 MB (8,188 private) · 0 major faults |
-| 10M rows, Parquet by DuckDB, 964 MB | Polars | cold | 4.18 s · 16.0 s · 8,251 MB (8,185 private) · 4 major faults; 4.14 s · 15.7 s · 8,156 MB (8,097 private) · 4 major faults; 4.18 s · 15.7 s · 8,279 MB (8,220 private) · 4 major faults; 4.19 s · 15.9 s · 8,283 MB (8,232 private) · 4 major faults; 4.17 s · 15.9 s · 8,175 MB (8,127 private) · 4 major faults |
-| 10M rows, Parquet by DuckDB, 964 MB | ClickHouse | warm | 5.32 s · 16.9 s · 6,145 MB (5,529 private) · 6 major faults; 5.20 s · 16.6 s · 5,894 MB (5,277 private) · 0 major faults; 5.16 s · 16.6 s · 5,832 MB (5,225 private) · 0 major faults; 5.31 s · 17.0 s · 5,957 MB (5,350 private) · 0 major faults; 5.24 s · 16.7 s · 6,061 MB (5,446 private) · 0 major faults |
-| 10M rows, Parquet by DuckDB, 964 MB | ClickHouse | cold | 5.48 s · 17.5 s · 5,942 MB (5,325 private) · 3,066 major faults; 5.36 s · 17.1 s · 5,807 MB (5,193 private) · 3,121 major faults; 5.43 s · 17.2 s · 5,973 MB (5,358 private) · 2,957 major faults; 5.37 s · 17.2 s · 6,079 MB (5,464 private) · 3,075 major faults; 5.42 s · 17.3 s · 6,021 MB (5,435 private) · 3,046 major faults |
-| 10M rows, CSV, repeated keys, 3,679 MB | compara | warm | 0.89 s · 2.9 s · 4,030 MB (511 private) · 0 major faults; 0.87 s · 2.9 s · 4,030 MB (510 private) · 2 major faults; 1.00 s · 3.3 s · 4,031 MB (511 private) · 0 major faults; 0.84 s · 2.7 s · 4,031 MB (512 private) · 2 major faults; 0.97 s · 3.1 s · 4,031 MB (511 private) · 2 major faults |
-| 10M rows, CSV, repeated keys, 3,679 MB | compara | cold | 7.37 s · 3.9 s · 4,031 MB (511 private) · 14,038 major faults; 6.82 s · 3.6 s · 4,031 MB (511 private) · 14,038 major faults; 7.33 s · 3.9 s · 4,031 MB (511 private) · 14,038 major faults; 6.69 s · 3.6 s · 4,031 MB (511 private) · 14,038 major faults; 6.67 s · 3.9 s · 4,031 MB (511 private) · 14,038 major faults |
-| 10M rows, CSV, repeated keys, 3,679 MB | DuckDB | warm | 16.77 s · 61.2 s · 8,772 MB (8,723 private) · 0 major faults; 16.57 s · 61.3 s · 8,741 MB (8,690 private) · 0 major faults; 16.68 s · 61.6 s · 8,799 MB (8,750 private) · 0 major faults; 16.73 s · 61.5 s · 8,755 MB (8,706 private) · 0 major faults; 16.64 s · 61.4 s · 8,749 MB (8,700 private) · 0 major faults |
-| 10M rows, CSV, repeated keys, 3,679 MB | DuckDB | cold | 17.02 s · 62.3 s · 8,746 MB (8,695 private) · 0 major faults; 17.06 s · 62.5 s · 8,740 MB (8,691 private) · 0 major faults; 16.97 s · 62.2 s · 8,755 MB (8,706 private) · 0 major faults; 17.10 s · 62.3 s · 8,777 MB (8,728 private) · 0 major faults; 17.12 s · 62.3 s · 8,759 MB (8,710 private) · 0 major faults |
-| 10M rows, CSV, repeated keys, 3,679 MB | Polars | warm | out of memory after 14 s, at 13,320 MB |
-| 10M rows, CSV, repeated keys, 3,679 MB | qsv | warm | 7.51 s · 19.9 s · 954 MB (926 private) · 6 major faults; 8.12 s · 21.0 s · 1,139 MB (1,112 private) · 0 major faults; 8.06 s · 21.1 s · 1,025 MB (1,000 private) · 0 major faults; 8.24 s · 21.5 s · 1,123 MB (1,095 private) · 5 major faults; 7.84 s · 20.9 s · 937 MB (908 private) · 0 major faults |
-| 10M rows, CSV, repeated keys, 3,679 MB | qsv | cold | 8.34 s · 21.7 s · 1,186 MB (1,160 private) · 6 major faults; 8.33 s · 21.7 s · 1,171 MB (1,143 private) · 6 major faults; 8.48 s · 22.4 s · 969 MB (942 private) · 6 major faults; 8.33 s · 21.8 s · 1,058 MB (1,032 private) · 6 major faults; 8.55 s · 22.3 s · 1,169 MB (1,142 private) · 6 major faults |
-| 10M rows, Parquet by compara-gen-data, repeated keys, 1,609 MB | compara | warm | 1.10 s · 3.6 s · 2,731 MB (1,342 private) · 2 major faults; 1.10 s · 3.5 s · 2,717 MB (1,341 private) · 0 major faults; 1.10 s · 3.6 s · 2,731 MB (1,341 private) · 0 major faults; 1.10 s · 3.6 s · 2,731 MB (1,341 private) · 0 major faults; 1.11 s · 3.6 s · 2,717 MB (1,341 private) · 0 major faults |
-| 10M rows, Parquet by compara-gen-data, repeated keys, 1,609 MB | compara | cold | 1.82 s · 3.7 s · 2,842 MB (1,328 private) · 4,425 major faults; 2.11 s · 3.6 s · 2,869 MB (1,334 private) · 4,561 major faults; 2.56 s · 3.5 s · 2,760 MB (1,280 private) · 4,496 major faults; 2.58 s · 3.5 s · 2,774 MB (1,299 private) · 4,446 major faults; 2.09 s · 3.6 s · 2,871 MB (1,333 private) · 4,432 major faults |
-| 10M rows, Parquet by compara-gen-data, repeated keys, 1,609 MB | DuckDB | warm | 7.21 s · 25.7 s · 6,911 MB (6,860 private) · 0 major faults; 7.13 s · 25.7 s · 6,727 MB (6,679 private) · 0 major faults; 7.10 s · 25.5 s · 6,744 MB (6,694 private) · 0 major faults; 7.09 s · 25.8 s · 6,687 MB (6,638 private) · 0 major faults; 7.11 s · 25.7 s · 6,748 MB (6,688 private) · 0 major faults |
-| 10M rows, Parquet by compara-gen-data, repeated keys, 1,609 MB | DuckDB | cold | 7.34 s · 26.0 s · 6,627 MB (6,575 private) · 45 major faults; 7.35 s · 26.0 s · 6,646 MB (6,598 private) · 0 major faults; 7.69 s · 26.2 s · 6,626 MB (6,578 private) · 0 major faults; 7.50 s · 26.0 s · 6,760 MB (6,704 private) · 0 major faults; 7.42 s · 26.3 s · 6,781 MB (6,731 private) · 0 major faults |
-| 10M rows, Parquet by compara-gen-data, repeated keys, 1,609 MB | Polars | warm | out of memory after 12 s, at 13,319 MB |
-
-## Versions
-
-compara built from the run's commit (compara 0.9.0, by rustc 1.100.0 (0ef1bc386 2026-11-09)); DuckDB 2.0.1 and Polars 2.2.0 installed from PyPI at their latest in the run, on Python 3.13.18. qsv 30.0.0 is its release binary, as downloaded in the run. ClickHouse 26.3.76.2 is its official release binary (`ClickHouse local version 26.3.76.2 (official build).`), as downloaded in the run.
-
-## Method
-
-Each pair is written by `compara-gen-data` (seed 7). The headline pairs have no key twice in a file (`--unique-keys`); the others are the generator's default, where 0.01% of a file's keys appear twice (rows otherwise the same). Parquet comes from three writers, and every tool reads the same files: compara-gen-data's own (every column a string, uncompressed), and, on the unique-key pairs, the generator's CSV pair as Polars (`pl.read_csv(csv).write_parquet(out)`) and DuckDB (`COPY (SELECT * FROM read_csv(csv)) TO out (FORMAT parquet)`) write it with their defaults: their own type inference, compression and row groups, in a process of their own before any timing. As file A of each pair holds it:
-
-- 1M rows, Parquet by compara-gen-data, 161 MB: uncompressed, 1 row group, every column a string.
-- 1M rows, Parquet by Polars, 61 MB: zstd, 12 row groups, typed columns: amount, fee, balance, rate DOUBLE; quantity BIGINT, the rest strings.
-- 1M rows, Parquet by DuckDB, 97 MB: snappy, 9 row groups, typed columns: posting_date, value_date DATE; amount, fee, balance, rate DOUBLE; quantity BIGINT; updated_at TIMESTAMP, the rest strings.
-- 1M rows, Parquet by compara-gen-data, repeated keys, 161 MB: uncompressed, 2 row groups, every column a string.
-- 10M rows, Parquet by compara-gen-data, 1,609 MB: uncompressed, 10 row groups, every column a string.
-- 10M rows, Parquet by Polars, 609 MB: zstd, 114 row groups, typed columns: amount, fee, balance, rate DOUBLE; quantity BIGINT, the rest strings.
-- 10M rows, Parquet by DuckDB, 964 MB: snappy, 81 row groups, typed columns: posting_date, value_date DATE; amount, fee, balance, rate DOUBLE; quantity BIGINT; updated_at TIMESTAMP, the rest strings.
-- 10M rows, Parquet by compara-gen-data, repeated keys, 1,609 MB: uncompressed, 11 row groups, every column a string.
-
-Before each run the files that tool reads are put in a stated page-cache state: warm, read to the end just before the run; cold, dropped from the page cache (`posix_fadvise` DONTNEED), so the tool reads them from the runner's disk. The state is set for every tool alike, so no tool starts warmer because of what the one before it did (in runs before this was done, a tool killed for memory left the next one's inputs evicted: compara's 10M-row CSV took 0.70 s in one round and 9.33 s in the next, run 44629611468). Each run records the share of its inputs in the page cache as it starts and its major page faults. Each round also times reading both inputs from a cold cache, the least any tool's cold run can take. Each tool runs in a process of its own; CPU time and peak RSS are that process's (`wait4`). Peak RSS counts the pages of files a tool maps, which the kernel can drop and read again under memory pressure: compara maps both inputs, so most of its RSS is the files themselves. The private part is the tool's own memory (heap, stacks; `RssAnon` of its process tree, sampled every 5 ms, so a lower bound), what a container limit has to leave it. Each tool computes what compara does: values compared as text in CSV and by value in Parquet (in the file's types), and an empty field equal only to an empty field. Where no key repeats, each runs its plainest query: DuckDB reads each file where it is (`read_csv(..., all_varchar = true)` or `read_parquet`) and counts over a FULL OUTER JOIN on the key; Polars scans both (`scan_csv(infer_schema=False)` or `scan_parquet`) and counts over a full join, on its default engine, which its streaming engine did not beat; qsv runs `qsv diff -k account_id,txn_id` on the files with the ignored column cut (`qsv select`, untimed), its output written to a file and the counts read back from it, unchanged being the left file's rows (`qsv count`) less the changed and removed; ClickHouse runs `clickhouse local` with the files read where they are (`file`, CSV as String columns), a FULL OUTER JOIN on the key with `join_use_nulls = 1`, so a row missing from one side has NULLs there, and a NULL counted equal only to a NULL; every tool on every core. Where keys repeat, a key that appears twice in a file is compared by its first row, and the other tools have to be told so: DuckDB loads each CSV into a table once for a row order and keeps each key's first row (`QUALIFY row_number()` by `rowid`; on Parquet by `file_row_number`, read in place), Polars adds `unique(keep="first")`, and qsv, whose keys must be unique, is given each key's first row by `qsv extdedup`, untimed. ClickHouse is not run there. The run fails unless every tool that finishes gives the same counts: 1M rows, CSV, 368 MB: 938,951 unchanged, 60,049 changed, 1,000 added, 1,000 removed; 1M rows, Parquet by compara-gen-data, 161 MB: 938,951 unchanged, 60,049 changed, 1,000 added, 1,000 removed; 1M rows, Parquet by Polars, 61 MB: 938,951 unchanged, 60,049 changed, 1,000 added, 1,000 removed; 1M rows, Parquet by DuckDB, 97 MB: 938,951 unchanged, 60,049 changed, 1,000 added, 1,000 removed; 1M rows, CSV, repeated keys, 368 MB: 938,951 unchanged, 60,049 changed, 1,000 added, 1,000 removed; 1M rows, Parquet by compara-gen-data, repeated keys, 161 MB: 938,951 unchanged, 60,049 changed, 1,000 added, 1,000 removed; 10M rows, CSV, 3,679 MB: 9,390,680 unchanged, 599,320 changed, 10,000 added, 10,000 removed; 10M rows, Parquet by compara-gen-data, 1,609 MB: 9,390,680 unchanged, 599,320 changed, 10,000 added, 10,000 removed; 10M rows, Parquet by Polars, 609 MB: 9,390,680 unchanged, 599,320 changed, 10,000 added, 10,000 removed; 10M rows, Parquet by DuckDB, 964 MB: 9,390,680 unchanged, 599,320 changed, 10,000 added, 10,000 removed; 10M rows, CSV, repeated keys, 3,679 MB: 9,390,680 unchanged, 599,320 changed, 10,000 added, 10,000 removed; 10M rows, Parquet by compara-gen-data, repeated keys, 1,609 MB: 9,390,680 unchanged, 599,320 changed, 10,000 added, 10,000 removed.
-
-To run it yourself, from a checkout with compara built and `pip install duckdb polars`:
+From a checkout of the repository, on Linux:
 
 ```sh
+cargo build --release
+pip install duckdb polars
 python3 scripts/bench_contenders.py --compara target/release/compara \
   --gen target/release/compara-gen-data --rows 1m,10m --json results.json
-python3 scripts/gen_bench_docs.py results.json --page bench.md
+python3 scripts/gen_bench_docs.py results.json --page results.md
 ```

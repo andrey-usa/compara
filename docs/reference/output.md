@@ -1,0 +1,54 @@
+# Output and exit codes
+
+`compara compare` prints one line of counts:
+
+<!-- run -->
+```console
+$ compara compare examples/orders_2026-08.csv examples/orders_2026-09.csv -k order_id,line_no -i updated_at
+A 800 rows | B 799 rows | matched 787 (changed 102) | added 10 | removed 12 | duplicate keys A 1, B 1 | engine turbo, 0.001s
+note: column only in B, not compared: carrier
+```
+
+| Part | What it says |
+|---|---|
+| `A 800 rows`, `B 799 rows` | How many rows the first and the second file have |
+| `matched 787` | Keys that are in both files |
+| `(changed 102)` | Of these, the rows with a difference |
+| `added 10` | Keys only in `B` |
+| `removed 12` | Keys only in `A` |
+| `duplicate keys A 1, B 1` | Keys that appear more than once in a file. [Only their first row is compared](../guides/choose-the-key.md#check-that-its-unique) |
+| `engine turbo, 0.011s` | [How](../concepts/engines.md) it was compared, and how long that took |
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | The tables are the same |
+| `1` | They differ |
+| `2` | An error |
+| `3` | A file has duplicate keys, only with `--fail-on-dups` |
+
+With `--exit-zero`, `1` becomes `0`.
+
+A column that only one file has doesn't change the exit code. A note names it.
+
+## What goes where
+
+| Standard output | Standard error |
+|---|---|
+| The counts, and the path of the report | Notes and errors |
+| The JSON summary, with `--json -` | The counts, with `--json -` |
+| The report, with `-o -` | How far a download is |
+
+So `2>/dev/null` hides the notes, and the counts stay.
+
+## Errors
+
+An error is one line. It names the file, the column or the option, and says what you can do:
+
+```console
+$ compara compare old.csv new.csv
+error: --key (or a profile with key) is required
+$ compara compare examples/orders_2026-08.csv missing.csv -k order_id
+error: file not found: missing.csv
+```
