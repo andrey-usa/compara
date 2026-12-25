@@ -11,6 +11,8 @@ All notable changes to this project are documented here. The format follows
 - The report measures its columns in the font it uses, so a key or a value
   that fits is shown whole. A key as short as `SO-00001` could be cut off.
 - The report's link to download the shown rows can be read in dark mode.
+- The docs are new: a short page for each task, with examples that CI runs,
+  and the benchmarks as small tables.
 - `auto` compares Parquet files with version-2 data pages on the columnar
   path, where it handed every one of them to `turbo`: pyarrow 27 writes them
   by default. A pair of pyarrow's with a million rows a side takes 2.7 times
