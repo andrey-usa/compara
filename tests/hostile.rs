@@ -1412,14 +1412,26 @@ fn a_file_without_a_field_its_readers_use_is_refused() {
         out
     };
     let sound = Scratch::new("fields-sound.parquet", &file(&pages, &|_| ()));
-    for engine in ["auto", "turbo"] {
-        let out = Command::new(BIN)
-            .args(["compare", "-k", "id", "--engine", engine])
-            .args([&sound.0, &sound.0])
-            .output()
-            .expect("run compara");
-        let said = String::from_utf8_lossy(&out.stdout);
-        assert!(said.contains("matched 4 (changed 0)"), "{engine}: {out:?}");
+    let reads_the_same = |other: &Scratch| {
+        for engine in ["auto", "turbo"] {
+            let out = Command::new(BIN)
+                .args(["compare", "-k", "id", "--engine", engine])
+                .args([&sound.0, &other.0])
+                .output()
+                .expect("run compara");
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(said.contains("matched 4 (changed 0)"), "{engine}: {out:?}");
+        }
+    };
+    reads_the_same(&sound);
+    // The field by which a run says how a chunk of the files it joined reads,
+    // in a file from elsewhere: it says nothing here, as it does anywhere else.
+    // `v` would be its bytes, a date, or a decimal of another scale.
+    for number in [0, 4, 93, 94] {
+        let marked = file(&pages, &|footer| {
+            holder(footer, &[4, 0, 1, 1, 3]).push((0x6370, I64(number)));
+        });
+        reads_the_same(&Scratch::new("fields-marked.parquet", &marked));
     }
 
     let refused_by_name = |bytes: &[u8], name: &str| {

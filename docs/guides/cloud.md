@@ -40,8 +40,10 @@ aws s3 cp s3://bucket/a.ndjson - | compara compare - b.ndjson -k id --json -
   object storage prefix is its files read as one table, in path order:
   Spark and Hive output (`date=2026-10-01/part-00000.snappy.parquet`), a
   warehouse unload (`unload/0000_part_00.csv.gz`). CSV parts must share a
-  header and Parquet parts a schema, and the error names the part that does
-  not. From object storage the parts are fetched together, sixteen ranges in
+  header and Parquet parts the names, the order and the storage types of their
+  columns, and the error names the part that does not. A timestamp's unit or a
+  decimal's scale may differ from part to part: each is read by its own. From
+  object storage the parts are fetched together, sixteen ranges in
   flight across all of them, and Parquet parts only as far as the comparison
   reads them. Hive partitions are columns: under `orders/`, the parts of
   `date=2026-10-01/region=eu/` carry `date` and `region` (as text), so

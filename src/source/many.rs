@@ -17,7 +17,8 @@
 //! - newline-delimited JSON parts follow each other;
 //! - Parquet parts follow each other, and a footer written after them names
 //!   every part's row groups, their offsets moved to where each part now
-//!   starts ([`crate::parquet::merge_footers`]). From object storage only the
+//!   starts, and says where a part reads a column by another rule than the
+//!   first ([`crate::parquet::merge_footers`]). From object storage only the
 //!   chunks the comparison reads are fetched, as for one file.
 //!
 //! In a directory or under a prefix, names starting with `.` or `_` are passed

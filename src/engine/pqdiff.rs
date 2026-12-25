@@ -362,8 +362,8 @@ struct Col<'m> {
 }
 
 impl<'m> Col<'m> {
-    fn new(c: parquet::Column, map: &'m [u8], kind: ValueKind) -> Self {
-        let kind = (c.words.is_some() || kind.is_uuid()).then_some(kind);
+    fn new(c: parquet::Column, map: &'m [u8], kind: Option<ValueKind>) -> Self {
+        let kind = kind.filter(|kind| c.words.is_some() || kind.is_uuid());
         Col { c, map, kind }
     }
     #[inline]
@@ -918,7 +918,7 @@ fn columns_held(files: [&parquet::Meta<'_>; 2], compared: &[String], exporting: 
         };
     let read = files
         .iter()
-        .map(|meta| meta.listed + (meta.names.len() * size_of::<ValueKind>()) as u64)
+        .map(|meta| meta.listed + (meta.names.len() * size_of::<Option<ValueKind>>()) as u64)
         .sum::<u64>();
     // `price (A)` is four bytes more than its name.
     compared.iter().fold(read, |sum, name| {
@@ -2368,9 +2368,10 @@ pub(crate) fn compare_staged(
     // What each column holds. Two columns are compared here only when both
     // files store them the same way -- as text, as UUIDs, or as words of one
     // kind -- since a word's eight bytes and another file's text, or a FLOAT
-    // and a DOUBLE, are not comparable by their bytes. Anything else goes to
-    // `turbo`, which compares every value as the text it reads as.
-    let kinds = |data: &[u8], names: &[String]| -> Result<Vec<ValueKind>> {
+    // and a DOUBLE, are not comparable by their bytes. Anything else, a column
+    // that the files of one side do not agree on too, goes to `turbo`, which
+    // compares every value as the text it reads as.
+    let kinds = |data: &[u8], names: &[String]| -> Result<Vec<Option<ValueKind>>> {
         match value_kinds(data) {
             Ok(k) if k.len() == names.len() => Ok(k),
             Err(e) if e.is_out_of_memory() => Err(e),
@@ -2386,9 +2387,10 @@ pub(crate) fn compare_staged(
     let named = || opt.key.iter().chain(&resolved.compared);
     let (a_slots, b_slots) = (slots(a_meta.names, named())?, slots(b_meta.names, named())?);
     for ((name, &at_a), &at_b) in named().zip(&a_slots).zip(&b_slots) {
-        let (ka, kb) = (a_kinds[at_a], b_kinds[at_b]);
-        let same_text = ka.is_text() && kb.is_text();
-        if !same_text && !(ka == kb && (ka.is_word() || ka.is_uuid())) {
+        let alike = a_kinds[at_a].zip(b_kinds[at_b]).is_some_and(|(ka, kb)| {
+            ka.is_text() && kb.is_text() || ka == kb && (ka.is_word() || ka.is_uuid())
+        });
+        if !alike {
             return Err(Error::unsupported(format!(
                 "{name} is not stored as text, as UUIDs or as one word-sized type in both files"
             )));

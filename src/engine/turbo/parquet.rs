@@ -42,7 +42,7 @@ use crate::alloc::{self, Small};
 use crate::columns::{SHOWN_NAME, Typed};
 use crate::error::{Error, Result};
 use crate::parquet::{
-    CHUNK_FIELDS, COLUMN_FIELDS, ChunkEnd, DECIMAL_FIELDS, FILE_FIELDS, GROUP_FIELDS,
+    CHUNK_FIELDS, CHUNK_MARK, COLUMN_FIELDS, ChunkEnd, DECIMAL_FIELDS, FILE_FIELDS, GROUP_FIELDS,
     INTEGER_FIELDS, LISTED, LOGICAL_FIELDS, PageHead, SCHEMA_FIELDS, TIME_FIELDS, length_prefixed,
     read_page_head, schema_name,
 };
@@ -120,13 +120,93 @@ enum Render {
     Uuid,
 }
 
+impl Render {
+    /// What comparing a column read this way goes by, against another file's
+    /// text ([`Reader::typed`]).
+    fn typed(self) -> Typed {
+        match self {
+            Render::Int { .. } | Render::Float | Render::Double | Render::Decimal { .. } => {
+                Typed::Number
+            }
+            Render::Date | Render::Time { .. } | Render::Timestamp { .. } => Typed::Instant,
+            Render::Text | Render::Bool | Render::Uuid => Typed::Text,
+        }
+    }
+
+    /// Its number in a mark.
+    fn number(self) -> i64 {
+        match self {
+            Render::Text => 0,
+            Render::Bool => 1,
+            Render::Float => 2,
+            Render::Double => 3,
+            Render::Date => 4,
+            Render::Uuid => 5,
+            Render::Int { signed } => 6 + i64::from(signed),
+            Render::Time { unit } => 8 + unit as i64,
+            Render::Timestamp { unit, utc } => 11 + 2 * unit as i64 + i64::from(utc),
+            Render::Decimal { scale } => 17 + i64::from(DECIMAL_DIGITS) + i64::from(scale),
+        }
+    }
+
+    /// The one of number `n`.
+    fn numbered(n: i64) -> Option<Render> {
+        let unit = |n| match n {
+            0 => Unit::Millis,
+            1 => Unit::Micros,
+            _ => Unit::Nanos,
+        };
+        let most = i64::from(DECIMAL_DIGITS);
+        Some(match n {
+            0 => Render::Text,
+            1 => Render::Bool,
+            2 => Render::Float,
+            3 => Render::Double,
+            4 => Render::Date,
+            5 => Render::Uuid,
+            6 | 7 => Render::Int { signed: n == 7 },
+            8..=10 => Render::Time { unit: unit(n - 8) },
+            11..=16 => Render::Timestamp {
+                unit: unit((n - 11) / 2),
+                utc: n % 2 == 0,
+            },
+            _ if (17..=17 + 2 * most).contains(&n) => Render::Decimal {
+                scale: (n - 17 - most) as i32,
+            },
+            _ => return None,
+        })
+    }
+
+    /// The mark of a chunk read this way ([`CHUNK_MARK`]). It counts from a
+    /// secret of this process, which wrote the file it reads one in: any other
+    /// file's says nothing, or that file would read here as it does nowhere
+    /// else.
+    fn mark(self) -> i64 {
+        Render::secret().wrapping_add(self.number())
+    }
+
+    fn marked(mark: i64) -> Option<Render> {
+        Render::numbered(mark.wrapping_sub(Render::secret()))
+    }
+
+    fn secret() -> i64 {
+        let keys = crate::keyhash::keys();
+        crate::keyhash::fold(keys.start, keys.mul) as i64
+    }
+}
+
 /// One leaf column of the schema.
+#[derive(Clone)]
 struct ColumnInfo {
     /// Where the file has its name: left there, since a footer of long names
     /// is most of its bytes, and a reader of the columns' kinds needs none.
     name: Range<usize>,
     physical: Physical,
     render: Render,
+    /// [`Render::typed`] of all its chunks, and whether one of them is not read
+    /// as `render` ([`Chunk::own`]).
+    typed: Typed,
+    mixed: bool,
     /// Bytes per value for `FIXED_LEN_BYTE_ARRAY`, 0 for any other type.
     type_length: usize,
     /// One when the column is optional, so a definition level below it is a null.
@@ -137,7 +217,10 @@ struct ColumnInfo {
 #[derive(Clone)]
 struct Chunk {
     /// The physical type its pages were written in, which is the schema's.
-    physical: i32,
+    physical: Option<Physical>,
+    /// How its values read, where the file it came from says other than the
+    /// schema does ([`marks`]).
+    own: Option<Render>,
     codec: Codec,
     num_values: i64,
     data_page_offset: u64,
@@ -185,8 +268,9 @@ pub(crate) struct ValueKind {
     type_length: usize,
 }
 
-/// Every leaf column's kind, in schema order. `data` is the whole file.
-pub(crate) fn value_kinds(data: &[u8]) -> Result<Vec<ValueKind>> {
+/// Every leaf column's kind, in schema order, and none for one whose chunks
+/// are of several. `data` is the whole file.
+pub(crate) fn value_kinds(data: &[u8]) -> Result<Vec<Option<ValueKind>>> {
     if !looks_like_parquet(data) {
         return Err(Error::new("not a Parquet file"));
     }
@@ -204,19 +288,33 @@ pub(crate) fn value_kinds(data: &[u8]) -> Result<Vec<ValueKind>> {
             columns = leaf_columns(schema, data)?;
         }
         held = held.saturating_add(group.num_rows);
-        group.fits(&columns, data)
+        group.fits(&mut columns, data)
     })?;
     if columns.is_empty() {
         columns = leaf_columns(&schema, data)?;
     }
     rows_agree(rows, held)?;
     let mut kinds = alloc::sized(columns.len(), LISTED)?;
-    kinds.extend(columns.iter().map(|c| ValueKind {
-        physical: c.physical,
-        render: c.render,
-        type_length: c.type_length,
+    kinds.extend(columns.iter().map(|c| {
+        (!c.mixed).then_some(ValueKind {
+            physical: c.physical,
+            render: c.render,
+            type_length: c.type_length,
+        })
     }));
     Ok(kinds)
+}
+
+/// What marks the chunks of a file joined to others ([`CHUNK_MARK`]), by
+/// column, from the schema in its footer. Two of a column are the same where
+/// its values read by the same rule. `name` is the file's, for an error.
+pub(crate) fn marks(schema: &[u8], name: &str) -> Result<Vec<i64>> {
+    let mut r = thrift::Reader::within(schema, 0..schema.len());
+    let columns = read_schema(&mut r).and_then(|read| leaf_columns(&read, schema));
+    let columns = columns.map_err(|e| e.context(format!("{name}: ")))?;
+    let mut marks = alloc::sized(columns.len(), LISTED)?;
+    marks.extend(columns.iter().map(|c| c.render.mark()));
+    Ok(marks)
 }
 
 impl ValueKind {
@@ -422,13 +520,14 @@ impl Reader {
     /// text: its typed values are rendered in one canonical spelling (see the
     /// module notes), so only their value can be compared.
     pub(super) fn typed(&self, place: Option<usize>) -> Typed {
-        match place.map(|at| self.columns[at].render) {
-            Some(Render::Int { .. } | Render::Float | Render::Double | Render::Decimal { .. }) => {
-                Typed::Number
-            }
-            Some(Render::Date | Render::Time { .. } | Render::Timestamp { .. }) => Typed::Instant,
-            _ => Typed::Text,
-        }
+        place.map_or(Typed::Text, |at| self.columns[at].typed)
+    }
+
+    /// Column `leaf` as a chunk of it reads.
+    fn info(&self, leaf: usize, chunk: &Chunk) -> ColumnInfo {
+        let column = self.columns[leaf].clone();
+        let render = chunk.own.unwrap_or(column.render);
+        ColumnInfo { render, ..column }
     }
 
     /// What [`Reader::project`] of `wanted` holds, from the footer and the
@@ -494,13 +593,7 @@ impl Reader {
     fn size(&self, leaf: usize, most: u64) -> Size {
         let mut size = Size::default();
         for group in &self.row_groups {
-            self.add_chunk(
-                &mut size,
-                &group.chunks[leaf],
-                &self.columns[leaf],
-                false,
-                most,
-            );
+            self.add_chunk(&mut size, group, leaf, false, most);
         }
         size
     }
@@ -513,13 +606,7 @@ impl Reader {
         let mut all = Size::default();
         for &leaf in leaves.iter().flatten() {
             for group in &self.row_groups {
-                self.add_chunk(
-                    &mut all,
-                    &group.chunks[leaf],
-                    &self.columns[leaf],
-                    true,
-                    most,
-                );
+                self.add_chunk(&mut all, group, leaf, true, most);
             }
         }
         all.bound
@@ -893,17 +980,19 @@ fn footer_bound(chunk: &Chunk, info: &ColumnInfo) -> u64 {
 }
 
 impl Reader {
-    /// Adds to `size` what a column chunk takes ([`Reader::need`]), from its
-    /// page headers. Its values' text: a dictionary's entries once, nothing
-    /// for a page of dictionary indices, and a page of values at what it
-    /// expands to (text, less a length a value where every value is there) or
-    /// its values at their widest (typed); certain are the pages whose size is
-    /// their text's, a dictionary of text and a plain page of text with no
-    /// nulls, and prefix-shared ones whose lengths were read. With `each`, a
-    /// dictionary counts at its mean entry for every index instead
-    /// ([`Reader::text`]). And the blocks a page of it is read with, as
-    /// [`Reader::decode_column`] takes them.
-    fn add_chunk(&self, size: &mut Size, chunk: &Chunk, info: &ColumnInfo, each: bool, most: u64) {
+    /// Adds to `size` what a group's chunk of column `leaf` takes
+    /// ([`Reader::need`]), from its page headers. Its values' text: a
+    /// dictionary's entries once, nothing for a page of dictionary indices,
+    /// and a page of values at what it expands to (text, less a length a value
+    /// where every value is there) or its values at their widest (typed);
+    /// certain are the pages whose size is their text's, a dictionary of text
+    /// and a plain page of text with no nulls, and prefix-shared ones whose
+    /// lengths were read. With `each`, a dictionary counts at its mean entry
+    /// for every index instead ([`Reader::text`]). And the blocks a page of it
+    /// is read with, as [`Reader::decode_column`] takes them.
+    fn add_chunk(&self, size: &mut Size, group: &RowGroup, leaf: usize, each: bool, most: u64) {
+        let chunk = &group.chunks[leaf];
+        let info = &self.info(leaf, chunk);
         let data = self.slab.data();
         let start = match chunk.dictionary_page_offset {
             Some(dict) if dict < chunk.data_page_offset => dict,
@@ -1101,9 +1190,9 @@ fn read_metadata(data: &[u8], at: Range<usize>) -> Result<(Vec<ColumnInfo>, Vec<
     let (schema, rows) = read_footer(data, at, &mut room, |_, group| {
         alloc::push(&mut row_groups, group, LISTED)
     })?;
-    let columns = leaf_columns(&schema, data)?;
+    let mut columns = leaf_columns(&schema, data)?;
     for group in &row_groups {
-        group.fits(&columns, data)?;
+        group.fits(&mut columns, data)?;
     }
     let held = (row_groups.iter()).fold(0usize, |sum, g| sum.saturating_add(g.num_rows));
     rows_agree(rows, held)?;
@@ -1124,10 +1213,7 @@ fn read_footer(
     let mut rows = 0usize;
     r.read_fields(&FILE_FIELDS, |r, f| match f.id {
         2 => {
-            for _ in 0..r.structs()? {
-                let element = read_schema_element(r)?;
-                alloc::push(&mut schema, element, LISTED)?;
-            }
+            schema = read_schema(r)?;
             Ok(true)
         }
         3 => {
@@ -1146,20 +1232,35 @@ fn read_footer(
     Ok((schema, rows))
 }
 
+/// The schema of a footer, which `r` has come to.
+fn read_schema(r: &mut thrift::Reader) -> Result<Vec<SchemaElement>> {
+    let mut schema = Vec::new();
+    for _ in 0..r.structs()? {
+        let element = read_schema_element(r)?;
+        alloc::push(&mut schema, element, LISTED)?;
+    }
+    Ok(schema)
+}
+
 impl RowGroup {
     /// Whether it has a chunk of each column, of the type the schema gives.
-    fn fits(&self, columns: &[ColumnInfo], data: &[u8]) -> Result<()> {
+    /// A column that a chunk reads by a rule of its own is told of it.
+    fn fits(&self, columns: &mut [ColumnInfo], data: &[u8]) -> Result<()> {
         if self.chunks.len() != columns.len() {
             return Err(Error::new(
                 "this Parquet file has a row group with a different column count from its schema",
             ));
         }
         for (chunk, column) in self.chunks.iter().zip(columns) {
-            if !matches!(Physical::from_id(chunk.physical), Ok(p) if p == column.physical) {
+            if chunk.physical != Some(column.physical) {
                 return Err(Error::new(format!(
                     "column {}: its type in a row group is not the one the schema gives",
                     shown_name(&data[column.name.clone()], false)
                 )));
+            }
+            if let Some(own) = chunk.own {
+                column.typed = Typed::of_pair(column.typed, own.typed());
+                column.mixed = true;
             }
         }
         Ok(())
@@ -1395,6 +1496,8 @@ fn leaf_columns(schema: &[SchemaElement], data: &[u8]) -> Result<Vec<ColumnInfo>
             name: element.name.clone(),
             physical,
             render,
+            typed: render.typed(),
+            mixed: false,
             type_length: match physical {
                 Physical::FixedLen => element.type_length.max(0) as usize,
                 // It says nothing of any other type, whose kinds are compared
@@ -1495,7 +1598,8 @@ fn read_row_group(
 
 fn read_column_chunk(r: &mut thrift::Reader) -> Result<Chunk> {
     let mut chunk = Chunk {
-        physical: -1,
+        physical: None,
+        own: None,
         codec: Codec::None,
         num_values: 0,
         data_page_offset: 0,
@@ -1513,7 +1617,7 @@ fn read_column_chunk(r: &mut thrift::Reader) -> Result<Chunk> {
         3 => {
             r.read_fields(&COLUMN_FIELDS, |r, g| match g.id {
                 1 => {
-                    chunk.physical = r.i32()?;
+                    chunk.physical = Physical::from_id(r.i32()?).ok();
                     Ok(true)
                 }
                 2 => {
@@ -1558,6 +1662,10 @@ fn read_column_chunk(r: &mut thrift::Reader) -> Result<Chunk> {
             })?;
             Ok(true)
         }
+        CHUNK_MARK if f.kind == kind::I64 => {
+            chunk.own = Render::marked(r.i64()?);
+            Ok(true)
+        }
         _ => Ok(false),
     })?;
     if external {
@@ -1583,7 +1691,6 @@ impl Reader {
         text: u64,
         arena: &mut Arena,
     ) -> Result<Vec<Field>> {
-        let info = &self.columns[leaf];
         let data = self.slab.data();
         // A field per row, sized from the footer's row count: the one
         // allocation per column that is known up front, and the one a heap
@@ -1604,6 +1711,7 @@ impl Reader {
             // for a group that was decoded whole.
             let mut truncated = false;
             let chunk = &group.chunks[leaf];
+            let info = &self.info(leaf, chunk);
             let start = match chunk.dictionary_page_offset {
                 Some(dict) if dict < chunk.data_page_offset => dict,
                 _ => chunk.data_page_offset,
@@ -2683,6 +2791,73 @@ mod tests {
         }
     }
 
+    /// A mark is of one rendering, and is none without this process's secret.
+    #[test]
+    fn a_mark_stands_for_one_rendering() {
+        let every: Vec<Render> = (-1..200).filter_map(Render::numbered).collect();
+        // Seventeen, and the decimals by their scale.
+        assert_eq!(every.len(), 17 + 2 * DECIMAL_DIGITS as usize + 1);
+        for (n, &render) in every.iter().enumerate() {
+            assert_eq!(render.number(), n as i64, "{render:?}");
+            assert_eq!(Render::marked(render.mark()), Some(render));
+            assert_eq!(Render::marked(n as i64), None, "{render:?}");
+        }
+    }
+
+    /// Two files that mean different things by the types they share, joined:
+    /// each value reads as it does in its own file, no column of two kinds has
+    /// one for the columnar path, and what reading it takes is counted by
+    /// what each of its chunks is.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "the fixtures are read through a file-backed memory map, which Miri does not support"
+    )]
+    fn a_joined_file_s_chunks_read_as_their_own_file_has_them() {
+        let formats = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/formats");
+        for order in [[1, 2], [2, 1]] {
+            let paths = order.map(|n| format!("{formats}/kinds_{n}.parquet"));
+            let parts = paths
+                .each_ref()
+                .map(|p| std::fs::read(p).expect("a fixture"));
+            let whole = crate::parquet::joined_file(&[("0", &parts[0]), ("1", &parts[1])]);
+            let kinds = value_kinds(&whole).unwrap();
+            let name = format!("compara-kinds-{}-{}", std::process::id(), order[0]);
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, &whole).unwrap();
+            let joined = Reader::open(&path).unwrap();
+            let own = paths.map(|p| Reader::open(Path::new(&p)).unwrap());
+            for (leaf, name) in joined.column_names().unwrap().iter().enumerate() {
+                let one_kind = ["id", "name"].contains(&name.as_str());
+                assert_eq!(kinds[leaf].is_some(), one_kind, "{name}");
+                let read = |reader: &Reader| -> (Vec<Vec<u8>>, u64) {
+                    let (fields, arena) = reader
+                        .project(&[Some(name)], 1, usize::MAX, None)
+                        .unwrap_or_else(|e| panic!("{name}: {e}"));
+                    let text = |&f: &Field| {
+                        let at = super::super::field::offset_of(f);
+                        arena[at..at + super::super::field::len_of(f)].to_vec()
+                    };
+                    let held = fields.len() as u64 * FIELD_BYTES + arena.len() as u64;
+                    (fields.iter().map(text).collect(), held)
+                };
+                let (got, held) = read(&joined);
+                let want = [read(&own[0]).0, read(&own[1]).0].concat();
+                assert_eq!(got, want, "{name}");
+                let need = joined.need(&[Some(leaf)], u64::MAX).unwrap();
+                assert!(
+                    need.least <= held && held <= need.held,
+                    "{name}: {need:?}, {held} held"
+                );
+                let text = got.iter().map(Vec::len).sum::<usize>() as u64;
+                assert!(text <= joined.text(&[Some(leaf)], u64::MAX), "{name}");
+            }
+            // A file that is mapped cannot be removed on every system.
+            drop(joined);
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
     #[test]
     fn a_decimal_is_written_out_in_full() {
         assert_eq!(text(|o| write_decimal(o, 12_345, 2)), "123.45");
@@ -2866,15 +3041,15 @@ mod tests {
                 name: 0..0,
                 physical: Physical::ByteArray,
                 render: Render::Text,
+                typed: Typed::Text,
+                mixed: false,
                 type_length: 0,
                 max_def_level: 0,
             };
             let fixed = ColumnInfo {
                 physical: Physical::FixedLen,
                 type_length: len,
-                name: 0..0,
-                render: Render::Text,
-                max_def_level: 0,
+                ..text.clone()
             };
             let mut plain_page = (len as u32).to_le_bytes().to_vec();
             plain_page.extend_from_slice(&value);

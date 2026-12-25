@@ -92,7 +92,9 @@ timestamps ISO 8601, UUIDs in their 36 lower-case characters.
 `tests/fixtures/formats/typed.csv`, `uuid_a.csv`, `half.csv` and `ties.csv` are
 that rule written down. DuckDB writes some 32-bit floats to a CSV in more digits
 than that (`448290.375` for `448290.38`): compare those with `--tolerance`, or
-as Parquet.
+as Parquet. Of several files read as one table each is rendered by its own
+schema, so a decimal is `1.50` where its file has it with two digits after the
+point and `1.500` where the next has three: the same value, and two keys.
 
 Every compared column of a Parquet file is decoded into memory, a word per
 cell and its values' text, before the join. Under a stated budget

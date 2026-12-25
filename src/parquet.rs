@@ -602,6 +602,10 @@ pub(crate) const CHUNK_FIELDS: Fields = Fields::new(
     &[(1, T_BINARY, "file_path"), (3, T_STRUCT, "meta_data")],
     &[3],
 );
+/// The field, an I64, that a column chunk of a joined footer has where the file
+/// it came from reads the column's values by another rule than the first file
+/// ([`crate::engine::turbo::parquet::marks`]). The format has no such field.
+pub(crate) const CHUNK_MARK: i16 = 0x6370;
 pub(crate) const COLUMN_FIELDS: Fields = Fields::new(
     "a column chunk of the parquet footer",
     &[
@@ -683,6 +687,8 @@ struct RowGroupMeta {
 
 #[derive(Default)]
 pub(crate) struct FileMeta {
+    /// Where in the metadata the schema is.
+    schema: Range<usize>,
     names: Vec<String>,
     /// 1 where the column may be null.
     optional: Vec<bool>,
@@ -813,6 +819,7 @@ fn read_footer(meta: &[u8], path: &str) -> Result<FileMeta> {
         }
         match id {
             2 => {
+                let from = t.at;
                 let n = t.structs()?;
                 out.names = alloc::sized(n, LISTED)?;
                 out.optional = alloc::sized(n, LISTED)?;
@@ -865,6 +872,7 @@ fn read_footer(meta: &[u8], path: &str) -> Result<FileMeta> {
                         });
                     out.types.push(physical);
                 }
+                out.schema = from..t.at;
             }
             3 => out.rows = t.zigzag()?,
             4 => {
@@ -1035,25 +1043,24 @@ impl Out {
 /// The schema of one part, for saying how two parts differ: per column its
 /// name, whether it may be null, its fixed width and its physical type.
 fn part_schema(fm: FileMeta) -> Result<Vec<(String, bool, usize, i64)>> {
-    let first = fm.groups.first();
     let mut columns = alloc::sized(fm.names.len(), LISTED)?;
     for (i, name) in fm.names.into_iter().enumerate() {
-        let ty = first.and_then(|g| g.columns.get(i)).map_or(-1, |c| c.ty);
-        columns.push((name, fm.optional[i], fm.type_length[i], ty));
+        columns.push((name, fm.optional[i], fm.type_length[i], fm.types[i]));
     }
     Ok(columns)
 }
 
-/// The footer of the file made by writing several Parquet files one after
-/// another: the first file's schema and key-value metadata, every file's row
-/// groups in order with each offset moved by where its file starts, and the
-/// rows of all of them. `parts` holds, per file, where it starts in the whole
-/// and its metadata (the bytes before the metadata's length and the closing
-/// magic); `names` names each file for an error.
-///
-/// The files must have the same columns, in the same order, of the same types
-/// and nullability -- the pages of one are decoded with the schema of the
-/// first -- and each error says which file and which column differ.
+/// What marks the chunks of a part ([`CHUNK_MARK`]), by column, from its schema
+/// and the first file's, each with the file's name: nothing where the values
+/// read by the same rule.
+fn own_marks(first: (&[u8], &str), part: (&[u8], &str)) -> Result<Vec<Option<i64>>> {
+    let marks = |(schema, name)| crate::engine::turbo::parquet::marks(schema, name);
+    let (first, part) = (marks(first)?, marks(part)?);
+    let mut own = alloc::sized(part.len(), LISTED)?;
+    own.extend((part.iter().zip(&first)).map(|(mark, first)| (mark != first).then_some(*mark)));
+    Ok(own)
+}
+
 /// Columns a table holds in its paths rather than in its files: Hive
 /// partitions, `date=2026-10-01/`. `values` has, per part, a value per name.
 pub(crate) struct Partitions<'a> {
@@ -1077,10 +1084,41 @@ pub(crate) fn merge_footers_with(
     merge(parts, names, Some(partitions), place)
 }
 
+/// The footer of the file made by writing several Parquet files one after
+/// another: the first file's schema and key-value metadata, every file's row
+/// groups in order with each offset moved by where its file starts, and the
+/// rows of all of them. `parts` holds, per file, where it starts in the whole
+/// and its metadata (the bytes before the metadata's length and the closing
+/// magic); `names` names each file for an error.
+///
+/// The files must have the same columns, in the same order, of the same types
+/// and nullability -- the pages of one are decoded with the schema of the
+/// first -- and each error says which file and which column differ. What a
+/// type stands for may differ, a timestamp in microseconds in one file and in
+/// nanoseconds in the next: the chunks of a file that has it other than the
+/// first are marked with what it says ([`CHUNK_MARK`]).
 pub(crate) fn merge_footers(parts: &[(u64, &[u8])], names: &[&str]) -> Result<Vec<u8>> {
     merge(parts, names, None, &mut |_| {
         unreachable!("nothing to place")
     })
+}
+
+/// Whole files, each with its name, as the one they are joined into.
+#[cfg(test)]
+pub(crate) fn joined_file(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let (mut whole, mut metas) = (Vec::new(), Vec::new());
+    for (_, data) in files {
+        let end = data.len() - 8;
+        let len = u32::from_le_bytes(data[end..end + 4].try_into().unwrap()) as usize;
+        metas.push((whole.len() as u64, &data[end - len..end]));
+        whole.extend_from_slice(data);
+    }
+    let names: Vec<&str> = files.iter().map(|f| f.0).collect();
+    let footer = merge_footers(&metas, &names).unwrap();
+    whole.extend_from_slice(&footer);
+    whole.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+    whole.extend_from_slice(b"PAR1");
+    whole
 }
 
 fn merge(
@@ -1092,7 +1130,9 @@ fn merge(
     let Some(&(_, first)) = parts.first() else {
         return fail("no parquet files to read", "");
     };
-    let schema0 = part_schema(read_footer(first, names[0])?)?;
+    let fm = read_footer(first, names[0])?;
+    let first = &first[fm.schema.clone()];
+    let schema0 = part_schema(fm)?;
     // The partition columns the files do not have themselves, and those they
     // do, by their column's place.
     let extra: Vec<usize> = partitions.map_or(Vec::new(), |p| {
@@ -1113,12 +1153,24 @@ fn merge(
     let mut group_count = 0usize;
     // The first file's fields other than the rows and row groups, as written.
     let mut kept: Vec<(i16, u8, Vec<u8>)> = Vec::new();
+    // The last schema met that is not the first to the byte, and its marks: a
+    // table has few, each in many of its files.
+    let mut other: (&[u8], Vec<Option<i64>>) = (&[], Vec::new());
     for (p, &(base, meta)) in parts.iter().enumerate() {
         let name = names[p];
+        let mut marks: &[Option<i64>] = &[];
         if p > 0 {
-            let schema = part_schema(read_footer(meta, name)?)?;
-            if schema != schema0 {
-                return Err(schema_difference(&schema0, &schema, names[0], name));
+            let fm = read_footer(meta, name)?;
+            let schema = &meta[fm.schema.clone()];
+            if schema != first {
+                if schema != other.0 {
+                    let columns = part_schema(fm)?;
+                    if columns != schema0 {
+                        return Err(schema_difference(&schema0, &columns, names[0], name));
+                    }
+                    other = (schema, own_marks((first, names[0]), (schema, name))?);
+                }
+                marks = &other.1;
             }
         }
         let mut t = Thrift::new(meta, name);
@@ -1146,7 +1198,16 @@ fn merge(
                                 (column, n, v)
                             })
                             .collect();
-                        merge_row_group(&mut t, &mut groups, base, name, &added, &replaced, place)?;
+                        merge_row_group(
+                            &mut t,
+                            &mut groups,
+                            base,
+                            name,
+                            &added,
+                            &replaced,
+                            marks,
+                            place,
+                        )?;
                     }
                     group_count += n;
                 }
@@ -1403,6 +1464,7 @@ fn merge_row_group(
     name: &str,
     added: &[(&str, &str)],
     replaced: &[(usize, &str, &str)],
+    marks: &[Option<i64>],
     place: &mut dyn FnMut(&[u8]) -> Result<u64>,
 ) -> Result<()> {
     let rows = if added.is_empty() && replaced.is_empty() {
@@ -1429,7 +1491,10 @@ fn merge_row_group(
                             t.skip(T_STRUCT)?;
                             constant_chunk(out, column, value, rows, place)?;
                         }
-                        None => merge_chunk(t, out, base, name)?,
+                        None => {
+                            let mark = marks.get(c).copied().flatten();
+                            merge_chunk(t, out, base, name, mark)?;
+                        }
                     }
                 }
                 for (column, value) in added {
@@ -1445,12 +1510,23 @@ fn merge_row_group(
     }
 }
 
-fn merge_chunk(t: &mut Thrift, out: &mut Out, base: u64, name: &str) -> Result<()> {
+fn merge_chunk(
+    t: &mut Thrift,
+    out: &mut Out,
+    base: u64,
+    name: &str,
+    mark: Option<i64>,
+) -> Result<()> {
     out.room(0)?;
     let (mut id, mut last, mut olast) = (0i16, 0i16, 0i16);
     loop {
         let ty = t.field(&mut id, &mut last)?;
         if ty == T_STOP {
+            if let Some(mark) = mark {
+                out.room(0)?;
+                out.field(CHUNK_MARK, &mut olast, T_I64);
+                out.zigzag(mark);
+            }
             out.b.push(T_STOP);
             return Ok(());
         }
@@ -4390,26 +4466,16 @@ mod tests {
         ]
         .iter()
         .map(|names| {
-            let parts: Vec<&(String, Vec<u8>)> = names
+            let parts: Vec<(&str, &[u8])> = names
                 .iter()
                 .map(|n| {
                     let file = format!("{n}.parquet");
-                    all.iter().find(|(name, _)| name.ends_with(&file)).unwrap()
+                    let part = all.iter().find(|(name, _)| name.ends_with(&file)).unwrap();
+                    (part.0.as_str(), part.1.as_slice())
                 })
                 .collect();
-            let mut whole = Vec::new();
-            let mut metas = Vec::new();
-            for (_, data) in &parts {
-                let end = data.len() - 8;
-                let len = u32::from_le_bytes(data[end..end + 4].try_into().unwrap()) as usize;
-                metas.push((whole.len() as u64, &data[end - len..end]));
-                whole.extend_from_slice(data);
-            }
-            let footer = merge_footers(&metas, names).unwrap();
-            whole.extend_from_slice(&footer);
-            whole.extend_from_slice(&(footer.len() as u32).to_le_bytes());
-            whole.extend_from_slice(b"PAR1");
-            (parts.iter().map(|p| p.0.clone()).collect(), whole)
+            let whole = joined_file(&parts);
+            (parts.iter().map(|p| p.0.to_string()).collect(), whole)
         })
         .collect()
     }
