@@ -468,15 +468,18 @@ def main(argv):
             return (text.rstrip("0") if "." in text else text) + ("Z" if value.tzinfo else "")
         return shortest(value) if isinstance(value, float) else str(value)
 
+    # And the second one again, its `total` the same numbers in other digits.
     text = {name: [] for name in kinds}
-    for which in (0, 1):
+    for file, which in ((1, 0), (2, 1), (3, 1)):
         columns = {name: (both[which][0], [both[which][1](i) for i in range(4)])
                    for name, both in kinds.items()}
-        write(f"kinds_{which + 1}.parquet",
+        if file == 3:
+            columns["total"] = (pa.binary(16), [f"0000000000123{i}.0".encode() for i in range(4)])
+        write(f"kinds_{file}.parquet",
               pa.table({name: pa.array(values, kind) for name, (kind, values) in columns.items()}),
               row_group_size=3, use_dictionary=which == 0, store_decimal_as_integer=True)
         for name, (_, values) in columns.items():
-            text[name] += [said(v) for v in values]
+            text[name] += [said(v) for v in values] if file < 3 else []
     write_csv(record(os.path.join(out_dir, "kinds.csv")), text)
 
     # A pair stored as words: every word-sized type the columnar path keeps as

@@ -527,6 +527,91 @@ fn a_cell_goes_by_what_its_own_file_stores() {
     }
 }
 
+/// The summary of two sides that differ.
+fn summary(a: &str, b: &str, args: &[&str]) -> serde_json::Value {
+    let (code, stderr, summary) = compare(a, b, args);
+    assert_eq!(code, 1, "{a} {b} {args:?}: {stderr}");
+    serde_json::from_str(&summary).unwrap()
+}
+
+/// Where a column means different things in the files of a side, a cell with no
+/// value is still counted on the side that has none.
+#[test]
+fn a_cell_of_no_value_is_counted_on_its_own_side_whatever_the_file_stores() {
+    let d = scratch("own-nulls");
+    let side = parts(d.0.join("side"), &["kinds_1.parquet", "kinds_2.parquet"]);
+    let text = std::fs::read_to_string(format_fixture("kinds.csv")).unwrap();
+    let total = text.lines().next().unwrap().split(',');
+    let total = total.clone().position(|name| name == "total").unwrap();
+    let mut flat = String::new();
+    for row in text.lines() {
+        let mut cells: Vec<_> = row.split(',').collect();
+        if ["a1", "b1", "b2"].contains(&cells[0]) {
+            cells[total] = "";
+        }
+        flat += &format!("{}\n", cells.join(","));
+    }
+    let file = d.0.join("flat.csv");
+    std::fs::write(&file, flat).unwrap();
+    let file = file.to_string_lossy();
+    for (engine, threads) in [("auto", "1"), ("auto", "4"), ("turbo", "1"), ("turbo", "4")] {
+        for (a, b, blanked, filled) in [(&*side, &*file, 3, 0), (&*file, &*side, 0, 3)] {
+            let args = ["-k", "id", "--engine", engine, "--threads", threads];
+            let got = summary(a, b, &args);
+            assert_eq!(got["counts"]["changed"], 3, "{engine} {threads} {a}");
+            for column in got["columns"].as_array().unwrap() {
+                let want = if column["name"] == "total" {
+                    [3, blanked, filled]
+                } else {
+                    [0; 3]
+                };
+                let of = ["changed", "blanked", "filled"].map(|n| column[n].as_i64().unwrap());
+                assert_eq!(of, want, "{engine} {threads} {a}: {column}");
+            }
+        }
+    }
+}
+
+/// Two sides of such files: a cell of each goes by its own file, not by the
+/// first one of its side. Digits stored as text are other text when they are
+/// written another way, where the first file's decimals would call them equal.
+#[test]
+fn two_sides_of_unlike_files_each_go_by_their_own() {
+    let d = scratch("own-both");
+    let one = parts(d.0.join("one"), &["kinds_1.parquet", "kinds_2.parquet"]);
+    for (i, order) in [
+        ["kinds_1.parquet", "kinds_3.parquet"],
+        ["kinds_3.parquet", "kinds_1.parquet"],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let other = parts(d.0.join(format!("other-{i}")), order);
+        for (engine, threads) in [("auto", "1"), ("auto", "4"), ("turbo", "1"), ("turbo", "4")] {
+            for (a, b) in [(&one, &other), (&other, &one)] {
+                let args = [
+                    "-k",
+                    "id",
+                    "-i",
+                    "part",
+                    "--engine",
+                    engine,
+                    "--threads",
+                    threads,
+                ];
+                let got = summary(a, b, &args);
+                let what = format!("{order:?} {engine} {threads} {a}");
+                assert_eq!(got["counts"]["matched"], 8, "{what}");
+                assert_eq!(got["counts"]["changed"], 4, "{what}");
+                for column in got["columns"].as_array().unwrap() {
+                    let want = if column["name"] == "total" { 4 } else { 0 };
+                    assert_eq!(column["changed"], want, "{what}: {column}");
+                }
+            }
+        }
+    }
+}
+
 /// A file with a schema and no row group, as Spark writes for a partition with
 /// no rows, is a part of no rows wherever it stands. Its columns had no type to
 /// go by, and the directory was refused: "id stored as another type".
