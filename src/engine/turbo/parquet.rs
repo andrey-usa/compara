@@ -33,6 +33,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::str::FromStr;
 
+use super::Stored;
 use super::codec::{Codec, decompress};
 use super::encoding::{Hybrid, bit_width, delta_binary_packed};
 use super::field::{ABSENT, Field, MAX_FIELD_LEN, TOO_LONG, is_real, pack};
@@ -122,7 +123,7 @@ enum Render {
 
 impl Render {
     /// What comparing a column read this way goes by, against another file's
-    /// text ([`Reader::typed`]).
+    /// text ([`Reader::stored`]).
     fn typed(self) -> Typed {
         match self {
             Render::Int { .. } | Render::Float | Render::Double | Render::Decimal { .. } => {
@@ -203,9 +204,7 @@ struct ColumnInfo {
     name: Range<usize>,
     physical: Physical,
     render: Render,
-    /// [`Render::typed`] of all its chunks, and whether one of them is not read
-    /// as `render` ([`Chunk::own`]).
-    typed: Typed,
+    /// Whether one of its chunks is not read as `render` ([`Chunk::own`]).
     mixed: bool,
     /// Bytes per value for `FIXED_LEN_BYTE_ARRAY`, 0 for any other type.
     type_length: usize,
@@ -516,11 +515,28 @@ impl Reader {
         }
     }
 
-    /// What the column at `place` holds, for comparing it with another file's
-    /// text: its typed values are rendered in one canonical spelling (see the
-    /// module notes), so only their value can be compared.
-    pub(super) fn typed(&self, place: Option<usize>) -> Typed {
-        place.map_or(Typed::Text, |at| self.columns[at].typed)
+    /// What the columns at `places` hold, for comparing them with another
+    /// file's text: their typed values are rendered in one canonical spelling
+    /// (see the module notes), so only their value can be compared. Row group
+    /// by row group where a column is mixed: the text one file has is not a
+    /// number because the next file has numbers there.
+    pub(super) fn stored(&self, places: &[Option<usize>]) -> Result<Stored> {
+        let typed = |place: &Option<usize>, group: Option<&RowGroup>| {
+            place.map_or(Typed::Text, |leaf| {
+                let own = group.and_then(|group| group.chunks[leaf].own);
+                own.unwrap_or(self.columns[leaf].render).typed()
+            })
+        };
+        let first = self.row_groups.first();
+        let mut stored = Stored::new(places.len(), places.iter().map(|p| typed(p, first)))?;
+        if (places.iter().flatten()).any(|&leaf| self.columns[leaf].mixed) {
+            let mut from = 0u64;
+            for group in &self.row_groups {
+                stored.run(from, places.iter().map(|p| typed(p, Some(group))))?;
+                from = from.saturating_add(group.num_rows as u64);
+            }
+        }
+        Ok(stored)
     }
 
     /// Column `leaf` as a chunk of it reads.
@@ -1258,10 +1274,7 @@ impl RowGroup {
                     shown_name(&data[column.name.clone()], false)
                 )));
             }
-            if let Some(own) = chunk.own {
-                column.typed = Typed::of_pair(column.typed, own.typed());
-                column.mixed = true;
-            }
+            column.mixed |= chunk.own.is_some();
         }
         Ok(())
     }
@@ -1496,7 +1509,6 @@ fn leaf_columns(schema: &[SchemaElement], data: &[u8]) -> Result<Vec<ColumnInfo>
             name: element.name.clone(),
             physical,
             render,
-            typed: render.typed(),
             mixed: false,
             type_length: match physical {
                 Physical::FixedLen => element.type_length.max(0) as usize,
@@ -3056,7 +3068,6 @@ mod tests {
                 name: 0..0,
                 physical: Physical::ByteArray,
                 render: Render::Text,
-                typed: Typed::Text,
                 mixed: false,
                 type_length: 0,
                 max_def_level: 0,

@@ -431,7 +431,9 @@ def main(argv):
     # Two files of one table that store its columns in the same physical types
     # and mean other things by them: a unit, a zone, a scale, a date, a sign, an
     # identifier, a number. Only `id`, text in one and bytes in the other, and
-    # `name` read alike. Beside them the text of both, the first one's rows first.
+    # `name` read alike. `half` and `total` are numbers in one and bytes that
+    # look like one in the other: those are text, which `7` for `07` changes.
+    # Beside them the text of both, the first one's rows first.
     dec, utc = decimal.Decimal, dt.timezone.utc
     kinds = {
         "id": ((pa.string(), lambda i: f"a{i}"), (pa.binary(), lambda i: f"b{i}".encode())),
@@ -450,7 +452,11 @@ def main(argv):
         "count": ((pa.int64(), lambda i: -1 - i), (pa.uint64(), lambda i: 2**64 - 1 - i)),
         "code": ((pa.binary(16), lambda i: f"ABCDEFGHIJKLMNO{i}".encode()),
                  (pa.uuid(), lambda i: uuid.UUID(bytes=f"ABCDEFGHIJKLMNO{i}".encode()))),
-        "half": ((pa.binary(2), lambda i: f"h{i}".encode()), (pa.float16(), lambda i: 1.5 + i)),
+        "half": ((pa.binary(2), lambda i: f"0{i}".encode()), (pa.float16(), lambda i: 1.5 + i)),
+        "total": ((pa.decimal128(38, 2), lambda i: dec("123.45") + i),
+                  (pa.binary(16), lambda i: f"000000000000123{i}".encode())),
+        "seen": ((pa.timestamp("us"), lambda i: dt.datetime(2026, 1, 2, 3, 4, i)),
+                 (pa.int64(), lambda i: 1 + i)),
     }
 
     def said(value):

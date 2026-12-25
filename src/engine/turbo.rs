@@ -163,9 +163,7 @@ struct Side {
     slab: Slab,
     rows: Rows,
     width: usize,
-    /// Per field slot, what this file stores (a typed Parquet column renders
-    /// one canonical spelling of each value; text is just text).
-    typed: Vec<Typed>,
+    stored: Stored,
     /// What both files' repeated keys may hold while the files are indexed,
     /// under a stated budget.
     dups: Option<Arc<DupRoom>>,
@@ -173,6 +171,57 @@ struct Side {
     /// for ([`TextRoom`]): its sweep takes room for no more ahead of them.
     planned: Option<u64>,
 }
+
+/// Per compared column, what a side stores (a typed Parquet column renders one
+/// canonical spelling of each value; text is just text), by runs of rows. One
+/// run, except where a Parquet side was joined from files that do not store a
+/// column alike: a cell is compared by what its own file stores.
+struct Stored {
+    /// How many columns there are.
+    width: usize,
+    /// The columns of the first run, then those of the next.
+    typed: Vec<Typed>,
+    /// The row each run after the first starts at.
+    from: Vec<u64>,
+}
+
+impl Stored {
+    fn new(width: usize, typed: impl Iterator<Item = Typed>) -> Result<Stored> {
+        let mut first = alloc::sized(width, STORED)?;
+        first.extend(typed);
+        Ok(Stored {
+            width,
+            typed: first,
+            from: Vec::new(),
+        })
+    }
+
+    /// The rows from row `from` on, which come after those it has.
+    fn run(&mut self, from: u64, typed: impl Iterator<Item = Typed> + Clone) -> Result<()> {
+        let last = &self.typed[self.typed.len() - self.width..];
+        if last.iter().copied().eq(typed.clone()) {
+            return Ok(());
+        }
+        alloc::room(&mut self.typed, self.width, STORED)?;
+        self.typed.extend(typed);
+        alloc::push(&mut self.from, from, STORED)
+    }
+
+    /// Whether it depends on the row what a column is.
+    fn by_row(&self) -> bool {
+        !self.from.is_empty()
+    }
+
+    /// The columns of the row addressed by `at`. A side with one run has them
+    /// for any address, a text side's byte offsets included.
+    fn at(&self, at: u64) -> &[Typed] {
+        let run = self.from.partition_point(|&from| from <= at);
+        &self.typed[run * self.width..][..self.width]
+    }
+}
+
+/// What a refused list of the columns' types says it was for.
+const STORED: &str = "one type per column";
 
 impl Side {
     /// The bytes this side holds of its file: a Parquet file's fields and
@@ -4051,7 +4100,8 @@ struct JoinCtx<'a> {
     /// Per compared column, whether either file stores it typed: then two
     /// cells that differ as text but hold the same value are the same, because
     /// a typed value has no spelling of its own to compare (`31.40` in a CSV is
-    /// the 31.4 a Parquet file stores).
+    /// the 31.4 a Parquet file stores). Empty where that goes by the row
+    /// ([`JoinCtx::by_row`]).
     typed: Vec<Typed>,
     /// B's rows still to be matched, where B is released as it is read.
     releases: Releases,
@@ -4061,6 +4111,21 @@ struct JoinCtx<'a> {
     /// here, its lock reordered the fields the join's inner loop reads, and
     /// the loop took 1% more instructions on a 200,000-row pair's report.
     gate: Option<Box<Gate>>,
+}
+
+impl JoinCtx<'_> {
+    /// Whether a side stores a column one way in some rows and another way in
+    /// others ([`Stored`]).
+    fn by_row(&self) -> bool {
+        self.a.stored.by_row() || self.b.stored.by_row()
+    }
+
+    /// Per compared column, what the row of A at `from` and the row of B at
+    /// `mate` store in it.
+    fn stored_at(&self, from: u64, mate: u64) -> impl Fn(usize) -> Typed {
+        let (a, b) = (self.a.stored.at(from), self.b.stored.at(mate));
+        |i| Typed::of_pair(a[i], b[i])
+    }
 }
 
 /// The room the fused sweep's copies of report rows may take, all its parts
@@ -4584,6 +4649,8 @@ fn join_row(
                 }
             }
         }
+    } else if ctx.by_row() {
+        any = join_by_row(ctx, out, scratch, from as u64, mate);
     } else {
         for i in 0..ctx.nc {
             let (x, y) = (scratch.fa[ctx.key_size + i], scratch.fb[ctx.key_size + i]);
@@ -4627,6 +4694,26 @@ fn join_row(
         }
     }
     mate
+}
+
+/// The compared columns of a matched pair whose kinds go by its rows
+/// ([`JoinCtx::by_row`]): counts the cells that differ as `join_row`'s loops do,
+/// and says whether one does. A loop of its own, asked of each cell as the
+/// report asks it, so that theirs stay as they are.
+#[inline(never)]
+fn join_by_row(ctx: &JoinCtx, out: &mut Part, scratch: &RowScratch, from: u64, mate: i32) -> bool {
+    let typed = ctx.stored_at(from, ctx.bi.row_at.get(mate as usize));
+    let mut any = false;
+    for i in 0..ctx.nc {
+        let (x, y) = (scratch.fa[ctx.key_size + i], scratch.fb[ctx.key_size + i]);
+        if cell_changed(typed(i), &ctx.a.slab, x, &ctx.b.slab, y, ctx.opt) {
+            any = true;
+            out.changed_per[i] += 1;
+            out.blanked_per[i] += i64::from(is_absent(&ctx.b.slab, y, ctx.opt));
+            out.filled_per[i] += i64::from(is_absent(&ctx.a.slab, x, ctx.opt));
+        }
+    }
+    any
 }
 
 /// The most rows of one side a part copies: a list that keeps the least keys
@@ -4717,9 +4804,12 @@ fn join_setup<'a>(
     // The pick lists are only read for the report (`row_lists`) or a full
     // export; with `--summary` they are discarded, so do not build them.
     let keep_picks = opt.row_lists || exporting;
+    // A side whose files do not store every column alike: what a cell is
+    // compared as is then asked per row ([`join_by_row`]).
+    let by_row = a.stored.by_row() || b.stored.by_row();
     // Nothing to normalise: the cell comparison is two bit tests and a memcmp,
     // and neither the absence checks nor the value decoding are reachable.
-    let plain = !needs_normalising(opt);
+    let plain = !needs_normalising(opt) && !by_row;
 
     // Both sides are chunked into one queue and every thread pulls from it.
     //
@@ -4752,8 +4842,11 @@ fn join_setup<'a>(
         && !b.parser().is_some_and(RowParser::names_repeat);
     // A byte a compared column: 100 KB at 100,000 columns, past what the
     // reserve covers, so it is asked for as the sides' own lists of types are.
-    let mut typed = alloc::sized(nc, "one type per column")?;
-    typed.extend((0..nc).map(|i| Typed::of_pair(a.typed[key_size + i], b.typed[key_size + i])));
+    let mut typed = alloc::sized(nc, STORED)?;
+    if !by_row {
+        let pairs = a.stored.typed.iter().zip(&b.stored.typed);
+        typed.extend(pairs.map(|(a, b)| Typed::of_pair(*a, *b)));
+    }
     let releases = if b.slab.releasing() {
         Releases::of(bi, b.slab.data().len())
     } else {
@@ -5189,7 +5282,7 @@ fn join_tail(
             opt,
             || ReportList::changed(cap, key_size).within(room),
             |p, list, text| {
-                text.changed([(a, ai), (b, bi)], kept, p, key_size, &ctx.typed, opt)?;
+                text.changed(ctx, [(a, ai), (b, bi)], kept, p)?;
                 list.hold_changed_text(text.cells(0, key_size), text.diffs(key_size))
             },
         )?
@@ -5584,7 +5677,7 @@ fn export_changed(
             }
             if pos < report_rows {
                 let pair = [(sides.a, sides.ai), (sides.b, sides.bi)];
-                text.changed(pair, sides.kept, &p, key_size, &ctx.typed, opt)?;
+                text.changed(ctx, pair, sides.kept, &p)?;
                 shown.hold_changed_text(text.cells(0, key_size), text.diffs(key_size))?;
             }
         }
@@ -6150,13 +6243,17 @@ impl RowText {
     /// join asked it ([`cell_changed`]), and decoded only where it differs.
     fn changed(
         &mut self,
+        ctx: &JoinCtx,
         sides: [(&Side, &RowIndex); 2],
         kept: Option<&KeptRows>,
         pick: &Pick,
-        key_size: usize,
-        typed: &[Typed],
-        opt: &Options,
     ) -> Result<()> {
+        let (key_size, opt) = (ctx.key_size, ctx.opt);
+        let by_row = ctx.by_row().then(|| {
+            let [from, mate] = [(sides[0].1, pick.row), (sides[1].1, pick.mate)]
+                .map(|(idx, row)| idx.row_at.get(row as usize));
+            ctx.stored_at(from, mate)
+        });
         let (mut fa, mut fb) = (std::mem::take(&mut self.fa), std::mem::take(&mut self.fb));
         let mut build = |kept: Option<&KeptRows>| -> Result<()> {
             self.clear();
@@ -6165,11 +6262,14 @@ impl RowText {
             for &f in &fa[..key_size] {
                 self.push(sa, f, opt, "a changed row's key")?;
             }
-            for (i, &kind) in typed.iter().enumerate() {
+            for i in 0..ctx.nc {
                 let (x, y) = (fa[key_size + i], fb[key_size + i]);
                 if field::is_real(x) && field::is_real(y) && same_bytes(sa, x, sb, y) {
                     continue;
                 }
+                let kind = by_row
+                    .as_ref()
+                    .map_or_else(|| ctx.typed[i], |typed| typed(i));
                 if cell_changed(kind, sa, x, sb, y, opt) {
                     self.push(sa, x, opt, "a changed cell")?;
                     self.push(sb, y, opt, "a changed cell")?;
@@ -7319,7 +7419,10 @@ impl Input {
                         lead,
                     },
                     width,
-                    typed: alloc::filled(Typed::Text, width, "one type per column")?,
+                    stored: Stored::new(
+                        width - key_size,
+                        std::iter::repeat_n(Typed::Text, width - key_size),
+                    )?,
                     dups: None,
                     planned: None,
                 })
@@ -7329,8 +7432,7 @@ impl Input {
                 let mut names: Vec<Option<&str>> = alloc::sized(width, alloc::COLUMN_LOOKUP)?;
                 names.extend((wanted.iter().zip(&place)).map(|(n, at)| at.map(|_| n.as_str())));
                 let rows = reader.rows();
-                let mut typed = alloc::sized(width, "one type per column")?;
-                typed.extend(place.iter().map(|at| reader.typed(*at)));
+                let stored = reader.stored(&place[key_size..])?;
                 let (fields, arena) = reader.project(&names, threads, usize::MAX, room)?;
                 // The mapping is finished with: everything the join reads now
                 // lives in the arena, so the file's pages can be given back.
@@ -7339,7 +7441,7 @@ impl Input {
                     slab: Slab::owned(arena, Dialect::Raw),
                     rows: Rows::Columnar { fields, rows },
                     width,
-                    typed,
+                    stored,
                     dups: None,
                     planned: None,
                 })

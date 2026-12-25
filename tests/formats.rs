@@ -540,13 +540,19 @@ fn a_typed_value_is_compared_by_value_rather_than_by_its_spelling() {
     fs::write(&respelled, format!("{header}{}\n", rows.join("\n"))).expect("write");
     let parquet = fixture("typed.parquet");
     for (a, b) in [(&respelled, &parquet), (&parquet, &respelled)] {
-        let result = run(a, b, &mut options(&["id"]));
-        assert_eq!(
-            (result.counts.matched, result.counts.changed),
-            (8, 0),
-            "{}",
-            answer(&result)
-        );
+        // Whatever an option makes of the text: `--ignore-case` has a small
+        // `t` and `z` in a time.
+        for (trim, ignore_case) in [(false, false), (true, false), (false, true)] {
+            let mut opt = options(&["id"]);
+            (opt.trim, opt.ignore_case) = (trim, ignore_case);
+            let result = run(a, b, &mut opt);
+            assert_eq!(
+                (result.counts.matched, result.counts.changed),
+                (8, 0),
+                "trim {trim}, ignore case {ignore_case}: {}",
+                answer(&result)
+            );
+        }
     }
 
     // A real change in a typed column is still one, and --tolerance still

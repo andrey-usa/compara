@@ -52,14 +52,17 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 
 - Each file of a side that is several Parquet files (a directory, a pattern, a
-  Delta table) is read by its own schema. They must store a column in the same
-  type, and may mean different things by it: a timestamp in milliseconds in one
-  and in microseconds in the next, a decimal of another scale, a date where
-  the other has a number. Every file after the first was read by the first
-  one's: `2026-01-02T03:04:05.678` in microseconds after a file in milliseconds
-  read as a day in the year 57974, with nothing said, and equal rows were
-  reported as changed. Such a column sends the pair to `turbo`, where it is
-  compared or a key.
+  Delta table) is read by its own schema, and its cells are compared by it. They
+  must store a column in the same type, and may mean different things by it: a
+  timestamp in milliseconds in one and in microseconds in the next, a decimal
+  of another scale, a date where the other has a number. Every file after the
+  first was read by the first one's: `2026-01-02T03:04:05.678` in microseconds
+  after a file in milliseconds read as a day in the year 57974, with nothing
+  said, and equal rows were reported as changed. Such a column sends the pair
+  to `turbo`, where it is compared or a key.
+- `--ignore-case` compares the times of a Parquet file by value too:
+  `2026-01-02 03:04:05` in a CSV against the timestamp it is was reported as
+  changed under it.
 - A Parquet file with a schema and no row group, as Spark writes for a partition
   with no rows, is a file of no rows in a directory. The directory was refused,
   every column of the file being "stored as another type".

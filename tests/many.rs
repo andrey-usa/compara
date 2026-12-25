@@ -326,7 +326,7 @@ fn files_of_one_side_are_each_read_by_their_own_types() {
     let mut rows = text.lines();
     let header = rows.next().unwrap();
     let rows: Vec<&str> = rows.collect();
-    let columns = "at,moment,price,cost,clock,day,count,code,half";
+    let columns = "at,moment,price,cost,clock,day,count,code,half,total,seen";
     let same = |a: &str, b: &str, args: &[&str]| {
         let got = compare(a, b, args);
         assert_eq!(got.0, 0, "{a} {b} {args:?}: {} {}", got.1, got.2);
@@ -411,6 +411,120 @@ fn files_of_one_side_are_each_read_by_their_own_types() {
         &flat.to_string_lossy(),
         &["-k", "day,id"],
     );
+}
+
+/// A cell is compared by what its own file stores, not by what another file of
+/// the side has in the column. Bytes are text where the next file has numbers,
+/// so `0` for `00` is a change, and it was missed; a time is a time where the
+/// next file has whole numbers, so a space for its `T` is none, and it was
+/// reported. The counts, the report and the export say the same.
+#[test]
+fn a_cell_goes_by_what_its_own_file_stores() {
+    let d = scratch("own-kinds");
+    let text = std::fs::read_to_string(format_fixture("kinds.csv")).unwrap();
+    let mut rows = text.lines().map(|row| row.split(',').collect::<Vec<_>>());
+    let header = rows.next().unwrap();
+    let rows: Vec<_> = rows.collect();
+    let run = |a: &str, b: &str, args: &[&str]| {
+        let out = d.0.join("out");
+        let _ = std::fs::remove_dir_all(&out);
+        let html = d.0.join("out.html");
+        let ran = Command::new(env!("CARGO_BIN_EXE_compara"))
+            .args(["compare", a, b, "-k", "part,id", "--no-compress", "-o"])
+            .arg(&html)
+            .arg("--export-dir")
+            .arg(&out)
+            .args(args)
+            .output()
+            .unwrap();
+        let html = std::fs::read_to_string(&html).unwrap();
+        let open = "<script id=\"payload\" type=\"application/json\">";
+        let data = html.split_once(open).unwrap().1;
+        let data = data.split_once("</script>").unwrap().0;
+        let report: serde_json::Value = serde_json::from_str(data).unwrap();
+        let exported = std::fs::read_to_string(out.join("changed.csv")).unwrap();
+        (ran.status.code(), report, exported)
+    };
+    for order in [[1, 2, 1], [2, 1, 2]] {
+        let names = order.map(|n| format!("kinds_{n}.parquet"));
+        let side = parts(d.0.join(&names[0]), &names.each_ref().map(String::as_str));
+        // Every value in another spelling. The first three of a file's bytes
+        // are other bytes that way.
+        let (mut flat, mut want) = (format!("{},part\n", header.join(",")), Vec::new());
+        for (part, n) in order.into_iter().enumerate() {
+            let bytes = ["half", "total"][n - 1];
+            for (i, row) in rows[(n - 1) * 4..n * 4].iter().enumerate() {
+                for (cell, name) in row.iter().zip(&header) {
+                    flat += &match *name {
+                        name if name == bytes && i == 3 => cell.to_string(),
+                        name if name == bytes => {
+                            let other = &cell[1..];
+                            want.push((part.to_string(), row[0], name, *cell, other));
+                            other.to_string()
+                        }
+                        "half" | "total" => format!("0{cell}"),
+                        "seen" if n == 2 => format!("0{cell}"),
+                        _ => cell.replace('T', " "),
+                    };
+                    flat.push(',');
+                }
+                flat += &format!("{part}\n");
+            }
+        }
+        let file = d.0.join("flat.csv");
+        std::fs::write(&file, flat).unwrap();
+        let file = file.to_string_lossy();
+        for (engine, threads) in [("auto", "1"), ("auto", "4"), ("turbo", "1"), ("turbo", "4")] {
+            let how = ["--engine", engine, "--threads", threads];
+            for (more, swapped) in [
+                (&[][..], false),
+                (&[], true),
+                (&["--trim"], false),
+                (&["--ignore-case"], true),
+                (&["--ignore-case"], false),
+            ] {
+                let args = [&how[..], more].concat();
+                let (a, b) = if swapped {
+                    (&*file, &*side)
+                } else {
+                    (&*side, &*file)
+                };
+                let (code, report, exported) = run(a, b, &args);
+                let what = format!("{order:?} {args:?} {swapped}");
+                assert_eq!(code, Some(1), "{what}");
+                let compared = report["meta"]["compared"].as_array().unwrap();
+                let at = |name: &str| compared.iter().position(|c| c == name).unwrap();
+                let changed: Vec<_> = (want.iter())
+                    .map(|(part, id, name, ours, theirs)| {
+                        let (x, y) = if swapped {
+                            (theirs, ours)
+                        } else {
+                            (ours, theirs)
+                        };
+                        serde_json::json!([part, id, [[at(name), x, y]]])
+                    })
+                    .collect();
+                assert_eq!(
+                    report["changed"]["rows"],
+                    serde_json::json!(changed),
+                    "{what}"
+                );
+                for column in report["columns"].as_array().unwrap() {
+                    let there = want.iter().filter(|w| column["name"] == w.2).count();
+                    assert_eq!(column["changed"], there, "{what}: {column}");
+                }
+                let keys = (want.iter()).map(|w| format!("{},{},", w.0, w.1));
+                assert_eq!(exported.lines().count(), want.len() + 1, "{what}");
+                for (row, key) in exported.lines().skip(1).zip(keys) {
+                    assert!(row.starts_with(&key), "{what}: {row}");
+                }
+            }
+            // Under a tolerance, text that reads as a number is one.
+            let args = [&how[..], &["--tolerance", "0.001"]].concat();
+            let (code, report, _) = run(&side, &file, &args);
+            assert_eq!(code, Some(0), "{order:?} {args:?}: {}", report["columns"]);
+        }
+    }
 }
 
 /// A file with a schema and no row group, as Spark writes for a partition with
