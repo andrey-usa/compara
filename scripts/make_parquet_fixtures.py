@@ -428,6 +428,51 @@ def main(argv):
               {"id": names, "single": spelled(halfway["single"], pa.float32()),
                "double": spelled(halfway["double"], pa.float64())})
 
+    # Two files of one table that store its columns in the same physical types
+    # and mean other things by them: a unit, a zone, a scale, a date, a sign, an
+    # identifier, a number. Only `id`, text in one and bytes in the other, and
+    # `name` read alike. Beside them the text of both, the first one's rows first.
+    dec, utc = decimal.Decimal, dt.timezone.utc
+    kinds = {
+        "id": ((pa.string(), lambda i: f"a{i}"), (pa.binary(), lambda i: f"b{i}".encode())),
+        "name": ((pa.string(), lambda i: f"first {i}"), (pa.string(), lambda i: f"second {i}")),
+        "at": ((pa.timestamp("ms"), lambda i: dt.datetime(2026, 1, 2, 3, 4, i, 678000)),
+               (pa.timestamp("us"), lambda i: dt.datetime(2026, 1, 2, 3, 4, i, 678901))),
+        "moment": ((pa.timestamp("us"), lambda i: dt.datetime(2026, 1, 2, 3, 4, i)),
+                   (pa.timestamp("us", tz="UTC"), lambda i: dt.datetime(2026, 1, 2, 3, 4, i, 0, utc))),
+        "price": ((pa.decimal128(9, 2), lambda i: dec("123.45") + i),
+                  (pa.decimal128(9, 3), lambda i: dec("123.450") + i)),
+        "cost": ((pa.decimal128(30, 2), lambda i: dec("-123.45") - i),
+                 (pa.decimal128(30, 5), lambda i: dec("-123.45000") - i)),
+        "clock": ((pa.time64("us"), lambda i: dt.time(1, 2, 3 + i)),
+                  (pa.time64("ns"), lambda i: dt.time(1, 2, 3 + i, 500))),
+        "day": ((pa.int32(), lambda i: 20000 + i), (pa.date32(), lambda i: dt.date(2024, 10, 4 + i))),
+        "count": ((pa.int64(), lambda i: -1 - i), (pa.uint64(), lambda i: 2**64 - 1 - i)),
+        "code": ((pa.binary(16), lambda i: f"ABCDEFGHIJKLMNO{i}".encode()),
+                 (pa.uuid(), lambda i: uuid.UUID(bytes=f"ABCDEFGHIJKLMNO{i}".encode()))),
+        "half": ((pa.binary(2), lambda i: f"h{i}".encode()), (pa.float16(), lambda i: 1.5 + i)),
+    }
+
+    def said(value):
+        """A value's text, a time's with no more of a fraction than it has."""
+        if isinstance(value, bytes):
+            return value.decode()
+        if isinstance(value, (dt.datetime, dt.time)):
+            text = value.replace(tzinfo=None).isoformat()
+            return (text.rstrip("0") if "." in text else text) + ("Z" if value.tzinfo else "")
+        return shortest(value) if isinstance(value, float) else str(value)
+
+    text = {name: [] for name in kinds}
+    for which in (0, 1):
+        columns = {name: (both[which][0], [both[which][1](i) for i in range(4)])
+                   for name, both in kinds.items()}
+        write(f"kinds_{which + 1}.parquet",
+              pa.table({name: pa.array(values, kind) for name, (kind, values) in columns.items()}),
+              row_group_size=3, use_dictionary=which == 0, store_decimal_as_integer=True)
+        for name, (_, values) in columns.items():
+            text[name] += [said(v) for v in values]
+    write_csv(record(os.path.join(out_dir, "kinds.csv")), text)
+
     # A pair stored as words: every word-sized type the columnar path keeps as
     # one integer per row, with nulls, both zeros, NaN and infinities, and drift
     # between the sides, so a test can hold its answer to the row-by-row one.

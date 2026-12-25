@@ -314,6 +314,140 @@ fn files_of_one_side_may_differ_in_what_a_type_length_says_of_an_integer() {
     }
 }
 
+/// The files of one side may store a column in one type and mean different
+/// things by it: milliseconds in one and microseconds in the next, decimals of
+/// another scale, a number where the other has a date. Each is read by its own
+/// schema, as it is alone. A later one was read by the first one's, so its rows
+/// were others and nothing said so.
+#[test]
+fn files_of_one_side_are_each_read_by_their_own_types() {
+    let d = scratch("kinds");
+    let text = std::fs::read_to_string(format_fixture("kinds.csv")).unwrap();
+    let mut rows = text.lines();
+    let header = rows.next().unwrap();
+    let rows: Vec<&str> = rows.collect();
+    let columns = "at,moment,price,cost,clock,day,count,code,half";
+    let same = |a: &str, b: &str, args: &[&str]| {
+        let got = compare(a, b, args);
+        assert_eq!(got.0, 0, "{a} {b} {args:?}: {} {}", got.1, got.2);
+        assert!(got.2.contains("\"matched\":12"), "{args:?}: {}", got.2);
+        got.1
+    };
+    // Three files as one table, the third the first again, and their rows as
+    // text; then the table the other way round.
+    let sides = [[1, 2, 1], [2, 1, 2]].map(|order| {
+        let flat = d.0.join(format!("flat-{}.csv", order[0]));
+        let mut text = format!("{header},part\n");
+        for (part, n) in order.iter().enumerate() {
+            for row in &rows[(n - 1) * 4..n * 4] {
+                text += &format!("{row},{part}\n");
+            }
+        }
+        std::fs::write(&flat, &text).unwrap();
+        let flat = flat.to_string_lossy().into_owned();
+        let names = order.map(|n| format!("kinds_{n}.parquet"));
+        let side = parts(d.0.join(&names[0]), &names.each_ref().map(String::as_str));
+        for engine in ["auto", "turbo"] {
+            // Every column by its value, and as the key, which goes by its text.
+            for column in ["id"].into_iter().chain(columns.split(',')) {
+                let key = format!("part,{column}");
+                same(&side, &flat, &["-k", &key, "--engine", engine]);
+            }
+            // A value is the same in another spelling, whichever file has it.
+            let other = text.replace("T03:", " 03:").replace(",1.5,", ",1.50,");
+            let spelled = format!("{flat}.csv");
+            std::fs::write(&spelled, other.replace("123.45", "0123.45")).unwrap();
+            same(&side, &spelled, &["-k", "part,id", "--engine", engine]);
+        }
+        (side, flat)
+    });
+    // The columnar path leaves a pair to `turbo` for such a column alone, and
+    // only where it is compared: `id`, text in one file and bytes in the
+    // other, reads the same.
+    let [(a, flat), (b, _)] = &sides;
+    for (more, engine) in [(&[][..], "turbo"), (&["-i", columns][..], "parquet")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_compara"))
+            .args(["compare", a, b, "--summary", "-k", "part,id"])
+            .args(more)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(&format!("engine {engine}")), "{said}");
+    }
+    // As the files a Delta table's log names.
+    let log = Path::new(a).join("_delta_log");
+    std::fs::create_dir_all(&log).unwrap();
+    let mut said = String::from(concat!(
+        "{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}\n",
+        "{\"metaData\":{\"id\":\"t\",\"partitionColumns\":[\"part\"],\"configuration\":{}}}\n",
+    ));
+    for part in 0..3 {
+        said += &format!("{{\"add\":{{\"path\":\"part={part}/p.parquet\",\"size\":1}}}}\n");
+    }
+    std::fs::write(log.join("00000000000000000000.json"), said).unwrap();
+    let said = same(a, flat, &["-k", "part,id"]);
+    assert!(said.contains("Delta version 0"), "{said}");
+    // A column that the directories name has their value, whatever a file
+    // means by its own.
+    let day = header.split(',').position(|c| c == "day").unwrap();
+    let mut text = format!("{header}\n");
+    for (i, n) in [1, 2, 1].into_iter().enumerate() {
+        let dir = d.0.join(format!("by-day/day={i}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = format_fixture(&format!("kinds_{n}.parquet"));
+        std::fs::copy(file, dir.join("p.parquet")).unwrap();
+        for row in &rows[(n - 1) * 4..n * 4] {
+            let mut cells: Vec<&str> = row.split(',').collect();
+            let own = i.to_string();
+            cells[day] = &own;
+            text += &(cells.join(",") + "\n");
+        }
+    }
+    let flat = d.0.join("by-day.csv");
+    std::fs::write(&flat, text).unwrap();
+    let side = d.0.join("by-day");
+    same(
+        &side.to_string_lossy(),
+        &flat.to_string_lossy(),
+        &["-k", "day,id"],
+    );
+}
+
+/// A file with a schema and no row group, as Spark writes for a partition with
+/// no rows, is a part of no rows wherever it stands. Its columns had no type to
+/// go by, and the directory was refused: "id stored as another type".
+#[test]
+fn a_parquet_part_without_a_row_group_is_a_part_of_no_rows() {
+    let d = scratch("no-groups");
+    let write = |path: &Path, rows: std::ops::Range<u32>| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut w = Writer::create(path, &["id", "v"], Compression::None, 100).unwrap();
+        for i in rows {
+            w.write_row([i.to_string().as_str(), "x"].into_iter())
+                .unwrap();
+        }
+        w.finish().unwrap();
+    };
+    write(&d.0.join("whole.parquet"), 0..20);
+    let whole = d.0.join("whole.parquet").to_string_lossy().into_owned();
+    for (name, parts) in [
+        ("first", &[0..0, 0..20][..]),
+        ("last", &[0..20, 0..0]),
+        ("between", &[0..10, 0..0, 10..20]),
+        ("around", &[0..0, 0..20, 0..0]),
+    ] {
+        for (i, rows) in parts.iter().enumerate() {
+            write(&d.0.join(name).join(format!("{i}.parquet")), rows.clone());
+        }
+        let side = d.0.join(name).to_string_lossy().into_owned();
+        for engine in ["auto", "turbo"] {
+            let got = compare(&side, &whole, &["-k", "id", "--engine", engine]);
+            assert_eq!(got.0, 0, "{name}, {engine}: {}", got.1);
+            assert!(got.2.contains("\"matched\":20"), "{name}: {}", got.2);
+        }
+    }
+}
+
 /// Compressed parts, parts without a last newline, CRLF and a byte-order
 /// mark: one table all the same.
 #[test]
@@ -410,6 +544,18 @@ fn parts_that_are_not_one_table_are_refused_by_name() {
     let got = compare(&d.0.join("same").to_string_lossy(), &one, &["-k", "id"]);
     assert_eq!(got.0, 1, "{}", got.1);
     assert!(got.2.contains("\"a_rows\":3"), "{}", got.2);
+    // A later file is held to what a file alone is: one that repeats a column
+    // was read by the first one's word that it has a value a row.
+    let later = d.0.join("same/2.parquet");
+    let mut bytes = std::fs::read(&later).unwrap();
+    let required = b"\x25\x00\x18\x01v";
+    let at = bytes.windows(5).rposition(|w| w == required).unwrap() + 1;
+    bytes[at] = 4;
+    std::fs::write(&later, bytes).unwrap();
+    let got = compare(&d.0.join("same").to_string_lossy(), &one, &["-k", "id"]);
+    assert_eq!(got.0, 2, "{}", got.1);
+    let says = "2.parquet: this Parquet file repeats v;";
+    assert!(got.1.contains(says), "{}", got.1);
 }
 
 /// A pretty-printed JSON part (`jq .`) puts an object inside an array on a
