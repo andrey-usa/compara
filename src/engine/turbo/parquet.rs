@@ -29,6 +29,7 @@
 
 use std::borrow::Cow;
 use std::fmt::LowerExp;
+use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::Path;
 use std::str::FromStr;
@@ -134,7 +135,7 @@ impl Render {
         }
     }
 
-    /// Its number in a mark.
+    /// Its number in a mark ([`Own::mark`]).
     fn number(self) -> i64 {
         match self {
             Render::Text => 0,
@@ -177,22 +178,61 @@ impl Render {
             _ => return None,
         })
     }
+}
 
-    /// The mark of a chunk read this way ([`CHUNK_MARK`]). It counts from a
-    /// secret of this process, which wrote the file it reads one in: any other
-    /// file's says nothing, or that file would read here as it does nowhere
-    /// else.
-    fn mark(self) -> i64 {
-        Render::secret().wrapping_add(self.number())
+/// How a file has a column: in what type its values are stored, how they read,
+/// and whether one may be missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Own {
+    physical: Physical,
+    render: Render,
+    /// [`ColumnInfo::type_length`].
+    type_length: u32,
+    nullable: bool,
+}
+
+impl Own {
+    /// The mark of a chunk that has its column this way ([`CHUNK_MARK`]): a
+    /// secret of this process, which wrote the file it reads one in, and a
+    /// number. Any other file's says nothing, or that file would read here as
+    /// it does nowhere else.
+    pub(crate) fn mark(self) -> [u8; 16] {
+        let number = u64::from(self.nullable)
+            | (self.physical as u64) << 1
+            | (self.render.number() as u64) << 4
+            | u64::from(self.type_length) << 12;
+        let mut mark = [0; 16];
+        mark[..8].copy_from_slice(&Own::secret());
+        mark[8..].copy_from_slice(&number.to_le_bytes());
+        mark
     }
 
-    fn marked(mark: i64) -> Option<Render> {
-        Render::numbered(mark.wrapping_sub(Render::secret()))
+    pub(crate) fn marked(mark: &[u8]) -> Option<Own> {
+        let number = mark.strip_prefix(&Own::secret())?;
+        let number = u64::from_le_bytes(number.try_into().ok()?);
+        Some(Own {
+            physical: Physical::from_id((number >> 1 & 7) as i32).ok()?,
+            render: Render::numbered((number >> 4 & 0xFF) as i64)?,
+            type_length: u32::try_from(number >> 12).ok()?,
+            nullable: number & 1 == 1,
+        })
     }
 
-    fn secret() -> i64 {
+    fn secret() -> [u8; 8] {
         let keys = crate::keyhash::keys();
-        crate::keyhash::fold(keys.start, keys.mul) as i64
+        crate::keyhash::fold(keys.start, keys.mul).to_le_bytes()
+    }
+
+    pub(crate) fn nullable(self) -> bool {
+        self.nullable
+    }
+
+    fn kind(self) -> ValueKind {
+        ValueKind {
+            physical: self.physical,
+            render: self.render,
+            type_length: self.type_length as usize,
+        }
     }
 }
 
@@ -204,7 +244,7 @@ struct ColumnInfo {
     name: Range<usize>,
     physical: Physical,
     render: Render,
-    /// Whether one of its chunks is not read as `render` ([`Chunk::own`]).
+    /// Whether a chunk of it is of another kind ([`Chunk::own`]).
     mixed: bool,
     /// Bytes per value for `FIXED_LEN_BYTE_ARRAY`, 0 for any other type.
     type_length: usize,
@@ -215,15 +255,16 @@ struct ColumnInfo {
 /// One column's bytes within one row group.
 #[derive(Clone)]
 struct Chunk {
-    /// The physical type its pages were written in, which is the schema's.
+    /// The physical type its pages were written in, which is the schema's or
+    /// `own`'s.
     physical: Option<Physical>,
-    /// How its values read, where the file it came from says other than the
-    /// schema does ([`marks`]).
-    own: Option<Render>,
+    /// How the file it came from has the column, where that is not as the
+    /// schema does.
+    own: Option<Own>,
     codec: Codec,
     num_values: i64,
     data_page_offset: u64,
-    dictionary_page_offset: Option<u64>,
+    dictionary_page_offset: Option<NonZeroU64>,
     total_compressed_size: i64,
     /// What the chunk's pages expand to, headers included: a bound on the
     /// bytes its text values decode to ([`Reader::need`]).
@@ -294,26 +335,31 @@ pub(crate) fn value_kinds(data: &[u8]) -> Result<Vec<Option<ValueKind>>> {
     }
     rows_agree(rows, held)?;
     let mut kinds = alloc::sized(columns.len(), LISTED)?;
-    kinds.extend(columns.iter().map(|c| {
-        (!c.mixed).then_some(ValueKind {
-            physical: c.physical,
-            render: c.render,
-            type_length: c.type_length,
-        })
-    }));
+    kinds.extend(columns.iter().map(|c| (!c.mixed).then_some(c.own().kind())));
     Ok(kinds)
 }
 
-/// What marks the chunks of a file joined to others ([`CHUNK_MARK`]), by
-/// column, from the schema in its footer. Two of a column are the same where
-/// its values read by the same rule. `name` is the file's, for an error.
-pub(crate) fn marks(schema: &[u8], name: &str) -> Result<Vec<i64>> {
+/// How a file joined to others has each of its columns, from the schema in its
+/// footer. `name` is the file's, for an error.
+pub(crate) fn owned(schema: &[u8], name: &str) -> Result<Vec<Own>> {
     let mut r = thrift::Reader::within(schema, 0..schema.len());
     let columns = read_schema(&mut r).and_then(|read| leaf_columns(&read, schema));
     let columns = columns.map_err(|e| e.context(format!("{name}: ")))?;
-    let mut marks = alloc::sized(columns.len(), LISTED)?;
-    marks.extend(columns.iter().map(|c| c.render.mark()));
-    Ok(marks)
+    let mut owned = alloc::sized(columns.len(), LISTED)?;
+    owned.extend(columns.iter().map(ColumnInfo::own));
+    Ok(owned)
+}
+
+impl ColumnInfo {
+    /// How the schema has it.
+    fn own(&self) -> Own {
+        Own {
+            physical: self.physical,
+            render: self.render,
+            type_length: self.type_length as u32,
+            nullable: self.max_def_level > 0,
+        }
+    }
 }
 
 impl ValueKind {
@@ -524,7 +570,8 @@ impl Reader {
         let typed = |place: &Option<usize>, group: Option<&RowGroup>| {
             place.map_or(Typed::Text, |leaf| {
                 let own = group.and_then(|group| group.chunks[leaf].own);
-                own.unwrap_or(self.columns[leaf].render).typed()
+                own.map_or(self.columns[leaf].render, |own| own.render)
+                    .typed()
             })
         };
         let first = self.row_groups.first();
@@ -539,11 +586,19 @@ impl Reader {
         Ok(stored)
     }
 
-    /// Column `leaf` as a chunk of it reads.
+    /// Column `leaf` as a chunk of it has it.
     fn info(&self, leaf: usize, chunk: &Chunk) -> ColumnInfo {
         let column = self.columns[leaf].clone();
-        let render = chunk.own.unwrap_or(column.render);
-        ColumnInfo { render, ..column }
+        let Some(own) = chunk.own else {
+            return column;
+        };
+        ColumnInfo {
+            physical: own.physical,
+            render: own.render,
+            type_length: own.type_length as usize,
+            max_def_level: u8::from(own.nullable),
+            ..column
+        }
     }
 
     /// What [`Reader::project`] of `wanted` holds, from the footer and the
@@ -591,8 +646,7 @@ impl Reader {
             all.exact = all.exact.saturating_add(size.exact);
             widest = widest.max(size.bound);
             page = page.max(size.page);
-            let typed = leaf.is_some_and(|leaf| self::widest(&self.columns[leaf]).is_some());
-            text.push(if typed { 0 } else { size.bound });
+            text.push(if size.text { size.bound } else { 0 });
         }
         let own = rows.saturating_mul(FIELD_BYTES);
         Ok(Need {
@@ -805,6 +859,8 @@ struct Size {
     /// The most that is there for certain at once: a page, and the text up to
     /// and with it.
     sure: u64,
+    /// Whether a chunk of it holds text, not typed values.
+    text: bool,
 }
 
 /// The bytes of the values decoded so far, and under a stated budget what may
@@ -1011,13 +1067,14 @@ impl Reader {
         let info = &self.info(leaf, chunk);
         let data = self.slab.data();
         let start = match chunk.dictionary_page_offset {
-            Some(dict) if dict < chunk.data_page_offset => dict,
+            Some(dict) if dict.get() < chunk.data_page_offset => dict.get(),
             _ => chunk.data_page_offset,
         } as usize;
         let end = start
             .saturating_add(chunk.total_compressed_size.max(0) as usize)
             .min(data.len());
         let widest = widest(info);
+        size.text |= widest.is_none();
         // The text a page of whole values holds: its size, less the length
         // before each value of a byte array.
         let lengths = info.physical == Physical::ByteArray;
@@ -1259,8 +1316,9 @@ fn read_schema(r: &mut thrift::Reader) -> Result<Vec<SchemaElement>> {
 }
 
 impl RowGroup {
-    /// Whether it has a chunk of each column, of the type the schema gives.
-    /// A column that a chunk reads by a rule of its own is told of it.
+    /// Whether it has a chunk of each column, of the type that the schema gives
+    /// or the file it came from. A column with a chunk of another kind is told
+    /// of it.
     fn fits(&self, columns: &mut [ColumnInfo], data: &[u8]) -> Result<()> {
         if self.chunks.len() != columns.len() {
             return Err(Error::new(
@@ -1268,13 +1326,16 @@ impl RowGroup {
             ));
         }
         for (chunk, column) in self.chunks.iter().zip(columns) {
-            if chunk.physical != Some(column.physical) {
+            let physical = chunk.own.map_or(column.physical, |own| own.physical);
+            if chunk.physical != Some(physical) {
                 return Err(Error::new(format!(
                     "column {}: its type in a row group is not the one the schema gives",
                     shown_name(&data[column.name.clone()], false)
                 )));
             }
-            column.mixed |= chunk.own.is_some();
+            if let Some(own) = chunk.own {
+                column.mixed |= own.kind() != column.own().kind();
+            }
         }
         Ok(())
     }
@@ -1667,15 +1728,15 @@ fn read_column_chunk(r: &mut thrift::Reader) -> Result<Chunk> {
                 }
                 11 => {
                     let at = r.i64()?;
-                    chunk.dictionary_page_offset = (at > 0).then_some(at as u64);
+                    chunk.dictionary_page_offset = NonZeroU64::new(at.max(0) as u64);
                     Ok(true)
                 }
                 _ => Ok(false),
             })?;
             Ok(true)
         }
-        CHUNK_MARK if f.kind == kind::I64 => {
-            chunk.own = Render::marked(r.i64()?);
+        CHUNK_MARK if f.kind == kind::BINARY => {
+            chunk.own = Own::marked(r.binary()?);
             Ok(true)
         }
         _ => Ok(false),
@@ -1725,7 +1786,7 @@ impl Reader {
             let chunk = &group.chunks[leaf];
             let info = &self.info(leaf, chunk);
             let start = match chunk.dictionary_page_offset {
-                Some(dict) if dict < chunk.data_page_offset => dict,
+                Some(dict) if dict.get() < chunk.data_page_offset => dict.get(),
                 _ => chunk.data_page_offset,
             } as usize;
             let end = start
@@ -2814,23 +2875,36 @@ mod tests {
         }
     }
 
-    /// A mark is of one rendering, and is none without this process's secret.
+    /// A mark is of one way to have a column, and is none without this process's
+    /// secret, or of another length.
     #[test]
-    fn a_mark_stands_for_one_rendering() {
+    fn a_mark_stands_for_one_way_to_have_a_column() {
         let every: Vec<Render> = (-1..200).filter_map(Render::numbered).collect();
         // Seventeen, and the decimals by their scale.
         assert_eq!(every.len(), 17 + 2 * DECIMAL_DIGITS as usize + 1);
         for (n, &render) in every.iter().enumerate() {
             assert_eq!(render.number(), n as i64, "{render:?}");
-            assert_eq!(Render::marked(render.mark()), Some(render));
-            assert_eq!(Render::marked(n as i64), None, "{render:?}");
+            for (id, type_length) in (0..8).zip([0, 1, 16, i32::MAX as u32].into_iter().cycle()) {
+                let own = Own {
+                    physical: Physical::from_id(id).unwrap(),
+                    render,
+                    type_length,
+                    nullable: id % 2 == 0,
+                };
+                let mark = own.mark();
+                assert_eq!(Own::marked(&mark), Some(own));
+                let foreign = [&[0; 8], &mark[8..]].concat();
+                for other in [&foreign[..], &mark[..15], &mark[8..], &[]] {
+                    assert_eq!(Own::marked(other), None, "{own:?}");
+                }
+            }
         }
     }
 
-    /// Two files that mean different things by the types they share, joined:
-    /// each value reads as it does in its own file, no column of two kinds has
-    /// one for the columnar path, and what reading it takes is counted by
-    /// what each of its chunks is.
+    /// Files that mean different things by the types they share, or store a
+    /// column in other types, joined: each value reads as it does in its own
+    /// file, no column of two kinds has one for the columnar path, and what
+    /// reading it takes is counted by what each of its chunks is.
     #[test]
     #[cfg_attr(
         miri,
@@ -2838,41 +2912,60 @@ mod tests {
     )]
     fn a_joined_file_s_chunks_read_as_their_own_file_has_them() {
         let formats = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/formats");
-        for order in [[1, 2], [2, 1]] {
-            let paths = order.map(|n| format!("{formats}/kinds_{n}.parquet"));
-            let parts = paths
-                .each_ref()
-                .map(|p| std::fs::read(p).expect("a fixture"));
-            let whole = crate::parquet::joined_file(&[("0", &parts[0]), ("1", &parts[1])]);
+        for (files, alike) in [
+            (&["kinds_1", "kinds_2"][..], &["id", "name"][..]),
+            (&["kinds_2", "kinds_1"], &["id", "name"]),
+            (
+                &["stores_1", "stores_2", "stores_3"],
+                &["i", "there", "name"],
+            ),
+            (
+                &["stores_3", "stores_1", "stores_2"],
+                &["i", "there", "name"],
+            ),
+            (
+                &["stores_2", "stores_3", "stores_1"],
+                &["i", "there", "name"],
+            ),
+        ] {
+            let paths = files.iter().map(|n| format!("{formats}/{n}.parquet"));
+            let paths: Vec<String> = paths.collect();
+            let parts = paths.iter().map(|p| std::fs::read(p).expect("a fixture"));
+            let parts: Vec<Vec<u8>> = parts.collect();
+            let parts = parts.iter().zip(&paths);
+            let parts: Vec<(&str, &[u8])> = parts.map(|(p, n)| (n.as_str(), &p[..])).collect();
+            let whole = crate::parquet::joined_file(&parts);
             let kinds = value_kinds(&whole).unwrap();
-            let name = format!("compara-kinds-{}-{}", std::process::id(), order[0]);
+            let name = format!("compara-{}-{}", files.join("-"), std::process::id());
             let path = std::env::temp_dir().join(name);
             std::fs::write(&path, &whole).unwrap();
             let joined = Reader::open(&path).unwrap();
-            let own = paths.map(|p| Reader::open(Path::new(&p)).unwrap());
+            let own = paths.iter().map(|p| Reader::open(Path::new(p)).unwrap());
+            let own: Vec<Reader> = own.collect();
             for (leaf, name) in joined.column_names().unwrap().iter().enumerate() {
-                let one_kind = ["id", "name"].contains(&name.as_str());
+                let one_kind = alike.contains(&name.as_str());
                 assert_eq!(kinds[leaf].is_some(), one_kind, "{name}");
-                let read = |reader: &Reader| -> (Vec<Vec<u8>>, u64) {
+                let read = |reader: &Reader| -> (Vec<Option<Vec<u8>>>, u64) {
                     let (fields, arena) = reader
                         .project(&[Some(name)], 1, usize::MAX, None)
                         .unwrap_or_else(|e| panic!("{name}: {e}"));
                     let text = |&f: &Field| {
                         let at = super::super::field::offset_of(f);
-                        arena[at..at + super::super::field::len_of(f)].to_vec()
+                        let len = super::super::field::len_of(f);
+                        is_real(f).then(|| arena[at..at + len].to_vec())
                     };
                     let held = fields.len() as u64 * FIELD_BYTES + arena.len() as u64;
                     (fields.iter().map(text).collect(), held)
                 };
                 let (got, held) = read(&joined);
-                let want = [read(&own[0]).0, read(&own[1]).0].concat();
+                let want: Vec<_> = own.iter().flat_map(|file| read(file).0).collect();
                 assert_eq!(got, want, "{name}");
                 let need = joined.need(&[Some(leaf)], u64::MAX).unwrap();
                 assert!(
                     need.least <= held && held <= need.held,
                     "{name}: {need:?}, {held} held"
                 );
-                let text = got.iter().map(Vec::len).sum::<usize>() as u64;
+                let text = got.iter().flatten().map(Vec::len).sum::<usize>() as u64;
                 assert!(text <= joined.text(&[Some(leaf)], u64::MAX), "{name}");
             }
             // A file that is mapped cannot be removed on every system.

@@ -612,6 +612,136 @@ fn two_sides_of_unlike_files_each_go_by_their_own() {
     }
 }
 
+/// The files of one side may store a column in other types: whole numbers that
+/// became floats with their first null, a wider number, a column with no value
+/// yet, a time as INT96, text. Each is read by its own; the later one was
+/// refused, "stored as another type". Only the names of the columns and their
+/// order have to agree.
+#[test]
+fn files_of_one_side_may_store_a_column_in_other_types() {
+    let d = scratch("stores");
+    let text = std::fs::read_to_string(format_fixture("stores.csv")).unwrap();
+    let mut rows = text.lines();
+    let header = rows.next().unwrap();
+    let rows: Vec<&str> = rows.collect();
+    let columns: Vec<&str> = header.split(',').collect();
+    let ways = [("auto", "1"), ("auto", "4"), ("turbo", "1"), ("turbo", "4")];
+    // The rows of files `order` as text, each with `last` of its place.
+    let flat =
+        |name: &str, order: &[usize], last: &str, cell: &dyn Fn(usize, &str, &str) -> String| {
+            let mut out = format!("{header},{last}\n");
+            for (part, &n) in order.iter().enumerate() {
+                for row in &rows[(n - 1) * 4..n * 4] {
+                    let cells = row
+                        .split(',')
+                        .zip(&columns)
+                        .map(|(c, name)| cell(n, name, c));
+                    out += &format!("{},{part}\n", cells.collect::<Vec<_>>().join(","));
+                }
+            }
+            let path = d.0.join(name);
+            std::fs::write(&path, out).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+    let same = |a: &str, b: &str, args: &[&str]| {
+        let got = compare(a, b, args);
+        assert_eq!(got.0, 0, "{a} {b} {args:?}: {} {}", got.1, got.2);
+        assert!(got.2.contains("\"matched\":12"), "{args:?}: {}", got.2);
+    };
+    let as_is = |_: usize, _: &str, c: &str| c.to_string();
+    let orders = [[1, 2, 3], [3, 2, 1], [2, 1, 3], [2, 3, 2]];
+    let sides = orders.map(|order| {
+        let name = order.map(|n| n.to_string()).concat();
+        let files = order.map(|n| format!("stores_{n}.parquet"));
+        let side = parts(d.0.join(&name), &files.each_ref().map(String::as_str));
+        let text = flat(&format!("{name}.csv"), &order, "part", &as_is);
+        // A value of a type is the same in another spelling, and text is not.
+        let spelled = flat(
+            &format!("{name}-spelled.csv"),
+            &order,
+            "part",
+            &|n, name, c| match (n, name) {
+                _ if c.is_empty() => String::new(),
+                (1 | 2, "ratio") | (3, "whole") => format!("{c}0"),
+                (2, "id" | "there" | "whole") | (3, "id" | "there" | "empty") => format!("{c}.0"),
+                (1 | 2, "when") => c.replace('T', " "),
+                (3, "ratio") => c[1..].to_string(),
+                _ => c.to_string(),
+            },
+        );
+        let other_text = 4 * order.iter().filter(|&&n| n == 3).count() as i64;
+        for (engine, threads) in ways {
+            let how = ["--engine", engine, "--threads", threads, "-k"];
+            same(&side, &text, &[&how[..], &["part,i"]].concat());
+            // In a key a column goes by its text.
+            for column in &columns {
+                let key = format!("part,i,{column}");
+                let key = if *column == "i" { "part,i" } else { &key };
+                same(&side, &text, &[&how[..], &[key]].concat());
+            }
+            for (a, b) in [(&side, &spelled), (&spelled, &side)] {
+                let got = summary(a, b, &[&how[..], &["part,i"]].concat());
+                assert_eq!(got["counts"]["changed"], other_text, "{engine}: {a}");
+                for column in got["columns"].as_array().unwrap() {
+                    let want = if column["name"] == "ratio" {
+                        other_text
+                    } else {
+                        0
+                    };
+                    assert_eq!(column["changed"], want, "{engine}: {a}: {column}");
+                }
+            }
+        }
+        (side, text)
+    });
+    // Required in one file and nullable in the next is one type: the columnar
+    // path reads it, and sees the nulls of each file. Every pair of orders, by
+    // it and by `turbo` and as text.
+    for (a, a_text) in &sides {
+        for (b, b_text) in &sides {
+            let args = ["-k", "part,i", "-c", "there,name"];
+            let want = compare(a_text, b_text, &args);
+            for (engine, threads) in ways {
+                let how = ["--engine", engine, "--threads", threads];
+                let got = compare(a, b, &[&args[..], &how].concat());
+                assert_eq!((got.0, &got.2), (want.0, &want.2), "{a} {b} {how:?}");
+            }
+            let out = Command::new(env!("CARGO_BIN_EXE_compara"))
+                .args(["compare", a, b, "--summary"])
+                .args(args)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(said.contains("engine parquet"), "{a} {b}: {said}");
+        }
+    }
+    // A column that the directories name has their value, whatever type each
+    // file has it in.
+    for (part, n) in [1, 2, 3].into_iter().enumerate() {
+        let dir = d.0.join(format!("by-whole/whole={part}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = format_fixture(&format!("stores_{n}.parquet"));
+        std::fs::copy(file, dir.join("p.parquet")).unwrap();
+    }
+    let side = d.0.join("by-whole").to_string_lossy().into_owned();
+    let named = flat(
+        "by-whole.csv",
+        &[1, 2, 3],
+        "part",
+        &|n, name, c| match name {
+            "whole" => (n - 1).to_string(),
+            _ => c.to_string(),
+        },
+    );
+    for engine in ["auto", "turbo"] {
+        same(
+            &side,
+            &named,
+            &["-k", "whole,i", "-i", "part", "--engine", engine],
+        );
+    }
+}
+
 /// A file with a schema and no row group, as Spark writes for a partition with
 /// no rows, is a part of no rows wherever it stands. Its columns had no type to
 /// go by, and the directory was refused: "id stored as another type".
@@ -709,8 +839,7 @@ fn parts_that_are_not_one_table_are_refused_by_name() {
         assert!(got.1.contains(says), "{side}: {}", got.1);
     }
 
-    // Parquet parts must agree on their columns, nullability and types; the
-    // error names the column.
+    // Parquet parts must agree on their columns; the error names the column.
     let pq = |p: &str, names: &[&str], rows: &[&[&str]]| {
         let path = d.0.join(p);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -754,6 +883,12 @@ fn parts_that_are_not_one_table_are_refused_by_name() {
     let got = compare(&d.0.join("same").to_string_lossy(), &one, &["-k", "id"]);
     assert_eq!(got.0, 2, "{}", got.1);
     let says = "2.parquet: this Parquet file repeats v;";
+    assert!(got.1.contains(says), "{}", got.1);
+    pq("order/1.parquet", &["id", "v"], &[&["1", "a"]]);
+    pq("order/2.parquet", &["v", "id"], &[&["b", "2"]]);
+    let got = compare(&d.0.join("order").to_string_lossy(), &one, &["-k", "id"]);
+    assert_eq!(got.0, 2, "{}", got.1);
+    let says = "has the same columns in a different order;";
     assert!(got.1.contains(says), "{}", got.1);
 }
 

@@ -2113,15 +2113,27 @@ fn parts_under_a_prefix_are_one_table() {
             got.1
         );
     }
-    // Files that mean different things by the types they share, each read by its own schema.
+    // Files that mean different things by the types they share, or store a column in other types,
+    // each read by its own schema.
     let formats = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/formats");
-    std::fs::create_dir_all(bucket.join("kinds")).unwrap();
-    for name in ["kinds_1.parquet", "kinds_2.parquet"] {
-        std::fs::copy(formats.join(name), bucket.join("kinds").join(name)).unwrap();
+    for (set, files) in [("kinds", 2), ("stores", 3)] {
+        std::fs::create_dir_all(bucket.join(set)).unwrap();
+        for name in (1..=files).map(|n| format!("{set}_{n}.parquet")) {
+            std::fs::copy(formats.join(&name), bucket.join(set).join(&name)).unwrap();
+        }
+        let text = formats
+            .join(format!("{set}.csv"))
+            .to_string_lossy()
+            .into_owned();
+        let got = compare(
+            &format!("s3://bkt/{set}/"),
+            &text,
+            &["-k", "id"],
+            &env,
+            None,
+        );
+        assert_eq!(got.0, 0, "{set}: {} {}", got.1, got.2);
     }
-    let text = formats.join("kinds.csv").to_string_lossy().into_owned();
-    let got = compare("s3://bkt/kinds/", &text, &["-k", "id"], &env, None);
-    assert_eq!(got.0, 0, "{} {}", got.1, got.2);
     // One compared column, far from the key, of the Parquet parts: their footers and three
     // columns' chunks, not the parts.
     let total: u64 = ["a", "b"]

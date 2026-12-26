@@ -30,6 +30,7 @@ use std::ops::Range;
 
 use crate::alloc;
 use crate::engine::turbo::codec::{Codec, decompress};
+use crate::engine::turbo::parquet::{Own, owned};
 use crate::error::{Error, Result};
 use crate::parallel;
 
@@ -57,7 +58,7 @@ const ENC_PLAIN: i64 = 0;
 const ENC_PLAIN_DICTIONARY: i64 = 2;
 const ENC_RLE: i64 = 3;
 const ENC_RLE_DICTIONARY: i64 = 8;
-const CODEC_UNCOMPRESSED: i64 = 0;
+const CODEC_UNCOMPRESSED: i32 = 0;
 const PAGE_DATA: i64 = 0;
 const PAGE_INDEX: i64 = 1;
 const PAGE_DICTIONARY: i64 = 2;
@@ -602,9 +603,10 @@ pub(crate) const CHUNK_FIELDS: Fields = Fields::new(
     &[(1, T_BINARY, "file_path"), (3, T_STRUCT, "meta_data")],
     &[3],
 );
-/// The field, an I64, that a column chunk of a joined footer has where the file
-/// it came from reads the column's values by another rule than the first file
-/// ([`crate::engine::turbo::parquet::marks`]). The format has no such field.
+/// The field, a BINARY, that a column chunk of a joined footer has where the
+/// file it came from has the column in another way than the first file: of
+/// another type, read by another rule, or nullable where that one's is not
+/// ([`Own::mark`]). The format has no such field.
 pub(crate) const CHUNK_MARK: i16 = 0x6370;
 pub(crate) const COLUMN_FIELDS: Fields = Fields::new(
     "a column chunk of the parquet footer",
@@ -671,7 +673,11 @@ const DATA_PAGE_V2_FIELDS: Fields = Fields::new(
 #[derive(Default, Clone)]
 struct ChunkMeta {
     ty: i64,
-    codec: i64,
+    /// The number the format has for it, -1 for one past an i32.
+    codec: i32,
+    /// Whether the file it came from has the column nullable, where that file
+    /// has it in another way than the schema does ([`CHUNK_MARK`]).
+    optional: Option<bool>,
     num_values: i64,
     data_page_offset: i64,
     dictionary_page_offset: i64,
@@ -709,7 +715,7 @@ fn read_column_meta(t: &mut Thrift, out: &mut ChunkMeta) -> Result<()> {
         }
         match id {
             1 => out.ty = t.zigzag()?,
-            4 => out.codec = t.zigzag()?,
+            4 => out.codec = i32::try_from(t.zigzag()?).unwrap_or(-1),
             5 => out.num_values = t.zigzag()?,
             6 => out.total_uncompressed_size = t.zigzag()?,
             7 => out.total_compressed_size = t.zigzag()?,
@@ -727,10 +733,12 @@ fn read_chunk(t: &mut Thrift, out: &mut ChunkMeta) -> Result<()> {
         if ty == T_STOP {
             return Ok(());
         }
-        if id == 3 {
-            read_column_meta(t, out)?;
-        } else {
-            t.skip(ty)?;
+        match id {
+            3 => read_column_meta(t, out)?,
+            CHUNK_MARK if ty == T_BINARY => {
+                out.optional = Own::marked(t.binary()?).map(Own::nullable);
+            }
+            _ => t.skip(ty)?,
         }
     }
 }
@@ -901,9 +909,11 @@ fn read_footer(meta: &[u8], path: &str) -> Result<FileMeta> {
         );
     }
     // The pages are read by the chunk's type here and by the schema's in
-    // `turbo`: where the two differ, one of them is damage.
+    // `turbo`: where the two differ, one of them is damage, but for a chunk
+    // that is marked with a type of its own, which `turbo` holds it to.
     for g in &out.groups {
-        if (g.columns.iter().zip(&out.types)).any(|(c, &ty)| c.ty != ty) {
+        let other = |(c, &ty): (&ChunkMeta, &i64)| c.optional.is_none() && c.ty != ty;
+        if g.columns.iter().zip(&out.types).any(other) {
             return fail(
                 "a parquet column's type is not the one its schema gives",
                 path,
@@ -1040,24 +1050,12 @@ impl Out {
     }
 }
 
-/// The schema of one part, for saying how two parts differ: per column its
-/// name, whether it may be null, its fixed width and its physical type.
-fn part_schema(fm: FileMeta) -> Result<Vec<(String, bool, usize, i64)>> {
-    let mut columns = alloc::sized(fm.names.len(), LISTED)?;
-    for (i, name) in fm.names.into_iter().enumerate() {
-        columns.push((name, fm.optional[i], fm.type_length[i], fm.types[i]));
-    }
-    Ok(columns)
-}
-
-/// What marks the chunks of a part ([`CHUNK_MARK`]), by column, from its schema
-/// and the first file's, each with the file's name: nothing where the values
-/// read by the same rule.
-fn own_marks(first: (&[u8], &str), part: (&[u8], &str)) -> Result<Vec<Option<i64>>> {
-    let marks = |(schema, name)| crate::engine::turbo::parquet::marks(schema, name);
-    let (first, part) = (marks(first)?, marks(part)?);
+/// How a part has the columns it does not have as the first file does, from
+/// both schemas, each with its file's name: what marks their chunks.
+fn own_columns(first: (&[u8], &str), part: (&[u8], &str)) -> Result<Vec<Option<Own>>> {
+    let (first, part) = (owned(first.0, first.1)?, owned(part.0, part.1)?);
     let mut own = alloc::sized(part.len(), LISTED)?;
-    own.extend((part.iter().zip(&first)).map(|(mark, first)| (mark != first).then_some(*mark)));
+    own.extend((part.iter().zip(&first)).map(|(part, first)| (part != first).then_some(*part)));
     Ok(own)
 }
 
@@ -1091,12 +1089,12 @@ pub(crate) fn merge_footers_with(
 /// and its metadata (the bytes before the metadata's length and the closing
 /// magic); `names` names each file for an error.
 ///
-/// The files must have the same columns, in the same order, of the same types
-/// and nullability -- the pages of one are decoded with the schema of the
-/// first -- and each error says which file and which column differ. What a
-/// type stands for may differ, a timestamp in microseconds in one file and in
-/// nanoseconds in the next: the chunks of a file that has it other than the
-/// first are marked with what it says ([`CHUNK_MARK`]).
+/// The files must have the same columns, in the same order, and the error says
+/// which file and which columns differ. A column may be stored in another way
+/// in each: whole numbers in one file and floats in the next, which is how a
+/// column gets its first null from pandas, or timestamps of another unit, or
+/// required and nullable. The chunks of a file that has it other than the
+/// first are marked with how it does ([`CHUNK_MARK`]) and read by that.
 pub(crate) fn merge_footers(parts: &[(u64, &[u8])], names: &[&str]) -> Result<Vec<u8>> {
     merge(parts, names, None, &mut |_| {
         unreachable!("nothing to place")
@@ -1132,18 +1130,18 @@ fn merge(
     };
     let fm = read_footer(first, names[0])?;
     let first = &first[fm.schema.clone()];
-    let schema0 = part_schema(fm)?;
+    let columns0 = fm.names;
     // The partition columns the files do not have themselves, and those they
     // do, by their column's place.
     let extra: Vec<usize> = partitions.map_or(Vec::new(), |p| {
         (0..p.names.len())
-            .filter(|&i| !schema0.iter().any(|c| c.0 == p.names[i]))
+            .filter(|&i| !columns0.contains(&p.names[i]))
             .collect()
     });
     let own: Vec<(usize, usize)> = partitions.map_or(Vec::new(), |p| {
         (0..p.names.len())
             .filter_map(|i| {
-                let column = schema0.iter().position(|c| c.0 == p.names[i])?;
+                let column = columns0.iter().position(|c| *c == p.names[i])?;
                 Some((column, i))
             })
             .collect()
@@ -1153,22 +1151,21 @@ fn merge(
     let mut group_count = 0usize;
     // The first file's fields other than the rows and row groups, as written.
     let mut kept: Vec<(i16, u8, Vec<u8>)> = Vec::new();
-    // The last schema met that is not the first to the byte, and its marks: a
-    // table has few, each in many of its files.
-    let mut other: (&[u8], Vec<Option<i64>>) = (&[], Vec::new());
+    // The last schema met that is not the first to the byte, and what it has
+    // in another way: a table has few, each in many of its files.
+    let mut other: (&[u8], Vec<Option<Own>>) = (&[], Vec::new());
     for (p, &(base, meta)) in parts.iter().enumerate() {
         let name = names[p];
-        let mut marks: &[Option<i64>] = &[];
+        let mut marks: &[Option<Own>] = &[];
         if p > 0 {
             let fm = read_footer(meta, name)?;
             let schema = &meta[fm.schema.clone()];
             if schema != first {
                 if schema != other.0 {
-                    let columns = part_schema(fm)?;
-                    if columns != schema0 {
-                        return Err(schema_difference(&schema0, &columns, names[0], name));
+                    if fm.names != columns0 {
+                        return Err(names_differ(&columns0, &fm.names, names[0], name));
                     }
-                    other = (schema, own_marks((first, names[0]), (schema, name))?);
+                    other = (schema, own_columns((first, names[0]), (schema, name))?);
                 }
                 marks = &other.1;
             }
@@ -1464,7 +1461,7 @@ fn merge_row_group(
     name: &str,
     added: &[(&str, &str)],
     replaced: &[(usize, &str, &str)],
-    marks: &[Option<i64>],
+    marks: &[Option<Own>],
     place: &mut dyn FnMut(&[u8]) -> Result<u64>,
 ) -> Result<()> {
     let rows = if added.is_empty() && replaced.is_empty() {
@@ -1515,17 +1512,19 @@ fn merge_chunk(
     out: &mut Out,
     base: u64,
     name: &str,
-    mark: Option<i64>,
+    mark: Option<Own>,
 ) -> Result<()> {
     out.room(0)?;
     let (mut id, mut last, mut olast) = (0i16, 0i16, 0i16);
     loop {
         let ty = t.field(&mut id, &mut last)?;
         if ty == T_STOP {
-            if let Some(mark) = mark {
-                out.room(0)?;
-                out.field(CHUNK_MARK, &mut olast, T_I64);
-                out.zigzag(mark);
+            if let Some(own) = mark {
+                let mark = own.mark();
+                out.room(mark.len())?;
+                out.field(CHUNK_MARK, &mut olast, T_BINARY);
+                out.varint(mark.len() as u64);
+                out.b.extend_from_slice(&mark);
             }
             out.b.push(T_STOP);
             return Ok(());
@@ -1559,59 +1558,30 @@ fn merge_chunk(
     }
 }
 
-/// What tells two parts' schemas apart, as an error naming both files.
-fn schema_difference(
-    a: &[(String, bool, usize, i64)],
-    b: &[(String, bool, usize, i64)],
-    a_name: &str,
-    b_name: &str,
-) -> Error {
-    type Part = [(String, bool, usize, i64)];
-    fn names(part: &Part) -> impl Iterator<Item = &str> {
-        part.iter().map(|c| c.0.as_str())
-    }
-    let what = if !names(a).eq(names(b)) {
-        // Looked up, not searched for: two parts of a hundred thousand
-        // columns can have no name in common.
-        let only = |x: &Part, y: &Part| {
-            let y = alloc::set_of(names(y), alloc::COLUMN_LOOKUP)?;
-            Ok(crate::columns::first_names(
-                names(x).filter(|n| !y.contains(n)),
-            ))
-        };
-        let (missing, extra) = match (only(a, b), only(b, a)) {
-            (Ok(missing), Ok(extra)) => (missing, extra),
-            (Err(e), _) | (_, Err(e)) => return e,
-        };
-        match (missing.is_empty(), extra.is_empty()) {
-            (true, true) => "the same columns in a different order".to_string(),
-            (false, true) => format!("no {missing}"),
-            (true, false) => format!("{extra} as well"),
-            (false, false) => format!("{extra} instead of {missing}"),
-        }
-    } else {
-        let (x, y) = a
-            .iter()
-            .zip(b)
-            .find(|(x, y)| x != y)
-            .expect("schemas differ");
-        if x.1 != y.1 {
-            format!(
-                "{} {} where {a_name} has it {}",
-                crate::columns::shown_name(&x.0, false),
-                if y.1 { "nullable" } else { "required" },
-                if x.1 { "nullable" } else { "required" }
-            )
-        } else {
-            format!(
-                "{} stored as another type",
-                crate::columns::shown_name(&x.0, false)
-            )
-        }
+/// What tells the names of two parts' columns apart, as an error naming both
+/// files.
+fn names_differ(a: &[String], b: &[String], a_name: &str, b_name: &str) -> Error {
+    // Looked up, not searched for: two parts of a hundred thousand columns can
+    // have no name in common.
+    let only = |x: &[String], y: &[String]| {
+        let y = alloc::set_of(y.iter().map(String::as_str), alloc::COLUMN_LOOKUP)?;
+        Ok(crate::columns::first_names(
+            (x.iter().map(String::as_str)).filter(|n| !y.contains(n)),
+        ))
+    };
+    let (missing, extra) = match (only(a, b), only(b, a)) {
+        (Ok(missing), Ok(extra)) => (missing, extra),
+        (Err(e), _) | (_, Err(e)) => return e,
+    };
+    let what = match (missing.is_empty(), extra.is_empty()) {
+        (true, true) => "the same columns in a different order".to_string(),
+        (false, true) => format!("no {missing}"),
+        (true, false) => format!("{extra} as well"),
+        (false, false) => format!("{extra} instead of {missing}"),
     };
     Error::new(format!(
         "{b_name} has {what}; the files of one side are read as one table and must have the \
-         columns of the first ({a_name}), in its order and of its types"
+         columns of the first ({a_name}), in its order"
     ))
 }
 
@@ -1851,13 +1821,13 @@ fn prefixed_levels<'a>(h: &PageHead, body: &'a [u8], path: &str) -> Result<&'a [
 /// which reads row by row. Polars writes zstd unless told otherwise, so a 2M-row
 /// pair of its files took 1.14 s at two threads, and 0.39 s once read here --
 /// what the same pair written with snappy takes.
-fn codec_of(id: i64, path: &str) -> Result<Codec> {
-    match i32::try_from(id).ok().map(Codec::from_id) {
-        Some(Ok(codec)) => Ok(codec),
+fn codec_of(id: i32, path: &str) -> Result<Codec> {
+    match Codec::from_id(id) {
+        Ok(codec) => Ok(codec),
         _ => unsupported(
             &format!(
                 "compression with {} is not read here",
-                crate::engine::turbo::codec::unread_name(id)
+                crate::engine::turbo::codec::unread_name(id.into())
             ),
             path,
         ),
@@ -2772,7 +2742,6 @@ fn byte_run<A: Arena>(
     owned: &mut A,
     path: &str,
 ) -> Result<Option<ByteRun>> {
-    let optional = fm.optional[which];
     let slices = |page: &[u8], base, count, out: &mut Vec<Slice>| match fm.type_length[which] {
         0 => plain_slices(page, base, count, out, path),
         length => fixed_slices(page, base, count, length, out, path),
@@ -2824,6 +2793,7 @@ fn byte_run<A: Arena>(
         if !sliced(fm, which, c.ty) {
             return fail("a parquet column changes type between row groups", path);
         }
+        let optional = c.optional.unwrap_or(fm.optional[which]);
         let chunk_codec = codec_of(c.codec, path)?;
         let mut at = if c.dictionary_page_offset > 0 {
             c.dictionary_page_offset as usize
@@ -3317,7 +3287,6 @@ fn words_run(
     whole: bool,
     path: &str,
 ) -> Result<Option<(usize, Vec<u64>)>> {
-    let optional = fm.optional[which];
     let rows = out.len();
     let mut len = 0usize;
     let mut nulls: Vec<u64> = Vec::new();
@@ -3334,6 +3303,7 @@ fn words_run(
         if c.ty != ty {
             return fail("a parquet column changes type between row groups", path);
         }
+        let optional = c.optional.unwrap_or(fm.optional[which]);
         let chunk_codec = codec_of(c.codec, path)?;
         dict.clear();
         let mut at = if c.dictionary_page_offset > 0 {
@@ -3629,7 +3599,7 @@ fn nested_leaves(
 
 /// A column chunk as the nested reader needs it: codec, values, dictionary
 /// offset, data offset, stored size.
-type NestedChunk = (i64, i64, i64, i64, i64);
+type NestedChunk = (i32, i64, i64, i64, i64);
 
 /// What a refused list of the checkpoint reader's says it was for.
 const CHECKPOINT: &str = "a column of a Delta checkpoint";
@@ -4516,6 +4486,38 @@ mod tests {
                 for ways in [1, 3] {
                     let got = read_column(&data, &small, which, &name, ways).unwrap();
                     assert_eq!(cells(&data, &got), want, "{what} undersold, {ways} ways");
+                }
+            }
+        }
+    }
+
+    /// A column that is required in one file and nullable in the next has the
+    /// nulls of each file, in one pass and in runs.
+    #[test]
+    fn a_column_is_nullable_where_its_own_file_says_so() {
+        let all = fixtures();
+        let file = |n: &usize| {
+            let end = format!("stores_{n}.parquet");
+            let found = all.iter().find(|(name, _)| name.ends_with(&end)).unwrap();
+            (found.0.as_str(), found.1.as_slice())
+        };
+        for order in [[1, 2, 3], [3, 2, 1], [2, 1, 3]] {
+            let files: Vec<(&str, &[u8])> = order.iter().map(file).collect();
+            let data = joined_file(&files);
+            let fm = read_file_meta(&data, "joined").unwrap();
+            for name in ["i", "there", "name"] {
+                let which = fm.names.iter().position(|n| n == name).unwrap();
+                let want: Vec<_> = (files.iter())
+                    .flat_map(|(file, part)| {
+                        let meta = read_file_meta(part, file).unwrap();
+                        cells(part, &read_column(part, &meta, which, file, 1).unwrap())
+                    })
+                    .collect();
+                assert_eq!(want.len(), 12);
+                assert_eq!(want.contains(&None), name != "i", "{name}");
+                for ways in [1, 3] {
+                    let got = read_column(&data, &fm, which, "joined", ways).unwrap();
+                    assert_eq!(cells(&data, &got), want, "{order:?} {name}, {ways} ways");
                 }
             }
         }
