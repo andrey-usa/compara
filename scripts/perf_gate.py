@@ -4,6 +4,7 @@
     perf_gate.py --head BIN [--base BIN] --small A B --large A B
                  [--json A B [--json-spaced A B]]
                  [--parquet A B] [--parquet-plain A B]
+                 [--normalised-args ARGS]
                  [--report A B]... [--export A B]... [--export-memory SIZE]
                  [--output-args ARGS]
                  [--parts DIR_A DIR_B]... [--parts-args ARGS]
@@ -54,6 +55,13 @@ bound. A plain page is decoded value by value where a dictionary page is
 decoded once per distinct value, so a cost a reader adds per value shows on
 the plain pair at several times its share of the dictionary pair, and the
 CSV and NDJSON rows, read by other code, need not show it at all.
+
+With --normalised-args, the --large pair is counted by sortmerge and by turbo,
+the --json pair by turbo and the --parquet pair by auto, each with these
+options after the compare options: `--trim --ignore-case --tolerance 0.001`,
+say. A value is then compared by what the options leave of it, in code the
+other rows never run: up to 0.11.1 each value was made a string for it, and
+such a compare cost 2 to 42 times the plain one with every other row in bounds.
 
 The counts above write nothing: the report and the export are code of
 their own, run after the comparison, and cost more than it does. --report
@@ -157,6 +165,11 @@ SPREAD = {
     "Parquet dictionary pages auto": 0.0001,
     "Parquet plain pages turbo": 0.0006,
     "Parquet plain pages auto": 0.0001,
+    # 15 counts of one tree (2026-12-26), 8 of them at a load of 12.
+    "normalised CSV sortmerge": 0.0001,
+    "normalised CSV turbo": 0.0001,
+    "normalised NDJSON turbo": 0.0005,
+    "normalised Parquet auto": 0.0001,
     "report CSV turbo": 0.0016,
     "report CSV auto": 0.0016,
     "report Parquet turbo": 0.0016,
@@ -354,6 +367,8 @@ def main():
                     help="a Parquet pair with dictionary pages, counted by turbo and by auto")
     ap.add_argument("--parquet-plain", nargs=2, metavar=("A", "B"),
                     help="the --parquet rows written with plain pages")
+    ap.add_argument("--normalised-args", metavar="ARGS",
+                    help="options that normalise a value, as one string: count the pairs above under them too")
     ap.add_argument("--report", nargs=2, action="append", default=[], metavar=("A", "B"),
                     help="a pair counted with -o FILE by turbo and by auto; once per format")
     ap.add_argument("--export", nargs=2, action="append", default=[], metavar=("A", "B"),
@@ -418,6 +433,13 @@ def main():
         for eng in ("turbo", "auto") if files else ():
             row = ask(f"Parquet {kind} pages {eng}", files, [*a.compare_args, "--engine", eng])
             parquet.append(([kind, eng], row))
+    normalised = []
+    if a.normalised_args:
+        more = shlex.split(a.normalised_args)
+        pairs = [("CSV", a.large, engines), ("NDJSON", a.json, ["turbo"]), ("Parquet", a.parquet, ["auto"])]
+        for fmt, files, eng in ((fmt, files, eng) for fmt, files, by in pairs if files for eng in by):
+            row = ask(f"normalised {fmt} {eng}", files, [*a.compare_args, *more, "--engine", eng])
+            normalised.append(([fmt, eng], row))
     out_args = shlex.split(a.output_args) if a.output_args is not None else a.compare_args
     cases = [(out, files, eng, []) for out, pairs in (("report", a.report), ("export", a.export))
              for files in pairs for eng in ("turbo", "auto")]
@@ -471,6 +493,7 @@ def main():
                  *(growth.cells(row, *counts[row], counter) if a.base else [])] for first, row in table]
 
     parquet_rows, output_rows, parts_rows = lines(parquet), lines(outputs), lines(parts)
+    normalised_rows = lines(normalised)
 
     cols = ["engine", "small", "large", "ratio"]
     if a.base:
@@ -504,6 +527,15 @@ def main():
         print("| " + " | ".join(cols) + " |")
         print("|" + "---|" * len(cols))
         for r in parquet_rows:
+            print("| " + " | ".join(r) + " |")
+        print()
+    if normalised_rows:
+        cols = [f"With {a.normalised_args}", "engine", "head"]
+        if a.base:
+            cols += ["base", "change", "bound"]
+        print("| " + " | ".join(cols) + " |")
+        print("|" + "---|" * len(cols))
+        for r in normalised_rows:
             print("| " + " | ".join(r) + " |")
         print()
     if output_rows:

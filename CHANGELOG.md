@@ -6,6 +6,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `--trim`, `--ignore-case` and `--tolerance` cost little beside a plain compare.
+  With all three, 200,000 rows a side of CSV, NDJSON or Parquet take at most about
+  a third more instructions; they took 3 to 42 times as many, each value being made
+  into a string first. Now `auto` and `turbo` compare a value where it lies.
+
+### Fixed
+
+- Bytes that are not UTF-8 are told apart under `--trim`, `--ignore-case` and
+  `--tolerance`. Each was read as the same replacement character, so under
+  `--encoding latin1 --trim`, `Café` and `Cafè` counted as unchanged, and as keys
+  they counted as one key met twice.
+- Under `--ignore-case` a CSV or Parquet cell that holds JSON is read as JSON
+  before its case is dropped. `{"city": "\u00c9vora"}` counted as changed against the
+  same object in an NDJSON file.
+
 ## [0.11.1] - 2026-12-26
 
 ### Changed

@@ -176,7 +176,8 @@ jobs:
   # valgrind (a busy runner moves them by 0.8% at most) on fixed files at two
   # sizes, for each engine, and on 200k rows of NDJSON written compactly and
   # as Python's json.dumps spaces it, and on 200k rows of Parquet written
-  # with dictionary pages and with plain pages, by turbo and by auto; and
+  # with dictionary pages and with plain pages, by turbo and by auto; the
+  # same CSV, NDJSON and Parquet rows under the options that normalise; and
   # what writing takes, by turbo and by auto: an -o report of the 200k CSV
   # and Parquet pairs with every row changed (its sections cut at
   # --max-rows), and an --export-dir of 50k-row CSV and Parquet pairs, the
@@ -277,6 +278,7 @@ jobs:
             --json gate/200k_a.ndjson gate/200k_b.ndjson --json-spaced gate/200ksp_a.ndjson gate/200ksp_b.ndjson
             --parquet gate/200kpq_a.parquet gate/200kpq_b.parquet
             --parquet-plain gate/200kpp_a.parquet gate/200kpp_b.parquet
+            "--normalised-args=--trim --ignore-case --tolerance 0.001"
             --report gate/200k_a.csv gate/200k_b.csv --report gate/200kpq_a.parquet gate/200kpq_b.parquet
             --export gate/50k_a.csv gate/50k_b.csv --export gate/50kpq_a.parquet gate/50kpq_b.parquet
             --export-memory 24M --export-apart gate/50k_a.csv gate/50kap_b.csv

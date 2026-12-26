@@ -38,6 +38,7 @@ pub mod hugepages;
 pub mod keyhash;
 pub(crate) mod least;
 pub mod memory;
+pub(crate) mod normal;
 pub mod options;
 pub mod output;
 pub mod parallel;
