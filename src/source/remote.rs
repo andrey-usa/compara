@@ -2181,9 +2181,14 @@ impl Cap {
     /// files leave ([`super::ledger::Ledger::left_free`]): another program
     /// took the room the cap counted on.
     fn overrun(&self, n: u64) -> Option<String> {
-        let kept = ledger().left_free()?;
         let dir = std::env::temp_dir();
-        let (now, _) = temp_disk()?;
+        // Both under the ledger's lock: a file of this run takes its bytes
+        // from it before they are written, and is gone before it gives them
+        // back. What it wrote between the two was another program's.
+        let (now, kept) = {
+            let ledger = ledger();
+            (temp_disk()?.0, ledger.left_free()?)
+        };
         (now < kept).then(|| {
             format!(
                 "download stopped at {}: TMPDIR {} has {} free, under the {} kept free (other \
@@ -4076,6 +4081,37 @@ mod tests {
         let got = got.unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(got.stored, 20 * M);
         assert_eq!(taken, 25 * M);
+    }
+
+    /// The disk and what this run has written of it are read as of one moment.
+    /// Read one after the other, the 40 MB another input wrote in between were
+    /// another program's, and the download was refused, once in many runs.
+    #[test]
+    fn a_file_written_while_the_disk_is_read_is_the_runs_own() {
+        use super::super::ledger::Claim;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const M: u64 = 1 << 20;
+        let _alone = ONE_DISK.lock().unwrap_or_else(|e| e.into_inner());
+        let holds = |own: u64| *FAKE_DISK.lock().unwrap() = Some((64 * M - own, 64 * M));
+        holds(0);
+        let cap = Cap::now().unwrap();
+        let over = AtomicBool::new(false);
+        let refused = std::thread::scope(|s| {
+            s.spawn(|| {
+                let claim = Claim::new();
+                while !over.load(Ordering::Relaxed) {
+                    claim.take(40 * M, "").unwrap();
+                    holds(40 * M);
+                    holds(0);
+                    claim.give(40 * M);
+                }
+            });
+            let refused = (0..50_000).find_map(|_| cap.overrun(M));
+            over.store(true, Ordering::Relaxed);
+            refused
+        });
+        *FAKE_DISK.lock().unwrap() = None;
+        assert_eq!(refused, None);
     }
 
     /// Bodies of no stated length read at once (A and B) stop within the one
