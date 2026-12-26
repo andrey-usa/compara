@@ -22,6 +22,9 @@ All notable changes to this project are documented here. The format follows
 - Under `--ignore-case` a CSV or Parquet cell that holds JSON is read as JSON
   before its case is dropped. `{"city": "\u00c9vora"}` counted as changed against the
   same object in an NDJSON file.
+- A download is no longer stopped now and then because "other writers are filling"
+  a nearly full temporary directory when the writer was the run itself, reading its
+  other input.
 
 ## [0.11.1] - 2026-12-26
 
