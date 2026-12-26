@@ -13,8 +13,10 @@ All notable changes to this project are documented here. The format follows
   null, a wider number, a time as INT96, text, no value yet, or required in one
   file and nullable in the next. Such a side was refused, a column being
   "stored as another type". Each file is read by its own types, and no value is
-  rounded to another file's. The files still need the same columns, in the same
-  order.
+  rounded to another file's.
+- The Parquet files of one side may have their columns in any order, each being
+  matched by its name. A file with another order than the first was refused.
+  CSV files still need one order.
 
 ### Fixed
 

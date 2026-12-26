@@ -615,8 +615,8 @@ fn two_sides_of_unlike_files_each_go_by_their_own() {
 /// The files of one side may store a column in other types: whole numbers that
 /// became floats with their first null, a wider number, a column with no value
 /// yet, a time as INT96, text. Each is read by its own; the later one was
-/// refused, "stored as another type". Only the names of the columns and their
-/// order have to agree.
+/// refused, "stored as another type". Only the names of the columns have to
+/// agree, not their order either.
 #[test]
 fn files_of_one_side_may_store_a_column_in_other_types() {
     let d = scratch("stores");
@@ -694,6 +694,28 @@ fn files_of_one_side_may_store_a_column_in_other_types() {
         }
         (side, text)
     });
+    // With its columns in the opposite order too, a file's types are still its
+    // own, be it the first of the side or a later one.
+    for order in [["1", "2_turned", "3"], ["3_turned", "1", "2_turned"]] {
+        let files = order.map(|n| format!("stores_{n}.parquet"));
+        let side = parts(
+            d.0.join(order.concat()),
+            &files.each_ref().map(String::as_str),
+        );
+        let rows = order.map(|n| n[..1].parse().unwrap());
+        let text = flat(&format!("{}.csv", order.concat()), &rows, "part", &as_is);
+        for (engine, threads) in ways {
+            for column in &columns {
+                let key = format!("part,i,{column}");
+                let key = if *column == "i" { "part,i" } else { &key };
+                same(
+                    &side,
+                    &text,
+                    &["--engine", engine, "--threads", threads, "-k", key],
+                );
+            }
+        }
+    }
     // Required in one file and nullable in the next is one type: the columnar
     // path reads it, and sees the nulls of each file. Every pair of orders, by
     // it and by `turbo` and as text.
@@ -884,12 +906,87 @@ fn parts_that_are_not_one_table_are_refused_by_name() {
     assert_eq!(got.0, 2, "{}", got.1);
     let says = "2.parquet: this Parquet file repeats v;";
     assert!(got.1.contains(says), "{}", got.1);
-    pq("order/1.parquet", &["id", "v"], &[&["1", "a"]]);
-    pq("order/2.parquet", &["v", "id"], &[&["b", "2"]]);
-    let got = compare(&d.0.join("order").to_string_lossy(), &one, &["-k", "id"]);
-    assert_eq!(got.0, 2, "{}", got.1);
-    let says = "has the same columns in a different order;";
-    assert!(got.1.contains(says), "{}", got.1);
+    // Of two columns of one name, no name says which is which.
+    for (dir, names) in [("twice", ["v", "id", "v"]), ("once", ["id", "v", "x"])] {
+        let names = if dir == "once" { &names[..2] } else { &names };
+        pq(
+            &format!("{dir}/1.parquet"),
+            &["id", "v", "v"],
+            &[&["1", "a", "b"]],
+        );
+        pq(
+            &format!("{dir}/2.parquet"),
+            names,
+            &[&vec!["2"; names.len()]],
+        );
+        let got = compare(&d.0.join(dir).to_string_lossy(), &one, &["-k", "id"]);
+        assert_eq!(got.0, 2, "{dir}: {}", got.1);
+        let says = "2.parquet has its columns in another way, several of them called v;";
+        assert!(got.1.contains(says), "{dir}: {}", got.1);
+    }
+}
+
+/// The Parquet files of a side may have their columns in any order: each is
+/// matched by its name, as DuckDB, Polars and pyarrow match it. They were
+/// refused. A column that the path has too is the path's, wherever a file has
+/// it, and one of another type in each file is read by that file's.
+#[test]
+fn parquet_files_with_their_columns_in_another_order_are_one_table() {
+    let d = scratch("orders");
+    let names = ["id", "v", "day", "w"];
+    let mut flat = String::from("day,id,v,w\n");
+    for (part, order) in [
+        [0, 1, 2, 3],
+        [3, 1, 0, 2],
+        [2, 3, 1, 0],
+        [0, 1, 2, 3],
+        [3, 1, 0, 2],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = d.0.join(format!("a/day={part}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let columns: Vec<&str> = order.iter().map(|&c| names[c]).collect();
+        // Several row groups a file.
+        let mut out =
+            Writer::create(&dir.join("0.parquet"), &columns, Compression::Zstd, 7).unwrap();
+        for row in 0..20 {
+            let id = part * 100 + row;
+            let cells = [
+                id.to_string(),
+                format!("v{id}"),
+                "own".into(),
+                format!("w{row}"),
+            ];
+            out.write_row(order.iter().map(|&c| cells[c].as_str()))
+                .unwrap();
+            flat.push_str(&format!("{part},{id},v{id},w{row}\n"));
+        }
+        out.finish().unwrap();
+    }
+    let (a, b) = (d.0.join("a"), d.0.join("b.csv"));
+    std::fs::write(&b, &flat).unwrap();
+    let (a, b) = (a.to_string_lossy(), b.to_string_lossy());
+    for engine in ["auto", "turbo"] {
+        for key in ["id", "day,id", "w,day"] {
+            let got = compare(&a, &b, &["-k", key, "--engine", engine]);
+            assert_eq!(got.0, 0, "{engine}, {key}: {}", got.1);
+            assert!(
+                got.2.contains("\"matched\":100"),
+                "{engine}, {key}: {}",
+                got.2
+            );
+        }
+        // Against files of one order, which the columnar path reads too.
+        let got = compare(
+            &a,
+            &format!("{a}/day=0"),
+            &["-k", "id", "-i", "day", "--engine", engine],
+        );
+        assert!(got.2.contains("\"matched\":20"), "{engine}: {}", got.2);
+        assert!(got.2.contains("\"changed\":0"), "{engine}: {}", got.2);
+    }
 }
 
 /// A pretty-printed JSON part (`jq .`) puts an object inside an array on a

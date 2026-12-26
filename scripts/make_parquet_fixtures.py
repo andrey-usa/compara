@@ -523,10 +523,12 @@ def main(argv):
         schema = pa.schema([pa.field(name, kind, name not in required[file])
                             for name, (kind, _) in columns.items()])
         arrays = [pa.array(values, kind) for kind, values in columns.values()]
-        write(f"stores_{file + 1}.parquet", pa.Table.from_arrays(arrays, schema=schema),
-              row_group_size=3, use_dictionary=file < 2, store_decimal_as_integer=True,
-              compression="none" if file else "snappy", use_deprecated_int96_timestamps=file == 0,
-              data_page_version="2.0" if file == 1 else "1.0")
+        table = pa.Table.from_arrays(arrays, schema=schema)
+        for name, columns_in_order in (("", table), ("_turned", table.select(schema.names[::-1]))):
+            write(f"stores_{file + 1}{name}.parquet", columns_in_order,
+                  row_group_size=3, use_dictionary=file < 2, store_decimal_as_integer=True,
+                  compression="none" if file else "snappy", use_deprecated_int96_timestamps=file == 0,
+                  data_page_version="2.0" if file == 1 else "1.0")
         for name, (_, values) in columns.items():
             text[name] += [None if v is None else str(v).lower() if v in (True, False)
                            and stores[name][file][0] == pa.bool_() else said(v) for v in values]

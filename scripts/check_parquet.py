@@ -3,12 +3,13 @@
 
     check_parquet.py --compara BIN [--cases 6000] [--seed 1] [--jobs N] [--keep DIR]
 
-Each case is a side of one to four Parquet files, where each file may store a
-column in a type of its own, against a second side: a CSV or JSON file, a
-directory of CSV files, or Parquet files again. compara compares them twice,
-with options and an engine drawn by chance, and every number and row it gives
-is held to what `expected` works out from the values written: the counts, the
-columns' numbers, and each cell of changed.csv, added.csv and removed.csv.
+Each case is a side of one to four Parquet files, where each file has the
+columns in an order of its own and may store one in a type of its own, against
+a second side: a CSV or JSON file, a directory of CSV files, or Parquet files
+again. compara compares them twice, with options and an engine drawn by chance,
+and every number and row it gives is held to what `expected` works out from the
+values written: the counts, the columns' numbers, and each cell of changed.csv,
+added.csv and removed.csv.
 
 The rules are those of docs/concepts/equal.md. They are written here from that
 page and not from the engines, in other terms (`Fraction`, a regular
@@ -388,7 +389,11 @@ def parquet_side(rng, folder, keys, names, kinds, like):
                 row.append((None, None) if rng.random() < missing[i] else again or rng.choice(HOLDS[id(kind)]))
             rows.append([key_kind.store(key)[0], *(stored for stored, _ in row)])
             cells.append([text for _, text in row])
-        held, met = write_parquet(rng, f"{folder}/{part}.parquet", ["id", *names], [key_kind, *own], rows, int96)
+        # A file has the columns in an order of its own; they go by their names.
+        order = rng.sample(range(len(names) + 1), len(names) + 1)
+        mixed = [[row[i] for i in order] for row in (["id", *names], [key_kind, *own], *rows)]
+        held, met = write_parquet(rng, f"{folder}/{part}.parquet", mixed[0], mixed[1], mixed[2:], int96)
+        held = [held[order.index(i)] for i in range(len(order))]
         encoded |= met
         for key, texts in zip(mine, cells):
             side[key] = [Cell(kind.rule, text, h) for kind, text, h in zip(own, texts, held[1:])]
