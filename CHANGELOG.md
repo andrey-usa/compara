@@ -15,6 +15,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- In a folder of CSV files partitioned by name, such as `date=2026-10-01/`, every row
+  has its partition's values. A row with fewer fields than the header had them in
+  the first column it lacked, one that ended in a separator had none, and neither
+  had any row between two quotes in the middle of values, as in `5" nail`. A file
+  that begins with a byte order mark and whose first column is the partition's no
+  longer gets that column twice.
 - Bytes that are not UTF-8 are told apart under `--trim`, `--ignore-case` and
   `--tolerance`. Each was read as the same replacement character, so under
   `--encoding latin1 --trim`, `Café` and `Cafè` counted as unchanged, and as keys

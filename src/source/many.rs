@@ -35,6 +35,7 @@ use std::sync::Arc;
 use super::ledger::{Claim, write_failed};
 use super::{Expanded, GzipAgain, Temp, human, read_up_to, refusal_or, temp_file};
 use crate::buffered::Buffered;
+use crate::engine::turbo::{Scan, Wide};
 use crate::error::{Error, Result};
 
 /// Whether `s` holds a glob character.
@@ -1038,13 +1039,12 @@ pub(crate) fn line_of(data: &[u8], at: usize) -> usize {
 /// closed.
 fn quote_open(bytes: &[u8]) -> bool {
     // The parity of a count is the parity of the XOR of the blocks' masks.
-    let (blocks, rest) = bytes.as_chunks::<SPAN_BLOCK>();
-    let mut folded = 0u64;
-    for block in blocks {
-        folded ^= block_masks(block, b'"', b'"').0;
-    }
+    let (blocks, rest) = bytes.as_chunks::<QUOTE_BLOCK>();
+    let mut folded = blocks.iter().fold(0, |x, block| x ^ block_quotes(block));
     if !rest.is_empty() {
-        folded ^= last_block_masks(bytes, rest.len(), b'"', b'"').0;
+        let mut block = [0u8; QUOTE_BLOCK];
+        block[..rest.len()].copy_from_slice(rest);
+        folded ^= block_quotes(&block);
     }
     folded.count_ones() % 2 == 1
 }
@@ -1485,8 +1485,11 @@ impl Combined {
         let mut line = Vec::with_capacity(4096);
         let base = self.tail.end();
         let mut first = true;
-        let mut quoted = false;
+        let mut quotes = Quotes::default();
         let mut delimiter = b',';
+        // CSV: how many fields the part's own header has, and of the row being
+        // copied how many have ended and whether it has got its values.
+        let (mut width, mut ended, mut given) = (0, 0, false);
         let mut json = false;
         // CSV: the partition columns the header lacks, appended to each row,
         // and those it has, by their place in it, replaced in each row.
@@ -1546,13 +1549,20 @@ impl Combined {
             let ending: &[u8] = if ending.is_empty() { b"\n" } else { ending };
             if first {
                 first = false;
-                let text = lossy(body, &what)?;
-                let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+                // A byte-order mark is no part of the first column's name:
+                // left on it, a partition column that stood first was not
+                // found there and was given a second time.
+                let bare = body
+                    .strip_prefix(b"\xEF\xBB\xBF".as_slice())
+                    .unwrap_or(body);
+                let text = lossy(bare, &what)?;
+                let trimmed = text.trim_start();
                 json = trimmed.starts_with('{');
                 if !json {
                     delimiter = crate::columns::detect_delimiter(&text);
                     let fields = format!("the fields of the header of {name}");
                     field_spans(text.as_bytes(), delimiter, &mut spans, &fields)?;
+                    width = spans.len();
                     let mut header: Vec<&str> = crate::alloc::sized(spans.len(), &fields)?;
                     header.extend(
                         spans
@@ -1596,31 +1606,54 @@ impl Combined {
                 put(ending)?;
                 continue;
             }
-            quoted ^= quote_open(body);
+            let was_open = quotes;
+            let more = quotes.fields_ended(body, delimiter);
             // A row ends where a line ends outside quotes; a blank line is
             // not a row and gets nothing.
-            let row_ends = !quoted && !body.is_empty() && body != b"\r";
-            if replace.is_empty() {
-                put(body)?;
-            } else if quoted {
-                // The record goes on past this line.
+            let row_ends = !quotes.open() && !body.is_empty() && body != b"\r";
+            if !replace.is_empty() {
+                // A record can go on past this line.
                 crate::alloc::room(&mut record, body.len() + ending.len(), &what)?;
                 record.extend_from_slice(body);
-                record.extend_from_slice(ending);
-                continue;
-            } else {
-                crate::alloc::room(&mut record, body.len(), &what)?;
-                record.extend_from_slice(body);
+                if quotes.open() {
+                    record.extend_from_slice(ending);
+                    continue;
+                }
                 if row_ends {
                     field_spans(&record, delimiter, &mut spans, &fields)?;
-                    put_replaced(&mut put, &record, &spans, delimiter, &replace, values)?;
+                    let row = Row {
+                        record: &record,
+                        spans: &spans,
+                        width,
+                        delimiter,
+                    };
+                    row.put_with(&mut put, &replace, values, &appended)?;
                 } else {
                     put(&record)?;
                 }
                 record.clear();
+                put(ending)?;
+                continue;
             }
-            if row_ends && !appended.is_empty() {
+            // The values stand after the header's last field: at the end of a
+            // row as long as the header, which most are.
+            let mut from = 0;
+            if !given && ended + more >= width {
+                from = was_open.end_of_field(body, delimiter, width - ended);
+                put(&body[..from])?;
                 put(&appended)?;
+                given = true;
+            }
+            put(&body[from..])?;
+            ended += more;
+            if row_ends {
+                if !given {
+                    for _ in ended + 1..width {
+                        put(&[delimiter])?;
+                    }
+                    put(&appended)?;
+                }
+                (ended, given) = (0, false);
             }
             put(ending)?;
         }
@@ -1949,105 +1982,240 @@ fn json_members(names: &[String], values: &[String]) -> Vec<u8> {
     out
 }
 
-/// Where each field of a CSV record starts and ends, its quotes kept: a
-/// delimiter inside quotes is text.
+/// Which bytes of a CSV row are inside quotes, a line of it after the other,
+/// as the readers have it: a quote opens a quoted field only where a field
+/// starts, and anywhere else is content, as in `5" nail`. Taken for one that
+/// opens, it took every row up to the next one like it as its own, and they
+/// got no partition values.
 ///
-/// Every quote turns quoting on or off, so whether a byte is inside quotes
-/// is the parity of the quotes up to it. A block of 64 bytes becomes two
-/// masks, a bit a byte, of its quotes and its delimiters; the prefix XOR of
-/// the quotes' mask, flipped when a quote was left open by the blocks
-/// before, sets the bits inside quotes, and the delimiters outside them end
-/// the fields. A loop over the bytes, branching on each one, took about
-/// 2,900 instructions a row of 184 bytes and 20 fields; this takes about
-/// 670, most of them the fields' spans pushed.
+/// Whether a byte is inside quotes is the parity of the quotes up to it, while
+/// none of them is content: a register of the line becomes two masks, a bit a
+/// byte, of its quotes and its delimiters, and the prefix XOR of the first
+/// sets the bits inside. A line with a quote that is content is walked a byte
+/// at a time, and so is every line on a CPU without those registers.
+///
+/// The masks are the reader's own ([`Scan`]). Written as a loop over the bytes
+/// for the compiler to find the vector compares, one mask of a block was 23
+/// instructions, and two of the same block 823.
+#[derive(Clone, Copy, Default)]
+struct Quotes {
+    /// All ones while a quoted field is open.
+    inside: u64,
+}
+
+impl Quotes {
+    fn open(&self) -> bool {
+        self.inside != 0
+    }
+
+    /// How many fields end in `line`, at a delimiter.
+    #[inline]
+    fn fields_ended(&mut self, line: &[u8], delimiter: u8) -> usize {
+        if let Some(w) = Wide::detect() {
+            let mut quotes = *self;
+            // Safety: `w` proves the CPU has AVX2, or NEON on aarch64.
+            if let Some(ended) = unsafe { quotes.fields_ended_wide(w, line, delimiter) } {
+                *self = quotes;
+                return ended;
+            }
+        }
+        let mut ended = 0;
+        self.by_bytes(line, delimiter, |_| ended += 1);
+        ended
+    }
+
+    /// [`Quotes::fields_ended`], compiled for AVX2 in a baseline x86-64 build,
+    /// and for NEON on aarch64; `None` where a quote is content.
+    ///
+    /// # Safety
+    /// Holding a `Wide` is the proof the CPU has AVX2, or NEON on aarch64; nothing else is required.
+    #[cfg_attr(
+        all(target_arch = "x86_64", not(target_feature = "avx2")),
+        target_feature(enable = "avx2,popcnt,bmi1")
+    )]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+    // Safety: `w: Wide` proves the CPU has AVX2, BMI1 and POPCNT on x86-64, or NEON on aarch64, which this fn's `target_feature`
+    // enables; the body is the safe `by_registers`, so the feature is the only requirement.
+    unsafe fn fields_ended_wide(&mut self, w: Wide, line: &[u8], delimiter: u8) -> Option<usize> {
+        let mut ended = 0;
+        self.by_registers(w, line, delimiter, |_, ends| {
+            ended += ends.count_ones() as usize;
+        })
+        .then_some(ended)
+    }
+
+    /// Where in `line` its `n`th field ends, at a delimiter.
+    fn end_of_field(mut self, line: &[u8], delimiter: u8, n: usize) -> usize {
+        let (mut ended, mut end) = (0, line.len());
+        self.by_bytes(line, delimiter, |at| {
+            ended += 1;
+            if ended == n {
+                end = at;
+            }
+        });
+        end
+    }
+
+    /// Gives `each` a mask of the delimiters that end a field, for each
+    /// register of `line` with where it starts; `false` where a quote is
+    /// content, and then what `each` was given is wrong.
+    #[inline(always)]
+    fn by_registers<S: Scan>(
+        &mut self,
+        scan: S,
+        line: &[u8],
+        delimiter: u8,
+        mut each: impl FnMut(usize, u64),
+    ) -> bool {
+        let mut step = |at: usize, len: usize, quotes: u64, delimiters: u64| {
+            if quotes | self.inside == 0 {
+                each(at, delimiters);
+                return true;
+            }
+            let inside = prefix_xor(quotes) ^ self.inside;
+            // What a quote may open after: a delimiter, a quote that closed,
+            // which makes the two a doubled one, or the start of a row.
+            let before_field = (delimiters | quotes) & !inside;
+            let opens =
+                self.inside == 0 && (at == 0 || line[at - 1] == delimiter || line[at - 1] == b'"');
+            if quotes & inside & !((before_field << 1) | u64::from(opens)) != 0 {
+                return false;
+            }
+            // A quote is never a delimiter, as the byte walk has it.
+            each(at, delimiters & !quotes & !inside);
+            self.inside = 0u64.wrapping_sub((inside >> (len - 1)) & 1);
+            true
+        };
+        let mut at = 0;
+        while line.len() - at >= S::STEP {
+            let quotes = scan.hits(line, at, b'"', b'"');
+            let delimiters = scan.hits(line, at, delimiter, delimiter);
+            if !step(at, S::STEP, quotes, delimiters) {
+                return false;
+            }
+            at += S::STEP;
+        }
+        let left = line.len() - at;
+        if left == 0 {
+            return true;
+        }
+        // The last bytes, in the last register of the line with the bits of
+        // those before them shifted out, or alone in one of zeros.
+        let mut short = [0u8; 64];
+        let (bytes, from, seen) = if at > 0 {
+            (line, line.len() - S::STEP, S::STEP - left)
+        } else {
+            short[..left].copy_from_slice(line);
+            (&short[..], 0, 0)
+        };
+        let valid = (1u64 << left) - 1;
+        let quotes = (scan.hits(bytes, from, b'"', b'"') >> seen) & valid;
+        let delimiters = (scan.hits(bytes, from, delimiter, delimiter) >> seen) & valid;
+        step(at, left, quotes, delimiters)
+    }
+
+    /// The same a byte at a time: the rule itself.
+    fn by_bytes(&mut self, line: &[u8], delimiter: u8, mut each: impl FnMut(usize)) {
+        let (mut inside, mut opens) = (self.open(), !self.open());
+        let mut at = 0;
+        while at < line.len() {
+            let byte = line[at];
+            if inside {
+                if byte == b'"' {
+                    // A doubled quote is one of the value's.
+                    inside = line.get(at + 1) == Some(&b'"');
+                    at += usize::from(inside);
+                }
+            } else if byte == b'"' {
+                inside = opens;
+                opens = false;
+            } else {
+                opens = byte == delimiter;
+                if opens {
+                    each(at);
+                }
+            }
+            at += 1;
+        }
+        self.inside = if inside { u64::MAX } else { 0 };
+    }
+}
+
+/// Where each field of a CSV record starts and ends, its quotes read as
+/// [`Quotes`] reads them.
 fn field_spans(
     record: &[u8],
     delimiter: u8,
     spans: &mut Vec<(usize, usize)>,
     what: &str,
 ) -> Result<()> {
+    let fields = Quotes::default().fields_ended(record, delimiter) + 1;
     spans.clear();
-    // All ones while a quote opened in an earlier block is open.
-    let mut open = 0u64;
+    crate::alloc::room(spans, fields, what)?;
+    // Safety: `w` proves the CPU has AVX2, or NEON on aarch64.
+    if !Wide::detect().is_some_and(|w| unsafe { spans_wide(w, record, delimiter, spans) }) {
+        spans.clear();
+        let mut from = 0;
+        Quotes::default().by_bytes(record, delimiter, |end| {
+            spans.push((from, end));
+            from = end + 1;
+        });
+    }
+    let from = spans.last().map_or(0, |&(_, end)| end + 1);
+    spans.push((from, record.len()));
+    Ok(())
+}
+
+/// The spans of the fields that end at a delimiter, for [`field_spans`];
+/// `false` where a quote is content, and then they are wrong.
+///
+/// # Safety
+/// Holding a `Wide` is the proof the CPU has AVX2, or NEON on aarch64; nothing else is required.
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "avx2")),
+    target_feature(enable = "avx2,popcnt,bmi1")
+)]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+// Safety: `w: Wide` proves the CPU has AVX2, BMI1 and POPCNT on x86-64, or NEON on aarch64, which this fn's `target_feature`
+// enables; the body is the safe `by_registers`, so the feature is the only requirement.
+unsafe fn spans_wide(
+    w: Wide,
+    record: &[u8],
+    delimiter: u8,
+    spans: &mut Vec<(usize, usize)>,
+) -> bool {
+    // Room was made for the fields the record has; one with a quote that is
+    // content can seem to have more before that quote is met.
+    let room = spans.capacity();
     let mut from = 0;
-    let mut block_spans = |at: usize, (quotes, delimiters): (u64, u64)| {
-        let inside = prefix_xor(quotes) ^ open;
-        open = 0u64.wrapping_sub(inside >> (SPAN_BLOCK - 1));
-        // A quote is never a delimiter, as the byte loop had it.
-        let mut ends = delimiters & !quotes & !inside;
-        if ends != 0 && spans.capacity() - spans.len() < SPAN_BLOCK {
-            crate::alloc::room(spans, SPAN_BLOCK, what)?;
-        }
-        while ends != 0 {
+    Quotes::default().by_registers(w, record, delimiter, |at, mut ends| {
+        while ends != 0 && spans.len() < room {
             let end = at + ends.trailing_zeros() as usize;
             spans.push((from, end));
             from = end + 1;
             ends &= ends - 1;
         }
-        Ok::<(), Error>(())
+    })
+}
+
+/// The bytes [`quote_open`] takes a block at a time.
+const QUOTE_BLOCK: usize = 64;
+
+/// A block's quotes, a bit a byte. The compiler makes this vector compares and
+/// moves of their sign bits on any x86-64 (SSE2) or aarch64 (NEON): written for
+/// 32 bits it finds them, and written for all 64 at once it shifted each byte's
+/// bit into place on its own.
+#[inline(always)]
+fn block_quotes(block: &[u8; QUOTE_BLOCK]) -> u64 {
+    let half = |half: &[u8; 32]| {
+        let mut mask = 0u32;
+        for (i, &byte) in half.iter().enumerate() {
+            mask |= u32::from(byte == b'"') << i;
+        }
+        u64::from(mask)
     };
-    let (blocks, rest) = record.as_chunks::<SPAN_BLOCK>();
-    for (k, block) in blocks.iter().enumerate() {
-        block_spans(k * SPAN_BLOCK, block_masks(block, b'"', delimiter))?;
-    }
-    if !rest.is_empty() {
-        let masks = last_block_masks(record, rest.len(), b'"', delimiter);
-        block_spans(record.len() - rest.len(), masks)?;
-    }
-    crate::alloc::push(spans, (from, record.len()), what)
-}
-
-/// The bytes [`field_spans`] and [`quote_open`] take a block at a time: one
-/// bit of a `u64` a byte.
-const SPAN_BLOCK: usize = 64;
-
-/// [`block_masks`] of the bytes at the end of `bytes` that do not fill a
-/// block, the last `left` (1 to 63). They are read in the last 64 bytes of
-/// `bytes`, with the bits of the bytes before them shifted out, or where
-/// `bytes` are shorter than a block, copied into one filled out with a byte
-/// that is neither `a` nor `b`: no bit is set past the end.
-#[inline(always)]
-fn last_block_masks(bytes: &[u8], left: usize, a: u8, b: u8) -> (u64, u64) {
-    match bytes.last_chunk::<SPAN_BLOCK>() {
-        Some(block) => {
-            let (is_a, is_b) = block_masks(block, a, b);
-            let seen = SPAN_BLOCK - left;
-            (is_a >> seen, is_b >> seen)
-        }
-        None => {
-            let pad = (0..=2).find(|&p| p != a && p != b).unwrap_or(0);
-            let mut block = [pad; SPAN_BLOCK];
-            block[..bytes.len()].copy_from_slice(bytes);
-            block_masks(&block, a, b)
-        }
-    }
-}
-
-/// A block's bytes that are `a`, and those that are `b`, a bit a byte, the
-/// first byte the lowest bit. The compiler makes this vector compares and
-/// moves of their sign bits on any x86-64 (SSE2) or aarch64 (NEON), so no
-/// CPU feature is asked for at run time, and a build for a wider vector
-/// unit uses it.
-#[inline(always)]
-fn block_masks(block: &[u8; SPAN_BLOCK], a: u8, b: u8) -> (u64, u64) {
     let (halves, _) = block.as_chunks::<32>();
-    let (low, high) = (&halves[0], &halves[1]);
-    (
-        u64::from(half_mask(low, a)) | u64::from(half_mask(high, a)) << 32,
-        u64::from(half_mask(low, b)) | u64::from(half_mask(high, b)) << 32,
-    )
-}
-
-/// The bytes of half a block that are `x`, a bit a byte. Written for 32
-/// bits, the compiler finds the vector compares; written for all 64 at
-/// once, it shifted each byte's bit into place on its own.
-#[inline(always)]
-fn half_mask(half: &[u8; 32], x: u8) -> u32 {
-    let mut mask = 0u32;
-    for (i, &byte) in half.iter().enumerate() {
-        mask |= u32::from(byte == x) << i;
-    }
-    mask
+    half(&halves[0]) | half(&halves[1]) << 32
 }
 
 /// Each bit the XOR of itself and every lower bit: set where an odd number
@@ -2084,34 +2252,45 @@ fn lossy<'a>(bytes: &'a [u8], what: &str) -> Result<std::borrow::Cow<'a, str>> {
     ))
 }
 
-/// A CSV record with the fields `replace` places, `(column, partition)`,
-/// holding the partition's value instead; a short record is given empty
-/// fields up to them.
-fn put_replaced(
-    put: &mut dyn FnMut(&[u8]) -> Result<()>,
-    record: &[u8],
-    spans: &[(usize, usize)],
+/// A CSV record of a part, to be written with its partition values.
+struct Row<'a> {
+    record: &'a [u8],
+    /// Its fields, from [`field_spans`].
+    spans: &'a [(usize, usize)],
+    /// How many fields the part's header has.
+    width: usize,
     delimiter: u8,
-    replace: &[(usize, usize)],
-    values: &[String],
-) -> Result<()> {
-    let width = replace
-        .iter()
-        .map(|&(at, _)| at + 1)
-        .max()
-        .unwrap_or(0)
-        .max(spans.len());
-    for column in 0..width {
-        if column > 0 {
-            put(&[delimiter])?;
+}
+
+impl Row<'_> {
+    /// The record with the fields `replace` places, `(column, partition)`,
+    /// holding the partition's value instead, and `appended` after the
+    /// header's last field: a short record is given empty fields up to there.
+    fn put_with(
+        &self,
+        put: &mut dyn FnMut(&[u8]) -> Result<()>,
+        replace: &[(usize, usize)],
+        values: &[String],
+        appended: &[u8],
+    ) -> Result<()> {
+        for column in 0..self.width.max(self.spans.len()) {
+            if column == self.width {
+                put(appended)?;
+            }
+            if column > 0 {
+                put(&[self.delimiter])?;
+            }
+            if let Some(&(_, i)) = replace.iter().find(|&&(at, _)| at == column) {
+                put(&field(&values[i], self.delimiter))?;
+            } else if let Some(&(from, to)) = self.spans.get(column) {
+                put(&self.record[from..to])?;
+            }
         }
-        if let Some(&(_, i)) = replace.iter().find(|&&(at, _)| at == column) {
-            put(&field(&values[i], delimiter))?;
-        } else if let Some(&(from, to)) = spans.get(column) {
-            put(&record[from..to])?;
+        if self.spans.len() <= self.width {
+            put(appended)?;
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// A stream of JSON objects read a line at a time, for where its rows close.
@@ -3103,19 +3282,34 @@ mod tests {
         ));
     }
 
-    /// The byte loop [`field_spans`] replaced, as the reference.
+    /// The fields one after the other, each by the reader's rule, as the
+    /// reference: one that starts with a quote runs past the quote that closes
+    /// it, and any then to its delimiter.
     fn field_spans_bytewise(record: &[u8], delimiter: u8) -> Vec<(usize, usize)> {
-        let (mut spans, mut from, mut quoted) = (Vec::new(), 0, false);
-        for (at, &b) in record.iter().enumerate() {
-            if b == b'"' {
-                quoted = !quoted;
-            } else if b == delimiter && !quoted {
-                spans.push((from, at));
-                from = at + 1;
+        let (mut spans, mut from) = (Vec::new(), 0);
+        loop {
+            let mut at = from;
+            if record.get(at) == Some(&b'"') {
+                at += 1;
+                while at < record.len() {
+                    at += 1;
+                    if record[at - 1] == b'"' {
+                        if record.get(at) != Some(&b'"') {
+                            break;
+                        }
+                        at += 1;
+                    }
+                }
             }
+            while at < record.len() && (record[at] != delimiter || delimiter == b'"') {
+                at += 1;
+            }
+            spans.push((from, at));
+            if at == record.len() {
+                return spans;
+            }
+            from = at + 1;
         }
-        spans.push((from, record.len()));
-        spans
     }
 
     #[test]
@@ -3129,9 +3323,9 @@ mod tests {
         for case in 0..40_000 {
             let delimiter = [b',', b';', b'\t', b'|', b'"', 0][case % 6];
             let len = if case % 7 == 0 {
-                rng.below(4 * SPAN_BLOCK + 2)
+                rng.below(4 * QUOTE_BLOCK + 2)
             } else {
-                rng.below(SPAN_BLOCK + 2) + [0, SPAN_BLOCK - 1, 2 * SPAN_BLOCK - 1][rng.below(3)]
+                rng.below(QUOTE_BLOCK + 2) + [0, QUOTE_BLOCK - 1, 2 * QUOTE_BLOCK - 1][rng.below(3)]
             };
             let alphabet: &[u8] = match case % 5 {
                 0 => b"\"",
@@ -3146,7 +3340,7 @@ mod tests {
                 .collect();
             if case % 11 == 0 && len >= 2 {
                 // A doubled quote across a block's edge.
-                let at = (SPAN_BLOCK - 1).min(len - 2);
+                let at = (QUOTE_BLOCK - 1).min(len - 2);
                 record[at] = b'"';
                 record[at + 1] = b'"';
             }
@@ -3162,6 +3356,100 @@ mod tests {
         }
     }
 
+    /// A part's rows, whatever they hold, keep their fields where they were,
+    /// and the partition values stand after the header's last: read back by the
+    /// `csv` crate, a reader this code has no part in. Rows short and long,
+    /// quotes that open a field and quotes that are content, values with
+    /// delimiters and line ends, and a partition column the part has itself.
+    #[test]
+    fn a_partition_value_stands_in_its_own_column_in_every_row() {
+        let mut rng = Rng(0x9a27_1e55);
+        let cells = [
+            "",
+            "a",
+            "bc d",
+            "5\" nail",
+            "\"x,y\"",
+            "\"two\nlines\"",
+            "\"a \"\"b\"\" c\"",
+            "\"q\"tail",
+            "\"\"",
+            "'",
+            "0123456789012345678901234567890123456789",
+            "\"0123456789012345678901234567890,123456789\n0123456789012345678901,23456789\"",
+        ];
+        let read = |text: &[u8]| -> Vec<Vec<String>> {
+            csv::ReaderBuilder::new()
+                .has_headers(false)
+                .flexible(true)
+                .from_reader(text)
+                .records()
+                .map(|r| r.expect("read").iter().map(str::to_string).collect())
+                .collect()
+        };
+        let dir = std::env::temp_dir().join(format!("compara-stands-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("part");
+        let (mut short, mut long) = (0, 0);
+        for case in 0..3_000 {
+            let width = 1 + rng.below(4);
+            // The part has the second partition column itself in some cases.
+            let own = (case % 3 == 0).then(|| rng.below(width));
+            let mut header: Vec<String> = (0..width).map(|i| format!("c{i}")).collect();
+            if let Some(own) = own {
+                header[own] = "day".to_string();
+            }
+            let end = ["\n", "\r\n"][case % 2];
+            let mut text = header.join(",") + end;
+            for _ in 0..rng.below(12) {
+                let fields = if rng.below(3) > 0 {
+                    width
+                } else {
+                    1 + rng.below(width + 2)
+                };
+                let row: Vec<&str> = (0..fields).map(|_| cells[rng.below(cells.len())]).collect();
+                text += &row.join(",");
+                text += end;
+            }
+            if case % 5 == 0 {
+                text.truncate(text.len() - end.len());
+            }
+            let (mut combined, temp) = Combined::new().unwrap();
+            combined.set_partitions(vec!["region".to_string(), "day".to_string()]);
+            let values = ["e,u".to_string(), "2026-10".to_string()];
+            std::fs::write(&path, &text).unwrap();
+            combined.append_file("part", &path, &values).unwrap();
+            combined.finish().unwrap();
+            let got = read(&std::fs::read(temp.path()).unwrap());
+
+            let mut want = read(text.as_bytes());
+            for (n, row) in want.iter_mut().enumerate() {
+                let [region, day] = if n == 0 {
+                    ["region", "day"]
+                } else {
+                    ["e,u", "2026-10"]
+                };
+                short += usize::from(row.len() < width);
+                long += usize::from(row.len() > width);
+                while row.len() < width {
+                    row.push(String::new());
+                }
+                if let Some(own) = own {
+                    row[own] = day.to_string();
+                } else {
+                    row.insert(width, day.to_string());
+                }
+                row.insert(width, region.to_string());
+            }
+            assert_eq!(got, want, "case {case}: {text:?}");
+        }
+        assert!(
+            short > 1000 && long > 1000,
+            "{short} short rows, {long} long"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_csv_record_has_its_partition_field_replaced() {
         let mut out = Vec::new();
@@ -3172,13 +3460,22 @@ mod tests {
         };
         // `d` is the second field; a quoted field holds the delimiter.
         let mut spans = Vec::new();
-        for (record, replace) in [
-            (b"1,own,\"x,y\"".as_slice(), [(1, 0)].as_slice()),
-            (b"|2", &[(1, 0), (3, 1)]),
+        for (record, width, replace) in [
+            (b"1,own,\"x,y\"".as_slice(), 3, [(1, 0)].as_slice()),
+            (b"|2", 4, &[(1, 0), (3, 1)]),
+            (b"|3,own,z,extra", 3, &[(1, 0)]),
         ] {
             field_spans(record, b',', &mut spans, "a record").expect("room");
-            put_replaced(&mut put, record, &spans, b',', replace, &values).expect("written");
+            let row = Row {
+                record,
+                spans: &spans,
+                width,
+                delimiter: b',',
+            };
+            row.put_with(&mut put, replace, &values, b",new")
+                .expect("written");
         }
-        assert_eq!(out, b"1,2026,\"x,y\"|2,2026,,\"a,b\"");
+        let want = b"1,2026,\"x,y\",new|2,2026,,\"a,b\",new|3,2026,z,new,extra";
+        assert_eq!(out, want);
     }
 }

@@ -50,6 +50,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use field::{ABSENT, Field, MAX_FIELD_LEN, TOO_LONG, count_byte, count_lines, next_of1};
+pub(crate) use field::{Scan, Wide};
 use in_order::{Most, made_in_order};
 use slab::{
     Dialect, Slab, push_checked, same_as_written, same_bytes, text_into_checked, text_of_checked,

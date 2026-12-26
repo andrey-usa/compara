@@ -76,7 +76,7 @@ pub(super) fn is_real(f: Field) -> bool {
 // one-bit-per-byte mask below is unchanged, so no caller changes.
 
 /// The width a scan steps in. Implemented by `Swar` and `Wide` only.
-pub(super) trait Scan: Copy {
+pub(crate) trait Scan: Copy {
     const WIDE: bool;
     /// The bytes one step of this scan covers. `Swar`'s is never read: the
     /// wide loops sit behind `if S::WIDE`, which monomorphizes it away.
@@ -110,13 +110,13 @@ impl Scan for Swar {
 /// instructions: the field is private, and [`Wide::detect`] is the only way to
 /// make one.
 #[derive(Clone, Copy)]
-pub(super) struct Wide(());
+pub(crate) struct Wide(());
 
 impl Wide {
     /// `Some` where this CPU can scan wide. Asked of the CPU once per process
     /// (`std` caches it); every later call is a load and a test.
     #[inline(always)]
-    pub(super) fn detect() -> Option<Wide> {
+    pub(crate) fn detect() -> Option<Wide> {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         return Some(Wide(()));
         #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
