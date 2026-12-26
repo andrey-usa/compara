@@ -17,6 +17,8 @@ All notable changes to this project are documented here. The format follows
 - The Parquet files of one side may have their columns in any order, each being
   matched by its name. A file with another order than the first was refused.
   CSV files still need one order.
+- `compare` says so when no key of A is in B, and that keys match by their text: a
+  time or a decimal in a Parquet key is seldom written the same way in a CSV file.
 
 ### Fixed
 

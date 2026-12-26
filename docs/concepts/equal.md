@@ -46,6 +46,8 @@ An empty value in CSV, `null` in JSON and Parquet, and a name that isn't in a JS
 
 The columns of a Parquet file have types. Its numbers, dates and times compare by value, also with the text of a CSV or JSON file. [Compare files of different kinds](../guides/mixed-formats.md) has examples.
 
+A key is the exception: it matches by its text, whatever the type. [Choose the key](../guides/choose-the-key.md#when-no-key-matches) shows the text of each type.
+
 When both files are Parquet, a column of whole numbers in one can be a column of decimals in the other.
 
 ## JSON

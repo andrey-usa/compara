@@ -53,6 +53,40 @@ exit 3 (--fail-on-dups): duplicate keys, A 1, B 1
 
 To see which keys these are, open the report's "Duplicate keys" tab: [See what changed](see-the-rows.md) shows how to get one.
 
+## When no key matches
+
+Keys match by their text. That holds for a Parquet file too, although its other columns compare [by value](mixed-formats.md#numbers-and-dates). So a time in the key can be the same time in both files and still not match:
+
+```console
+$ compara compare examples/orders_2026-09.csv examples/orders_2026-09.parquet -k order_id,line_no,updated_at
+A 799 rows | B 799 rows | matched 0 (changed 0) | added 797 | removed 797 | duplicate keys A 1, B 1 | engine turbo, 0.002s
+note: no key of A is in B. Keys match by their text: `compara head FILE` shows how a file has them
+```
+
+`head` shows both texts, `2026-09-01 10:00` and `2026-09-01T10:00:00`:
+
+```console
+$ compara head examples/orders_2026-09.csv -n 1
+order_id  line_no  sku     qty  unit_price  status   ship_date   region  updated_at        carrier
+--------  -------  ------  ---  ----------  -------  ----------  ------  ----------------  -------
+SO-00001  1        SKU109  13   197.03      shipped  2026-08-27  APAC    2026-09-01 10:00  UPS
+$ compara head examples/orders_2026-09.parquet -n 1
+order_id  line_no  sku     qty  unit_price  status   ship_date   region  updated_at           carrier
+--------  -------  ------  ---  ----------  -------  ----------  ------  -------------------  -------
+SO-00001  1        SKU109  13   197.03      shipped  2026-08-27  APAC    2026-09-01T10:00:00  UPS
+```
+
+Write the other file's keys the way the Parquet file has them:
+
+| In Parquet | Its text in a key |
+|---|---|
+| A date | `2026-09-01` |
+| A time without a time zone | `2026-09-01T10:00:00`, and `2026-09-01T10:00:00.25` with a fraction |
+| A time with a time zone | `2026-09-01T10:00:00Z`, always in UTC |
+| A decimal with two places | `31.40`, `1000.00` |
+| A floating-point number | `31.4`, `1000` |
+| A whole number | `1000` |
+
 ## When the name is wrong
 
 compara lists the columns that are there:

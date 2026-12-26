@@ -22,6 +22,8 @@ A Parquet file knows which columns are numbers and dates. These compare by value
 | The time 10:00 on that day | `2026-09-01 10:00:00`, `2026-09-01T10:00:00Z` | `2026-09-01 10:00` |
 | The value true | `true` | `TRUE`, `1` |
 
+A key matches by its text, not by its value. [When no key matches](choose-the-key.md#when-no-key-matches) shows the text of each type.
+
 Between two CSV files there are no such types: there `31.4` and `31.40` differ, unless you set a [tolerance](small-differences.md).
 
 This is why `updated_at` is left out above. The CSV file has its times without seconds.

@@ -769,6 +769,14 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
             })?;
         }
     }
+    // Two files of one table seldom share no key: more often each writes its
+    // keys in a way of its own, and the counts read as if every row were new.
+    if c.matched == 0 && c.added > 0 && c.removed > 0 {
+        tell!(
+            "note: no key of A is in B. Keys match by their text: \
+             `compara head FILE` shows how a file has them"
+        );
+    }
     // A column only one file has is not compared, and nothing above says
     // so: a target that lost a column compared as identical to its source,
     // exit 0. Said last, where it is read. Not for a column the options
