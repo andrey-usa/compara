@@ -359,7 +359,7 @@ pub fn normalise(v: Val, opt: &Options) -> Val {
 /// Deliberately stricter than [`f64::from_str`]: `inf` and `nan` are ordinary
 /// text in a CSV, and treating them as numbers would make two unequal strings
 /// compare equal.
-fn as_number(v: Option<&str>) -> Option<f64> {
+pub(crate) fn as_number(v: Option<&str>) -> Option<f64> {
     let s = v?.trim();
     if s.is_empty() {
         return None;
