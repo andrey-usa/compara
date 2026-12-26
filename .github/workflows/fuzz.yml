@@ -7,6 +7,9 @@ name: fuzz
 # a new one is tried, and that is not part of the time given. A crash
 # fails the job: its last lines are in the log, the input is in the
 # artifact, and the error on the run says what to run.
+# parquet-cases is no fuzz target: it makes tables that are sound, and holds
+# the answers to an oracle (scripts/check_parquet.py). ci.yml runs the same
+# cases every time, this one new ones every night.
 
 on:
   push:
@@ -60,10 +63,10 @@ jobs:
           # code that changes is on next: that is what a night fuzzes.
           ref: ${{ github.event_name == 'schedule' && 'next' || '' }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # v1
         with:
           toolchain: ${{ env.TOOLCHAIN }}
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
         with:
           tool: cargo-fuzz@0.13.2
       # cargo-fuzz has no --locked: this fails if fuzz/Cargo.lock no longer
@@ -176,3 +179,27 @@ jobs:
           name: fuzz-${{ matrix.target }}
           path: fuzz/artifacts
           retention-days: 30
+
+  parquet-cases:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'next' || '' }}
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
+        with:
+          cache-on-failure: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.13"
+      - run: cargo build --locked --release --bin compara
+      # A run's number gives it cases of its own. The error names the one that
+      # failed, which any machine can make again.
+      - name: 100,000 new cases
+        run: |
+          pip install --only-binary :all: --require-hashes -r scripts/check_parquet.txt
+          python3 scripts/check_parquet.py --compara target/release/compara \
+            --cases 100000 --seed "$((GITHUB_RUN_NUMBER * 100000))"

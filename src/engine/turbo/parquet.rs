@@ -2100,15 +2100,9 @@ fn plain(
                 out.push(push_number(arena, scratch, v, info)?);
             }
             Physical::Int96 => {
-                // Twelve bytes: nanoseconds within the day, then a Julian day.
                 let bytes = data.get(at..at + 12).ok_or_else(short)?;
                 at += 12;
-                let nanos = u64::from_le_bytes(bytes[..8].try_into().expect("eight bytes")) as i128;
-                let julian = u32::from_le_bytes(bytes[8..].try_into().expect("four bytes")) as i128;
-                let value = (julian - 2_440_588) * 86_400_000_000_000 + nanos;
-                scratch.clear();
-                write_timestamp(scratch, value as i64, Unit::Nanos, false);
-                out.push(push_bytes(arena, scratch)?);
+                out.push(push_int96(arena, scratch, exactly(bytes)?)?);
             }
             Physical::Float => {
                 let bytes = data.get(at..at + 4).ok_or_else(short)?;
@@ -2240,6 +2234,23 @@ fn push_rendered(
         }
         _ => push_bytes(arena, bytes),
     }
+}
+
+/// An INT96 time: the nanoseconds within the day, then a Julian day. Each is
+/// written out as it is: the nanoseconds since 1970 fit no `i64` before 1677 or
+/// after 2262, and 9999-12-31 is how many tables say that a row has no last day.
+/// Out of line, as [`push_rendered`] is: in [`plain`]'s loop it took four
+/// instructions more for every value of text.
+#[inline(never)]
+fn push_int96(arena: &mut Arena, scratch: &mut Vec<u8>, bytes: &[u8; 12]) -> Result<Field> {
+    let nanos = i64::from_le_bytes(bytes[..8].try_into().expect("eight bytes"));
+    let julian = u32::from_le_bytes(bytes[8..].try_into().expect("four bytes"));
+    let days = nanos.div_euclid(DAY_NANOS);
+    scratch.clear();
+    write_date(scratch, i64::from(julian) - 2_440_588 + days);
+    scratch.push(b'T');
+    write_time(scratch, nanos.rem_euclid(DAY_NANOS), Unit::Nanos);
+    push_bytes(arena, scratch)
 }
 
 /// The bytes of a value whose column has them at a fixed length: a delta
@@ -2544,6 +2555,8 @@ fn write_date(out: &mut Vec<u8>, days: i64) {
     two(out, day);
 }
 
+const DAY_NANOS: i64 = 86_400_000_000_000;
+
 fn per_second(unit: Unit) -> i64 {
     match unit {
         Unit::Millis => 1_000,
@@ -2759,6 +2772,42 @@ mod tests {
             text(|o| write_timestamp(o, -1, Unit::Millis, false)),
             "1969-12-31T23:59:59.999"
         );
+    }
+
+    /// The bytes are pyarrow's. The first three times are more nanoseconds
+    /// from 1970 than an i64 counts. The last is none a writer here gives: its
+    /// nanoseconds are under zero, so before its day.
+    #[test]
+    fn an_int96_is_its_day_and_its_time_whatever_the_year() {
+        let info = ColumnInfo {
+            name: 0..0,
+            physical: Physical::Int96,
+            render: Render::Timestamp {
+                unit: Unit::Nanos,
+                utc: false,
+            },
+            mixed: false,
+            type_length: 0,
+            max_def_level: 0,
+        };
+        for (nanos, julian, want) in [
+            (
+                86_399_999_999_000i64,
+                5_373_484u32,
+                "9999-12-31T23:59:59.999999",
+            ),
+            (0, 1_721_426, "0001-01-01T00:00:00"),
+            (0, 2_547_340, "2262-04-12T00:00:00"),
+            (86_399_500_000_000, 2_440_587, "1969-12-31T23:59:59.5"),
+            (11_045_000_000_000, 2_461_043, "2026-01-02T03:04:05"),
+            (-1_000_000_000, 2_440_588, "1969-12-31T23:59:59"),
+        ] {
+            let mut page = nanos.to_le_bytes().to_vec();
+            page.extend_from_slice(&julian.to_le_bytes());
+            let mut arena = Arena::default();
+            plain(&page, 1, &info, &mut arena, &mut Vec::new()).unwrap();
+            assert_eq!(String::from_utf8(arena.bytes).unwrap(), want);
+        }
     }
 
     #[test]
