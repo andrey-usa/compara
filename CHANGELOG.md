@@ -16,6 +16,13 @@ All notable changes to this project are documented here. The format follows
   rounded to another file's. The files still need the same columns, in the same
   order.
 
+### Fixed
+
+- A Parquet time stored as INT96, as Spark, Hive and Impala may store it, is read
+  whole in every year. Before 1677-09-21 and after 2262-04-11 it was read as
+  another time: 9999-12-31 as 1816-03-29T05:56:08.066277376. Against a CSV or
+  JSON file such a value counted as changed.
+
 ## [0.11.0] - 2026-12-26
 
 ### Changed
