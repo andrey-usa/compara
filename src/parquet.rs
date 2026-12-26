@@ -1050,12 +1050,48 @@ impl Out {
     }
 }
 
-/// How a part has the columns it does not have as the first file does, from
-/// both schemas, each with its file's name: what marks their chunks.
-fn own_columns(first: (&[u8], &str), part: (&[u8], &str)) -> Result<Vec<Option<Own>>> {
+/// How a part has the first file's columns, where that is not as the first
+/// file does.
+#[derive(Default)]
+struct Unlike {
+    /// Which of the part's columns each of the first file's is; empty where the
+    /// two have them in one order.
+    places: Vec<usize>,
+    /// By the first file's columns, what marks the part's chunks of one that
+    /// it has in another way ([`CHUNK_MARK`]).
+    marks: Vec<Option<Own>>,
+}
+
+/// [`Unlike::places`], from the names of both; `None` where the part has other
+/// columns, or one of these twice in another order, which no name tells apart.
+fn places(first: &[String], part: &[String]) -> Result<Option<Vec<usize>>> {
+    if first == part {
+        return Ok(Some(Vec::new()));
+    }
+    if first.len() != part.len() {
+        return Ok(None);
+    }
+    let mut at = std::collections::HashMap::new();
+    alloc::map_room(&mut at, part.len(), alloc::COLUMN_LOOKUP)?;
+    at.extend((part.iter().zip(0..)).map(|(name, i)| (name.as_str(), i)));
+    let mut out = alloc::sized(first.len(), LISTED)?;
+    // Taken out as it is found: a name met twice is not there again.
+    out.extend(first.iter().map_while(|name| at.remove(name.as_str())));
+    Ok((out.len() == first.len()).then_some(out))
+}
+
+/// [`Unlike::marks`], from both schemas, each with its file's name.
+fn own_columns(
+    first: (&[u8], &str),
+    part: (&[u8], &str),
+    places: &[usize],
+) -> Result<Vec<Option<Own>>> {
     let (first, part) = (owned(first.0, first.1)?, owned(part.0, part.1)?);
-    let mut own = alloc::sized(part.len(), LISTED)?;
-    own.extend((part.iter().zip(&first)).map(|(part, first)| (part != first).then_some(*part)));
+    let mut own = alloc::sized(first.len(), LISTED)?;
+    own.extend(first.iter().enumerate().map(|(c, first)| {
+        let part = part.get(places.get(c).copied().unwrap_or(c))?;
+        (part != first).then_some(*part)
+    }));
     Ok(own)
 }
 
@@ -1089,8 +1125,10 @@ pub(crate) fn merge_footers_with(
 /// and its metadata (the bytes before the metadata's length and the closing
 /// magic); `names` names each file for an error.
 ///
-/// The files must have the same columns, in the same order, and the error says
-/// which file and which columns differ. A column may be stored in another way
+/// The files must have the same columns, and the error says which file and
+/// which columns differ. Their order is the first file's: the chunks of a file
+/// that has another are listed by it, as other readers of such a table match
+/// its columns by name. A column may be stored in another way
 /// in each: whole numbers in one file and floats in the next, which is how a
 /// column gets its first null from pandas, or timestamps of another unit, or
 /// required and nullable. The chunks of a file that has it other than the
@@ -1153,21 +1191,23 @@ fn merge(
     let mut kept: Vec<(i16, u8, Vec<u8>)> = Vec::new();
     // The last schema met that is not the first to the byte, and what it has
     // in another way: a table has few, each in many of its files.
-    let mut other: (&[u8], Vec<Option<Own>>) = (&[], Vec::new());
+    let mut other: (&[u8], Unlike) = (&[], Unlike::default());
+    let alike = Unlike::default();
     for (p, &(base, meta)) in parts.iter().enumerate() {
         let name = names[p];
-        let mut marks: &[Option<Own>] = &[];
+        let mut unlike = &alike;
         if p > 0 {
             let fm = read_footer(meta, name)?;
             let schema = &meta[fm.schema.clone()];
             if schema != first {
                 if schema != other.0 {
-                    if fm.names != columns0 {
+                    let Some(places) = places(&columns0, &fm.names)? else {
                         return Err(names_differ(&columns0, &fm.names, names[0], name));
-                    }
-                    other = (schema, own_columns((first, names[0]), (schema, name))?);
+                    };
+                    let marks = own_columns((first, names[0]), (schema, name), &places)?;
+                    other = (schema, Unlike { places, marks });
                 }
-                marks = &other.1;
+                unlike = &other.1;
             }
         }
         let mut t = Thrift::new(meta, name);
@@ -1202,7 +1242,7 @@ fn merge(
                             name,
                             &added,
                             &replaced,
-                            marks,
+                            unlike,
                             place,
                         )?;
                     }
@@ -1461,7 +1501,7 @@ fn merge_row_group(
     name: &str,
     added: &[(&str, &str)],
     replaced: &[(usize, &str, &str)],
-    marks: &[Option<Own>],
+    unlike: &Unlike,
     place: &mut dyn FnMut(&[u8]) -> Result<u64>,
 ) -> Result<()> {
     let rows = if added.is_empty() && replaced.is_empty() {
@@ -1482,17 +1522,37 @@ fn merge_row_group(
                 let (elem, n) = t.list()?;
                 out.field(1, &mut olast, T_LIST);
                 out.list(elem, n + added.len());
+                // Where each chunk of the list begins, and the list ends, for
+                // one that is written in another order.
+                let mut begins = Vec::new();
+                if !unlike.places.is_empty() {
+                    if unlike.places.len() != n {
+                        return fail("a parquet row group has not a chunk for each column", name);
+                    }
+                    begins = alloc::sized(n + 1, LISTED)?;
+                    for _ in 0..n {
+                        begins.push(t.at);
+                        t.skip(T_STRUCT)?;
+                    }
+                    begins.push(t.at);
+                }
                 for c in 0..n {
+                    if let Some(&from) = unlike.places.get(c) {
+                        t.at = begins[from];
+                    }
                     match replaced.iter().find(|r| r.0 == c) {
                         Some(&(_, column, value)) => {
                             t.skip(T_STRUCT)?;
                             constant_chunk(out, column, value, rows, place)?;
                         }
                         None => {
-                            let mark = marks.get(c).copied().flatten();
+                            let mark = unlike.marks.get(c).copied().flatten();
                             merge_chunk(t, out, base, name, mark)?;
                         }
                     }
+                }
+                if let Some(&end) = begins.last() {
+                    t.at = end;
                 }
                 for (column, value) in added {
                     constant_chunk(out, column, value, rows, place)?;
@@ -1560,7 +1620,7 @@ fn merge_chunk(
 
 /// What tells the names of two parts' columns apart, as an error naming both
 /// files.
-fn names_differ(a: &[String], b: &[String], a_name: &str, b_name: &str) -> Error {
+fn names_differ<'n>(a: &'n [String], b: &'n [String], a_name: &str, b_name: &str) -> Error {
     // Looked up, not searched for: two parts of a hundred thousand columns can
     // have no name in common.
     let only = |x: &[String], y: &[String]| {
@@ -1574,14 +1634,24 @@ fn names_differ(a: &[String], b: &[String], a_name: &str, b_name: &str) -> Error
         (Err(e), _) | (_, Err(e)) => return e,
     };
     let what = match (missing.is_empty(), extra.is_empty()) {
-        (true, true) => "the same columns in a different order".to_string(),
+        // Only a name that several columns have leaves the two unlike.
+        (true, true) => {
+            let mut met = std::collections::HashSet::new();
+            let mut twice = |names: &'n [String]| {
+                met.clear();
+                names.iter().find(|n| !met.insert(n.as_str()))
+            };
+            let name = twice(b).or_else(|| twice(a)).map_or("", String::as_str);
+            let name = crate::columns::shown_name(name, false);
+            format!("its columns in another way, several of them called {name}")
+        }
         (false, true) => format!("no {missing}"),
         (true, false) => format!("{extra} as well"),
         (false, false) => format!("{extra} instead of {missing}"),
     };
     Error::new(format!(
         "{b_name} has {what}; the files of one side are read as one table and must have the \
-         columns of the first ({a_name}), in its order"
+         columns of the first ({a_name})"
     ))
 }
 

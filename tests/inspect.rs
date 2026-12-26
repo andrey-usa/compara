@@ -616,6 +616,40 @@ fn a_column_only_one_file_has_is_named_in_a_note() {
 }
 
 /// `--fail-on-dups` names itself when it sets the exit code.
+/// Two files that write their keys in ways of their own read as all rows
+/// new: the note says that a key goes by its text. Not where a key matches, or
+/// a file has no rows.
+#[test]
+fn a_pair_with_no_key_in_common_is_told_that_keys_match_by_their_text() {
+    let f = Fixture::new(1);
+    let write = |name: &str, text: &str| {
+        let path = f.path(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let a = write("a.csv", "at,v\n2026-09-01T10:00:00,1\n");
+    let b = write("b.csv", "at,v\n2026-09-01 10:00:00,1\n");
+    let both = write(
+        "both.csv",
+        "at,v\n2026-09-01 10:00:00,1\n2026-09-01T10:00:00,1\n",
+    );
+    let none = write("none.csv", "at,v\n");
+    for engine in ["auto", "turbo"] {
+        let cli = |a: &str, b: &str| cli(&["compare", a, b, "-k", "at", "--engine", engine]);
+        let (code, stdout, stderr) = cli(&a, &b);
+        assert_eq!(code, 1, "{stderr}");
+        assert!(stdout.contains("matched 0 (changed 0)"), "{stdout}");
+        assert_eq!(
+            stderr,
+            "note: no key of A is in B. Keys match by their text: `compara head FILE` shows how a \
+             file has them\n"
+        );
+        for (a, b) in [(&a, &both), (&both, &b), (&a, &none), (&none, &b)] {
+            assert_eq!(cli(a, b).2, "", "{engine}: {a} against {b}");
+        }
+    }
+}
+
 #[test]
 fn exit_3_says_it_came_from_fail_on_dups() {
     let f = Fixture::new(10);

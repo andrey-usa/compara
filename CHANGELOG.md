@@ -13,8 +13,12 @@ All notable changes to this project are documented here. The format follows
   null, a wider number, a time as INT96, text, no value yet, or required in one
   file and nullable in the next. Such a side was refused, a column being
   "stored as another type". Each file is read by its own types, and no value is
-  rounded to another file's. The files still need the same columns, in the same
-  order.
+  rounded to another file's.
+- The Parquet files of one side may have their columns in any order, each being
+  matched by its name. A file with another order than the first was refused.
+  CSV files still need one order.
+- `compare` says so when no key of A is in B, and that keys match by their text: a
+  time or a decimal in a Parquet key is seldom written the same way in a CSV file.
 
 ### Fixed
 
@@ -22,6 +26,9 @@ All notable changes to this project are documented here. The format follows
   whole in every year. Before 1677-09-21 and after 2262-04-11 it was read as
   another time: 9999-12-31 as 1816-03-29T05:56:08.066277376. Against a CSV or
   JSON file such a value counted as changed.
+- A time without seconds in a CSV or JSON file, `2026-09-01 10:00`, is the same
+  as a Parquet file's 10:00:00. It counted as changed. In a key it still has to be
+  written as the Parquet file has it.
 
 ## [0.11.0] - 2026-12-26
 

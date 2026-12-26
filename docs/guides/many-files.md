@@ -48,7 +48,7 @@ In the cloud it works the same way: `s3://lake/orders/`, or `'s3://lake/orders/d
 
 ## What the files must have in common
 
-All files of one side need the same columns, in the same order. If one has others, the error names it. Files whose names begin with `.` or `_`, such as `_SUCCESS`, are left out.
+All files of one side need the same columns. CSV files need them in the same order too, and Parquet files in any. If one has others, the error names it. Files whose names begin with `.` or `_`, such as `_SUCCESS`, are left out.
 
 Parquet files can store a column in different ways: as whole numbers in one file and with a fraction in the next, as times in milliseconds and in microseconds, as text, or with no value at all. compara reads each file by its own types, so no value is rounded.
 

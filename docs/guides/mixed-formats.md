@@ -4,7 +4,7 @@ Did all the rows arrive? Here a CSV export is checked against the Parquet file t
 
 <!-- run -->
 ```console
-$ compara compare examples/orders_2026-09.csv examples/orders_2026-09.parquet -k order_id,line_no -i updated_at
+$ compara compare examples/orders_2026-09.csv examples/orders_2026-09.parquet -k order_id,line_no
 A 799 rows | B 799 rows | matched 797 (changed 0) | added 0 | removed 0 | duplicate keys A 1, B 1 | engine turbo, 0.002s
 ```
 
@@ -19,12 +19,12 @@ A Parquet file knows which columns are numbers and dates. These compare by value
 | The number 31.4 | `31.40`, `3.14e1` | `31,4` |
 | The number 1000 | `1000`, `1000.0` | `1,000` |
 | The date 2026-09-01 | `2026-09-01` | `01.09.2026` |
-| The time 10:00 on that day | `2026-09-01 10:00:00`, `2026-09-01T10:00:00Z` | `2026-09-01 10:00` |
+| The time 10:00 on that day | `2026-09-01 10:00:00`, `2026-09-01T10:00:00Z`, `2026-09-01 10:00` | `01.09.2026 10:00` |
 | The value true | `true` | `TRUE`, `1` |
 
-Between two CSV files there are no such types: there `31.4` and `31.40` differ, unless you set a [tolerance](small-differences.md).
+A key matches by its text, not by its value. [When no key matches](choose-the-key.md#when-no-key-matches) shows the text of each type.
 
-This is why `updated_at` is left out above. The CSV file has its times without seconds.
+Between two CSV files there are no such types: there `31.4` and `31.40` differ, unless you set a [tolerance](small-differences.md).
 
 ## JSON
 
