@@ -482,6 +482,56 @@ def main(argv):
             text[name] += [said(v) for v in values] if file < 3 else []
     write_csv(record(os.path.join(out_dir, "kinds.csv")), text)
 
+    # Three files of one table that store its columns in other physical types:
+    # wider numbers, whole ones that became floats with their first null, a
+    # column with no value yet, a time as INT96, text. `i`, `there` and `name`
+    # are of one type in all three, required in one file and nullable in the
+    # next. Beside them the text of all, file by file.
+    code = lambda i: uuid.UUID(bytes=f"ABCDEFGHIJKLMNO{i}".encode())
+    moment = lambda i: dt.datetime(2026, 1, 2, 3, 4, 5 + i)
+    stores = {
+        "id": ((pa.string(), lambda i: f"1{i}"), (pa.int64(), lambda i: 20 + i),
+               (pa.decimal128(4, 0), lambda i: dec(30 + i))),
+        "i": ((pa.string(), str), (pa.string(), str), (pa.string(), str)),
+        "there": ((pa.int64(), lambda i: i), (pa.int64(), lambda i: None if i == 1 else 7),
+                  (pa.int64(), lambda i: None if i == 2 else i)),
+        "name": ((pa.string(), lambda i: None if i == 3 else f"first {i}"),
+                 (pa.string(), lambda i: f"second {i}"),
+                 (pa.string(), lambda i: None if i < 2 else f"third {i}")),
+        "whole": ((pa.int32(), lambda i: 7 + i), (pa.int64(), lambda i: 2**40 + i),
+                  (pa.float64(), lambda i: i + 0.5 if i else None)),
+        "ratio": ((pa.float32(), lambda i: i + 0.5), (pa.float64(), lambda i: i + 0.1),
+                  (pa.string(), lambda i: f"00{i}.5")),
+        "money": ((pa.decimal128(9, 2), lambda i: dec("123.45") + i),
+                  (pa.decimal128(18, 2), lambda i: dec("-123.45") - i),
+                  (pa.decimal128(38, 2), lambda i: dec("0.05") + i)),
+        "empty": ((pa.null(), lambda i: None), (pa.string(), lambda i: f"x{i}"),
+                  (pa.int64(), lambda i: i)),
+        "when": ((pa.timestamp("ns"), moment), (pa.timestamp("us", tz="UTC"),
+                                                lambda i: moment(i).replace(tzinfo=utc)),
+                 (pa.string(), lambda i: f"2026-01-02 03:04:0{i}")),
+        "flag": ((pa.bool_(), lambda i: i % 2 == 0), (pa.string(), lambda i: "tf"[i % 2]),
+                 (pa.int32(), lambda i: i % 2)),
+        "code": ((pa.uuid(), code), (pa.string(), lambda i: str(code(i))),
+                 (pa.binary(4), lambda i: f"abc{i}".encode())),
+    }
+    required = [("id", "i", "there"), ("i", "name"), ("id",)]
+    text = {name: [] for name in stores}
+    for file in range(3):
+        columns = {name: (each[file][0], [each[file][1](i) for i in range(4)])
+                   for name, each in stores.items()}
+        schema = pa.schema([pa.field(name, kind, name not in required[file])
+                            for name, (kind, _) in columns.items()])
+        arrays = [pa.array(values, kind) for kind, values in columns.values()]
+        write(f"stores_{file + 1}.parquet", pa.Table.from_arrays(arrays, schema=schema),
+              row_group_size=3, use_dictionary=file < 2, store_decimal_as_integer=True,
+              compression="none" if file else "snappy", use_deprecated_int96_timestamps=file == 0,
+              data_page_version="2.0" if file == 1 else "1.0")
+        for name, (_, values) in columns.items():
+            text[name] += [None if v is None else str(v).lower() if v in (True, False)
+                           and stores[name][file][0] == pa.bool_() else said(v) for v in values]
+    write_csv(record(os.path.join(out_dir, "stores.csv")), text)
+
     # A pair stored as words: every word-sized type the columnar path keeps as
     # one integer per row, with nulls, both zeros, NaN and infinities, and drift
     # between the sides, so a test can hold its answer to the row-by-row one.

@@ -48,8 +48,8 @@ In the cloud it works the same way: `s3://lake/orders/`, or `'s3://lake/orders/d
 
 ## What the files must have in common
 
-All files of one side need the same columns. If one has others, the error names it. Files whose names begin with `.` or `_`, such as `_SUCCESS`, are left out.
+All files of one side need the same columns, in the same order. If one has others, the error names it. Files whose names begin with `.` or `_`, such as `_SUCCESS`, are left out.
 
-Parquet files also have to store a column in the same way, for example as text or as whole numbers. What the numbers stand for can differ: one file can have times in milliseconds and the next in microseconds, or prices with two decimal places and with three. compara reads each file by its own types.
+Parquet files can store a column in different ways: as whole numbers in one file and with a fraction in the next, as times in milliseconds and in microseconds, as text, or with no value at all. compara reads each file by its own types, so no value is rounded.
 
 In a key, `62.50` and `62.500` are two values.

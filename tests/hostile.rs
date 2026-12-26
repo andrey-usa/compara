@@ -1424,12 +1424,19 @@ fn a_file_without_a_field_its_readers_use_is_refused() {
         }
     };
     reads_the_same(&sound);
-    // The field by which a run says how a chunk of the files it joined reads,
-    // in a file from elsewhere: it says nothing here, as it does anywhere else.
-    // `v` would be its bytes, a date, or a decimal of another scale.
-    for number in [0, 4, 93, 94] {
+    // The field by which a run says how the file a chunk is from has the
+    // column, in a file from elsewhere: it says nothing here, as it does
+    // anywhere else. `v` would be of another type, or nullable.
+    for mark in [
+        Bytes(&[0; 16]),
+        Bytes(&[0xFF; 16]),
+        Bytes(b"\0\0\0\0\0\0\0\0\x0F\0\0\0\0\0\0\0"),
+        Bytes(&[0; 8]),
+        Bytes(b""),
+        I64(0),
+    ] {
         let marked = file(&pages, &|footer| {
-            holder(footer, &[4, 0, 1, 1, 3]).push((0x6370, I64(number)));
+            holder(footer, &[4, 0, 1, 1, 3]).push((0x6370, mark.clone()));
         });
         reads_the_same(&Scratch::new("fields-marked.parquet", &marked));
     }

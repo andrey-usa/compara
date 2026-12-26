@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The Parquet files of a directory, a pattern or a Delta table may store a
+  column in other types: whole numbers that became floats with their first
+  null, a wider number, a time as INT96, text, no value yet, or required in one
+  file and nullable in the next. Such a side was refused, a column being
+  "stored as another type". Each file is read by its own types, and no value is
+  rounded to another file's. The files still need the same columns, in the same
+  order.
+
 ## [0.11.0] - 2026-12-26
 
 ### Changed
