@@ -2181,9 +2181,19 @@ impl Cap {
     /// files leave ([`super::ledger::Ledger::left_free`]): another program
     /// took the room the cap counted on.
     fn overrun(&self, n: u64) -> Option<String> {
-        let kept = ledger().left_free()?;
+        self.overrun_on(n, temp_disk)
+    }
+
+    /// [`Cap::overrun`] by what `disk` says is free, asked under the ledger's
+    /// lock: a file of this run takes its bytes from the ledger before they are
+    /// written, and is gone before it gives them back. What it wrote between
+    /// two readings, each alone, was another program's.
+    fn overrun_on(&self, n: u64, disk: impl FnOnce() -> Option<(u64, u64)>) -> Option<String> {
         let dir = std::env::temp_dir();
-        let (now, _) = temp_disk()?;
+        let (now, kept) = {
+            let ledger = ledger();
+            (disk()?.0, ledger.left_free()?)
+        };
         (now < kept).then(|| {
             format!(
                 "download stopped at {}: TMPDIR {} has {} free, under the {} kept free (other \
@@ -4076,6 +4086,36 @@ mod tests {
         let got = got.unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(got.stored, 20 * M);
         assert_eq!(taken, 25 * M);
+    }
+
+    /// The disk and what this run has written of it are read as of one moment.
+    /// Read one after the other, the 40 MB another input wrote in between were
+    /// another program's, and the download was stopped, once in many runs.
+    #[test]
+    fn a_file_written_while_the_disk_is_read_is_the_runs_own() {
+        use super::super::ledger::Claim;
+        const M: u64 = 1 << 20;
+        let _alone = ONE_DISK.lock().unwrap_or_else(|e| e.into_inner());
+        *FAKE_DISK.lock().unwrap() = Some((64 * M, 64 * M));
+        let cap = Cap::now().unwrap();
+        let claim = Claim::new();
+        let refused = std::thread::scope(|s| {
+            cap.overrun_on(M, || {
+                // While the disk is read, another thread writes: it is waited
+                // for as long as it takes one that nothing holds up.
+                let (wrote, told) = std::sync::mpsc::channel();
+                let claim = &claim;
+                s.spawn(move || {
+                    claim.take(40 * M, "").unwrap();
+                    let _ = wrote.send(());
+                });
+                let wrote = told.recv_timeout(std::time::Duration::from_millis(200));
+                let free = if wrote.is_ok() { 24 * M } else { 64 * M };
+                Some((free, 64 * M))
+            })
+        });
+        *FAKE_DISK.lock().unwrap() = None;
+        assert_eq!(refused, None);
     }
 
     /// Bodies of no stated length read at once (A and B) stop within the one
