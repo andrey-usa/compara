@@ -4703,9 +4703,24 @@ fn join_row(
 #[inline(never)]
 fn join_by_row(ctx: &JoinCtx, out: &mut Part, scratch: &RowScratch, from: u64, mate: i32) -> bool {
     let typed = ctx.stored_at(from, ctx.bi.row_at.get(mate as usize));
+    let plain = !needs_normalising(ctx.opt);
     let mut any = false;
     for i in 0..ctx.nc {
         let (x, y) = (scratch.fa[ctx.key_size + i], scratch.fb[ctx.key_size + i]);
+        // Most cells are the same bytes in both files, and equal whatever
+        // stores them: told here, in place.
+        if plain
+            && !plain_differs(
+                &ctx.a.slab,
+                x,
+                plain_absent(x),
+                &ctx.b.slab,
+                y,
+                plain_absent(y),
+            )
+        {
+            continue;
+        }
         if cell_changed(typed(i), &ctx.a.slab, x, &ctx.b.slab, y, ctx.opt) {
             any = true;
             out.changed_per[i] += 1;
