@@ -50,6 +50,7 @@ use crate::error::{Error, Result};
 use crate::keyhash::{self, tail_word};
 use crate::least::{self, Least};
 use crate::memory;
+use crate::normal;
 use crate::options::Options;
 use crate::parallel;
 use crate::parquet;
@@ -105,10 +106,23 @@ fn text_most(bytes: &[u8], opt: &Options) -> u64 {
     bytes.len() as u64 * if as_it_is { 1 } else { 3 }
 }
 
-fn needs_normalising(opt: &Options) -> bool {
-    opt.trim || opt.ignore_case || opt.tolerance > 0.0
+/// A cell's bytes as the options leave them ([`normal::of`]), or its value
+/// written out where it is of a kind: what a cell or a key that is not stored
+/// alike on both sides is compared by.
+#[inline]
+fn normalised<'a>(c: Look<'a>, opt: &Options) -> Cow<'a, [u8]> {
+    match c.kind {
+        _ if c.null => Cow::Borrowed(&[]),
+        None => normal::of(c.bytes, opt),
+        Some(kind) => {
+            let mut out = Vec::with_capacity(kind.written_most());
+            kind.write(c.bytes, &mut out);
+            Cow::Owned(out)
+        }
+    }
 }
 
+/// A cell as the text the report and the export show.
 fn value_of(c: Look<'_>, opt: &Options) -> Val {
     if c.null || c.bytes.is_empty() {
         return None;
@@ -133,8 +147,7 @@ fn value_of(c: Look<'_>, opt: &Options) -> Val {
 /// each is its own few bytes, so at a heap limit the run meets the ceiling in
 /// one of these loops; unchecked, that was "memory allocation of 10 bytes
 /// failed" and exit 134 once the small-allocation reserve was spent on them
-/// (`crate::alloc`). The comparison keeps [`value_of`], whose strings are
-/// dropped as soon as they are compared, as turbo keeps its `cell_text`.
+/// (`crate::alloc`).
 ///
 /// Trimming and lowercasing work in place on the one checked string rather
 /// than making a second; only a value that is not ASCII is lowercased into a
@@ -186,84 +199,39 @@ const REPORT_KEY: &str = "a key the report shows";
 // `absent` and `same` run for every key cell the index and the join touch, and
 // were calls: the compiler kept them out of line because the normalising half
 // allocates. The common case is a null check and a byte compare, so that is what
-// is inlined, and the normalising half is a cold call. On the 2M Parquet pair
-// the two functions were 0.49B instructions of their own, and `Col::at` beside
-// them another 0.49B.
+// is inlined, and the normalising half is a call.
 #[inline]
 fn absent(c: Look<'_>, opt: &Options) -> bool {
     if c.null || c.bytes.is_empty() {
         return true;
     }
-    // A written-out value is never empty, trimmed or not, so only a null is.
-    c.kind.is_none() && needs_normalising(opt) && absent_normalised(c, opt)
+    // Nothing but `--trim` empties a value, and none of a kind.
+    opt.trim && c.kind.is_none() && normalised(c, opt).is_empty()
 }
 
-#[cold]
-#[inline(never)]
-fn absent_normalised(c: Look<'_>, opt: &Options) -> bool {
-    value_of(c, opt).is_none()
-}
-
+/// Whether two key cells are one key's.
 #[inline]
 fn same(x: Look<'_>, y: Look<'_>, opt: &Options) -> bool {
+    if x.kind.is_none() && normal::rewrites(opt) {
+        return normal::same(&normalised(x, opt), &normalised(y, opt), opt);
+    }
     let (xa, ya) = (absent(x, opt), absent(y, opt));
     if xa || ya {
         return xa && ya;
     }
-    if !needs_normalising(opt) {
-        return x.bytes == y.bytes;
-    }
-    same_normalised(x, y, opt)
+    x.bytes == y.bytes
 }
 
-#[cold]
+/// Clears in `neq`, which marks the pairs of rows whose cells are not stored
+/// alike, those the options find no change in. A pair that is stored alike is
+/// equal under any of them, so only the others are read.
 #[inline(never)]
-fn same_normalised(x: Look<'_>, y: Look<'_>, opt: &Options) -> bool {
-    value_of(x, opt) == value_of(y, opt)
-}
-
-/// Deliberately stricter than a bare parse: "inf" and "nan" are ordinary text in
-/// a table, and treating them as numbers would make two unequal strings compare
-/// equal.
-fn as_number(s: &str) -> Option<f64> {
-    let t = s.trim();
-    if t.is_empty() {
-        return None;
-    }
-    let body = t.strip_prefix(['+', '-']).unwrap_or(t);
-    let first = body.as_bytes().first()?;
-    if !(first.is_ascii_digit() || *first == b'.') {
-        return None;
-    }
-    if !body
-        .bytes()
-        .all(|c| c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'+' | b'-'))
-    {
-        return None;
-    }
-    t.parse::<f64>().ok().filter(|v| v.is_finite())
-}
-
-/// SQL's IS DISTINCT FROM, with the tolerance applied where both sides parse.
-fn cell_differs(x: Look<'_>, y: Look<'_>, opt: &Options) -> bool {
-    let (xa, ya) = (absent(x, opt), absent(y, opt));
-    if xa && ya {
-        return false;
-    }
-    if opt.tolerance > 0.0 && !xa && !ya {
-        let nx = as_number(&text_of(x));
-        let ny = as_number(&text_of(y));
-        if let (Some(a), Some(b)) = (nx, ny) {
-            return (a - b).abs() > opt.tolerance;
-        }
-    }
-    !same(x, y, opt)
-}
-
-/// Marks in `neq` the pairs of rows whose cells differ as text.
-fn cells_differ(a: &Col<'_>, xs: &[i32], b: &Col<'_>, ys: &[i32], opt: &Options, neq: &mut [u8]) {
+fn ask_options(a: &Col<'_>, xs: &[i32], b: &Col<'_>, ys: &[i32], opt: &Options, neq: &mut [u8]) {
     for ((ne, &x), &y) in neq.iter_mut().zip(xs).zip(ys) {
-        *ne = cell_differs(a.at(x as usize), b.at(y as usize), opt) as u8;
+        if *ne != 0 {
+            let (x, y) = (a.at(x as usize), b.at(y as usize));
+            *ne = normal::differ(&normalised(x, opt), &normalised(y, opt), opt) as u8;
+        }
     }
 }
 
@@ -405,11 +373,11 @@ impl<'m> Col<'m> {
     fn dict_at(&self, k: usize) -> Look<'_> {
         look(self.base(), self.c.dict[k])
     }
-    /// Whether the options may change how a value of this column, held as
-    /// slices, compares: no UUID's, whose text has no space, no upper case and
-    /// is no number.
-    fn normalises(&self, opt: &Options) -> bool {
-        needs_normalising(opt) && self.kind.is_none()
+    /// Whether the options may change what a value of this column reads as: no
+    /// value's of a kind, whose text has no space, and no letter that tells two
+    /// of them apart by its case.
+    fn rewritten(&self, opt: &Options) -> bool {
+        normal::rewrites(opt) && self.kind.is_none()
     }
     /// The row's slice, without resolving it. Hot loops take this and the base
     /// separately, so neither the "which buffer" branch nor its bounds check
@@ -453,15 +421,16 @@ fn look(base: &[u8], s: parquet::Slice) -> Look<'_> {
 /// rather than one per row; after that, two cells are equal exactly when their
 /// ids are, and a column diff is a comparison of two `i32` arrays.
 ///
-/// A value as it is stored is looked up by the slice the dictionary already
-/// holds, which lives as long as the two columns do: copying each one into an
-/// allocation of its own was a `malloc` per distinct value, 80,000 of them for
-/// one column of the 200,000-row pair, and 2.6 MB of small blocks beside the
-/// table. Only a value `--trim` or `--ignore-case` rewrites is made here, so
-/// only that one is owned.
+/// A value is looked up by the slice the dictionary already holds, which lives
+/// as long as the two columns do: copying each one into an allocation of its
+/// own was a `malloc` per distinct value, 80,000 of them for one column of the
+/// 200,000-row pair, and 2.6 MB of small blocks beside the table. `--trim`
+/// leaves a run of the slice; only a value that `--ignore-case` changes past
+/// ASCII is made here, so only that one is owned.
 struct Ids<'v> {
     stored: HashMap<&'v [u8], i32, BuildHasherDefault<FoldHasher>>,
-    normalised: HashMap<Vec<u8>, i32, BuildHasherDefault<FoldHasher>>,
+    /// Under `--ignore-case`, in place of `stored`.
+    folded: HashMap<normal::Folded<'v>, i32, BuildHasherDefault<FoldHasher>>,
 }
 
 impl<'v> Ids<'v> {
@@ -473,13 +442,13 @@ impl<'v> Ids<'v> {
     fn for_dicts(a: &Col<'_>, b: &Col<'_>, opt: &Options) -> Result<Self> {
         let mut ids = Ids {
             stored: HashMap::default(),
-            normalised: HashMap::default(),
+            folded: HashMap::default(),
         };
         let most = a.c.dict.len().max(b.c.dict.len());
-        if a.normalises(opt) {
-            alloc::map_room(&mut ids.normalised, most, "the interned dictionary values")?;
+        if opt.ignore_case && a.rewritten(opt) {
+            alloc::map_room(&mut ids.folded, most, INTERNED)?;
         } else {
-            alloc::map_room(&mut ids.stored, most, "the interned dictionary values")?;
+            alloc::map_room(&mut ids.stored, most, INTERNED)?;
         }
         Ok(ids)
     }
@@ -491,26 +460,25 @@ impl<'v> Ids<'v> {
             return Ok(id);
         }
         let next = self.stored.len() as i32;
-        alloc::map_room(&mut self.stored, 1, "the interned dictionary values")?;
+        alloc::map_room(&mut self.stored, 1, INTERNED)?;
         self.stored.insert(v, next);
         Ok(next)
     }
 
-    /// [`Ids::of`] for a value made by normalising, which has nothing to
-    /// borrow from. Looked up before it is inserted, so a value already
-    /// interned is not copied.
-    fn of_normalised(&mut self, v: &[u8]) -> Result<i32> {
-        if let Some(&id) = self.normalised.get(v) {
+    /// [`Ids::of`] for a value `--ignore-case` reads.
+    fn of_folded(&mut self, v: normal::Folded<'v>) -> Result<i32> {
+        if let Some(&id) = self.folded.get(&v) {
             return Ok(id);
         }
-        let next = self.normalised.len() as i32;
-        let mut key = alloc::sized(v.len(), "an interned dictionary value")?;
-        key.extend_from_slice(v);
-        alloc::map_room(&mut self.normalised, 1, "the interned dictionary values")?;
-        self.normalised.insert(key, next);
+        let next = self.folded.len() as i32;
+        alloc::map_room(&mut self.folded, 1, INTERNED)?;
+        self.folded.insert(v, next);
         Ok(next)
     }
 }
+
+/// What a refusal to intern two dictionaries names.
+const INTERNED: &str = "the interned dictionary values";
 
 /// The key hash this file already uses, as a `Hasher`, for interning. The
 /// default SipHash is keyed against collision attacks, which a table of one
@@ -527,26 +495,48 @@ impl Hasher for FoldHasher {
         let k = keyhash::keys();
         self.0 = fold_bytes(self.0 ^ k.start, bytes, k.mul);
     }
+    /// A value hashed already ([`normal::Folded`]).
+    fn write_u64(&mut self, hash: u64) {
+        self.0 = hash;
+    }
 }
 
 /// Codes one column's dictionary into `ids`, with -1 for an absent value.
 fn code<'v>(col: &'v Col<'_>, ids: &mut Ids<'v>, opt: &Options) -> Result<Vec<i32>> {
     let mut out = alloc::sized(col.c.dict.len(), "one id per dictionary entry")?;
-    let normalises = col.normalises(opt);
+    let rewritten = col.rewritten(opt);
+    if rewritten && opt.ignore_case {
+        code_folded(col, ids, opt, &mut out)?;
+        return Ok(out);
+    }
     for k in 0..col.c.dict.len() {
-        let cell = col.dict_at(k);
-        if cell.null || cell.bytes.is_empty() || (normalises && absent(cell, opt)) {
-            out.push(-1);
-            continue;
+        // A null has no bytes.
+        let mut v = col.dict_at(k).bytes;
+        if rewritten {
+            v = normal::trimmed(v, opt);
         }
-        if normalises {
-            let v = value_of(cell, opt).unwrap_or_default();
-            out.push(ids.of_normalised(v.as_bytes())?);
-        } else {
-            out.push(ids.of(cell.bytes)?);
-        }
+        out.push(if v.is_empty() { -1 } else { ids.of(v)? });
     }
     Ok(out)
+}
+
+/// [`code`] of text under `--ignore-case`.
+#[inline(never)]
+fn code_folded<'v>(
+    col: &'v Col<'_>,
+    ids: &mut Ids<'v>,
+    opt: &Options,
+    out: &mut Vec<i32>,
+) -> Result<()> {
+    for k in 0..col.c.dict.len() {
+        let v = normal::of(col.dict_at(k).bytes, opt);
+        out.push(if v.is_empty() {
+            -1
+        } else {
+            ids.of_folded(normal::Folded(v))?
+        });
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1037,13 +1027,13 @@ struct KeySide<'m> {
 /// Folds in a key column the options may change the text of. Apart from
 /// [`hash_rows`], whose loop over plain text it cost 3 instructions a cell.
 #[inline(never)]
-fn hash_normalised(col: &Col<'_>, from: usize, out: &mut [u64], opt: &Options, mul: u64) {
+fn hash_rewritten(read: KeyRead<'_>, from: usize, out: &mut [u64], opt: &Options, mul: u64) {
     for (h, r) in out.iter_mut().zip(from..) {
-        let c = col.at(r);
-        *h = if absent(c, opt) {
+        let v = normal::of(read.bytes(r).unwrap_or_default(), opt);
+        *h = if v.is_empty() {
             fold_absent(*h, mul)
         } else {
-            fold_bytes(*h, value_of(c, opt).unwrap_or_default().as_bytes(), mul)
+            normal::hash(&v, *h, mul, opt)
         };
     }
 }
@@ -1069,7 +1059,7 @@ fn hash_rows(as_id: &[bool], s: &KeySide<'_>, from: usize, out: &mut [u64], opt:
         }
         // A word is absent only when null and is never normalised away, so
         // this is the general case below with nothing left to decide.
-        if let (Some(w), false) = (&s.col[j].c.words, needs_normalising(opt)) {
+        if let Some(w) = &s.col[j].c.words {
             let values = &w.values[rows.clone()];
             if w.nulls.is_empty() {
                 for (h, v) in out.iter_mut().zip(values) {
@@ -1086,17 +1076,17 @@ fn hash_rows(as_id: &[bool], s: &KeySide<'_>, from: usize, out: &mut [u64], opt:
             }
             continue;
         }
-        if !needs_normalising(opt) {
-            let read = KeyRead::of(false, s, j);
-            for (h, r) in out.iter_mut().zip(rows.clone()) {
-                *h = match read.bytes(r) {
-                    None => fold_absent(*h, mul),
-                    Some(v) => fold_bytes(*h, v, mul),
-                };
-            }
+        let read = KeyRead::of(false, s, j);
+        if s.col[j].rewritten(opt) {
+            hash_rewritten(read, from, out, opt, mul);
             continue;
         }
-        hash_normalised(&s.col[j], from, out, opt, mul);
+        for (h, r) in out.iter_mut().zip(rows.clone()) {
+            *h = match read.bytes(r) {
+                None => fold_absent(*h, mul),
+                Some(v) => fold_bytes(*h, v, mul),
+            };
+        }
     }
 }
 
@@ -1113,9 +1103,7 @@ fn row_eq(
             if x.id[j][rx] != y.id[j][ry] {
                 return false;
             }
-        } else if let (Some(xw), Some(yw), false) =
-            (&x.col[j].c.words, &y.col[j].c.words, needs_normalising(opt))
-        {
+        } else if let (Some(xw), Some(yw)) = (&x.col[j].c.words, &y.col[j].c.words) {
             // `same` on two words: both null, or neither and the same word.
             let null = xw.is_null(rx);
             if null != yw.is_null(ry) || (!null && xw.values[rx] != yw.values[ry]) {
@@ -1229,11 +1217,19 @@ fn bytes_eq(p: &[u8], q: &[u8]) -> bool {
     n == 0 || tail_word(p, n) == tail_word(q, n)
 }
 
+/// Whether two key cells of text that are not the same bytes, `None` where one
+/// is absent, are one value under the options.
+#[inline(never)]
+fn rewritten_eq(p: Option<&[u8]>, q: Option<&[u8]>, opt: &Options) -> bool {
+    let [p, q] = [p, q].map(|v| normal::of(v.unwrap_or_default(), opt));
+    normal::same(&p, &q, opt)
+}
+
 /// [`row_eq`] between two sides, with each key column read through a
-/// [`KeyRead`] decided once. Normalising options, and a column held in
-/// different forms on the two sides, keep `row_eq`.
+/// [`KeyRead`] decided once, and whether the options may change its text. A
+/// column held in different forms on the two sides keeps `row_eq`.
 struct KeyEq<'a> {
-    cols: Vec<(KeyRead<'a>, KeyRead<'a>)>,
+    cols: Vec<(KeyRead<'a>, KeyRead<'a>, bool)>,
     general: bool,
     as_id: &'a [bool],
     x: &'a KeySide<'a>,
@@ -1246,13 +1242,19 @@ impl<'a> KeyEq<'a> {
         let cols: Vec<_> = as_id
             .iter()
             .enumerate()
-            .map(|(j, &coded)| (KeyRead::of(coded, x, j), KeyRead::of(coded, y, j)))
+            .map(|(j, &coded)| {
+                let rewritten = x.col[j].rewritten(opt);
+                (
+                    KeyRead::of(coded, x, j),
+                    KeyRead::of(coded, y, j),
+                    rewritten,
+                )
+            })
             .collect();
-        let general = needs_normalising(opt)
-            || !cols.iter().all(|&(a, b)| match (a, b) {
-                (KeyRead::Id(_), KeyRead::Id(_)) | (KeyRead::Word(_), KeyRead::Word(_)) => true,
-                _ => a.is_bytes() && b.is_bytes(),
-            });
+        let general = !cols.iter().all(|&(a, b, _)| match (a, b) {
+            (KeyRead::Id(_), KeyRead::Id(_)) | (KeyRead::Word(_), KeyRead::Word(_)) => true,
+            _ => a.is_bytes() && b.is_bytes(),
+        });
         KeyEq {
             cols,
             general,
@@ -1271,7 +1273,7 @@ impl<'a> KeyEq<'a> {
         let word = into.slots[(h & into.mask) as usize];
         if word != 0 && into.tag_is(word, h) {
             let row = into.row_of(word);
-            for &(a, _) in &self.cols {
+            for &(a, ..) in &self.cols {
                 a.prefetch(row);
             }
         }
@@ -1283,7 +1285,7 @@ impl<'a> KeyEq<'a> {
         if self.general {
             return row_eq(self.as_id, self.x, rx, self.y, ry, self.opt);
         }
-        for &(a, b) in &self.cols {
+        for &(a, b, rewritten) in &self.cols {
             let same = match (a, b) {
                 (KeyRead::Id(x), KeyRead::Id(y)) => x[rx] == y[ry],
                 (KeyRead::Word(x), KeyRead::Word(y)) => {
@@ -1292,8 +1294,8 @@ impl<'a> KeyEq<'a> {
                 }
                 _ => match (a.bytes(rx), b.bytes(ry)) {
                     (None, None) => true,
-                    (Some(p), Some(q)) => bytes_eq(p, q),
-                    _ => false,
+                    (Some(p), Some(q)) if bytes_eq(p, q) => true,
+                    (p, q) => rewritten && rewritten_eq(p, q, self.opt),
                 },
             };
             if !same {
@@ -1713,7 +1715,7 @@ fn encode_key(
     // Every key cell text with nothing to normalise or replace, and plain:
     // its bytes, with one check for room for them all.
     let mut few: [&[u8]; 8] = [&[]; 8];
-    if key_size <= few.len() && !needs_normalising(opt) {
+    if key_size <= few.len() && !normal::rewrites(opt) {
         let plain = s.col[..key_size].iter().zip(&mut few).all(|(col, bytes)| {
             let cell = col.at(row);
             *bytes = cell.bytes;
@@ -1727,7 +1729,7 @@ fn encode_key(
         let cell = col.at(row);
         // Text with nothing to normalise or replace is its own bytes, as
         // `render` writes it.
-        if cell.kind.is_none() && !needs_normalising(opt) {
+        if cell.kind.is_none() && !normal::rewrites(opt) {
             if cell.null || cell.bytes.is_empty() {
                 least::encode_cell(out, None, PICK_KEYS)?;
                 continue;
@@ -1766,7 +1768,7 @@ fn render(c: Look<'_>, opt: &Options, out: &mut Vec<u8>, what: &str) -> Result<b
     if c.null || c.bytes.is_empty() {
         return Ok(false);
     }
-    if needs_normalising(opt) {
+    if normal::rewrites(opt) {
         let Some(v) = value_of(c, opt) else {
             return Ok(false);
         };
@@ -2994,28 +2996,32 @@ pub(crate) fn compare_staged(
                     aw: &'c parquet::Words,
                     bw: &'c parquet::Words,
                 },
-                // Words or byte arrays under --trim, --ignore-case or
-                // --tolerance: each cell is compared as the text it reads as,
-                // the way the CSV path compares it.
-                AsText,
                 // Byte arrays, compared as they are stored.
                 Bytes,
+                // Stored in two forms: every pair is read as text.
+                Unlike,
             }
-            let way = if a_col.c.dictionary && b_col.c.dictionary && opt.tolerance == 0.0 {
+            let way = if a_col.c.dictionary && b_col.c.dictionary {
                 let mut ids = Ids::for_dicts(&a_col, &b_col, opt)?;
                 let amap = code(&a_col, &mut ids, opt)?;
                 let bmap = code(&b_col, &mut ids, opt)?;
                 drop(ids);
                 Way::Coded { amap, bmap }
-            } else if let (Some(aw), Some(bw), false) =
-                (&a_col.c.words, &b_col.c.words, needs_normalising(opt))
-            {
+            } else if let (Some(aw), Some(bw)) = (&a_col.c.words, &b_col.c.words) {
                 Way::Words { aw, bw }
-            } else if a_col.c.words.is_some() || b_col.c.words.is_some() || a_col.normalises(opt) {
-                Way::AsText
+            } else if a_col.c.words.is_some() || b_col.c.words.is_some() {
+                Way::Unlike
             } else {
                 Way::Bytes
             };
+            // Whether a pair that is told apart so may be no change under the
+            // options, and is read to find out: the ids are of what `--trim`
+            // and `--ignore-case` leave, and a word has nothing for them.
+            let asks = match way {
+                Way::Coded { .. } | Way::Words { .. } => opt.tolerance > 0.0,
+                Way::Bytes => normal::rewrites(opt) || opt.tolerance > 0.0,
+                Way::Unlike => true,
+            } && !a_col.kind.is_some_and(ValueKind::is_uuid);
 
             // One block of pairs from `base`: a byte per pair, set where the
             // column differs.
@@ -3065,8 +3071,11 @@ pub(crate) fn compare_staged(
                             }
                         }
                     }
-                    Way::AsText => cells_differ(&a_col, xs, &b_col, ys, opt, neq),
                     Way::Bytes => bytes_differ(&a_col, xs, &b_col, ys, neq),
+                    Way::Unlike => neq.fill(1),
+                }
+                if asks {
+                    ask_options(&a_col, xs, &b_col, ys, opt, neq);
                 }
             };
             // The pairs in `lo..hi`, a block at a time: where the column

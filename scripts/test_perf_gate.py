@@ -15,12 +15,13 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import icount  # noqa: E402
 import perf_gate  # noqa: E402
 
 FILES = """--small s_a.csv s_b.csv --large l_a.csv l_b.csv --json j_a.ndjson j_b.ndjson
     --json-spaced p_a.ndjson p_b.ndjson --parquet d_a.parquet d_b.parquet --parquet-plain v_a.parquet v_b.parquet
     --report l_a.csv l_b.csv --report d_a.parquet d_b.parquet --export s_a.csv s_b.csv --export e_a.parquet e_b.parquet
-    --export-memory 24M --export-apart x_a.csv x_b.csv""".split()
+    --export-memory 24M --export-apart x_a.csv x_b.csv""".split() + ["--normalised-args=--trim --tolerance 0.001"]
 
 
 class Gate(unittest.TestCase):
@@ -41,9 +42,9 @@ class Gate(unittest.TestCase):
             f.write("# a comment\n\n" + "".join(line + "\n" for line in lines))
         return path
 
-    def gate(self, grown, *options, counter="cachegrind"):
+    def gate(self, grown, *options, counter="cachegrind", arena=None):
         """The gate's exit code and output when each row costs its base's
-        count times 1 + grown[row]."""
+        count times 1 + grown[row], and the arenas arena[row] of it more."""
         rows = {("sortmerge", "s_a.csv", None): "sortmerge small", ("sortmerge", "l_a.csv", None): "sortmerge large",
                 ("turbo", "s_a.csv", None): "turbo small", ("turbo", "l_a.csv", None): "turbo large",
                 ("turbo", "j_a.ndjson", None): "NDJSON compact", ("turbo", "p_a.ndjson", None): "NDJSON spaced"}
@@ -65,9 +66,15 @@ class Gate(unittest.TestCase):
             row = rows[args[args.index("--engine") + 1], files[0], output]
             if "--memory" in args:
                 row = "export --memory CSV turbo"
+            if "--trim" in args:
+                self.assertEqual(args[args.index("--trim"):][:3], ["--trim", "--tolerance", "0.001"])
+                row = {"l_a.csv": f"normalised CSV {args[args.index('--engine') + 1]}",
+                       "j_a.ndjson": "normalised NDJSON turbo", "d_a.parquet": "normalised Parquet auto"}[files[0]]
             counted.add(row)
             n = 4_000_000_000 if files[0] == "l_a.csv" else 1_000_000_000
-            return round(n * (1 + (grown.get(row, 0) if binary == "head" else 0)))
+            head = binary == "head"
+            return round(n * (1 + (grown.get(row, 0) if head else 0))), \
+                None if counter == "perf" else 100_000 + round(n * (arena or {}).get(row, 0) * head)
 
         out = io.StringIO()
         argv = ["perf_gate.py", "--head", "head", "--base", "base", *FILES, *self.parts, *options]
@@ -97,6 +104,43 @@ class Gate(unittest.TestCase):
     def test_the_default_holds_under_another_counter(self):
         self.assertEqual(self.gate({"report CSV turbo": 0.049}, counter="perf")[0], 0)
         self.assertEqual(self.gate({"report CSV turbo": 0.051}, counter="perf")[0], 1)
+
+    def test_a_row_that_takes_more_from_the_arenas_fails(self):
+        for row in perf_gate.SPREAD:
+            with self.subTest(row):
+                bound = perf_gate.arena_bound(row)
+                code, out = self.gate({}, arena={row: bound - 0.0001})
+                self.assertEqual(code, 0, out)
+                self.assertIn(f"nearest its bound: {row}, {bound - 0.0001:+.3%} of its instructions", out)
+                code, out = self.gate({}, arena={row: bound + 0.0001})
+                self.assertEqual(code, 1)
+                self.assertEqual([line.split(", in the")[0] for line in out.splitlines() if line.startswith("FAIL")],
+                                 [f"FAIL: {row} arena: {bound + 0.0001:+.2%} of the row's instructions"])
+
+    def test_the_arenas_cost_taken_on_purpose_is_let_through(self):
+        head = self.costs("head.txt", "turbo large arena | 0.5% | a list a row, sized by its cells")
+        costs = ("--costs", head, "--base-costs", self.costs("none.txt"))
+        self.assertEqual(self.gate({}, *costs, arena={"turbo large": 0.0059})[0], 0)
+        self.assertEqual(self.gate({}, *costs, arena={"turbo large": 0.0061})[0], 1)
+        self.assertEqual(self.gate({"turbo large": 0.021}, *costs)[0], 1, "not a cost of the row's whole count")
+
+    def test_a_counter_that_does_not_tell_the_arenas_holds_none_to_a_bound(self):
+        code, out = self.gate({}, counter="perf", arena={"turbo large": 0.5})
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("arenas", out)
+
+    def test_the_arenas_are_told_by_the_function(self):
+        path = self.costs("1.counts", "events: Ir", "fl=malloc.c", "fn=malloc", "1 5", "2 6", "fn=_int_malloc", "1 70",
+                          "fl=arena.c", "fn=_int_malloc", "9 8", "fn=_int_free", "1 900", "fn=_int_realloc", "3 100",
+                          "fn=my_int_malloc", "4 4000", "summary: 5089")
+        self.assertEqual(icount.arena_count(path), 178)
+
+    def test_a_library_without_symbols_is_refused(self):
+        said = mock.Mock(returncode=1, stdout='{"instructions": 9, "counter": "cachegrind", "arena": null}\n')
+        with mock.patch.object(perf_gate.subprocess, "run", lambda *_, **__: said), \
+                self.assertRaises(SystemExit) as refused:
+            perf_gate.count("cachegrind", "head", ["a", "b"], [], {})
+        self.assertIn("libc6-dbg", str(refused.exception))
 
     def test_a_cost_counts_until_the_base_has_paid_it(self):
         grown = {"report CSV turbo": 0.038}

@@ -24,11 +24,10 @@
 //!   parallel, and inserted into its index in file order; the join then splits
 //!   over contiguous ranges of A's keys. Ordering is preserved where it is
 //!   load-bearing, so the answer does not depend on the thread count.
-//! - **Normalisation is delegated rather than reimplemented.** With `--trim`,
-//!   `--ignore-case` or a tolerance in play a field is decoded
-//!   and handed to the same [`crate::columns`] functions every other engine uses,
-//!   so the answer cannot drift; without them the raw bytes are compared and
-//!   hashed directly, which is the path the benchmarks take.
+//! - **Normalisation where the bytes lie.** Two cells of the same bytes are the
+//!   same under `--trim`, `--ignore-case` and a tolerance, and are told so
+//!   first; a cell or a key that differs is read by [`crate::normal`], which
+//!   makes a string only of one that `--ignore-case` changes past ASCII.
 //!
 //! Hashing and equality always read the same bytes by the same route — the
 //! property whose absence produced two silently wrong answers in the Java port.
@@ -42,6 +41,7 @@ mod slab;
 mod text;
 mod thrift;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write;
 use std::ops::Range;
@@ -52,7 +52,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use field::{ABSENT, Field, MAX_FIELD_LEN, TOO_LONG, count_byte, count_lines, next_of1};
 use in_order::{Most, made_in_order};
 use slab::{
-    Dialect, Slab, cell_text, push_checked, same_bytes, text_into_checked, text_of_checked,
+    Dialect, Slab, push_checked, same_as_written, same_bytes, text_into_checked, text_of_checked,
 };
 pub(crate) use text::refuse_non_text;
 use text::{
@@ -62,7 +62,7 @@ use text::{
 };
 
 use crate::alloc;
-use crate::columns::{Resolved, Typed, differs, empty_to_null, normalise, resolve};
+use crate::columns::{Resolved, Typed, resolve};
 use crate::contract::{Cell, Counts, EngineResult, Section, Val};
 use crate::engine::Stage;
 use crate::engine::key_order::KeyOrder;
@@ -73,6 +73,7 @@ use crate::engine::sortmerge::{
 use crate::error::{Error, Result};
 use crate::keyhash;
 use crate::least::{self, Gate, Least};
+use crate::normal;
 use crate::options::{Engine, Options};
 use crate::parallel;
 use crate::phases::Phases;
@@ -289,25 +290,40 @@ impl Side {
 
 /// Whether the options ask for anything the raw bytes cannot answer.
 fn needs_normalising(opt: &Options) -> bool {
-    opt.trim || opt.ignore_case || opt.tolerance > 0.0
+    normal::rewrites(opt) || opt.tolerance > 0.0
 }
 
-/// The field as the `Val` every other engine would have built for it.
-fn value(slab: &Slab, f: Field, opt: &Options) -> Val {
-    if f == ABSENT {
-        return None;
+/// The field's bytes as the options leave them ([`normal::of`]).
+#[inline]
+fn normalised<'s>(slab: &'s Slab, f: Field, opt: &Options) -> Cow<'s, [u8]> {
+    if field::is_escaped(f) {
+        let decoded: Vec<u8> = slab.logical(f).collect();
+        return normal::of(&decoded, opt).into_owned().into();
     }
-    normalise(empty_to_null(&cell_text(slab, f)), opt)
+    normal::of(slab.raw(f), opt)
 }
 
-/// [`value`] that refuses rather than aborting when there is no room.
-///
-/// The report path uses this one; see `text_of_checked` for why the comparison
-/// path does not. `empty_to_null` and `normalise` are re-expressed here rather
-/// than called because both take an owned `Val` and hand back another --
-/// `s.trim().to_string()` is a second allocation of a string this already owns
-/// -- and because they are shared with the other two engines, which this change
-/// does not touch.
+/// [`normalised`] of a text cell read as JSON where it is one JSON object or
+/// array, for a pair of JSON and CSV or Parquet: what it is compared with a
+/// nested value and hashed as. Read as JSON before its case goes: an escape in
+/// it names a letter that has one.
+fn normalised_json<'s>(slab: &'s Slab, f: Field, opt: &Options) -> Cow<'s, [u8]> {
+    if slab.is_nested(f) {
+        return normalised(slab, f, opt);
+    }
+    let decoded: Cow<[u8]> = if field::is_escaped(f) {
+        slab.logical(f).collect()
+    } else {
+        slab.raw(f).into()
+    };
+    match slab::bytes_as_json(normal::trimmed(&decoded, opt)) {
+        Some(json) => normal::of(&json, opt).into_owned().into(),
+        None => normalised(slab, f, opt),
+    }
+}
+
+/// The field as the `Val` a report holds of it. It refuses rather than
+/// aborting when there is no room.
 fn value_checked(slab: &Slab, f: Field, opt: &Options, what: &str) -> Result<Val> {
     if f == ABSENT {
         return Ok(None);
@@ -316,7 +332,7 @@ fn value_checked(slab: &Slab, f: Field, opt: &Options, what: &str) -> Result<Val
     if s.is_empty() {
         return Ok(None);
     }
-    if !needs_normalising(opt) {
+    if !normal::rewrites(opt) {
         return Ok(Some(s));
     }
     let trimmed = if opt.trim { s.trim() } else { s.as_str() };
@@ -336,13 +352,8 @@ fn value_checked(slab: &Slab, f: Field, opt: &Options, what: &str) -> Result<Val
 }
 
 fn is_absent(slab: &Slab, f: Field, opt: &Options) -> bool {
-    if f == ABSENT || field::len_of(f) == 0 || f == TOO_LONG {
-        return true;
-    }
-    if !needs_normalising(opt) {
-        return false;
-    }
-    value(slab, f, opt).is_none()
+    // Nothing but `--trim` empties a value.
+    plain_absent(f) || (opt.trim && normalised(slab, f, opt).is_empty())
 }
 
 // Out of line, as the compiler kept it before the JSON reading of a text
@@ -351,9 +362,9 @@ fn is_absent(slab: &Slab, f: Field, opt: &Options) -> bool {
 // 200k-row CSV pair (callgrind, one thread), +0.55% of the compare.
 #[inline(never)]
 fn same(a: &Slab, x: Field, b: &Slab, y: Field, opt: &Options) -> bool {
-    if !needs_normalising(opt) {
-        // Fast path: `plain_absent` is the field-word check without the
-        // redundant `needs_normalising` call that `is_absent` would do.
+    if !normal::rewrites(opt) {
+        // Fast path: `plain_absent` is the field-word check without what
+        // `is_absent` asks of the options.
         let (xa, yb) = (plain_absent(x), plain_absent(y));
         if xa || yb {
             return xa && yb;
@@ -363,38 +374,34 @@ fn same(a: &Slab, x: Field, b: &Slab, y: Field, opt: &Options) -> bool {
     same_normalised(a, x, b, y, opt)
 }
 
-/// [`same`] with `--trim`, `--ignore-case` or `--tolerance`. Out of line, so
-/// that the fast path above does not pay for the strings this one holds.
+/// [`same`] with `--trim` or `--ignore-case`. Out of line, so that the fast
+/// path above does not pay for the values this one may hold.
 #[inline(never)]
 fn same_normalised(a: &Slab, x: Field, b: &Slab, y: Field, opt: &Options) -> bool {
-    let (va, vb) = values(a, x, b, y, opt);
-    va == vb
+    same_as_written(a, x, b, y) || {
+        let (p, q) = both_normalised(a, x, b, y, opt);
+        normal::same(&p, &q, opt)
+    }
 }
 
-/// The two values the normalising route compares: as [`value`] reads each,
-/// but a CSV or Parquet text cell against a nested JSON value read as JSON
-/// where it is one (`slab::text_as_json`), as `same_bytes` reads it.
-fn values(a: &Slab, x: Field, b: &Slab, y: Field, opt: &Options) -> (Val, Val) {
-    let text = |s: &Slab, f: Field, other: &Slab, of: Field| {
-        s.dialect() != Dialect::Json && !s.is_nested(f) && other.is_nested(of)
+/// The bytes the normalising route compares: as [`normalised`] reads each, but
+/// a CSV or Parquet text cell against a nested JSON value read as JSON where
+/// it is one (`slab::text_as_json`), as `same_bytes` reads it.
+fn both_normalised<'s>(
+    a: &'s Slab,
+    x: Field,
+    b: &'s Slab,
+    y: Field,
+    opt: &Options,
+) -> (Cow<'s, [u8]>, Cow<'s, [u8]>) {
+    let read = |s: &'s Slab, f: Field, other: &Slab, of: Field| {
+        if s.dialect() != Dialect::Json && other.is_nested(of) {
+            normalised_json(s, f, opt)
+        } else {
+            normalised(s, f, opt)
+        }
     };
-    if text(a, x, b, y) {
-        (json_value(a, x, opt), value(b, y, opt))
-    } else if text(b, y, a, x) {
-        (value(a, x, opt), json_value(b, y, opt))
-    } else {
-        (value(a, x, opt), value(b, y, opt))
-    }
-}
-
-/// [`value`] read as JSON where it is one JSON object or array, for a pair of
-/// JSON and CSV or Parquet: what a text cell is compared and hashed as.
-fn json_value(slab: &Slab, f: Field, opt: &Options) -> Val {
-    let v = value(slab, f, opt)?;
-    if slab.is_nested(f) {
-        return Some(v);
-    }
-    Some(slab::str_as_json(&v).unwrap_or(v))
+    (read(a, x, b, y), read(b, y, a, x))
 }
 
 /// Whether a field is absent, when nothing has to be normalised first.
@@ -430,17 +437,18 @@ fn same_value(kind: Typed, a: &Slab, x: Field, b: &Slab, y: Field) -> bool {
     kind.same_value(&bytes(a, x), &bytes(b, y))
 }
 
-fn cell_differs(a: &Slab, x: Field, b: &Slab, y: Field, opt: &Options) -> bool {
-    if !needs_normalising(opt) {
-        return !same(a, x, b, y, opt);
-    }
-    differs_normalised(a, x, b, y, opt)
-}
-
-/// [`cell_differs`] with the options that normalise; see [`same_normalised`].
-fn differs_normalised(a: &Slab, x: Field, b: &Slab, y: Field, opt: &Options) -> bool {
-    let (va, vb) = values(a, x, b, y, opt);
-    differs(&va, &vb, opt)
+/// Whether two cells of a column of `kind` differ under the options that
+/// normalise, their bytes as written not the same ([`same_as_written`]).
+#[inline(never)]
+fn differs_normalised(kind: Typed, a: &Slab, x: Field, b: &Slab, y: Field, opt: &Options) -> bool {
+    let (p, q) = both_normalised(a, x, b, y, opt);
+    // Two numbers are asked for their distance where there is a tolerance.
+    let by_value = match kind {
+        Typed::Text => false,
+        Typed::Number => opt.tolerance == 0.0,
+        Typed::Instant => true,
+    };
+    !(by_value && kind.same_value(&p, &q)) && normal::differ(&p, &q, opt)
 }
 
 /// FNV-1a over eight bytes at a time.
@@ -481,14 +489,7 @@ fn hash_field(
     mul: u64,
 ) -> u64 {
     let mut h = seed;
-    // Fast path: no normalization options set, so absence is just the field
-    // word. The `needs_normalising` check was done once per sweep, not once
-    // per field per row.
-    if !normalise {
-        if f == ABSENT || field::len_of(f) == 0 || f == TOO_LONG {
-            return keyhash::word(h, keyhash::ABSENT, mul);
-        }
-    } else if is_absent(slab, f, opt) {
+    if plain_absent(f) {
         return keyhash::word(h, keyhash::ABSENT, mul);
     }
     // Hash exactly the bytes equality compares, by the same route, so the two
@@ -496,14 +497,16 @@ fn hash_field(
     // field reached the hash by one path and the comparison by another.
     let mut len = 0u64;
     if normalise {
-        let owned = if json_text {
-            json_value(slab, f, opt)
+        let v = if json_text {
+            normalised_json(slab, f, opt)
         } else {
-            value(slab, f, opt)
+            normalised(slab, f, opt)
         };
-        let owned = owned.unwrap_or_default();
-        h = hash_bytes(owned.as_bytes(), h, mul);
-        len = owned.len() as u64;
+        return if v.is_empty() {
+            keyhash::word(h, keyhash::ABSENT, mul)
+        } else {
+            normal::hash(&v, h, mul, opt)
+        };
     } else if let Some((json, json_len)) = json_text
         .then(|| slab::hash_as_json(slab, f, h, mul))
         .flatten()
@@ -633,7 +636,7 @@ fn key_hash(slab: &Slab, fields: &[Field], key_size: usize, opt: &Options) -> u6
     let k = keyhash::keys();
     let mut h = k.start;
     // Hoisted from per-field: the options do not change mid-sweep.
-    let normalise = needs_normalising(opt);
+    let normalise = normal::rewrites(opt);
     let json_text = slab.json_text();
     for f in &fields[..key_size] {
         h = hash_field(slab, *f, opt, normalise, json_text, h, k.mul);
@@ -3084,7 +3087,7 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
     let data = side.slab.data();
     let parts = bounds.len() - 1;
     // Asked once for the file rather than once a row (see `key_hash_plain`).
-    let plain_keys = !needs_normalising(opt) && narrow_hash().is_none();
+    let plain_keys = !normal::rewrites(opt) && narrow_hash().is_none();
     let hash_keys = keyhash::keys();
     in_parallel(parts, |i| {
         let (begin, stop) = (bounds[i], bounds[i + 1]);
@@ -3548,7 +3551,7 @@ fn encode_key(
     } = side.rows
     {
         let mut ends = [0usize; 8];
-        if key_size <= ends.len() && !needs_normalising(opt) {
+        if key_size <= ends.len() && !normal::rewrites(opt) {
             let data = side.slab.data();
             let ends = &mut ends[..key_size];
             if field::plain_leading_fields(data, at, delimiter, ends) {
@@ -3576,12 +3579,12 @@ fn encode_key(
             !raw.is_empty() && least::plain_ascii(raw)
         }
     };
-    if !needs_normalising(opt) && fields.iter().all(|&f| plain(f)) {
+    if !normal::rewrites(opt) && fields.iter().all(|&f| plain(f)) {
         let cells = fields.iter().map(|&f| side.slab.raw(f));
         return least::encode_plains(out, cells, PICK_KEYS);
     }
     for &f in fields.iter() {
-        if field::is_real(f) && !field::is_escaped(f) && !needs_normalising(opt) {
+        if field::is_real(f) && !field::is_escaped(f) && !normal::rewrites(opt) {
             let raw = side.slab.raw(f);
             if !raw.is_empty() && least::plain_ascii(raw) {
                 least::encode_plain(out, raw, PICK_KEYS)?;
@@ -4625,7 +4628,7 @@ fn join_row(
     }
 
     let mut any = false;
-    // Two loops rather than one with a flag inside it: `ctx.plain` cannot
+    // A loop of its own rather than a flag inside one: `ctx.plain` cannot
     // change between columns or between rows, and this is the innermost
     // loop of the whole comparison.
     if ctx.plain {
@@ -4649,31 +4652,8 @@ fn join_row(
                 }
             }
         }
-    } else if ctx.by_row() {
-        any = join_by_row(ctx, out, scratch, from as u64, mate);
     } else {
-        for i in 0..ctx.nc {
-            let (x, y) = (scratch.fa[ctx.key_size + i], scratch.fb[ctx.key_size + i]);
-            let differ = if ctx.typed[i] != Typed::Text {
-                ctx.typed[i].differs(
-                    &value(&ctx.a.slab, x, ctx.opt),
-                    &value(&ctx.b.slab, y, ctx.opt),
-                    ctx.opt,
-                )
-            } else {
-                cell_differs(&ctx.a.slab, x, &ctx.b.slab, y, ctx.opt)
-            };
-            if differ {
-                any = true;
-                out.changed_per[i] += 1;
-                if is_absent(&ctx.b.slab, y, ctx.opt) {
-                    out.blanked_per[i] += 1;
-                }
-                if is_absent(&ctx.a.slab, x, ctx.opt) {
-                    out.filled_per[i] += 1;
-                }
-            }
-        }
+        any = join_cells(ctx, out, scratch, from as u64, mate);
     }
     if any {
         out.changed_total += 1;
@@ -4696,17 +4676,28 @@ fn join_row(
     mate
 }
 
-/// The compared columns of a matched pair whose kinds go by its rows
-/// ([`JoinCtx::by_row`]): counts the cells that differ as `join_row`'s loops do,
-/// and says whether one does. A loop of its own, asked of each cell as the
-/// report asks it, so that theirs stay as they are.
+/// The compared columns of a matched pair under the options that normalise, or
+/// whose kinds go by its rows ([`JoinCtx::by_row`]): counts the cells that
+/// differ as `join_row`'s loop does, and says whether one does. A loop of its
+/// own, asked of each cell as the report asks it, so that the other one stays
+/// as it is.
 #[inline(never)]
-fn join_by_row(ctx: &JoinCtx, out: &mut Part, scratch: &RowScratch, from: u64, mate: i32) -> bool {
-    let typed = ctx.stored_at(from, ctx.bi.row_at.get(mate as usize));
+fn join_cells(ctx: &JoinCtx, out: &mut Part, scratch: &RowScratch, from: u64, mate: i32) -> bool {
+    let by_row = ctx
+        .by_row()
+        .then(|| ctx.stored_at(from, ctx.bi.row_at.get(mate as usize)));
     let mut any = false;
     for i in 0..ctx.nc {
         let (x, y) = (scratch.fa[ctx.key_size + i], scratch.fb[ctx.key_size + i]);
-        if cell_changed(typed(i), &ctx.a.slab, x, &ctx.b.slab, y, ctx.opt) {
+        // Most cells are the same bytes in both files, and equal whatever
+        // stores them and under every option: told here, in place.
+        if same_as_written(&ctx.a.slab, x, &ctx.b.slab, y) {
+            continue;
+        }
+        let kind = by_row
+            .as_ref()
+            .map_or_else(|| ctx.typed[i], |typed| typed(i));
+        if cell_changed(kind, &ctx.a.slab, x, &ctx.b.slab, y, ctx.opt) {
             any = true;
             out.changed_per[i] += 1;
             out.blanked_per[i] += i64::from(is_absent(&ctx.b.slab, y, ctx.opt));
@@ -4805,7 +4796,7 @@ fn join_setup<'a>(
     // export; with `--summary` they are discarded, so do not build them.
     let keep_picks = opt.row_lists || exporting;
     // A side whose files do not store every column alike: what a cell is
-    // compared as is then asked per row ([`join_by_row`]).
+    // compared as is then asked per row ([`join_cells`]).
     let by_row = a.stored.by_row() || b.stored.by_row();
     // Nothing to normalise: the cell comparison is two bit tests and a memcmp,
     // and neither the absence checks nor the value decoding are reachable.
@@ -6038,7 +6029,7 @@ const ROW_FIELDS: &str = "a report row's fields";
 /// string holding its JSON do, though the compare tells each pair apart.
 ///
 /// Spelled out rather than calling the helpers the join's loop inlines
-/// (`plain_differs`, `same_value`, `cell_differs`): a second caller made the
+/// (`plain_differs`, `same_value`): a second caller made the
 /// compiler keep two of them out of line and shape `join_row` otherwise, and
 /// a plain compare of the perf gate's CSV pair took 0.07% more instructions
 /// (cachegrind, one thread), all of it in `join_row`.
@@ -6055,11 +6046,7 @@ fn cell_changed(kind: Typed, a: &Slab, x: Field, b: &Slab, y: Field, opt: &Optio
         let bytes = |s: &Slab, f: Field| s.logical(f).collect::<Vec<u8>>();
         return kind == Typed::Text || !kind.same_value(&bytes(a, x), &bytes(b, y));
     }
-    if kind != Typed::Text {
-        return kind.differs(&value(a, x, opt), &value(b, y, opt), opt);
-    }
-    let (va, vb) = values(a, x, b, y, opt);
-    differs(&va, &vb, opt)
+    !same_as_written(a, x, b, y) && differs_normalised(kind, a, x, b, y, opt)
 }
 
 /// One row's cells, decoded into buffers a thread keeps for every row it
@@ -9115,7 +9102,8 @@ mod surrogate_tests {
                     let want = code_points(&slab, x, &opt) == code_points(&slab, y, &opt);
                     let what = format!("{a:?} and {b:?}, trim {trim}, ignore case {ignore_case}");
                     assert_eq!(same(&slab, x, &slab, y, &opt), want, "{what}");
-                    assert_eq!(!cell_differs(&slab, x, &slab, y, &opt), want, "{what}");
+                    let changed = cell_changed(Typed::Text, &slab, x, &slab, y, &opt);
+                    assert_eq!(!changed, want, "{what}");
                     if want {
                         assert_eq!(hash(x), hash(y), "{what}: equal, hashed apart");
                     }
@@ -9139,10 +9127,8 @@ mod cell_changed_tests {
             let (xa, yb) = (plain_absent(x), plain_absent(y));
             plain_differs(a, x, xa, b, y, yb)
                 && !(kind != Typed::Text && !xa && !yb && same_value(kind, a, x, b, y))
-        } else if kind != Typed::Text {
-            kind.differs(&value(a, x, opt), &value(b, y, opt), opt)
         } else {
-            cell_differs(a, x, b, y, opt)
+            !same_as_written(a, x, b, y) && differs_normalised(kind, a, x, b, y, opt)
         }
     }
 
