@@ -15,6 +15,13 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 The tests compare every engine with the others, on every input format, cell by cell. If a change makes two engines differ, or a CSV file and its Parquet copy, a test fails.
 
+Parquet files have a check of their own. It writes random ones, in every type that compara reads, and compares each answer with its own reading of the rules:
+
+```sh
+pip install pyarrow
+python3 scripts/check_parquet.py --compara target/release/compara
+```
+
 ## Test data
 
 `compara-gen-data` writes two tables of 20 columns that differ in known ways. The same options always give the same bytes:

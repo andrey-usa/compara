@@ -1,0 +1,4 @@
+# What check_parquet.py writes its files with, for Python 3.13 on x86-64 Linux:
+# one wheel, by its hash. Move it in a change of its own.
+pyarrow==27.0.0 \
+    --hash=sha256:21cd19d77ca7c8a448bca363470416e146044a275e979388f403b976fc74817d

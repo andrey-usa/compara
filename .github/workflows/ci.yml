@@ -148,6 +148,17 @@ jobs:
       # names every option, setting and field.
       - name: The docs' examples
         run: python3 docs-site/examples.py --binary target/release/compara --reference docs README.md
+      # Random directories of Parquet files whose columns each file stores in a
+      # type of its own, against the rules written out a second time. Always the
+      # same cases here, so a red is this change's; fuzz.yml has new ones at
+      # night. About half a minute.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.13"
+      - name: Random Parquet files against an oracle
+        run: |
+          pip install --only-binary :all: --require-hashes -r scripts/check_parquet.txt
+          python3 scripts/check_parquet.py --compara target/release/compara
       - name: The report is self-contained
         run: |
           python3 - <<'PY'
