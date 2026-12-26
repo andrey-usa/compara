@@ -74,6 +74,10 @@ compare options:
       --encoding ENC      UTF-8 (the default) is read as text; Latin-1 or a
                           Windows code page compares as bytes (right counts);
                           UTF-16 is refused
+      --allow-extra-fields
+                          Compare a CSV file whose rows have more fields than
+                          its header, without the extra ones (default: such a
+                          row is an error, named by its line)
       --engine E          Leave it out: auto (the default) runs turbo, the
                           fastest, and every engine gives the same answer.
                           auto moves a pair to sortmerge itself, and says so,
@@ -301,9 +305,10 @@ struct Args {
 
 /// The options that take no value. Anything else consumes the token after it,
 /// which is how a file path can appear before, between or after the options.
-const FLAGS: [&str; 10] = [
+const FLAGS: [&str; 11] = [
     "trim",
     "ignore-case",
+    "allow-extra-fields",
     "empty-is-null",
     "no-compress",
     "fail-on-dups",
@@ -506,6 +511,7 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
     opt.trim |= args.flag("trim");
     opt.ignore_case |= args.flag("ignore-case");
     opt.empty_is_null |= args.flag("empty-is-null");
+    opt.allow_extra_fields |= args.flag("allow-extra-fields");
     if let Some(v) = args.number::<f64>("tolerance")? {
         opt.tolerance = v;
     }
@@ -682,6 +688,8 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
     opt.held = Some(held.clone());
     let (mut result, packed) = compara::engine::compare_packed(a.path(), b.path(), &mut opt)
         .map_err(|e| as_given(e, &[&a, &b]))?;
+    result.meta.engine_meta.a_uneven.short += a.short_rows();
+    result.meta.engine_meta.b_uneven.short += b.short_rows();
     for (meta, source) in [(&mut result.meta.a, &a), (&mut result.meta.b, &b)] {
         if source.path() != Path::new(source.spec()) {
             meta.name = source.name();
@@ -776,6 +784,26 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
             "note: no key of A is in B. Keys match by their text: \
              `compara head FILE` shows how a file has them"
         );
+    }
+    // A row that is not as long as its header is compared all the same, and
+    // the counts do not say so.
+    let meta = &result.meta.engine_meta;
+    for (side, uneven) in [("A", meta.a_uneven), ("B", meta.b_uneven)] {
+        for (n, what) in [
+            (
+                uneven.short,
+                "fewer fields than its header: the missing ones are read as empty",
+            ),
+            (
+                uneven.long,
+                "more fields than its header: the extra ones are not compared",
+            ),
+        ] {
+            if n > 0 {
+                let have = if n == 1 { "has" } else { "have" };
+                tell!("note: {} of {side} {have} {what}", rows(n as i64));
+            }
+        }
     }
     // A column only one file has is not compared, and nothing above says
     // so: a target that lost a column compared as identical to its source,

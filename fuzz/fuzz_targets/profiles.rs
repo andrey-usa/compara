@@ -54,6 +54,7 @@ fn written(out: &mut String, name: &str, p: &Profile) {
         ("trim", p.trim),
         ("ignore_case", p.ignore_case),
         ("empty_is_null", p.empty_is_null),
+        ("allow_extra_fields", p.allow_extra_fields),
     ] {
         if let Some(flag) = flag {
             writeln!(out, "{key} = {flag}").unwrap();

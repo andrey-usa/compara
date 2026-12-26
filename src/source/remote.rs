@@ -249,6 +249,7 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
                 )],
                 held: None,
                 parts: Vec::new(),
+                short_rows: 0,
             });
         }
     };
@@ -266,6 +267,7 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
         steps: Vec::new(),
         held: None,
         parts: Vec::new(),
+        short_rows: 0,
     };
     file.set_len(size)?;
     let tail_at = tail_at.unwrap_or(size - tail.len() as u64);
@@ -586,6 +588,7 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
         steps: Vec::new(),
         held: None,
         parts: Vec::new(),
+        short_rows: 0,
     };
 
     let partitions = many::table_partitions(objects.iter().map(|m| below(m, trimmed)))?;
@@ -635,6 +638,7 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
             cap.needs(listed_bytes, spec)?;
             append_whole(&store, root, &objects, &values_of, &mut combined).await?;
             let size = combined.finish()?;
+            source.joined(&mut combined);
             let _ = size;
             source.steps.push(format!(
                 "downloaded {} in {} objects in {:.1}s",
@@ -764,6 +768,7 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
         ));
     }
     let size = combined.finish()?;
+    source.joined(&mut combined);
     let _ = size;
     source
         .steps

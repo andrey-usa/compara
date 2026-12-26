@@ -35,6 +35,7 @@ You can give `-k`, `-c` and `-i` more than once: `-k order_id -k line_no` is the
 |---|---|
 | `--delimiter D` | What separates the columns of a CSV file, such as `';'` or `'\t'` for a tab. compara finds it by itself |
 | `--encoding NAME` | The text encoding of both files, if it isn't UTF-8, such as `latin1` |
+| `--allow-extra-fields` | Read CSV rows that have more values than the header has columns, without the extra ones. Otherwise [they are an error](formats.md#rows-longer-or-shorter-than-the-header) |
 
 ## What is written
 

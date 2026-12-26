@@ -2113,6 +2113,21 @@ fn parts_under_a_prefix_are_one_table() {
             got.1
         );
     }
+    // A row with a value past the last column is named by its line in its own object, with
+    // partitions and without.
+    for (set, folder) in [("long", "date=2026-10-0"), ("flat", "")] {
+        for n in 1..=2 {
+            let to = bucket.join(format!("{set}/{folder}{n}/part-0.csv"));
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            let last = ["9,w,7", "9,w, x,7"][n - 1];
+            std::fs::write(&to, format!("id,name,v\n{n},\"a\nb\",5\n{last}\n")).unwrap();
+        }
+        let side = format!("s3://bkt/{set}/");
+        let got = compare(&side, &side, &["-k", "id"], &env, None);
+        assert_eq!(got.0, 2, "{}", got.1);
+        let want = format!("line 4 of {side}{folder}2/part-0.csv has 1 field more");
+        assert!(got.1.contains(&want), "{}", got.1);
+    }
     // Files that mean different things by the types they share, or store a column in other types,
     // each read by its own schema.
     let formats = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/formats");

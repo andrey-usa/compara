@@ -17,6 +17,41 @@ compara looks at a file's content to see what it is. The two sides can be of [di
 - A [byte order mark](https://en.wikipedia.org/wiki/Byte_order_mark) at the beginning is skipped.
 - `--delimiter` names a separator that compara doesn't find by itself.
 
+### Rows longer or shorter than the header
+
+A row with more values than the header has columns is an error. Most often a value holds the separator and isn't in quotes, and every value after it is in the wrong column:
+
+<!-- run -->
+```csv
+# old.csv
+id,name,price
+1,Desk lamp,39.00
+2,Mug, blue,14.00
+```
+
+```csv
+# new.csv
+id,name,price
+1,Desk lamp,39.00
+2,Mug, blue,12.50
+```
+
+```console
+$ compara compare old.csv new.csv -k id
+error: old.csv: line 3 has 1 field more than the header, so the values after the first extra separator are in the wrong columns: put a value that holds the separator in quotes, or leave out what is past the last column with --allow-extra-fields
+```
+
+With `--allow-extra-fields` such rows are read, and the values past the last column aren't compared. Here that hides the new price, so a note counts the rows:
+
+```console
+$ compara compare old.csv new.csv -k id --allow-extra-fields
+A 2 rows | B 2 rows | matched 2 (changed 0) | added 0 | removed 0 | duplicate keys A 0, B 0 | engine turbo, 0.001s
+note: 1 row of A has more fields than its header: the extra ones are not compared
+note: 1 row of B has more fields than its header: the extra ones are not compared
+```
+
+Separators at the end of a row with nothing after them are no error. In a row with fewer values than the header, the missing ones are read as empty, and a note counts these rows too.
+
 ## Text encoding
 
 Files are read as UTF-8. If both files use another encoding, such as Latin-1 or a Windows code page, name it: `--encoding latin1`. The counts are then right, and special characters in the report may look wrong.

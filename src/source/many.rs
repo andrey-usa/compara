@@ -1035,6 +1035,31 @@ pub(crate) fn line_of(data: &[u8], at: usize) -> usize {
     1 + lines.ended
 }
 
+/// The line (1-based) of the first row at or after byte `at` of `path`, its
+/// lines counted as [`Lines`] counts them. For a reader that gives a row's
+/// start as where the row before it ended, blank lines and all.
+pub(crate) fn line_of_row(path: &Path, at: u64) -> std::io::Result<usize> {
+    let mut file = super::open_input(path)?;
+    let mut lines = Lines::new();
+    let mut buf = [0u8; 8 << 10];
+    let mut pos = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let from = usize::try_from(at.saturating_sub(pos)).map_or(n, |from| from.min(n));
+        let blank = |b: &u8| matches!(b, b'\r' | b'\n');
+        let row = buf[from..n].iter().position(|b| !blank(b));
+        lines.count(&buf[..row.map_or(n, |row| from + row)]);
+        if row.is_some() {
+            break;
+        }
+        pos += n as u64;
+    }
+    Ok(1 + lines.ended)
+}
+
 /// Whether `bytes` hold an odd number of quotes: a field opened and not yet
 /// closed.
 fn quote_open(bytes: &[u8]) -> bool {
@@ -1258,6 +1283,16 @@ impl Tail {
     }
 }
 
+/// Where a part starts in the file it is joined into: its first byte, or the
+/// one after its header where that was blanked out, and how many of the part's
+/// lines come before.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PartStart {
+    pub(crate) name: String,
+    pub(crate) at: u64,
+    pub(crate) lines: usize,
+}
+
 /// The one file the parts become, written in part order.
 pub(crate) struct Combined {
     pub(crate) path: PathBuf,
@@ -1279,16 +1314,18 @@ pub(crate) struct Combined {
     /// Per Parquet part: where it starts, its metadata, its name, and its
     /// partition values.
     footers: Vec<(u64, Vec<u8>, String, Vec<String>)>,
-    /// Each part's name and where it starts in the joined file, in part order:
-    /// what maps a line the joined file's reader names back to the part it
-    /// falls in.
-    starts: Vec<(String, u64)>,
+    /// What maps a line the joined file's reader names back to the part it
+    /// falls in, in part order.
+    starts: Vec<PartStart>,
     pub(crate) parts: usize,
     /// The table's partition columns, from its paths.
     partitions: Vec<String>,
     /// Whether the text parts end their lines in a carriage return alone, as
     /// the first one's header does.
     cr: Option<bool>,
+    /// The CSV rows that had fewer fields than their part's header, and got
+    /// the missing ones, empty, before their partition values.
+    short_rows: u64,
     /// What the lists of parts here take, a name or two a part.
     room: crate::alloc::Small,
 }
@@ -1320,6 +1357,7 @@ impl Combined {
             parts: 0,
             partitions: Vec::new(),
             cr: None,
+            short_rows: 0,
             room: crate::alloc::Small::new(crate::alloc::FILES),
         };
         Ok((combined, temp))
@@ -1490,6 +1528,7 @@ impl Combined {
         // CSV: how many fields the part's own header has, and of the row being
         // copied how many have ended and whether it has got its values.
         let (mut width, mut ended, mut given) = (0, 0, false);
+        let mut blank = 0;
         let mut json = false;
         // CSV: the partition columns the header lacks, appended to each row,
         // and those it has, by their place in it, replaced in each row.
@@ -1507,7 +1546,7 @@ impl Combined {
         let mut closes: Vec<(usize, bool)> = Vec::new();
         // What a JSON row gets before its closing brace.
         let members = json_members(&self.partitions, values);
-        let tail = &mut self.tail;
+        let (tail, short_rows) = (&mut self.tail, &mut self.short_rows);
         let mut put = |bytes: &[u8]| tail.append(bytes, name);
         // A part whose first line ends in a carriage return alone is read by
         // lines that end in either, as the `csv` crate's readers take it. Read
@@ -1627,12 +1666,25 @@ impl Combined {
                         width,
                         delimiter,
                     };
+                    *short_rows += u64::from(spans.len() < width);
                     row.put_with(&mut put, &replace, values, &appended)?;
+                    // A value replaced takes the line ends it held with it:
+                    // blank lines, which are no rows, keep the lines after it
+                    // where the part has them, for an error to name.
+                    let mut lost = Lines::new();
+                    for &(at, _) in &replace {
+                        if let Some(&(from, to)) = spans.get(at) {
+                            lost.count(&record[from..to]);
+                        }
+                    }
+                    blank = lost.ended;
                 } else {
                     put(&record)?;
                 }
                 record.clear();
-                put(ending)?;
+                for _ in 0..=std::mem::take(&mut blank) {
+                    put(ending)?;
+                }
                 continue;
             }
             // The values stand after the header's last field: at the end of a
@@ -1648,6 +1700,7 @@ impl Combined {
             ended += more;
             if row_ends {
                 if !given {
+                    *short_rows += u64::from(ended + 1 < width);
                     for _ in ended + 1..width {
                         put(&[delimiter])?;
                     }
@@ -1714,7 +1767,11 @@ impl Combined {
             return Ok(());
         }
         self.room.take(name.len())?;
-        let start = (name.to_string(), base);
+        let start = PartStart {
+            name: name.to_string(),
+            at: base,
+            lines: 0,
+        };
         crate::alloc::push(&mut self.starts, start, crate::alloc::FILES)?;
         let what = format!("the header of {name}");
         let window = len.min(HEAD as u64) as usize;
@@ -1871,6 +1928,14 @@ impl Combined {
                         // Blanked where it was read: a copy of newlines as
                         // long as the header was another allocation of up to
                         // 16 MB, made unchecked.
+                        // Its bytes are as many lines now, so the part is told
+                        // by its first line after them.
+                        if let Some(start) = self.starts.last_mut() {
+                            let mut lines = Lines::new();
+                            lines.count(header);
+                            start.at += header_len as u64;
+                            start.lines = lines.ended;
+                        }
                         head[..header_len].fill(b'\n');
                         self.tail.write_over(&head[..header_len], base)?;
                     }
@@ -1929,10 +1994,15 @@ impl Combined {
         Ok(end)
     }
 
-    /// Each part's name and start byte in the joined file, in part order:
-    /// taken, not copied, a name of each part.
-    pub(crate) fn part_starts(&mut self) -> Vec<(String, u64)> {
+    /// Where each part starts in the joined file, in part order: taken, not
+    /// copied, a name of each part.
+    pub(crate) fn part_starts(&mut self) -> Vec<PartStart> {
         std::mem::take(&mut self.starts)
+    }
+
+    /// The short CSV rows made as long as their header here.
+    pub(crate) fn short_rows(&self) -> u64 {
+        self.short_rows
     }
 
     /// One line for stderr: how many parts became how much.
@@ -3185,7 +3255,13 @@ mod tests {
                     bytes.len() as u64
                 );
                 stored += bytes.len();
-                starts.push((name, want.len() as u64));
+                // After the first, a part is told by the line after its header.
+                let blanked = if part > 0 { header.len() } else { 0 };
+                starts.push(PartStart {
+                    name,
+                    at: (want.len() + blanked) as u64,
+                    lines: usize::from(part > 0),
+                });
                 if part > 0 {
                     text[..header.len()].fill(b'\n');
                 }
@@ -3423,13 +3499,14 @@ mod tests {
             let got = read(&std::fs::read(temp.path()).unwrap());
 
             let mut want = read(text.as_bytes());
+            let mut shorts = 0;
             for (n, row) in want.iter_mut().enumerate() {
                 let [region, day] = if n == 0 {
                     ["region", "day"]
                 } else {
                     ["e,u", "2026-10"]
                 };
-                short += usize::from(row.len() < width);
+                shorts += u64::from(row.len() < width);
                 long += usize::from(row.len() > width);
                 while row.len() < width {
                     row.push(String::new());
@@ -3442,6 +3519,8 @@ mod tests {
                 row.insert(width, region.to_string());
             }
             assert_eq!(got, want, "case {case}: {text:?}");
+            assert_eq!(combined.short_rows(), shorts, "case {case}: {text:?}");
+            short += shorts;
         }
         assert!(
             short > 1000 && long > 1000,
