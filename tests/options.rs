@@ -389,3 +389,30 @@ fn a_nested_values_json_is_read_before_its_case_is_dropped() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Two cells spelled alike are told equal before either is read, and only
+/// where both are read the same way: `[1, 2]` as an array is `[1,2]`, and as a
+/// string it is its six characters.
+#[test]
+fn an_array_and_a_string_spelled_alike_are_two_values() {
+    let dir = scratch("spelled");
+    let (a, b) = (dir.join("a.ndjson"), dir.join("b.ndjson"));
+    let rows = |quote: &str| -> String {
+        let row = |(id, v)| format!("{{\"k\":\"{id}\",\"v\":{quote}{v}{quote}}}\n");
+        [(1, "[1, 2]"), (2, "[1,2]"), (3, "[ ]")].map(row).concat()
+    };
+    fs::write(&a, rows("")).expect("write");
+    fs::write(&b, rows("\"")).expect("write");
+    for options in 0..8 {
+        let mut opt = Options::with_key(["k"]);
+        opt.trim = options & 1 != 0;
+        opt.ignore_case = options & 2 != 0;
+        opt.tolerance = if options & 4 != 0 { 0.001 } else { 0.0 };
+        for engine in ["auto", "turbo"] {
+            let what = said(Format::Ndjson, Format::Ndjson, &opt, engine);
+            assert_eq!(run(&a, &b, &opt, engine).counts.changed, 2, "{what}");
+            assert_eq!(run(&a, &a, &opt, engine).counts.changed, 0, "{what}");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

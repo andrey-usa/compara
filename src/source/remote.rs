@@ -2181,13 +2181,18 @@ impl Cap {
     /// files leave ([`super::ledger::Ledger::left_free`]): another program
     /// took the room the cap counted on.
     fn overrun(&self, n: u64) -> Option<String> {
+        self.overrun_on(n, temp_disk)
+    }
+
+    /// [`Cap::overrun`] by what `disk` says is free, asked under the ledger's
+    /// lock: a file of this run takes its bytes from the ledger before they are
+    /// written, and is gone before it gives them back. What it wrote between
+    /// two readings, each alone, was another program's.
+    fn overrun_on(&self, n: u64, disk: impl FnOnce() -> Option<(u64, u64)>) -> Option<String> {
         let dir = std::env::temp_dir();
-        // Both under the ledger's lock: a file of this run takes its bytes
-        // from it before they are written, and is gone before it gives them
-        // back. What it wrote between the two was another program's.
         let (now, kept) = {
             let ledger = ledger();
-            (temp_disk()?.0, ledger.left_free()?)
+            (disk()?.0, ledger.left_free()?)
         };
         (now < kept).then(|| {
             format!(
@@ -4085,30 +4090,29 @@ mod tests {
 
     /// The disk and what this run has written of it are read as of one moment.
     /// Read one after the other, the 40 MB another input wrote in between were
-    /// another program's, and the download was refused, once in many runs.
+    /// another program's, and the download was stopped, once in many runs.
     #[test]
     fn a_file_written_while_the_disk_is_read_is_the_runs_own() {
         use super::super::ledger::Claim;
-        use std::sync::atomic::{AtomicBool, Ordering};
         const M: u64 = 1 << 20;
         let _alone = ONE_DISK.lock().unwrap_or_else(|e| e.into_inner());
-        let holds = |own: u64| *FAKE_DISK.lock().unwrap() = Some((64 * M - own, 64 * M));
-        holds(0);
+        *FAKE_DISK.lock().unwrap() = Some((64 * M, 64 * M));
         let cap = Cap::now().unwrap();
-        let over = AtomicBool::new(false);
+        let claim = Claim::new();
         let refused = std::thread::scope(|s| {
-            s.spawn(|| {
-                let claim = Claim::new();
-                while !over.load(Ordering::Relaxed) {
+            cap.overrun_on(M, || {
+                // While the disk is read, another thread writes: it is waited
+                // for as long as it takes one that nothing holds up.
+                let (wrote, told) = std::sync::mpsc::channel();
+                let claim = &claim;
+                s.spawn(move || {
                     claim.take(40 * M, "").unwrap();
-                    holds(40 * M);
-                    holds(0);
-                    claim.give(40 * M);
-                }
-            });
-            let refused = (0..50_000).find_map(|_| cap.overrun(M));
-            over.store(true, Ordering::Relaxed);
-            refused
+                    let _ = wrote.send(());
+                });
+                let wrote = told.recv_timeout(std::time::Duration::from_millis(200));
+                let free = if wrote.is_ok() { 24 * M } else { 64 * M };
+                Some((free, 64 * M))
+            })
         });
         *FAKE_DISK.lock().unwrap() = None;
         assert_eq!(refused, None);
