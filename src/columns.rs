@@ -483,9 +483,9 @@ fn decimal(s: &str) -> Option<(bool, Vec<u8>, i64)> {
 }
 
 /// A date, time or timestamp in one spelling: `T` between date and time, no
-/// trailing zeros in the fraction, no UTC marker (`Z`, `+00:00`). `None` for
-/// text that is not one. The letters may be small, as `--ignore-case` makes
-/// them.
+/// trailing zeros in the fraction, no UTC marker (`Z`, `+00:00`). A time
+/// without seconds has none: `10:00` is `10:00:00`. `None` for text that is not
+/// one. The letters may be small, as `--ignore-case` makes them.
 fn instant(s: &str) -> Option<String> {
     let s = s
         .strip_suffix(['Z', 'z'])
@@ -503,7 +503,7 @@ fn instant(s: &str) -> Option<String> {
         && digits_in(b, 8..10);
     let (date_part, time_part) = if date && b.len() == 10 {
         (&s[..10], "")
-    } else if date && b.len() >= 19 && matches!(b[10], b' ' | b'T' | b't') {
+    } else if date && b.len() >= 16 && matches!(b[10], b' ' | b'T' | b't') {
         (&s[..10], &s[11..])
     } else if !date {
         ("", s)
@@ -513,22 +513,22 @@ fn instant(s: &str) -> Option<String> {
     let mut time = String::new();
     if !time_part.is_empty() {
         let t = time_part.as_bytes();
-        if !(t.len() >= 8
-            && digits_in(t, 0..2)
-            && t[2] == b':'
-            && digits_in(t, 3..5)
-            && t[5] == b':'
-            && digits_in(t, 6..8))
-        {
+        if !(t.len() >= 5 && digits_in(t, 0..2) && t[2] == b':' && digits_in(t, 3..5)) {
             return None;
         }
-        let fraction = &time_part[8..];
+        let (seconds, fraction) = match t.len() {
+            5 => ("00", ""),
+            8.. if t[5] == b':' && digits_in(t, 6..8) => (&time_part[6..8], &time_part[8..]),
+            _ => return None,
+        };
         let fraction = match fraction.strip_prefix('.') {
             Some(f) if f.bytes().all(|c| c.is_ascii_digit()) => f.trim_end_matches('0'),
             None if fraction.is_empty() => "",
             _ => return None,
         };
-        time.push_str(&time_part[..8]);
+        time.push_str(&time_part[..5]);
+        time.push(':');
+        time.push_str(seconds);
         if !fraction.is_empty() {
             time.push('.');
             time.push_str(fraction);
@@ -1109,6 +1109,10 @@ mod tests {
             ("2026-09-01 02:15:00.250", "2026-09-01T02:15:00.25"),
             ("02:15:00.0", "02:15:00"),
             ("2026-09-01t02:15:00z", "2026-09-01 02:15:00"),
+            ("2026-09-01 02:15", "2026-09-01T02:15:00"),
+            ("2026-09-01T02:15Z", "2026-09-01T02:15:00Z"),
+            ("2026-09-01 02:15+00:00", "2026-09-01T02:15:00"),
+            ("02:15", "02:15:00"),
         ];
         for (a, b) in same {
             assert!(
@@ -1122,6 +1126,16 @@ mod tests {
             ("2026-09-01 02:15:00.1", "2026-09-01T02:15:00.01"),
             ("2026-09-01 02:15:00+02:00", "2026-09-01T02:15:00"),
             ("2026-09-01", "2026-09-01T00:00:00"),
+            ("2026-09-01 02:15", "2026-09-01T02:15:01"),
+            ("2026-09-01 02:15", "2026-09-01T02:15:00.5"),
+            ("2026-09-01 02:15:", "2026-09-01T02:15:00"),
+            ("2026-09-01 02:15.0", "2026-09-01T02:15:00"),
+            ("2026-09-01 02:15:0", "2026-09-01T02:15:00"),
+            ("2026-09-01 02", "2026-09-01T02:00:00"),
+            ("2026-09-01 02:15+02:00", "2026-09-01T02:15:00"),
+            ("2:15", "02:15:00"),
+            ("02é15", "02:15:00"),
+            ("2026-09-01 02:15é", "2026-09-01T02:15:00"),
             ("not a time", "not a time "),
             ("", "Z"),
         ];

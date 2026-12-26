@@ -518,19 +518,20 @@ fn the_format_comes_from_the_bytes_rather_than_the_name() {
 
 /// A typed Parquet value has one rendering, and a CSV of the same data need not
 /// use it: `0.50` for the DOUBLE 0.5, `12345` for the DECIMAL 12345.00, a space
-/// for the `T` of a timestamp, a zero fraction or a `Z`. Against a typed column
-/// those are the same value; before, each was a changed cell, so a CSV compared
-/// with its own export to Parquet came out changed on every row.
+/// for the `T` of a timestamp, a zero fraction, no seconds where there are none,
+/// or a `Z`. Against a typed column those are the same value; before, each was a
+/// changed cell, so a CSV compared with its own export to Parquet came out
+/// changed on every row.
 #[test]
 fn a_typed_value_is_compared_by_value_rather_than_by_its_spelling() {
     let dir = std::env::temp_dir().join(format!("compara-typed-{}", std::process::id()));
     fs::create_dir_all(&dir).expect("temp dir");
     let header = "id,count,big,ratio,flag,day,at,money\n";
     let rows = [
-        "K-0000,0,0,0.0,true,1970-01-01,2024-01-01 00:00:00,0",
+        "K-0000,0,0,0.0,true,1970-01-01,2024-01-01 00:00,0",
         "K-0001,1,1,0.50,false,2024-01-01,2024-01-01 12:34:56.000,1.0",
         "K-0002,-1,-1,-0.250,true,2024-02-29,1970-01-01T00:00:00Z,-1",
-        "K-0003,42,1099511627776,1.50,true,1969-12-31,2026-09-07 22:15:00,12345",
+        "K-0003,42,1099511627776,1.50,true,1969-12-31,2026-09-07T22:15Z,12345",
         "K-0004,1000,-1099511627776,3.0,false,2000-03-01,1999-12-31 23:59:59+00:00,-12345.0",
         "K-0005,-1000,7,1e10,false,1999-12-31,2000-01-01 00:00:01,999999",
         "K-0006,2147483647,8,1.0e-10,true,2038-01-19,2024-06-30 06:30:30.000000,100",
@@ -555,10 +556,11 @@ fn a_typed_value_is_compared_by_value_rather_than_by_its_spelling() {
         }
     }
 
-    // A real change in a typed column is still one, and --tolerance still
+    // A real change in a typed column is still one, seconds left out where
+    // there are some too, and --tolerance still
     // applies to the numbers.
     let mut changed = rows.map(String::from);
-    changed[7] = "K-0007,-2147483648,9,2.26,false,2026-09-07,2024-12-25 18:45:16,-100.01".into();
+    changed[7] = "K-0007,-2147483648,9,2.26,false,2026-09-07,2024-12-25 18:45,-100.01".into();
     let drifted = dir.join("drifted.csv");
     fs::write(&drifted, format!("{header}{}\n", changed.join("\n"))).expect("write");
     let result = run(&drifted, &parquet, &mut options(&["id"]));

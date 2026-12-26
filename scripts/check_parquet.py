@@ -84,7 +84,7 @@ ENCODINGS = {
 
 NUMBER = re.compile(r"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d{1,9})?", re.ASCII)
 INSTANT = re.compile(
-    r"(?=.)(?P<date>\d{4}-\d\d-\d\d)?(?:(?(date)[ Tt])(?P<time>\d\d:\d\d:\d\d)(?:\.(?P<fraction>\d*))?)?(?:[Zz]|\+00:00)?",
+    r"(?=.)(?P<date>\d{4}-\d\d-\d\d)?(?:(?(date)[ Tt])(?P<time>\d\d:\d\d)(?:(?P<seconds>:\d\d)(?:\.(?P<fraction>\d*))?)?)?(?:[Zz]|\+00:00)?",
     re.ASCII,
 )
 
@@ -95,11 +95,13 @@ def number(text):
 
 
 def instant(text):
-    """A date, a time or both, whichever way it is written, or None."""
+    """A date, a time or both, whichever way it is written, or None. A time
+    without seconds has none."""
     m = INSTANT.fullmatch(text)
     if not m or not (m["date"] or m["time"]):
         return None
-    return m["date"], m["time"], (m["fraction"] or "").rstrip("0")
+    clock = m["time"] and m["time"] + (m["seconds"] or ":00")
+    return m["date"], clock, (m["fraction"] or "").rstrip("0")
 
 
 def as_read(text, options):
