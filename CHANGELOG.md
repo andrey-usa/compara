@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-26
+
 ### Changed
 
 - The Parquet files of a directory, a pattern or a Delta table may store a
