@@ -26,11 +26,12 @@ All notable changes to this project are documented here. The format follows
 
 - A Parquet time stored as INT96, as Spark, Hive and Impala may store it, is read
   whole in every year. Before 1677-09-21 and after 2262-04-11 it was read as
-  another time: 9999-12-31 as 1816-03-29T05:56:08.066277376. Against a CSV or
-  JSON file such a value counted as changed.
-- A time without seconds in a CSV or JSON file, `2026-09-01 10:00`, is the same
-  as a Parquet file's 10:00:00. It counted as changed. In a key it still has to be
-  written as the Parquet file has it.
+  another time: 9999-12-31 as 1816-03-29T05:56:08.066277376. Against the same time
+  in a CSV or JSON file, or in a Parquet file that stores it another way, such a
+  value counted as changed.
+- A time without seconds, `2026-09-01 10:00`, in a CSV or JSON file or a Parquet
+  column of text, is the same as a Parquet timestamp's 10:00:00. It counted as
+  changed. In a key it still has to be written as the Parquet file has it.
 
 ## [0.11.0] - 2026-12-26
 
