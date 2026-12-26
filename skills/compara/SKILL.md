@@ -38,6 +38,13 @@ compara compare a.csv b.csv -k account_id,txn_id -i updated_at --json -
 | `--trim`, `--ignore-case` | whitespace or case should not count; under `--trim` a cell of only spaces equals an empty or missing one |
 | `--delimiter ';'` | the separator is not found from the header (`'\t'` for a tab) |
 | `--encoding latin1` | both files are in that encoding; if only one is, convert it to UTF-8 with `iconv` first |
+| `--allow-extra-fields` | only when the user knows that rows with more fields than the header carry nothing that matters: the extra ones are not compared |
+
+A CSV row with more fields than its header is refused, exit 2, with its line:
+most often a value holds the separator and is not in quotes. Say so and have
+the file repaired; don't add the option to get past it. Rows with fewer fields
+are read, the missing ones as empty: a note counts them, and the JSON has
+`meta.a_short_rows` and `meta.b_short_rows`.
 
 A column only one file has is not compared and does not change the exit
 code: a note on standard error names it, and the JSON lists such columns as

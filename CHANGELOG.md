@@ -8,6 +8,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **A CSV row with more fields than its header stops the run**, exit code 2, with
+  its line. The values past the last column were compared with nothing and no
+  word was said: `1,Smith, Ann,10` against `1,Smith, Ann,99` counted as unchanged.
+  Empty fields at a row's end are still read. `--allow-extra-fields`, or
+  `allow_extra_fields = true` in a profile, reads such rows as before, and a note
+  counts them.
+- A note counts the CSV rows that have fewer fields than their header, whose
+  missing ones are read as empty. The JSON summary has both numbers for each side
+  in `meta`: `a_short_rows`, `a_long_rows`, `b_short_rows` and `b_long_rows`.
 - `--trim`, `--ignore-case` and `--tolerance` cost little beside a plain compare.
   With all three, 200,000 rows a side of CSV, NDJSON or Parquet take at most about
   a third more instructions; they took 3 to 42 times as many, each value being made

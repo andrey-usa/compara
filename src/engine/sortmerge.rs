@@ -31,7 +31,7 @@ use std::sync::{Arc, mpsc};
 
 use crate::buffered::{Buffered, Flushed};
 use crate::columns::{differs_text, resolve};
-use crate::contract::{Cell, CellDiff, ColumnStat, Counts, EngineResult, Section, Val};
+use crate::contract::{Cell, CellDiff, ColumnStat, Counts, EngineResult, Section, Uneven, Val};
 use crate::engine::key_order::KeyOrder;
 use crate::engine::room::{self, CELLS_ROWS_16, HELD_ROWS_16, ReportRoom, diff_bytes, row_bytes};
 use crate::error::{Error, Result};
@@ -166,6 +166,7 @@ pub(crate) fn compare_after(
     };
     let (a_runs, b_runs) = (a_runs?, b_runs?);
     let (a_rows, b_rows) = (a_runs.rows, b_runs.rows);
+    let (a_uneven, b_uneven) = (a_runs.uneven, b_runs.uneven);
     let longest = [a_runs.held.longest, b_runs.held.longest];
     let held = [a_runs.held, b_runs.held];
     let mut read_ahead = opt.thread_budget() > 2;
@@ -246,7 +247,8 @@ pub(crate) fn compare_after(
     };
     phases.mark("merge join");
 
-    let meta = resolved.meta(&opt.key, a_header.len(), b_header.len())?;
+    let mut meta = resolved.meta(&opt.key, a_header.len(), b_header.len())?;
+    (meta.a_uneven, meta.b_uneven) = (a_uneven, b_uneven);
     let (dup_a, dup_b) = (dup_a.section()?, dup_b.section()?);
     let out = match joined {
         Some(joined) => assemble(meta, joined, dup_a, dup_b, opt, &resolved.compared)?,
@@ -785,6 +787,7 @@ fn stream_into(
         .map(|m| m.len() as usize)
         .unwrap_or(budget);
     let text_room = file_len.min(budget);
+    let mut uneven = Uneven::default();
 
     // Sorts a full batch and writes it as the run numbered `n`. The order and
     // the write buffer are asked for with a refusal: under a heap limit they
@@ -883,6 +886,8 @@ fn stream_into(
                 .map_err(|e| crate::engine::native::read_error(path, e, "sortmerge"))?
             {
                 rows += 1;
+                let columns = header.len();
+                crate::engine::native::hold_to_header(&record, columns, path, opt, &mut uneven)?;
                 held.record = held.record.max(record.as_slice().len());
                 // A batch that cannot grow to take the row -- under a heap
                 // limit, `ulimit -d` or a container's -- is spilled as it is,
@@ -978,6 +983,7 @@ fn stream_into(
             last,
             order,
             rows,
+            uneven,
             held,
             merge_budget,
         })
@@ -1122,6 +1128,8 @@ struct Runs {
     last: Packed,
     order: Vec<u32>,
     rows: i64,
+    /// Its rows of fewer or more fields than its header.
+    uneven: Uneven,
     /// What was held of it, and will be, as counted.
     held: Side,
     /// What the merge may spend on its read buffers: a batch's worth. The

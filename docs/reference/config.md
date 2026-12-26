@@ -29,6 +29,7 @@ trim = true
 | `empty_is_null` | `--empty-is-null` | `true` or `false`. It does nothing any more |
 | `delimiter` | `--delimiter` | A character, such as `";"` |
 | `encoding` | `--encoding` | A name, such as `"latin1"` |
+| `allow_extra_fields` | `--allow-extra-fields` | `true` or `false` |
 | `max_rows` | `--max-rows` | A whole number |
 | `engine` | `--engine` | Leave it out |
 

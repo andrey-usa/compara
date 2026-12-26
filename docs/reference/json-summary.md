@@ -81,6 +81,8 @@ One entry for each compared column:
 
 How the comparison was made: the files in `a` and `b`, the `key`, the columns it `compared`, the `options`, the `engine`, the time it was `generated` and how many `seconds` it took. `only_in_a` and `only_in_b` list the columns that only one file has.
 
+`a_short_rows` and `b_short_rows` count the CSV rows with fewer values than the header has columns. `a_long_rows` and `b_long_rows` count those with more, which are read [only with `--allow-extra-fields`](formats.md#rows-longer-or-shorter-than-the-header).
+
 `counts` and `columns` are the same for the same files, whatever engine or machine made them. `meta` isn't.
 
 The shape is also there [as a JSON Schema](https://github.com/andrey-usa/compara/blob/main/docs/contract.schema.json).

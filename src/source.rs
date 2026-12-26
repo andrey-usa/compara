@@ -46,7 +46,7 @@ mod remote;
 #[cfg(unix)]
 mod sweep;
 
-pub(crate) use many::line_of;
+pub(crate) use many::{line_of, line_of_row};
 
 use ledger::{Claim, Claimed};
 #[cfg(feature = "cloud")]
@@ -87,7 +87,9 @@ pub struct Source {
     /// For a directory or glob read as one joined file: each part's name and
     /// where it starts in that file, in part order. Empty for a single file.
     /// Read only to name the part a reader's error line falls in.
-    parts: Vec<(String, u64)>,
+    parts: Vec<many::PartStart>,
+    /// See [`Source::short_rows`].
+    short_rows: u64,
 }
 
 impl Drop for Source {
@@ -250,15 +252,15 @@ fn named_lines(msg: &str) -> Vec<usize> {
     lines
 }
 
-/// The start line (1-based) of each part in the joined file, read only as far
-/// as `max_line`. `parts` are `(name, start byte)` in part order.
-fn part_start_lines(
+/// The line (1-based) each of `parts` starts on in the joined file, read only
+/// as far as `max_line`.
+fn part_start_lines<'a>(
     path: &Path,
-    parts: &[(String, u64)],
+    parts: &'a [many::PartStart],
     max_line: usize,
-) -> Option<Vec<(String, usize)>> {
-    let mut parts: Vec<&(String, u64)> = parts.iter().collect();
-    parts.sort_by_key(|&&(_, base)| base);
+) -> Option<Vec<(&'a many::PartStart, usize)>> {
+    let mut parts: Vec<&many::PartStart> = parts.iter().collect();
+    parts.sort_by_key(|part| part.at);
     let mut file = std::fs::File::open(path).ok()?;
     let mut starts = Vec::with_capacity(parts.len());
     let (mut idx, mut pos) = (0, 0u64);
@@ -272,11 +274,11 @@ fn part_start_lines(
         }
         let end = pos + n as u64;
         let mut from = 0;
-        while idx < parts.len() && parts[idx].1 < end {
-            let base = (parts[idx].1 - pos) as usize;
+        while idx < parts.len() && parts[idx].at < end {
+            let base = (parts[idx].at - pos) as usize;
             lines.count(&buf[from..base]);
             from = base;
-            starts.push((parts[idx].0.clone(), 1 + lines.ended));
+            starts.push((parts[idx], 1 + lines.ended));
             idx += 1;
         }
         lines.count(&buf[from..n]);
@@ -288,23 +290,17 @@ fn part_start_lines(
     Some(starts)
 }
 
-/// The part line `n` falls in, and the line it starts on, from `starts`.
-fn locate(starts: &[(String, usize)], n: usize) -> Option<(&str, usize)> {
-    let mut best: Option<&(String, usize)> = None;
-    for s in starts {
-        if s.1 <= n {
-            best = Some(s);
-        } else {
-            break;
-        }
-    }
-    best.map(|(name, at)| (name.as_str(), *at))
+/// The part line `n` falls in and its line there, from `starts`.
+fn locate<'a>(starts: &[(&'a many::PartStart, usize)], n: usize) -> Option<(&'a str, usize)> {
+    let after = starts.partition_point(|&(_, line)| line <= n);
+    let (part, line) = starts[..after].last()?;
+    Some((&part.name, n - line + 1 + part.lines))
 }
 
 /// `msg` with every `line N` a reader names turned into `line M of <part>`,
 /// where `M` is `N`'s line within the part it falls in. `None` when the
 /// message names no line, so the caller leaves it as it is.
-fn map_part_lines(msg: &str, path: &Path, parts: &[(String, u64)]) -> Option<String> {
+fn map_part_lines(msg: &str, path: &Path, parts: &[many::PartStart]) -> Option<String> {
     let lines = named_lines(msg);
     let max = lines.into_iter().max()?;
     let starts = part_start_lines(path, parts, max)?;
@@ -320,10 +316,10 @@ fn map_part_lines(msg: &str, path: &Path, parts: &[(String, u64)]) -> Option<Str
             }
             if j > num
                 && let Ok(n) = msg[num..j].parse::<usize>()
-                && let Some((name, at)) = locate(&starts, n)
+                && let Some((name, line)) = locate(&starts, n)
             {
                 out.push_str("line ");
-                out.push_str(&(n - at + 1).to_string());
+                out.push_str(&line.to_string());
                 out.push_str(" of ");
                 out.push_str(name);
                 i = j;
@@ -423,6 +419,7 @@ impl Source {
                 steps: Vec::new(),
                 held: None,
                 parts: Vec::new(),
+                short_rows: 0,
             }
         };
         source.ready().map(Some)
@@ -469,6 +466,19 @@ impl Source {
     /// The input's size where it is stored, before decompression.
     pub fn stored_size(&self) -> u64 {
         self.stored
+    }
+
+    /// The CSV rows with fewer fields than their header that were given the
+    /// missing ones as the file was made, for the partition values after them
+    /// to stand in their own columns: no reader of the file can tell them.
+    pub fn short_rows(&self) -> u64 {
+        self.short_rows
+    }
+
+    /// What is asked of the file later of the parts it was joined from.
+    fn joined(&mut self, combined: &mut many::Combined) {
+        self.parts = combined.part_starts();
+        self.short_rows = combined.short_rows();
     }
 
     /// What was done to get the local file, one line a step (`downloaded
@@ -536,6 +546,7 @@ impl Source {
             steps: Vec::new(),
             held: None,
             parts: Vec::new(),
+            short_rows: 0,
         };
         room_for(bytes, spec)?;
         for (i, (_, file)) in files.iter().enumerate() {
@@ -543,7 +554,7 @@ impl Source {
             source.stored += combined.append_file(&file.display().to_string(), file, values)?;
         }
         combined.finish()?;
-        source.parts = combined.part_starts();
+        source.joined(&mut combined);
         source.steps.push(format!(
             "{}{note} in {:.1}s",
             combined.note(),
@@ -577,6 +588,7 @@ impl Source {
             steps: Vec::new(),
             held: None,
             parts: Vec::new(),
+            short_rows: 0,
         };
         // Taken with a check, where a `BufWriter`'s megabyte had no failure
         // path but the abort.
@@ -2512,6 +2524,7 @@ mod tests {
             steps: Vec::new(),
             held: None,
             parts: Vec::new(),
+            short_rows: 0,
         };
         assert_eq!(s("s3://b/dir/a.csv").name(), "a.csv");
         assert_eq!(

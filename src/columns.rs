@@ -6,7 +6,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use crate::contract::{EngineMeta, Val};
+use crate::contract::{EngineMeta, Uneven, Val};
 use crate::error::{Error, Result};
 use crate::options::Options;
 
@@ -29,7 +29,50 @@ impl Resolved {
             only_in_b: crate::alloc::names(&self.only_in_b)?,
             a_cols,
             b_cols,
+            a_uneven: Uneven::default(),
+            b_uneven: Uneven::default(),
         })
+    }
+}
+
+impl Uneven {
+    /// Counts a row that has `over` fields more than the header, or fewer
+    /// where that is negative, or refuses it: `extra` says that a field past
+    /// the header's last holds something. An empty one, of a separator that
+    /// ends each row, loses nothing. The row is on line `line` of `path`, asked
+    /// for only to say so.
+    ///
+    /// The refusal does not say how many fields that makes: a file of a folder
+    /// has fewer than the engine sees, which were in its folder's name.
+    pub(crate) fn row(
+        &mut self,
+        over: isize,
+        extra: bool,
+        opt: &Options,
+        path: &std::path::Path,
+        line: impl FnOnce() -> usize,
+    ) -> Result<()> {
+        if over < 0 {
+            self.short += 1;
+        } else if extra && opt.allow_extra_fields {
+            self.long += 1;
+        } else if extra {
+            return Err(Error::input(format!(
+                "{}: line {} has {over} field{} more than the header, so the values after the \
+                 first extra separator are in the wrong columns: put a value that holds the \
+                 separator in quotes, or leave out what is past the last column with \
+                 --allow-extra-fields",
+                path.display(),
+                line(),
+                if over == 1 { "" } else { "s" },
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn add(&mut self, other: Uneven) {
+        self.short += other.short;
+        self.long += other.long;
     }
 }
 

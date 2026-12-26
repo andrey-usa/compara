@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::columns::{detect_delimiter, resolve};
-use crate::contract::EngineResult;
+use crate::contract::{EngineResult, Uneven};
 use crate::error::{Error, Result};
 use crate::options::Options;
 use crate::phases::Phases;
@@ -62,7 +62,7 @@ pub fn compare(
             read_b(),
         )
     };
-    let (a, b) = (a?, b?);
+    let ((a, a_uneven), (b, b_uneven)) = (a?, b?);
     phases.mark("read (2 ways)");
 
     let dup_a = a.duplicate_section()?;
@@ -72,7 +72,8 @@ pub fn compare(
     if opt.export_dir.is_some() {
         joined.export(&ExportDir::of(opt)?, opt, &resolved.compared)?;
     }
-    let meta = resolved.meta(&opt.key, a_header.len(), b_header.len())?;
+    let mut meta = resolved.meta(&opt.key, a_header.len(), b_header.len())?;
+    (meta.a_uneven, meta.b_uneven) = (a_uneven, b_uneven);
     let packed = joined.into_packed(opt, &resolved.compared)?;
     // The rows the report shows are copied out: the stores go here, before
     // the report or the cells are made from the copies.
@@ -827,6 +828,30 @@ pub(crate) fn read_record<R: Read + Seek>(
     read
 }
 
+/// Holds a record read by [`read_record`] to the header's `width`: counted in
+/// `uneven` where it has fewer fields or more, or refused ([`Uneven::row`]).
+#[inline]
+pub(crate) fn hold_to_header(
+    record: &csv::StringRecord,
+    width: usize,
+    path: &Path,
+    opt: &Options,
+    uneven: &mut Uneven,
+) -> Result<()> {
+    if record.len() == width {
+        return Ok(());
+    }
+    let extra = record.iter().skip(width).any(|value| !value.is_empty());
+    let over = record.len().wrapping_sub(width) as isize;
+    uneven.row(over, extra, opt, path, || {
+        let at = record.position().map_or(0, |p| p.byte());
+        // The file was read up to here, so it is read again; a file that has
+        // gone since leaves the reader's own count of its lines.
+        crate::source::line_of_row(path, at)
+            .unwrap_or_else(|_| record.position().map_or(0, |p| p.line() as usize))
+    })
+}
+
 /// `rdr.headers()`, read before any record: the reader copies the header
 /// once, as text, and the room promised for it is given back once it has.
 pub(crate) fn headers<R: Read + Seek>(
@@ -927,7 +952,7 @@ fn read_store(
     names: Vec<String>,
     opt: &Options,
     what: [&'static str; 2],
-) -> Result<RowStore> {
+) -> Result<(RowStore, Uneven)> {
     let index = crate::columns::places(header, opt.key.iter().chain(compared))?;
 
     let mut store = RowStore::new(opt, names, what)?;
@@ -937,7 +962,9 @@ fn read_store(
         .unwrap_or(0);
     let mut record = csv::StringRecord::new();
     let mut read = 0usize;
+    let mut uneven = Uneven::default();
     while read_record(&mut rdr, &mut record).map_err(|e| read_error(path, e, "native"))? {
+        hold_to_header(&record, header.len(), path, opt, &mut uneven)?;
         store.add(index.iter().map(|at| at.and_then(|i| record.get(i))), opt)?;
         read += 1;
         // A sample of rows says how long one is, and so about how many the
@@ -951,7 +978,7 @@ fn read_store(
             store.expect(rows.min(most) as usize);
         }
     }
-    Ok(store)
+    Ok((store, uneven))
 }
 
 /// One file's column names, as this engine reads its header.

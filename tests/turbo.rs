@@ -158,9 +158,10 @@ fn awkward_row_shapes_match_the_reference() {
         false,
         false,
     );
+    // Longer by empty fields: a value there is refused (tests/uneven_rows.rs).
     agrees(
-        "k,v,w\n1,x,y\n2,p,q,EXTRA\n",
-        "k,v,w\n1,x,CHANGED\n2,p,q,EXTRA\n",
+        "k,v,w\n1,x,y\n2,p,q,,\n",
+        "k,v,w\n1,x,CHANGED\n2,p,q,,\n",
         &["k"],
         false,
         false,
