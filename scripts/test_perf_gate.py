@@ -21,7 +21,7 @@ import perf_gate  # noqa: E402
 FILES = """--small s_a.csv s_b.csv --large l_a.csv l_b.csv --json j_a.ndjson j_b.ndjson
     --json-spaced p_a.ndjson p_b.ndjson --parquet d_a.parquet d_b.parquet --parquet-plain v_a.parquet v_b.parquet
     --report l_a.csv l_b.csv --report d_a.parquet d_b.parquet --export s_a.csv s_b.csv --export e_a.parquet e_b.parquet
-    --export-memory 24M --export-apart x_a.csv x_b.csv""".split()
+    --export-memory 24M --export-apart x_a.csv x_b.csv""".split() + ["--normalised-args=--trim --tolerance 0.001"]
 
 
 class Gate(unittest.TestCase):
@@ -66,6 +66,10 @@ class Gate(unittest.TestCase):
             row = rows[args[args.index("--engine") + 1], files[0], output]
             if "--memory" in args:
                 row = "export --memory CSV turbo"
+            if "--trim" in args:
+                self.assertEqual(args[args.index("--trim"):][:3], ["--trim", "--tolerance", "0.001"])
+                row = {"l_a.csv": f"normalised CSV {args[args.index('--engine') + 1]}",
+                       "j_a.ndjson": "normalised NDJSON turbo", "d_a.parquet": "normalised Parquet auto"}[files[0]]
             counted.add(row)
             n = 4_000_000_000 if files[0] == "l_a.csv" else 1_000_000_000
             head = binary == "head"
