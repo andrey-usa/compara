@@ -6,8 +6,9 @@
 #   ROW | GROWTH | REASON
 #   report CSV turbo | 1.5% | a cut section shows the least keys, not the first found
 #
-# ROW is the name the gate's FAIL line starts with. GROWTH is what this change
-# alone adds, measured against a build of the commit before it. The row may
-# then cost that much more than its base, beside its bound. A line counts only
-# against a base without it, so once a release ships the change the line does
-# nothing, and may go.
+# ROW is the name the gate's FAIL line starts with: `turbo large`, or `turbo
+# large arena` for what it takes from the C library's arenas. GROWTH is what
+# this change alone adds, measured against a build of the commit before it. The
+# row may then cost that much more than its base, beside its bound. A line
+# counts only against a base without it, so once a release ships the change the
+# line does nothing, and may go.

@@ -183,7 +183,9 @@ jobs:
   # CSV once more under a small stated --memory; and two tables of 400 files
   # of 28 rows, gzip CSV and Parquet, by auto. Fails on a row past
   # its bound over the base (2 to 2.5%: SPREAD in scripts/perf_gate.py, which
-  # also says how to read a failure), on a cost that grows faster than the
+  # also says how to read a failure), on 0.1% of a row's instructions more in
+  # the C library's arenas, whose lock threads wait at in a small container,
+  # on a cost that grows faster than the
   # rows, or on spaced NDJSON costing over 1.1 times the compact. A cost taken
   # on purpose is let through by its line in scripts/perf_costs.txt, until the
   # base has that line too. The base is

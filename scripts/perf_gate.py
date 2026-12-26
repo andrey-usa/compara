@@ -23,6 +23,14 @@ on two fixed pairs of files, the large one four times the rows of the small:
            row's bound (2 to 2.5%, see SPREAD) of the base binary's on the same files,
            counted the same way. This catches a constant slowdown, such as an
            extra pass, which the ratio does not see.
+  arena    with --base, the instructions the C library runs in its arenas may
+           grow by 0.1% of the row's count (ARENA_BOUND), on every row here.
+           Under a heap limit near what a run needs, a container's say, the
+           threads share one arena and wait for each other at its lock. A
+           block taken there by one row in 64 is 0.2% more instructions and
+           4% more time on a 10M-row CSV pair, by one row in 16 is 2.2% and
+           52%: the growth bound alone would let most of that through. Only
+           cachegrind tells these instructions apart.
 
 With --json, an NDJSON pair is counted too, by turbo (the engine that reads
 JSON), and held to its growth bound. --json-spaced gives the same rows
@@ -94,10 +102,14 @@ cg_diff the two files and cg_annotate the result: a release build names its
 functions. The
 base of a push to next is the latest release, so the growth is every change's
 since then, not the last commit's alone; --base takes any other build.
+`FAIL: turbo large arena: +0.22%` is a block taken for each row or every few:
+one over 1 KB, one of a list that grows, a zeroed one, or one freed on another
+thread. Use one again, or size the list first; callgrind names the callers of
+_int_malloc and _int_realloc.
 
 A cost taken on purpose is let through by a line in scripts/perf_costs.txt,
-added by the change that brings it: the row, the growth and the reason. The
-bound stays as it is, on top of that growth. --costs reads the head's copy of
+added by the change that brings it: the row, as the FAIL line names it, the
+growth and the reason. The bound stays as it is, on top of that growth. --costs reads the head's copy of
 the file and --base-costs the base's: only the lines the base does not have
 count, since a base that has the line has paid the cost already. So a line
 counts until the release that ships it is the base, and then no more.
@@ -166,6 +178,24 @@ SPREAD = {
 # change that made a cut section 3.8% dearer has to fail.
 ROOM = 0.015
 
+# What a row may take more from the C library's arenas, as a share of its whole
+# count. The counts of one binary range over 0.007% of it at most (6 of each,
+# 2026-12-26, compara 0.11.1 on 4 cores); those of the tables of small files,
+# most of whose work is done once a file, over 0.12% and 0.29% (30 of each, 12
+# of them at a load of 12).
+ARENA_BOUND = 0.001
+ARENA_BOUNDS = {"parts gzip CSV": 0.003, "parts Parquet": 0.005}
+
+
+def arena(row):
+    """The name of a row's arena count, in a FAIL line and in perf_costs.txt."""
+    return f"{row} arena"
+
+
+def arena_bound(row):
+    return ARENA_BOUNDS.get(row, ARENA_BOUND)
+
+
 FIXED = {"COMPARA_HASH_SEED": "1", "COMPARA_SORTMERGE_BATCH_BYTES": str(4 << 20),
          "GLIBC_TUNABLES": "glibc.malloc.mmap_threshold=131072"}
 # The last: the C library extends a growing buffer in place or copies it, as
@@ -190,13 +220,18 @@ def environment(env):
 
 
 def count(counter, binary, files, args, env):
+    """The instructions of a compare, and those of them run in the C library's
+    arenas (None where the counter does not tell)."""
     cmd = [sys.executable, os.path.join(HERE, "icount.py"), "--json", "--counter", counter, "--"]
     cmd += [binary, "compare", *files, *args]
     p = subprocess.run(cmd, capture_output=True, text=True, env=environment(env))
     # compare exits 1 when the files differ, which these do.
     if p.returncode not in (0, 1):
         sys.exit(f"perf_gate: {' '.join(cmd)} exited {p.returncode}\n{p.stderr[-1000:]}")
-    return json.loads(p.stdout.strip().splitlines()[-1])["instructions"]
+    counted = json.loads(p.stdout.strip().splitlines()[-1])
+    if counter == "cachegrind" and not counted["arena"]:
+        sys.exit("perf_gate: cachegrind shows no instruction in _int_malloc: install the C library's symbols (libc6-dbg)")
+    return counted["instructions"], counted["arena"]
 
 
 def count_output(counter, binary, files, args, env, output):
@@ -247,8 +282,9 @@ def read_costs(path, rows=None):
                 continue
             row, _, rest = (part.strip() for part in line.partition("|"))
             growth, _, reason = (part.strip() for part in rest.partition("|"))
-            if rows is not None and row not in rows:
-                sys.exit(f"perf_gate: {path}, line {n}: no row {row!r}; the rows are: {', '.join(rows)}")
+            if rows is not None and row not in rows and row not in map(arena, rows):
+                sys.exit(f"perf_gate: {path}, line {n}: no row {row!r}; the rows are: {', '.join(rows)}, "
+                         "and each of them with ` arena` after it")
             if not re.fullmatch(r"\d{1,3}(\.\d+)?%", growth) or float(growth[:-1]) == 0:
                 sys.exit(f"perf_gate: {path}, line {n}: the growth is {growth!r}; write it as 1.5%")
             if not reason:
@@ -293,6 +329,16 @@ class Growth:
         if grew > bound + taken:
             self.bad.append(f"{row}: {grew:+.2%} instructions against the base (bound {allowed})")
         return f"{grew:+.2%}", allowed
+
+    def arena(self, row, head, base, whole):
+        """The growth of the row's arena count, as a share of the base's `whole` count."""
+        name, grew = arena(row), (head - base) / whole
+        bound, taken = arena_bound(row), self.taken[name]
+        if grew > bound + taken:
+            allowed = f"+{bound:.1%}" + (f" and +{taken:.1%} taken" if taken else "")
+            self.bad.append(f"{name}: {grew:+.2%} of the row's instructions, in the C library's arenas "
+                            f"({base:,} to {head:,}; bound {allowed})")
+        return grew
 
 
 def main():
@@ -390,7 +436,9 @@ def main():
         fmt = parts_format(dirs[0])
         parts.append(([fmt], ask(f"parts {fmt}", dirs, [*parts_args, "--engine", "auto"])))
     builds = [(a.head, head_env)] + ([(a.base, {})] if a.base else [])
-    counts = count_all(counter, builds, asked, a.jobs)
+    counted = count_all(counter, builds, asked, a.jobs)
+    counts = {row: [n for n, _ in both] for row, both in counted.items()}
+    arenas = {row: [n for _, n in both] for row, both in counted.items()}
 
     rows, bad = [], growth.bad
     for eng in engines:
@@ -476,6 +524,11 @@ def main():
         for r in parts_rows:
             print("| " + " | ".join(r) + " |")
         print()
+    if a.base and counter == "cachegrind":
+        grown = {row: growth.arena(row, *arenas[row], counts[row][1]) for row in asked}
+        most = max(grown, key=lambda row: grown[row] / arena_bound(row))
+        print(f"In the C library's arenas, the row nearest its bound: {most}, {grown[most]:+.3%} of its instructions "
+              f"(bound +{arena_bound(most):.1%}).\n")
     for b in bad:
         print(f"FAIL: {b}")
     if bad:

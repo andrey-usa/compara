@@ -17,12 +17,14 @@ Two counters:
   cachegrind  valgrind's count of the instructions it runs. Exact on any
               x86-64 or arm64 Linux, twenty to thirty times slower. It does
               not emulate AVX-512, so a program that picks its code at run
-              time takes its AVX2 path.
+              time takes its AVX2 path. It also says how many of them the C
+              library ran in its arenas (ARENA), `null` in the JSON where the
+              library has no symbols to tell them by.
 
 `auto` (the default) takes perf when it opens, else cachegrind when valgrind
 is installed. The two do not count alike, so compare counts from one counter
 only. Prints `instructions: N (counter)`, or with --json
-{"instructions": N, "counter": "..."}, and exits with the command's status;
+{"instructions": N, "counter": "...", "arena": N}, and exits with the command's status;
 exits 77 when neither counter is available.
 """
 import ctypes
@@ -34,6 +36,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+
+# glibc's functions that allocate from an arena, holding its lock. A block that
+# the thread's own cache has is taken without either.
+ARENA = {"_int_malloc", "_int_realloc", "_int_memalign"}
 
 PERF_EVENT_OPEN = {"x86_64": 298, "aarch64": 241}.get(os.uname().machine)
 
@@ -74,30 +80,46 @@ def run_perf(cmd):
         # parent and the child do before it is not counted. A child's count
         # is added to this one when it exits.
         status = subprocess.call(cmd)
-        return status, struct.unpack("Q", os.read(fd, 8))[0]
+        return status, struct.unpack("Q", os.read(fd, 8))[0], None
     finally:
         os.close(fd)
 
 
 def run_cachegrind(cmd):
-    with tempfile.NamedTemporaryFile("r", suffix=".log") as log:
+    with tempfile.TemporaryDirectory(prefix="icount-") as out:
+        log = os.path.join(out, "log")
         status = subprocess.call(
             [
                 "valgrind",
                 "--tool=cachegrind",
                 "--cache-sim=no",
                 "--trace-children=yes",
-                "--cachegrind-out-file=/dev/null",
-                f"--log-file={log.name}",
+                f"--cachegrind-out-file={out}/%p.counts",
+                f"--log-file={log}",
                 *cmd,
             ]
         )
-        text = log.read()
+        with open(log) as f:
+            text = f.read()
+        arena = [arena_count(e.path) for e in os.scandir(out) if e.name.endswith(".counts")]
     # One "I refs" line per process valgrind ran.
     counts = [int(n.replace(",", "")) for n in re.findall(r"I\s+refs:\s+([\d,]+)", text)]
     if not counts:
         sys.exit(f"icount: valgrind printed no count:\n{text[-2000:]}")
-    return status, sum(counts)
+    return status, sum(counts), sum(arena) or None
+
+
+def arena_count(path):
+    """The instructions of a cachegrind file that ran in ARENA. Its lines are
+    `fn=NAME`, then `LINE COUNT` for each source line of that function."""
+    total, inside = 0, False
+    with open(path, errors="replace") as f:
+        for line in f:
+            if line.startswith("fn="):
+                inside = line[3:].rstrip("\n") in ARENA
+            elif inside and line[0].isdigit():
+                total += int(line.split()[1])
+    return total
 
 
 def choose(counter):
@@ -125,9 +147,9 @@ def main(argv):
     if chosen is None:
         print(f"icount: no instruction counter here ({counter})", file=sys.stderr)
         return 77
-    status, n = (run_perf if chosen == "perf" else run_cachegrind)(cmd)
+    status, n, arena = (run_perf if chosen == "perf" else run_cachegrind)(cmd)
     if as_json:
-        print(json.dumps({"instructions": n, "counter": chosen}))
+        print(json.dumps({"instructions": n, "counter": chosen, "arena": arena}))
     else:
         print(f"instructions: {n:,} ({chosen})")
     return status
