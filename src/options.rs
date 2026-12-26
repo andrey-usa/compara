@@ -92,6 +92,11 @@ pub struct Options {
     /// is always absent, and so is one `--trim` empties.
     pub empty_is_null: bool,
     pub tolerance: f64,
+    /// Compare a CSV file whose rows hold a value past the header's last
+    /// column, without that value, rather than refuse it. Such a row is most
+    /// often one whose separator inside a value is not quoted, and then every
+    /// value after it stands one column too far to the right.
+    pub allow_extra_fields: bool,
     pub max_rows: usize,
     pub delimiter: Option<char>,
     pub encoding: String,
@@ -164,6 +169,7 @@ impl Default for Options {
             ignore_case: false,
             empty_is_null: false,
             tolerance: 0.0,
+            allow_extra_fields: false,
             max_rows: DEFAULT_MAX_ROWS,
             delimiter: None,
             encoding: "utf-8".to_string(),

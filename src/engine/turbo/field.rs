@@ -76,7 +76,7 @@ pub(super) fn is_real(f: Field) -> bool {
 // one-bit-per-byte mask below is unchanged, so no caller changes.
 
 /// The width a scan steps in. Implemented by `Swar` and `Wide` only.
-pub(super) trait Scan: Copy {
+pub(crate) trait Scan: Copy {
     const WIDE: bool;
     /// The bytes one step of this scan covers. `Swar`'s is never read: the
     /// wide loops sit behind `if S::WIDE`, which monomorphizes it away.
@@ -87,6 +87,31 @@ pub(super) trait Scan: Copy {
     /// One bit per byte where `x` at `xi` and `y` at `yi` hold the same byte.
     /// Only asked of `Wide`, and only where a whole register fits in each.
     fn same(self, x: &[u8], xi: usize, y: &[u8], yi: usize) -> u64;
+    /// `run`, compiled for this scan's registers in a function of its own: for
+    /// what few calls of a hot function reach, whose locals would take the
+    /// registers of all of them.
+    fn apart<R>(self, run: impl FnOnce(Self) -> R) -> R;
+}
+
+/// The widest scan this CPU has: for a loop to ask once, before its first row.
+/// Asked in every row, the features `std` keeps are a dozen loads and tests.
+#[derive(Clone, Copy)]
+pub(super) enum Widest {
+    #[cfg(target_arch = "x86_64")]
+    Wide512(Wide512),
+    Wide(Wide),
+    Swar,
+}
+
+impl Widest {
+    #[inline(always)]
+    pub(super) fn detect() -> Widest {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(w) = Wide512::detect() {
+            return Widest::Wide512(w);
+        }
+        Wide::detect().map_or(Widest::Swar, Widest::Wide)
+    }
 }
 
 /// Eight bytes at a time, on any CPU.
@@ -104,19 +129,23 @@ impl Scan for Swar {
     fn same(self, _: &[u8], _: usize, _: &[u8], _: usize) -> u64 {
         0
     }
+    #[inline(always)]
+    fn apart<R>(self, run: impl FnOnce(Self) -> R) -> R {
+        run(self)
+    }
 }
 
 /// A vector register at a time. Holding one is the proof that the CPU has the
 /// instructions: the field is private, and [`Wide::detect`] is the only way to
 /// make one.
 #[derive(Clone, Copy)]
-pub(super) struct Wide(());
+pub(crate) struct Wide(());
 
 impl Wide {
     /// `Some` where this CPU can scan wide. Asked of the CPU once per process
     /// (`std` caches it); every later call is a load and a test.
     #[inline(always)]
-    pub(super) fn detect() -> Option<Wide> {
+    pub(crate) fn detect() -> Option<Wide> {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         return Some(Wide(()));
         #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
@@ -173,6 +202,29 @@ impl Scan for Wide {
             unreachable!("no Wide scan off x86-64 and aarch64")
         }
     }
+
+    #[inline(always)]
+    fn apart<R>(self, run: impl FnOnce(Self) -> R) -> R {
+        // Safety: `self` exists, so the CPU has AVX2, BMI1 and POPCNT on
+        // x86-64, or NEON on aarch64.
+        unsafe { apart_wide(self, run) }
+    }
+}
+
+/// [`Scan::apart`] for AVX2 in a baseline x86-64 build, and for NEON on aarch64.
+///
+/// # Safety
+/// Holding a `Wide` is the proof the CPU has AVX2, or NEON on aarch64; nothing else is required.
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "avx2")),
+    target_feature(enable = "avx2,popcnt,bmi1")
+)]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[inline(never)]
+// Safety: `w: Wide` proves the CPU has AVX2, BMI1 and POPCNT on x86-64, or NEON on aarch64, which this fn's `target_feature`
+// enables; the body is a safe call, so the feature is the only requirement.
+unsafe fn apart_wide<R>(w: Wide, run: impl FnOnce(Wide) -> R) -> R {
+    run(w)
 }
 
 /// Sixty-four bytes at a time, x86-64 with AVX-512BW only. Holding one is the
@@ -219,6 +271,27 @@ impl Scan for Wide512 {
         // and the caller has checked both bounds.
         unsafe { avx512_same(x, xi, y, yi) }
     }
+    #[inline(always)]
+    fn apart<R>(self, run: impl FnOnce(Self) -> R) -> R {
+        // Safety: `self` exists, so the CPU has AVX-512BW, BMI1 and POPCNT.
+        unsafe { apart_wide512(self, run) }
+    }
+}
+
+/// [`Scan::apart`] for AVX-512BW in a baseline x86-64 build.
+///
+/// # Safety
+/// Holding a `Wide512` is the proof the CPU has AVX-512BW; nothing else is required.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(
+    not(target_feature = "avx512bw"),
+    target_feature(enable = "avx512bw,popcnt,bmi1")
+)]
+#[inline(never)]
+// Safety: `w: Wide512` proves the CPU has AVX-512BW, BMI1 and POPCNT, which this fn's `target_feature`
+// enables; the body is a safe call, so the feature is the only requirement.
+unsafe fn apart_wide512<R>(w: Wide512, run: impl FnOnce(Wide512) -> R) -> R {
+    run(w)
 }
 
 /// The AVX-512BW compare of a chunk against two bytes.

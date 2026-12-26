@@ -49,7 +49,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use field::{ABSENT, Field, MAX_FIELD_LEN, TOO_LONG, count_byte, count_lines, next_of1};
+use field::{ABSENT, Field, MAX_FIELD_LEN, TOO_LONG, Widest, count_byte, count_lines, next_of1};
+pub(crate) use field::{Scan, Wide};
 use in_order::{Most, made_in_order};
 use slab::{
     Dialect, Slab, push_checked, same_as_written, same_bytes, text_into_checked, text_of_checked,
@@ -63,7 +64,7 @@ use text::{
 
 use crate::alloc;
 use crate::columns::{Resolved, Typed, resolve};
-use crate::contract::{Cell, Counts, EngineResult, Section, Val};
+use crate::contract::{Cell, Counts, EngineResult, Section, Uneven, Val};
 use crate::engine::Stage;
 use crate::engine::key_order::KeyOrder;
 use crate::engine::room::{self, ReportRoom, TURBO_ROWS_16};
@@ -171,6 +172,8 @@ struct Side {
     /// Under a stated budget, the rows a text file's key index was planned
     /// for ([`TextRoom`]): its sweep takes room for no more ahead of them.
     planned: Option<u64>,
+    /// The file a text was read from, for the sweep to name with a bad row.
+    path: std::path::PathBuf,
 }
 
 /// Per compared column, what a side stores (a typed Parquet column renders one
@@ -1042,7 +1045,7 @@ fn sample_rows(
         }
         RowParser::json(names, wanted.len(), json_framed(data))?
     } else {
-        RowParser::csv(*delimiter, place)?
+        RowParser::csv(*delimiter, place, header.len())?
     };
     let windows = windows_of(text.len(), count, size);
     let end = if json
@@ -1347,6 +1350,8 @@ struct Chunk {
     hash: Vec<u32>,
     // The full hash's top byte (see `check_of`).
     check: Vec<u8>,
+    /// Its rows of fewer or more fields than the header.
+    uneven: Uneven,
 }
 
 impl Chunk {
@@ -1553,6 +1558,8 @@ struct RowIndex {
     first_row: Vec<i32>,
     occurrences: Vec<u32>,
     rows: i64,
+    /// The rows of fewer or more fields than the header.
+    uneven: Uneven,
     dup_keys: i64,
     dup_rows: i64,
     /// Rows that repeated an already-seen key, in file order. Only kept when
@@ -1670,6 +1677,8 @@ impl RowIndex {
             .collect();
 
         let total: usize = chunks.iter().map(|c| c.at.len()).sum();
+        let mut uneven = Uneven::default();
+        chunks.iter().for_each(|c| uneven.add(c.uneven));
         // Sized once for the rows about to be inserted, at about a two-thirds
         // load. Starting at four thousand and doubling meant twelve rehashes at
         // ten million rows, each one a full random-access pass over a table
@@ -1750,6 +1759,7 @@ impl RowIndex {
             first_row: Vec::new(),
             occurrences: Vec::new(),
             rows: 0,
+            uneven,
             dup_keys: 0,
             dup_rows: 0,
             later: Vec::new(),
@@ -2066,6 +2076,7 @@ impl RowIndex {
             first_row: alloc::sized(room, "one row per distinct key")?,
             occurrences: alloc::sized(room, "one count per distinct key")?,
             rows: 0,
+            uneven: Uneven::default(),
             dup_keys: 0,
             dup_rows: 0,
             later: Vec::new(),
@@ -2107,6 +2118,7 @@ impl RowIndex {
         self.row_at.extend(&chunk.at);
         self.row_hash.extend_from_slice(&chunk.hash);
         self.row_check.extend_from_slice(&chunk.check);
+        self.uneven.add(chunk.uneven);
         drop(chunk);
         for row in base..total {
             if let Some(&soon) = self.row_hash.get(row + PREFETCH_AHEAD) {
@@ -3089,6 +3101,7 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
     // Asked once for the file rather than once a row (see `key_hash_plain`).
     let plain_keys = !normal::rewrites(opt) && narrow_hash().is_none();
     let hash_keys = keyhash::keys();
+    let widest = Widest::detect();
     in_parallel(parts, |i| {
         let (begin, stop) = (bounds[i], bounds[i + 1]);
         // Pre-sized from the chunk's own bytes so the per-row push never
@@ -3102,6 +3115,7 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
             at: alloc::sized(room, "one offset per row")?,
             hash: alloc::sized(room, "one hash per row")?,
             check: alloc::sized(room, "one hash check per row")?,
+            uneven: Uneven::default(),
         };
         // The fused join's counts live in the worker that joined them: no
         // lock, no sharing, just returned with the chunk.
@@ -3136,7 +3150,10 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
                 }
                 _ => {}
             }
-            let next = keys.parse(data, pos, data.len(), &mut fields);
+            let (next, over) = keys.parse_as::<true>(widest, data, pos, data.len(), &mut fields);
+            if over != 0 {
+                uneven_row(side, keys, pos..next, over, opt, &mut chunk.uneven)?;
+            }
             // A field cannot be longer than the row that holds it, so only a row
             // over the cap can hide an over-long column the key parser did not
             // look at. That row is re-read in full to find it. At a hundred and
@@ -3217,6 +3234,24 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
     })
 }
 
+/// Counts, or refuses, the row that is `row` of the file, with `over` fields
+/// more than the header, or fewer where that is negative ([`Uneven::row`]).
+#[cold]
+#[inline(never)]
+fn uneven_row(
+    side: &Side,
+    keys: &RowParser,
+    row: std::ops::Range<usize>,
+    over: isize,
+    opt: &Options,
+    uneven: &mut Uneven,
+) -> Result<()> {
+    let data = side.slab.data();
+    let extra = over > 0 && keys.extra_holds(&data[row.clone()], over.unsigned_abs());
+    let line = || crate::source::line_of(data, row.start);
+    uneven.row(over, extra, opt, &side.path, line)
+}
+
 /// Hashes every row of an already-materialised columnar file. There is nothing
 /// to find — row `n` is row `n` — so this splits into equal ranges.
 fn sweep_columnar(
@@ -3234,6 +3269,7 @@ fn sweep_columnar(
             at: alloc::sized(hi - lo, "one offset per row")?,
             hash: alloc::sized(hi - lo, "one hash per row")?,
             check: alloc::sized(hi - lo, "one hash check per row")?,
+            uneven: Uneven::default(),
         };
         let mut fields = alloc::filled(ABSENT, side.width, ROW_SCRATCH)?;
         for row in lo..hi {
@@ -6547,6 +6583,7 @@ fn read_ahead(a: &Side, rows: usize, threads: usize, stop: &AtomicBool) {
 fn compare_fused(
     a_input: Input,
     b_input: Input,
+    paths: [&Path; 2],
     opt: &Options,
     resolved: &Resolved,
     key_size: usize,
@@ -6575,6 +6612,7 @@ fn compare_fused(
     b.slab.set_json_text(json_text);
     a.slab.set_json_text(json_text);
     (a.dups, b.dups) = (dup_room.clone(), dup_room);
+    [a.path, b.path] = paths.map(Path::to_path_buf);
     // Past memory, each file's pages are let go of once read
     // (`Slab::release_as_read`). A pair that fits and is only on disk keeps
     // them: the join reads B's rows again, and a released page is a fault
@@ -6737,9 +6775,11 @@ fn compare_fused(
     let [dup_a, dup_b] = dups.sections([(&a, &fused.ai), (&b, &bi)], opt)?;
     // As in the classic path: `occurrences` is read only by the duplicate
     // sections, so both arrays go before the report is assembled.
+    let uneven = (fused.ai.uneven, bi.uneven);
     drop(std::mem::take(&mut fused.ai.occurrences));
     drop(std::mem::take(&mut bi.occurrences));
-    let meta = resolved.meta(&opt.key, a_cols, b_cols)?;
+    let mut meta = resolved.meta(&opt.key, a_cols, b_cols)?;
+    (meta.a_uneven, meta.b_uneven) = uneven;
     let out = packed_result(meta, joined, dup_a, dup_b, opt, want_packed);
     phases.mark("assemble");
     out
@@ -7391,7 +7431,7 @@ impl Input {
                     } else {
                         let mut source = alloc::sized(names.len(), alloc::COLUMN_LOOKUP)?;
                         source.extend_from_slice(place);
-                        RowParser::csv(delimiter, source)
+                        RowParser::csv(delimiter, source, header.len())
                     }
                 };
                 let parser = build(wanted)?;
@@ -7412,6 +7452,7 @@ impl Input {
                     )?,
                     dups: None,
                     planned: None,
+                    path: std::path::PathBuf::new(),
                 })
             }
             Input::Parquet { reader, header } => {
@@ -7431,6 +7472,7 @@ impl Input {
                     stored,
                     dups: None,
                     planned: None,
+                    path: std::path::PathBuf::new(),
                 })
             }
         }
@@ -8426,6 +8468,7 @@ pub(crate) fn compare_staged(
         return compare_fused(
             a_input,
             b_input,
+            [a_path, b_path],
             opt,
             &resolved,
             key_size,
@@ -8463,6 +8506,7 @@ pub(crate) fn compare_staged(
             input.project(&wanted, key_size, plan.lanes, plan.rooms[side_at].as_ref())?;
         side.slab.set_json_text(json_text);
         side.dups = dup_room.clone();
+        side.path = path.to_path_buf();
         side.planned = plan.texts[side_at].as_ref().map(|text| text.rows);
         let heap = fits
             .as_ref()
@@ -8537,7 +8581,8 @@ pub(crate) fn compare_staged(
     let [dup_a, dup_b] = dups.sections([(&a, &ai), (&b, &bi)], opt)?;
 
     phases.mark("join");
-    let meta = resolved.meta(&opt.key, a_cols, b_cols)?;
+    let mut meta = resolved.meta(&opt.key, a_cols, b_cols)?;
+    (meta.a_uneven, meta.b_uneven) = (ai.uneven, bi.uneven);
     // The rows the report shows are copied out: the files and their indexes
     // go here, before the report or the cells are made from the copies.
     drop((a, ai, b, bi));
@@ -8668,7 +8713,7 @@ pub fn head(path: &Path, want: usize, opt: &Options) -> Result<(Vec<String>, Vec
             } else {
                 let mut places = alloc::sized(width, alloc::COLUMN_LOOKUP)?;
                 places.extend((0..width).map(Some));
-                RowParser::csv(delimiter, places)?
+                RowParser::csv(delimiter, places, width)?
             };
             let data = slab.data();
             let end = data.len();

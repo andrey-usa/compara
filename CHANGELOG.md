@@ -8,6 +8,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **A CSV row with more fields than its header stops the run**, exit code 2, with
+  its line. The values past the last column were compared with nothing and no
+  word was said: `1,Smith, Ann,10` against `1,Smith, Ann,99` counted as unchanged.
+  Empty fields at a row's end are still read. `--allow-extra-fields`, or
+  `allow_extra_fields = true` in a profile, reads such rows as before, and a note
+  counts them.
+- A note counts the CSV rows that have fewer fields than their header, whose
+  missing ones are read as empty. The JSON summary has both numbers for each side
+  in `meta`: `a_short_rows`, `a_long_rows`, `b_short_rows` and `b_long_rows`.
 - `--trim`, `--ignore-case` and `--tolerance` cost little beside a plain compare.
   With all three, 200,000 rows a side of CSV, NDJSON or Parquet take at most about
   a third more instructions; they took 3 to 42 times as many, each value being made
@@ -15,6 +24,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- In a folder of CSV files partitioned by name, such as `date=2026-10-01/`, every row
+  has its partition's values. A row with fewer fields than the header had them in
+  the first column it lacked, one that ended in a separator had none, and neither
+  had any row between two quotes in the middle of values, as in `5" nail`. A file
+  that begins with a byte order mark and whose first column is the partition's no
+  longer gets that column twice.
 - Bytes that are not UTF-8 are told apart under `--trim`, `--ignore-case` and
   `--tolerance`. Each was read as the same replacement character, so under
   `--encoding latin1 --trim`, `Café` and `Cafè` counted as unchanged, and as keys

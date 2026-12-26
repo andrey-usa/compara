@@ -129,7 +129,18 @@ pub struct FileMeta {
     pub size: u64,
 }
 
-/// What the engine resolved before comparing.
+/// The rows of a CSV file that do not have as many fields as its header.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Uneven {
+    /// Rows with fewer: a field that is not there compares as an empty one.
+    pub short: u64,
+    /// Rows with a value past the last column, which is not compared. They
+    /// are refused unless [`Options::allow_extra_fields`] is set.
+    pub long: u64,
+}
+
+/// What the engine resolved before comparing, and the rows it met that are not
+/// as the header says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineMeta {
     pub key: Vec<String>,
@@ -138,6 +149,8 @@ pub struct EngineMeta {
     pub only_in_b: Vec<String>,
     pub a_cols: usize,
     pub b_cols: usize,
+    pub a_uneven: Uneven,
+    pub b_uneven: Uneven,
 }
 
 /// [`EngineMeta`] completed with the run's own facts.
@@ -158,13 +171,17 @@ pub struct Meta {
 impl Serialize for Meta {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let m = &self.engine_meta;
-        let mut st = s.serialize_struct("meta", 12)?;
+        let mut st = s.serialize_struct("meta", 16)?;
         st.serialize_field("key", &m.key)?;
         st.serialize_field("compared", &m.compared)?;
         st.serialize_field("only_in_a", &m.only_in_a)?;
         st.serialize_field("only_in_b", &m.only_in_b)?;
         st.serialize_field("a_cols", &m.a_cols)?;
         st.serialize_field("b_cols", &m.b_cols)?;
+        st.serialize_field("a_short_rows", &m.a_uneven.short)?;
+        st.serialize_field("a_long_rows", &m.a_uneven.long)?;
+        st.serialize_field("b_short_rows", &m.b_uneven.short)?;
+        st.serialize_field("b_long_rows", &m.b_uneven.long)?;
         st.serialize_field("a", &self.a)?;
         st.serialize_field("b", &self.b)?;
         st.serialize_field("engine", &self.engine)?;
@@ -326,6 +343,7 @@ struct SummaryFile<'a> {
 
 #[derive(Serialize)]
 struct SummaryOptions<'a> {
+    allow_extra_fields: bool,
     delimiter: Option<char>,
     empty_is_null: bool,
     encoding: &'a str,
@@ -342,8 +360,12 @@ struct SummaryOptions<'a> {
 struct SummaryMeta<'a> {
     a: SummaryFile<'a>,
     a_cols: usize,
+    a_long_rows: u64,
+    a_short_rows: u64,
     b: SummaryFile<'a>,
     b_cols: usize,
+    b_long_rows: u64,
+    b_short_rows: u64,
     compared: &'a [String],
     engine: &'a str,
     generated: &'a str,
@@ -365,12 +387,16 @@ impl<'a> SummaryMeta<'a> {
                 size: m.a.size,
             },
             a_cols: e.a_cols,
+            a_long_rows: e.a_uneven.long,
+            a_short_rows: e.a_uneven.short,
             b: SummaryFile {
                 name: &m.b.name,
                 path: &m.b.path,
                 size: m.b.size,
             },
             b_cols: e.b_cols,
+            b_long_rows: e.b_uneven.long,
+            b_short_rows: e.b_uneven.short,
             compared: &e.compared,
             engine: &m.engine,
             generated: &m.generated,
@@ -378,6 +404,7 @@ impl<'a> SummaryMeta<'a> {
             only_in_a: &e.only_in_a,
             only_in_b: &e.only_in_b,
             options: SummaryOptions {
+                allow_extra_fields: o.allow_extra_fields,
                 delimiter: o.delimiter,
                 empty_is_null: o.empty_is_null,
                 encoding: &o.encoding,
@@ -420,6 +447,8 @@ mod tests {
                     only_in_b: vec![],
                     a_cols: 4,
                     b_cols: 3,
+                    a_uneven: Uneven::default(),
+                    b_uneven: Uneven { short: 2, long: 1 },
                 },
                 a: FileMeta {
                     name: "a.csv".into(),

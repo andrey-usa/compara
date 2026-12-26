@@ -29,6 +29,7 @@ pub struct Profile {
     pub trim: Option<bool>,
     pub ignore_case: Option<bool>,
     pub empty_is_null: Option<bool>,
+    pub allow_extra_fields: Option<bool>,
     pub tolerance: Option<f64>,
     pub max_rows: Option<usize>,
     pub delimiter: Option<char>,
@@ -56,6 +57,9 @@ impl Profile {
         }
         if let Some(v) = self.empty_is_null {
             opt.empty_is_null = v;
+        }
+        if let Some(v) = self.allow_extra_fields {
+            opt.allow_extra_fields = v;
         }
         if let Some(v) = self.tolerance {
             opt.tolerance = v;
@@ -169,12 +173,13 @@ pub fn not_found(name: &str, file: Option<&Path>, profiles: &HashMap<String, Pro
 }
 
 /// The keys a profile may set, as the config file spells them.
-const KEYS: [&str; 11] = [
+const KEYS: [&str; 12] = [
     "key",
     "compare",
     "ignore",
     "trim",
     "ignore_case",
+    "allow_extra_fields",
     "empty_is_null",
     "tolerance",
     "max_rows",
@@ -279,6 +284,7 @@ fn assign(profile: &mut Profile, name: &str, key: &str, raw: &str) -> Result<()>
         "ignore" => profile.ignore = Some(list()?),
         "trim" => profile.trim = Some(flag()?),
         "ignore_case" => profile.ignore_case = Some(flag()?),
+        "allow_extra_fields" => profile.allow_extra_fields = Some(flag()?),
         "empty_is_null" => profile.empty_is_null = Some(flag()?),
         "tolerance" => profile.tolerance = Some(raw.parse().map_err(|_| number())?),
         "max_rows" => profile.max_rows = Some(raw.parse().map_err(|_| number())?),

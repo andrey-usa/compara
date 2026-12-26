@@ -12,8 +12,9 @@
 
 #[cfg(target_arch = "x86_64")]
 use super::field::Wide512;
+use super::field::Widest;
 use super::field::{
-    ABSENT, Delims, Field, MAX_FIELD_LEN, Scan, Swar, TOO_LONG, Wide, count_byte, next_of1,
+    ABSENT, Delims, Field, MAX_FIELD_LEN, Scan, Swar, TOO_LONG, Wide, count_byte, len_of, next_of1,
     next_of1_with, next_of2, next_of2_or_control, next_of2_with, next_of3_with, pack, skip_quoted,
     skip_quoted_with,
 };
@@ -2220,12 +2221,23 @@ pub(super) fn prefix_xor(mut x: u64) -> u64 {
 /// its fields: where the field walk would end it. A quote opens a quoted
 /// field only where a field starts; anywhere else it is content, as in
 /// `5" nail`, and the newline after it ends the row.
+///
+/// Asked to `COUNT` them, it gives the delimiters before the newline that end
+/// a field too: what tells a row of more or fewer fields than the header from
+/// the others without reading one. It is one compare and one popcount a
+/// register more.
 #[inline(always)]
-fn end_of_row<S: Scan>(scan: S, data: &[u8], pos: usize, end: usize, delimiter: u8) -> usize {
+fn end_of_row<const COUNT: bool, S: Scan>(
+    scan: S,
+    data: &[u8],
+    pos: usize,
+    end: usize,
+    delimiter: u8,
+) -> (usize, usize) {
     if S::WIDE {
-        return end_of_row_counted(scan, data, pos, end, delimiter);
+        return end_of_row_counted::<COUNT, S>(scan, data, pos, end, delimiter);
     }
-    end_of_row_walked(scan, data, pos, true, end, delimiter)
+    end_of_row_walked::<COUNT, S>(scan, data, pos, true, end, delimiter)
 }
 
 /// [`end_of_row`] a register at a time: the first newline with an even number
@@ -2243,24 +2255,61 @@ fn end_of_row<S: Scan>(scan: S, data: &[u8], pos: usize, end: usize, delimiter: 
 /// next such quote as one: a file with `5" nail` in every thousandth row was
 /// read as half its rows, and a pair that differed compared as identical.
 #[inline(always)]
-fn end_of_row_counted<S: Scan>(
+fn end_of_row_counted<const COUNT: bool, S: Scan>(
     scan: S,
     data: &[u8],
     pos: usize,
     end: usize,
     delimiter: u8,
-) -> usize {
+) -> (usize, usize) {
     // An `end` past the slab is answered as the walk answers it: unchanged.
     let limit = end.min(data.len());
     // Up to the first quote this is the walk -- one compare a register, and
     // most rows have no quote past their keys.
-    let first = next_of2_with(scan, data, pos, limit, b'\n', b'"');
+    let (first, fields) = if COUNT {
+        match first_stop_and_fields(scan, data, pos, limit, delimiter) {
+            Ok(found) => found,
+            // The last bytes of the slab, and no quote before them.
+            Err((at, fields)) => {
+                let opens = at == pos || data[at - 1] == delimiter;
+                let (found, more) =
+                    end_of_row_walked::<COUNT, S>(scan, data, at, opens, limit, delimiter);
+                return (if found >= limit { end } else { found }, fields + more);
+            }
+        }
+    } else {
+        (next_of2_with(scan, data, pos, limit, b'\n', b'"'), 0)
+    };
     if first >= limit {
-        return end;
+        return (end, fields);
     }
     if data[first] == b'\n' {
-        return first;
+        return (first, fields);
     }
+    let ends = (first, fields);
+    if !COUNT {
+        return end_of_row_quoted::<COUNT, S>(scan, data, pos, ends, end, delimiter);
+    }
+    // Apart, or the count takes registers from the rows without a quote; by
+    // value, or what a reference names is kept in memory for every row.
+    scan.apart(
+        #[inline(always)]
+        move |scan| end_of_row_quoted::<COUNT, S>(scan, data, pos, ends, end, delimiter),
+    )
+}
+
+/// The rest of [`end_of_row_counted`] in a row with a quote, from the first
+/// one, at `first` with `fields` delimiters before it.
+#[inline(always)]
+fn end_of_row_quoted<const COUNT: bool, S: Scan>(
+    scan: S,
+    data: &[u8],
+    pos: usize,
+    (first, mut fields): (usize, usize),
+    end: usize,
+    delimiter: u8,
+) -> (usize, usize) {
+    let limit = end.min(data.len());
     let top: usize = S::STEP - 1;
     let mut at = first;
     let mut inside = 0u64; // all ones while a quoted field carries over
@@ -2276,8 +2325,9 @@ fn end_of_row_counted<S: Scan>(
                 at = skip_quoted_with(scan, data, at, limit);
                 opens = false;
             }
-            let found = end_of_row_walked(scan, data, at, opens, limit, delimiter);
-            return if found >= limit { end } else { found };
+            let (found, more) =
+                end_of_row_walked::<COUNT, S>(scan, data, at, opens, limit, delimiter);
+            return (if found >= limit { end } else { found }, fields + more);
         }
         let room = limit - at;
         let valid = if room >= S::STEP {
@@ -2305,12 +2355,21 @@ fn end_of_row_counted<S: Scan>(
                 (1u64 << free.trailing_zeros()) - 1
             };
             if stray & row != 0 {
-                let found = end_of_row_walked(scan, data, pos, true, limit, delimiter);
-                return if found >= limit { end } else { found };
+                let (found, fields) =
+                    end_of_row_walked::<COUNT, S>(scan, data, pos, true, limit, delimiter);
+                return (if found >= limit { end } else { found }, fields);
             }
         }
         if free != 0 {
-            return at + free.trailing_zeros() as usize;
+            let newline = free.trailing_zeros();
+            if COUNT {
+                let ends = delims & !quoted & ((1u64 << newline) - 1);
+                fields += ends.count_ones() as usize;
+            }
+            return (at + newline as usize, fields);
+        }
+        if COUNT {
+            fields += (delims & !quoted & valid).count_ones() as usize;
         }
         opens_field = (before_field >> top) & 1;
         if quotes.count_ones() & 1 == 1 {
@@ -2318,31 +2377,72 @@ fn end_of_row_counted<S: Scan>(
         }
         at += S::STEP;
     }
-    end
+    (end, fields)
+}
+
+/// The first newline or quote at or after `pos`, or `limit`, and the
+/// delimiters before it; `Err` with where it stopped and those before that
+/// where fewer than a register's bytes are left before `limit`.
+#[inline(always)]
+fn first_stop_and_fields<S: Scan>(
+    scan: S,
+    data: &[u8],
+    pos: usize,
+    limit: usize,
+    delimiter: u8,
+) -> std::result::Result<(usize, usize), (usize, usize)> {
+    let mut fields = 0;
+    let registers = data[pos..limit].chunks_exact(S::STEP);
+    let left = registers.remainder().len();
+    for bytes in registers {
+        let stops = scan.hits(bytes, 0, b'\n', b'"');
+        let delims = scan.hits(bytes, 0, delimiter, delimiter);
+        if stops != 0 {
+            // The bits up to the lowest one of `stops`, which is no delimiter.
+            let ends = delims & (stops ^ (stops - 1));
+            // Where the register is, from its address: counted along, it was
+            // three instructions a register more.
+            let at = bytes.as_ptr().addr() - data.as_ptr().addr();
+            let stop = at + stops.trailing_zeros() as usize;
+            return Ok((stop, fields + ends.count_ones() as usize));
+        }
+        fields += delims.count_ones() as usize;
+    }
+    Err((limit - left, fields))
 }
 
 /// [`end_of_row`] as the field walk reads a row, without stopping at each
 /// delimiter: from `at`, outside any quoted field, to the next newline or
 /// quote. A quote opens a quoted field at the start of a field -- after a
 /// delimiter, or at `at` itself when `opens` says a field starts there -- and
-/// is content anywhere else.
+/// is content anywhere else. Asked to `COUNT` the delimiters that end a field
+/// it does stop at each.
 #[inline(always)]
-fn end_of_row_walked<S: Scan>(
+fn end_of_row_walked<const COUNT: bool, S: Scan>(
     scan: S,
     data: &[u8],
     at: usize,
     opens: bool,
     end: usize,
     delimiter: u8,
-) -> usize {
-    let mut from = at;
+) -> (usize, usize) {
+    let (mut from, mut fields) = (at, 0);
     while from < end {
-        let next = next_of2_with(scan, data, from, end, b'\n', b'"');
+        let next = if COUNT {
+            next_of3_with(scan, data, from, end, b'\n', b'"', delimiter)
+        } else {
+            next_of2_with(scan, data, from, end, b'\n', b'"')
+        };
         if next >= end {
-            return end;
+            break;
         }
         if data[next] == b'\n' {
-            return next;
+            return (next, fields);
+        }
+        if COUNT && data[next] == delimiter {
+            fields += 1;
+            from = next + 1;
+            continue;
         }
         let starts_field = if next == at {
             opens
@@ -2355,7 +2455,7 @@ fn end_of_row_walked<S: Scan>(
             next + 1
         };
     }
-    end
+    (end, fields)
 }
 
 /// Splits rows into fields, projecting straight to the columns asked for.
@@ -2374,6 +2474,9 @@ pub(super) enum RowParser {
         /// Which slots each column of the file feeds. Inverted from the wanted
         /// list once, so storing a field is a lookup rather than a walk.
         slots_for: Vec<Vec<u32>>,
+        /// How many columns the header has: what a row's fields are held to by
+        /// [`RowParser::parse_as`], where it counts them.
+        width: usize,
         /// The one slot each column feeds, or a sentinel. Almost every column
         /// feeds exactly one, and the hot path stores through this rather than
         /// chasing a pointer into `slots_for` and looping -- per column, per
@@ -3024,7 +3127,7 @@ fn past_fields<S: Scan>(
 }
 
 impl RowParser {
-    pub(super) fn csv(delimiter: u8, source: Vec<Option<usize>>) -> Result<Self> {
+    pub(super) fn csv(delimiter: u8, source: Vec<Option<usize>>, width: usize) -> Result<Self> {
         let last_needed = source.iter().flatten().copied().max().unwrap_or(0);
         // Inverted once, so storing a field is a lookup rather than a walk of
         // every wanted column: twenty columns against twenty slots is four
@@ -3054,8 +3157,57 @@ impl RowParser {
             delimiter,
             last_needed,
             slots_for,
+            width,
             single,
         })
+    }
+
+    /// Whether one of the last `over` fields of a CSV row, those past the
+    /// header's last, holds anything.
+    pub(super) fn extra_holds(&self, row: &[u8], over: usize) -> bool {
+        let RowParser::Csv {
+            delimiter, width, ..
+        } = self
+        else {
+            return false;
+        };
+        // Nothing but delimiters at the row's end, as some programs write
+        // every row: the row ends outside quotes, so each ends a field.
+        let bare = row.strip_suffix(b"\n").unwrap_or(row);
+        let bare = bare.strip_suffix(b"\r").unwrap_or(bare);
+        let tail = &bare[bare.len().saturating_sub(over)..];
+        if tail.len() == over && tail.iter().all(|b| b == delimiter) {
+            return false;
+        }
+        let (data, mut at, end) = (row, 0, row.len());
+        let mut fields = 0;
+        loop {
+            let quoted = at < end && data[at] == b'"';
+            let close = if quoted {
+                skip_quoted(data, at + 1, end)
+            } else {
+                at
+            };
+            let next = next_of2(data, close, end, *delimiter, b'\n');
+            fields += 1;
+            if fields > *width {
+                let holds = match quoted_at_the_end(Swar, data, at, end) {
+                    Some(value) => len_of(value) > 0,
+                    None => {
+                        let value = &data[at..next];
+                        let value = value.strip_suffix(b"\r").unwrap_or(value);
+                        !matches!(value, b"" | b"\"\"")
+                    }
+                };
+                if holds {
+                    return true;
+                }
+            }
+            if next >= end || data[next] == b'\n' {
+                return false;
+            }
+            at = next + 1;
+        }
     }
 
     /// The delimiter, where this parser reads a CSV row's first `n` fields
@@ -3168,15 +3320,31 @@ impl RowParser {
     /// A row shorter than the header leaves the missing fields [`ABSENT`], which
     /// compares as absent — a difference to report, not a file to refuse.
     pub(super) fn parse(&self, data: &[u8], start: usize, end: usize, out: &mut [Field]) -> usize {
-        #[cfg(target_arch = "x86_64")]
-        if let Some(w) = Wide512::detect() {
+        self.parse_as::<false>(Widest::detect(), data, start, end, out)
+            .0
+    }
+
+    /// [`RowParser::parse`] by the CPU's `widest` scan, and asked to `COUNT`
+    /// them, how many fields more than the header a CSV row has, or fewer
+    /// where that is negative: the key sweep, which reads every row of a file
+    /// once, asks. Counting to the end of the row costs a compare and a
+    /// popcount a register more than finding it.
+    #[inline(always)]
+    pub(super) fn parse_as<const COUNT: bool>(
+        &self,
+        widest: Widest,
+        data: &[u8],
+        start: usize,
+        end: usize,
+        out: &mut [Field],
+    ) -> (usize, isize) {
+        match widest {
+            #[cfg(target_arch = "x86_64")]
             // Safety: `w` proves the CPU has AVX-512BW.
-            return unsafe { self.parse_wide512(w, data, start, end, out) };
-        }
-        match Wide::detect() {
+            Widest::Wide512(w) => unsafe { self.parse_wide512::<COUNT>(w, data, start, end, out) },
             // Safety: `w` proves the CPU has AVX2, or NEON on aarch64.
-            Some(w) => unsafe { self.parse_wide(w, data, start, end, out) },
-            None => self.parse_with(Swar, data, start, end, out),
+            Widest::Wide(w) => unsafe { self.parse_wide::<COUNT>(w, data, start, end, out) },
+            Widest::Swar => self.parse_with::<COUNT, _>(Swar, data, start, end, out),
         }
     }
 
@@ -3195,15 +3363,15 @@ impl RowParser {
     #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
     // Safety: `w: Wide` proves the CPU has AVX2, BMI1 and POPCNT on x86-64, or NEON on aarch64, which this fn's `target_feature`
     // enables; the body is the safe `parse_with`, so the feature is the only requirement.
-    unsafe fn parse_wide(
+    unsafe fn parse_wide<const COUNT: bool>(
         &self,
         w: Wide,
         data: &[u8],
         start: usize,
         end: usize,
         out: &mut [Field],
-    ) -> usize {
-        self.parse_with(w, data, start, end, out)
+    ) -> (usize, isize) {
+        self.parse_with::<COUNT, _>(w, data, start, end, out)
     }
 
     /// [`RowParser::parse_with`], compiled for AVX-512BW in a baseline x86-64 build, so
@@ -3218,34 +3386,36 @@ impl RowParser {
     )]
     // Safety: `w: Wide512` proves the CPU has AVX-512BW, BMI1 and POPCNT, which this fn's `target_feature`
     // enables; the body is the safe `parse_with`, so the feature is the only requirement.
-    unsafe fn parse_wide512(
+    unsafe fn parse_wide512<const COUNT: bool>(
         &self,
         w: Wide512,
         data: &[u8],
         start: usize,
         end: usize,
         out: &mut [Field],
-    ) -> usize {
-        self.parse_with(w, data, start, end, out)
+    ) -> (usize, isize) {
+        self.parse_with::<COUNT, _>(w, data, start, end, out)
     }
 
     #[inline(always)]
-    fn parse_with<S: Scan>(
+    fn parse_with<const COUNT: bool, S: Scan>(
         &self,
         scan: S,
         data: &[u8],
         start: usize,
         end: usize,
         out: &mut [Field],
-    ) -> usize {
+    ) -> (usize, isize) {
         match self {
             RowParser::Csv {
                 delimiter,
                 last_needed,
                 slots_for,
                 single,
-            } => self.parse_csv(
+                width,
+            } => self.parse_csv::<COUNT, _>(
                 scan,
+                *width,
                 *delimiter,
                 slots_for,
                 single,
@@ -3255,15 +3425,16 @@ impl RowParser {
                 end,
                 out,
             ),
-            RowParser::Json { .. } => self.parse_json(scan, data, start, end, out),
+            RowParser::Json { .. } => (self.parse_json(scan, data, start, end, out), 0),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    fn parse_csv<S: Scan>(
+    fn parse_csv<const COUNT: bool, S: Scan>(
         &self,
         scan: S,
+        width: usize,
         delimiter: u8,
         slots_for: &[Vec<u32>],
         single: &[i32],
@@ -3272,7 +3443,7 @@ impl RowParser {
         start: usize,
         end: usize,
         out: &mut [Field],
-    ) -> usize {
+    ) -> (usize, isize) {
         // `out` is reused across rows, so a column this row does not reach has
         // to be blanked or it would show the previous row's value -- but that is
         // only the columns after the row ran out, and a well-formed row runs out
@@ -3285,6 +3456,15 @@ impl RowParser {
                         out[*slot as usize] = ABSENT;
                     }
                 }
+            }
+        };
+        // Asked of nothing but a count, which a row that ends before the last
+        // needed column has too.
+        let over = |fields: usize| {
+            if COUNT {
+                fields.wrapping_sub(width) as isize
+            } else {
+                0
             }
         };
         let mut pos = start;
@@ -3327,22 +3507,23 @@ impl RowParser {
                     store_at_the_end(scan, data, pos, end, slots, out);
                 }
                 blank_from(out, column);
-                return end;
+                return (end, over(column));
             }
             if data[next] == b'\n' {
                 blank_from(out, column);
-                return next + 1;
+                return (next + 1, over(column));
             }
             pos = next + 1;
             // Every needed column is filled, so there is nothing to blank: the
             // rest of the row is skipped without being parsed.
             if column > last_needed {
-                let eol = end_of_row(scan, data, pos, end, delimiter);
-                return if eol >= end { end } else { eol + 1 };
+                let (eol, more) = end_of_row::<COUNT, S>(scan, data, pos, end, delimiter);
+                let next = if eol >= end { end } else { eol + 1 };
+                return (next, over(column + more + 1));
             }
         }
         blank_from(out, column);
-        end
+        (end, over(column))
     }
 
     /// Walks one JSON object, storing the values of the keys we want.
@@ -4635,16 +4816,17 @@ mod tests {
     /// Where the field walk ends a row, a byte at a time: a quote opens a
     /// quoted field only as a field's first byte, a doubled quote inside one
     /// is content, and after the closing quote the field runs on to its
-    /// delimiter. The reference the scans are held to.
-    fn row_end_by_bytes(data: &[u8], pos: usize, end: usize, delimiter: u8) -> usize {
+    /// delimiter. With it, how many delimiters ended a field before it. The
+    /// reference the scans are held to.
+    fn row_end_by_bytes(data: &[u8], pos: usize, end: usize, delimiter: u8) -> (usize, usize) {
         let end = end.min(data.len());
-        let mut at = pos;
+        let (mut at, mut fields) = (pos, 0);
         loop {
             if at < end && data[at] == b'"' {
                 at += 1;
                 loop {
                     if at >= end {
-                        return end;
+                        return (end, fields);
                     }
                     if data[at] != b'"' {
                         at += 1;
@@ -4660,9 +4842,10 @@ mod tests {
                 at += 1;
             }
             if at >= end || data[at] == b'\n' {
-                return at;
+                return (at, fields);
             }
             at += 1;
+            fields += 1;
         }
     }
 
@@ -4702,14 +4885,22 @@ mod tests {
             for delimiter in *b",\t" {
                 let want = row_end_by_bytes(&data, from, end, delimiter);
                 assert_eq!(
-                    end_of_row(Swar, &data, from, end, delimiter),
+                    end_of_row::<false, _>(Swar, &data, from, end, delimiter).0,
+                    want.0
+                );
+                assert_eq!(
+                    end_of_row::<true, _>(Swar, &data, from, end, delimiter),
                     want,
                     "eight bytes at a time: {:?} from {from} end {end}",
                     String::from_utf8_lossy(&data)
                 );
                 if let Some(w) = wide {
                     assert_eq!(
-                        end_of_row_counted(w, &data, from, end, delimiter),
+                        end_of_row::<false, _>(w, &data, from, end, delimiter).0,
+                        want.0
+                    );
+                    assert_eq!(
+                        end_of_row_counted::<true, _>(w, &data, from, end, delimiter),
                         want,
                         "a register at a time: {:?} from {from} end {end}",
                         String::from_utf8_lossy(&data)
@@ -4718,7 +4909,11 @@ mod tests {
                 #[cfg(target_arch = "x86_64")]
                 if let Some(w) = Wide512::detect() {
                     assert_eq!(
-                        end_of_row_counted(w, &data, from, end, delimiter),
+                        end_of_row::<false, _>(w, &data, from, end, delimiter).0,
+                        want.0
+                    );
+                    assert_eq!(
+                        end_of_row_counted::<true, _>(w, &data, from, end, delimiter),
                         want,
                         "sixty-four bytes at a time: {:?} from {from} end {end}",
                         String::from_utf8_lossy(&data)
@@ -4736,7 +4931,7 @@ mod tests {
                     }
                     at = skip_quoted_with(Swar, &data, stop + 1, end);
                 }
-                literal += usize::from(at.min(end) != want);
+                literal += usize::from(at.min(end) != want.0);
             }
         }
         assert!(
@@ -4754,12 +4949,13 @@ mod tests {
         let mut ends = Vec::new();
         let mut pos = 0;
         while pos < data.len() {
-            let end = end_of_row(Swar, data, pos, data.len(), b',');
+            let end = end_of_row::<true, _>(Swar, data, pos, data.len(), b',');
             if let Some(w) = Wide::detect() {
-                assert_eq!(end_of_row_counted(w, data, pos, data.len(), b','), end);
+                assert_eq!(end_of_row::<true, _>(w, data, pos, data.len(), b','), end);
             }
-            ends.push(end);
-            pos = end + 1;
+            ends.push(end.0);
+            assert_eq!(end.1, 2, "the row at {pos}");
+            pos = end.0 + 1;
         }
         // Every newline but the one inside `"x\ny"`.
         assert_eq!(ends, [11, 18, 30, 40, 48, 60]);
@@ -5778,7 +5974,9 @@ mod tests {
                     at = if wide {
                         parser.parse(data, at, end, &mut out)
                     } else {
-                        parser.parse_with(Swar, data, at, end, &mut out)
+                        parser
+                            .parse_with::<false, _>(Swar, data, at, end, &mut out)
+                            .0
                     };
                     got.push(
                         out.iter()
@@ -6050,11 +6248,11 @@ mod tests {
         );
         let parsers = [
             (
-                RowParser::csv(b',', vec![Some(0), Some(1), Some(2), Some(3)]).unwrap(),
+                RowParser::csv(b',', vec![Some(0), Some(1), Some(2), Some(3)], 4).unwrap(),
                 csv.as_bytes(),
             ),
             (
-                RowParser::csv(b',', vec![Some(0), None, Some(2), Some(0)]).unwrap(),
+                RowParser::csv(b',', vec![Some(0), None, Some(2), Some(0)], 4).unwrap(),
                 csv.as_bytes(),
             ),
             (
@@ -6079,10 +6277,10 @@ mod tests {
             while at < data.len() {
                 let mut a = vec![ABSENT; n];
                 let mut b = vec![ABSENT; n];
-                let next = parser.parse_with(Swar, data, at, data.len(), &mut a);
+                let next = parser.parse_with::<true, _>(Swar, data, at, data.len(), &mut a);
                 // Safety: `w` proves AVX2, or NEON on aarch64.
                 assert_eq!(
-                    unsafe { parser.parse_wide(w, data, at, data.len(), &mut b) },
+                    unsafe { parser.parse_wide::<true>(w, data, at, data.len(), &mut b) },
                     next
                 );
                 assert_eq!(a, b, "the row at {at}");
@@ -6090,11 +6288,12 @@ mod tests {
                 if let Some(w) = Wide512::detect() {
                     let mut c = vec![ABSENT; n];
                     // Safety: `w` proves AVX-512BW.
-                    let got = unsafe { parser.parse_wide512(w, data, at, data.len(), &mut c) };
+                    let got =
+                        unsafe { parser.parse_wide512::<true>(w, data, at, data.len(), &mut c) };
                     assert_eq!((got, &c), (next, &a), "64: the row at {at}");
                 }
-                assert!(next > at);
-                at = next;
+                assert!(next.0 > at);
+                at = next.0;
             }
         }
     }
@@ -6104,7 +6303,7 @@ mod tests {
     /// unreadable page begins: a register read past a row's file faults.
     #[test]
     fn runs_are_found_and_matched_alike_at_every_width() {
-        let parser = RowParser::csv(b',', vec![Some(0), Some(2), Some(4)]).unwrap();
+        let parser = RowParser::csv(b',', vec![Some(0), Some(2), Some(4)], 5).unwrap();
         let runs = Runs::plan(&parser).expect("columns 1 and 3 are gaps");
         let fields = [
             "a",
