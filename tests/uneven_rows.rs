@@ -325,3 +325,284 @@ fn a_line_is_named_as_the_file_has_it_after_a_value_of_many_lines_is_replaced() 
         }
     }
 }
+
+/// A name of two lines is one name to the join as it is to the reader. Its
+/// first line was taken for the header, so each row had the partition's value
+/// before its own last ones.
+#[test]
+fn a_partition_beside_a_name_of_two_lines_leaves_every_value_in_its_column() {
+    let dir = Dir::new("name-lines");
+    for (name, end) in [("lf", "\n"), ("crlf", "\r\n")] {
+        let text = |rows: &[&str]| rows.join(end) + end;
+        let header = "id,\"unit\nprice\",qty";
+        dir.file(
+            &format!("{name}/p=1/f.csv"),
+            &text(&[header, "1,x,5", "2,z"]),
+        );
+        dir.file(&format!("{name}/p=2/f.csv"), &text(&[header, "3,y,7"]));
+        let whole = text(&[&format!("{header},p"), "1,x,5,1", "2,z,,1", "3,y,8,2"]);
+        let b = dir.file(&format!("{name}.csv"), &whole);
+        let a = dir.0.join(name);
+        for engine in ENGINES {
+            let (code, out, err) = cli(&[
+                "compare",
+                a.to_str().expect("path"),
+                b.to_str().expect("path"),
+                "-k",
+                "id,p",
+                "--engine",
+                engine,
+                "--json",
+                "-",
+            ]);
+            assert_eq!(code, Some(1), "{name}, {engine}: {err}");
+            let json: serde_json::Value = serde_json::from_str(&out).expect("json");
+            assert_eq!(json["counts"]["matched"], 3, "{name}, {engine}: {out}");
+            assert_eq!(json["counts"]["changed"], 1, "{name}, {engine}: {out}");
+            assert!(!err.contains("only in"), "{name}, {engine}: {err}");
+        }
+    }
+}
+
+/// The files of a folder are joined by the delimiter `--delimiter` gives. It
+/// was detected all the same, so a comma in a name was where the partition's
+/// value went into a row.
+#[test]
+fn a_folder_is_joined_by_the_delimiter_given() {
+    let dir = Dir::new("given");
+    let flat = "id~last, first~price\n1~Smith, Ann~10\n2~Lee~7\n3~Poe, Edgar, A.\n";
+    let part = dir.file("a/day=1/f.csv", flat);
+    let mut whole = flat.replace("price\n", "price~day\n");
+    for (row, with) in [("10\n", "10~1\n"), ("7\n", "7~1\n"), ("A.\n", "A.~~1\n")] {
+        whole = whole.replace(row, with);
+    }
+    let whole = dir.file("whole.csv", &whole);
+    let (a, part) = (dir.0.join("a"), part);
+    let path = |p: &Path| p.to_str().expect("path").to_string();
+    for engine in ENGINES {
+        for (b, key, only) in [(&whole, "id,day", ""), (&part, "id", "only in A")] {
+            let (a, b) = (path(&a), path(b));
+            let args = ["compare", &a, &b, "-k", key, "--delimiter", "~"];
+            let (code, out, err) = cli(&[&args[..], &["--engine", engine]].concat());
+            assert_eq!(code, Some(0), "{engine}, {b}: {out}{err}");
+            assert!(out.contains("matched 3 (changed 0)"), "{engine}: {out}");
+            assert!(
+                err.contains("1 row of A has fewer fields than its header"),
+                "{engine}: {err}"
+            );
+            assert_eq!(err.contains("only in"), !only.is_empty(), "{engine}: {err}");
+            assert!(err.contains(only), "{engine}: {err}");
+        }
+    }
+    // `head` and `columns` open the folder too.
+    let (_, out, err) = cli(&["columns", &path(&a), "--delimiter", "~"]);
+    assert_eq!(out, "id\nlast, first\nprice\nday\n", "{err}");
+    let (_, out, err) = cli(&["head", &path(&a), "--delimiter", "~", "--csv"]);
+    assert!(out.contains("\n3,\"Poe, Edgar, A.\",,1\n"), "{out}{err}");
+}
+
+/// Whether two headers name the same columns is told by the delimiter given: by
+/// a comma the names here are `a` and `b~c` in both.
+#[test]
+fn headers_alike_by_another_delimiter_than_the_one_given_are_not_one() {
+    let dir = Dir::new("alike");
+    dir.file("a/1.csv", "a,\"b~c\"\n1~2\n");
+    dir.file("a/2.csv", "a,b~c\n3~4\n");
+    let a = dir.0.join("a");
+    let a = a.to_str().expect("path");
+    let (code, _, err) = cli(&["compare", a, a, "-k", "b", "--delimiter", "~"]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("must have the same columns"), "{err}");
+}
+
+/// A quote inside a name opens nothing: `5" pipe` had the rows after it for
+/// the rest of the header, so two files alike in it were refused, or were read
+/// without the rows it took.
+#[test]
+fn files_with_a_quote_inside_a_name_are_one_table() {
+    let dir = Dir::new("inch");
+    dir.file("a/1.csv", "id,5\" pipe\n1,a\n2,b\n");
+    dir.file("a/2.csv", "id,5\" pipe\n3,c\n4,d\n");
+    dir.file("rows/1.csv", "id,5\" pipe\n1,\"a\"\n2,b\n");
+    dir.file("rows/2.csv", "id,5\" pipe\n1,\"a\"\n4,d\n");
+    for (name, whole) in [
+        ("a", "id,5\" pipe\n1,a\n2,b\n3,c\n4,d\n"),
+        ("rows", "id,5\" pipe\n1,a\n2,b\n1,a\n4,d\n"),
+    ] {
+        let a = dir.0.join(name);
+        let b = dir.file(&format!("{name}.csv"), whole);
+        for engine in ENGINES {
+            let (code, out, err) = cli(&[
+                "compare",
+                a.to_str().expect("path"),
+                b.to_str().expect("path"),
+                "-k",
+                "id",
+                "--engine",
+                engine,
+            ]);
+            assert_eq!(code, Some(0), "{name}, {engine}: {out}{err}");
+            assert!(out.starts_with("A 4 rows | B 4 rows"), "{name}: {out}");
+        }
+    }
+}
+
+/// A folder is read as its file is alone, whatever the names in the header
+/// hold: line feeds, carriage returns, quotes, and delimiters in other numbers
+/// than the one that separates them, so that each part of the header tells of
+/// another one. The columns of the file alone are the reference, and the rows.
+#[test]
+fn a_folder_has_the_columns_and_rows_its_file_has_alone() {
+    let dir = Dir::new("alone");
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut below = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n as u64) as usize
+    };
+    let bits = [
+        "a", "b", ",", ";", "|", ",,", ";;", "\r", "\n", "\r\n", "\"\"", " ",
+    ];
+    let columns = |path: &Path| {
+        let mut opt = Options::with_key(["id"]);
+        opt.validate().expect("options");
+        let shape = compara::engine::shape(path, &opt);
+        shape.map(|shape| shape.columns).map_err(|e| e.to_string())
+    };
+    let (mut read, mut returns, mut all_header) = (0, 0, 0);
+    for case in 0..1500 {
+        let by = [",", ";", "|", "\t"][below(4)];
+        let end = ["\n", "\r\n", "\r"][below(5) % 3];
+        let mut names: Vec<String> = (0..1 + below(3))
+            .map(|n| {
+                let inside: String = (0..below(5)).map(|_| bits[below(bits.len())]).collect();
+                match below(4) {
+                    0 => format!("n{n}"),
+                    1 => format!("{n}\" pipe"),
+                    _ => format!("\"{n}{inside}\""),
+                }
+            })
+            .collect();
+        names.insert(below(names.len() + 1), "id".to_string());
+        let header = names.join(by);
+        let mut rows = |from: usize| -> String {
+            (from..from + 2)
+                .map(|k| {
+                    let row: Vec<String> = names
+                        .iter()
+                        .map(|name| match name.as_str() {
+                            "id" => format!("k{k}"),
+                            _ => format!("v{}", below(3)),
+                        })
+                        .collect();
+                    row.join(by) + end
+                })
+                .collect()
+        };
+        let (one, two) = (rows(1), rows(3));
+        let part = dir.file("plain/1.csv", &format!("{header}{end}{one}"));
+        dir.file("plain/2.csv", &format!("{header}{end}{two}"));
+        dir.file("parts/p=7/1.csv", &format!("{header}{end}{one}"));
+        let flat = dir.file("flat.csv", &format!("{header}{end}{one}{two}"));
+        let alone = columns(&part);
+        let shown = format!("case {case}: {header:?} {end:?}");
+        // A header read by another delimiter than it was written with can have
+        // a name twice, which no reader takes, or no `id`.
+        let Ok(alone) = alone else { continue };
+        let want = compara::source::Want::all();
+        let open = |name: &str| {
+            let path = dir.0.join(name);
+            compara::source::Source::open(path.to_str().expect("path"), &want)
+        };
+        let parts = match open("parts") {
+            Ok(parts) => parts,
+            // By a delimiter detected that is not the one written, a quote can
+            // open a name that no quote closes: alone, the file is a header
+            // with the rows in its last name.
+            Err(e) => {
+                assert!(e.to_string().contains("is never closed"), "{shown}: {e}");
+                let last = alone.last().expect("a column");
+                assert!(last.contains("k1") || last.contains("v"), "{shown}: {last}");
+                assert!(open("plain").is_err(), "{shown}");
+                all_header += 1;
+                continue;
+            }
+        };
+        let mut with = alone.clone();
+        with.push("p".to_string());
+        assert_eq!(columns(parts.path()), Ok(with), "{shown}");
+        let plain = open("plain").unwrap_or_else(|e| panic!("{shown}: {e}"));
+        assert_eq!(columns(plain.path()), Ok(alone.clone()), "{shown}");
+        if !alone.iter().any(|name| name == "id") {
+            continue;
+        }
+        let answer = run(plain.path(), &flat, "auto", 1, true);
+        // Two names alike are refused as the file's would be.
+        let Ok(answer) = answer else {
+            run(&flat, &flat, "auto", 1, true).expect_err(&shown);
+            continue;
+        };
+        let counts = &answer.counts;
+        assert_eq!(
+            (counts.matched, counts.changed, counts.added, counts.removed),
+            (4, 0, 0, 0),
+            "{shown}"
+        );
+        read += 1;
+        returns += usize::from(end != "\r" && header.replace("\r\n", "").contains('\r'));
+    }
+    assert!(
+        read > 900 && returns > 100 && all_header < 200,
+        "{read} read, {returns} with a carriage return in a name, {all_header} all header"
+    );
+}
+
+/// A header whose quote is never closed takes every row of its file: a folder
+/// of such files is refused, and not read as one of no rows.
+#[test]
+fn a_file_that_is_all_header_is_refused_in_a_folder() {
+    let dir = Dir::new("all-header");
+    for name in [
+        "plain/1.csv",
+        "plain/2.csv",
+        "parts/p=1/1.csv",
+        "parts/p=2/1.csv",
+    ] {
+        dir.file(name, "id,\"v\n1,2\n");
+    }
+    for name in ["plain", "parts"] {
+        let a = dir.0.join(name);
+        let a = a.to_str().expect("path");
+        let (code, _, err) = cli(&["compare", a, a, "-k", "id"]);
+        assert_eq!(code, Some(2), "{name}: {err}");
+        assert!(
+            err.contains("a quote in its header is never closed"),
+            "{err}"
+        );
+    }
+}
+
+/// A header whose quote is never closed is not held whole while its end is
+/// looked for, nor walked again for each of its lines.
+#[test]
+fn a_header_that_does_not_end_is_refused_in_time() {
+    let dir = Dir::new("no-end");
+    let mut text = String::from("id,\"v\n");
+    for (name, line) in [("lf", "1,abcdefghij\n"), ("cr", "1,a\r")] {
+        text.truncate(6);
+        text += &line.repeat((20 << 20) / line.len());
+        dir.file(&format!("{name}/p=1/f.csv"), &text);
+        let a = dir.0.join(name);
+        let a = a.to_str().expect("path");
+        let from = std::time::Instant::now();
+        let (code, _, err) = cli(&["compare", a, a, "-k", "id"]);
+        assert_eq!(code, Some(2), "{name}: {err}");
+        assert!(err.contains("its header"), "{name}: {err}");
+        assert!(
+            from.elapsed().as_secs() < 30,
+            "{name}: {:?}",
+            from.elapsed()
+        );
+    }
+}

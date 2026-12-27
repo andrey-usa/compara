@@ -55,8 +55,8 @@ use in_order::{Most, made_in_order};
 use slab::{
     Dialect, Slab, push_checked, same_as_written, same_bytes, text_into_checked, text_of_checked,
 };
-pub(crate) use text::detect_delimiter;
 pub(crate) use text::refuse_non_text;
+pub(crate) use text::{DELIMITERS, detect_delimiter};
 use text::{
     KeyBudget, LaterKeys, Names, RowParser, Runs, csv_header, guard_span, json_array_row_starts,
     json_framed, json_header, json_later_keys, json_row_indent, json_rows_match,
