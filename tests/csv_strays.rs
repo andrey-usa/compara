@@ -29,7 +29,10 @@ impl Dir {
     }
 
     fn file(&self, name: &str, text: &str) -> PathBuf {
-        let path = self.0.join(name);
+        // A piece at a time, so that the path is written as the system does.
+        let path = name
+            .split('/')
+            .fold(self.0.clone(), |at, piece| at.join(piece));
         fs::create_dir_all(path.parent().expect("a parent")).expect("dir");
         fs::write(&path, text).expect("write");
         path
