@@ -37,6 +37,8 @@ All notable changes to this project are documented here. The format follows
 - Under `--ignore-case` a CSV or Parquet cell that holds JSON is read as JSON
   before its case is dropped. `{"city": "\u00c9vora"}` counted as changed against the
   same object in an NDJSON file.
+- CSV files of one side whose headers differ only in the quotes around names,
+  `id,v` and `"id","v"`, are read as one table. They were refused.
 - A download is no longer stopped now and then because "other writers are filling"
   a nearly full temporary directory when the writer was the run itself, reading its
   other input.

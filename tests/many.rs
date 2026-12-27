@@ -827,6 +827,52 @@ fn compressed_and_untidy_parts_join_cleanly() {
     assert!(got.2.contains("\"a_rows\":6"), "{}", got.2);
 }
 
+/// One program writes names in quotes and another does not.
+#[test]
+fn parts_whose_headers_differ_in_their_quotes_alone_are_one_table() {
+    let d = scratch("header-quotes");
+    let plain = "id,a b,\"x,y\"\n1,p,q\n";
+    let quoted = "\"id\",\"a b\",\"x,y\"\n\"2\",\"r\",s\n";
+    for tab in [false, true] {
+        // A tab stands where a comma did, but for the comma in a name.
+        let with = |text: &str| match tab {
+            true => text
+                .replace("x,y", "x|y")
+                .replace(',', "\t")
+                .replace('|', ","),
+            false => text.to_string(),
+        };
+        let ext = ["csv", "tsv"][usize::from(tab)];
+        let one = d.0.join(format!("one.{ext}"));
+        std::fs::write(&one, with("id,a b,\"x,y\"\n1,p,q\n2,r,s\n")).unwrap();
+        for (n, parts) in [[plain, quoted], [quoted, plain]].iter().enumerate() {
+            for gz in [false, true] {
+                let dir = d.0.join(format!("{ext}-{n}-{gz}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                for (i, part) in parts.iter().enumerate() {
+                    let text = with(part);
+                    if gz {
+                        let file = std::fs::File::create(dir.join(format!("{i}.{ext}.gz")));
+                        let mut out =
+                            flate2::write::GzEncoder::new(file.unwrap(), Default::default());
+                        std::io::Write::write_all(&mut out, text.as_bytes()).unwrap();
+                        out.finish().unwrap();
+                    } else {
+                        std::fs::write(dir.join(format!("{i}.{ext}")), text).unwrap();
+                    }
+                }
+                for engine in ["auto", "turbo", "sortmerge", "native"] {
+                    let args = ["-k", "id", "--engine", engine];
+                    let got = compare(&dir.to_string_lossy(), &one.to_string_lossy(), &args);
+                    let what = format!("{} {engine}: {}", dir.display(), got.1);
+                    assert_eq!(got.0, 0, "{what}");
+                    assert!(got.2.contains("\"matched\":2"), "{what}: {}", got.2);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn parts_that_are_not_one_table_are_refused_by_name() {
     let d = scratch("refused");
@@ -848,7 +894,18 @@ fn parts_that_are_not_one_table_are_refused_by_name() {
     std::fs::create_dir_all(d.0.join("empty")).unwrap();
     w("empty/_SUCCESS", "");
     let one = d.0.join("one.csv").to_string_lossy().into_owned();
+    // Quotes around names do not hide another name, order or delimiter.
+    for (n, header) in ["\"id\",\"w\"", "\"v\",\"id\"", "\"id\";\"v\""]
+        .iter()
+        .enumerate()
+    {
+        w(&format!("quoted{n}/1.csv"), "id,v\n1,a\n");
+        w(&format!("quoted{n}/2.csv"), &format!("{header}\n2,b\n"));
+    }
     for (side, says) in [
+        ("quoted0", "has the header `\"id\",\"w\"` where"),
+        ("quoted1", "has the header `\"v\",\"id\"` where"),
+        ("quoted2", "has the header `\"id\";\"v\"` where"),
         ("header", "has the header `id,w` where"),
         ("mixed", "must be of one format"),
         ("lake", "holds a Delta table at orders/"),

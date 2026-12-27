@@ -35,7 +35,7 @@ use std::sync::Arc;
 use super::ledger::{Claim, write_failed};
 use super::{Expanded, GzipAgain, Temp, human, read_up_to, refusal_or, temp_file};
 use crate::buffered::Buffered;
-use crate::engine::turbo::{Scan, Wide};
+use crate::engine::turbo::{Scan, Wide, detect_delimiter};
 use crate::error::{Error, Result};
 
 /// Whether `s` holds a glob character.
@@ -1081,6 +1081,44 @@ fn bare_header(h: &[u8]) -> &[u8] {
     h.strip_suffix(b"\r").unwrap_or(h)
 }
 
+/// Whether the header `other` names the columns `first` does, in its order: one
+/// writer puts names in quotes where another does not. Both are read with the
+/// delimiter `first` has by the readers' rule, as the parts' rows will be.
+fn same_names(first: &[u8], other: &[u8], what: &str) -> Result<bool> {
+    /// A field's bytes and whether quotes stood around them; `None` for one
+    /// that goes on past its closing quote, which is only ever itself.
+    fn name(field: &[u8]) -> Option<(&[u8], bool)> {
+        let Some(rest) = field.strip_prefix(b"\"") else {
+            return Some((field, false));
+        };
+        let inner = rest.strip_suffix(b"\"")?;
+        let mut runs = inner.chunk_by(|x, y| (*x == b'"') == (*y == b'"'));
+        let doubled = runs.all(|run| run[0] != b'"' || run.len() % 2 == 0);
+        doubled.then_some((inner, true))
+    }
+    /// The name itself: one quote of the two that stand for it.
+    fn bytes((field, quoted): (&[u8], bool)) -> impl Iterator<Item = &u8> {
+        let mut kept = true;
+        field.iter().filter(move |&&b| {
+            kept = !quoted || b != b'"' || !kept;
+            kept
+        })
+    }
+    let line = first.split(|&b| b == b'\n').next().unwrap_or(first);
+    let delimiter = detect_delimiter(line);
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    field_spans(first, delimiter, &mut a, what)?;
+    field_spans(other, delimiter, &mut b, what)?;
+    Ok(a.len() == b.len()
+        && a.iter().zip(&b).all(|(&(x, x_end), &(y, y_end))| {
+            let (x, y) = (&first[x..x_end], &other[y..y_end]);
+            x == y
+                || name(x)
+                    .zip(name(y))
+                    .is_some_and(|(x, y)| bytes(x).eq(bytes(y)))
+        }))
+}
+
 /// How much of a part is read at first, to tell its format and its header.
 const HEAD: usize = 64 << 10;
 
@@ -1905,7 +1943,9 @@ impl Combined {
                         self.header = Some(copy);
                     }
                     Some(first) => {
-                        if bare_header(header) != first.as_slice() {
+                        if bare_header(header) != first.as_slice()
+                            && !same_names(first, bare_header(header), &what)?
+                        {
                             // 200 characters are at most 800 bytes: the rest
                             // of a header of megabytes is neither copied nor
                             // counted for a message that shows none of it.
@@ -3430,6 +3470,91 @@ mod tests {
             let quotes = record.iter().filter(|&&b| b == b'"').count();
             assert_eq!(quote_open(&record), quotes % 2 == 1, "case {case}");
         }
+    }
+
+    /// Two headers are one where the `csv` crate, a reader this code has no
+    /// part in, reads the same names in both under the first one's delimiter.
+    /// A field that goes on past its closing quote is only ever itself.
+    #[test]
+    fn headers_are_the_same_where_their_names_are() {
+        let mut rng = Rng(0x4ead_e125);
+        let names = [
+            "",
+            "a",
+            "id",
+            "a,b",
+            "a;b",
+            "5\" nail",
+            "\"",
+            "two\nlines",
+            " a",
+        ];
+        let read = |header: &[u8], delimiter: u8| -> Vec<Vec<u8>> {
+            let mut reader = csv::ReaderBuilder::new()
+                .has_headers(false)
+                .delimiter(delimiter)
+                .from_reader(header);
+            let row = reader.byte_records().next();
+            row.map_or(Vec::new(), |r| {
+                r.expect("read").iter().map(<[u8]>::to_vec).collect()
+            })
+        };
+        let (mut same, mut unlike) = (0, 0);
+        for case in 0..if cfg!(miri) { 200 } else { 20_000 } {
+            let delimiter = b",;\t"[case % 3];
+            let row: Vec<&str> = (0..1 + rng.below(4))
+                .map(|_| names[rng.below(names.len())])
+                .collect();
+            let mut write = |row: &[&str], delimiter: u8| -> Vec<u8> {
+                let mut out = Vec::new();
+                for (i, name) in row.iter().enumerate() {
+                    if i > 0 {
+                        out.push(delimiter);
+                    }
+                    let must = name.contains([delimiter as char, '\n']) || name.starts_with('"');
+                    if must || rng.below(2) == 0 {
+                        out.extend_from_slice(
+                            format!("\"{}\"", name.replace('"', "\"\"")).as_bytes(),
+                        );
+                    } else {
+                        out.extend_from_slice(name.as_bytes());
+                    }
+                }
+                out
+            };
+            let first = write(&row, delimiter);
+            let mut other = row.clone();
+            match case % 5 {
+                0 => other.reverse(),
+                1 => other[0] = "id",
+                2 => other.push("a"),
+                _ => {}
+            }
+            let other = write(&other, if case % 7 == 0 { b';' } else { delimiter });
+            // A header of no bytes has no row to the crate and one name here.
+            if first.is_empty() || other.is_empty() {
+                continue;
+            }
+            let line = first.split(|&b| b == b'\n').next().unwrap();
+            let by = detect_delimiter(line);
+            let want = read(&first, by) == read(&other, by);
+            let got = same_names(&first, &other, "a header").expect("room");
+            let shown = [&first, &other].map(|h| String::from_utf8_lossy(h).into_owned());
+            // Read by another delimiter than it was written with, a field can
+            // go on past its closing quote: that is refused, whatever it is.
+            if by == delimiter && case % 7 != 0 {
+                assert_eq!(got, want, "case {case}: {shown:?}");
+            } else {
+                assert!(want || !got, "case {case}: {shown:?}");
+            }
+            *(if got { &mut same } else { &mut unlike }) += 1;
+        }
+        assert!(
+            cfg!(miri) || same > 5000 && unlike > 5000,
+            "{same} {unlike}"
+        );
+        let past = same_names(b"\"q\"tail,a", b"qtail,a", "a header");
+        assert!(!past.expect("room"));
     }
 
     /// The fields that end in a line, and whether a quoted one is open after
