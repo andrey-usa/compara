@@ -583,6 +583,77 @@ fn a_file_that_is_all_header_is_refused_in_a_folder() {
     }
 }
 
+/// What the first 16 MB do not tell of a header is not guessed: they were
+/// taken for it, and a second file lost its rows in them.
+#[test]
+fn a_header_the_window_does_not_tell_takes_no_rows() {
+    // Rows of 38 bytes, past the 16 MB of a file.
+    const ROWS: usize = (17 << 20) / 38;
+    let dir = Dir::new("window");
+    let rows = |from: usize, end: &str| -> String {
+        let row = |k: usize| format!("{k:08},abcdefghijklmnopqrstuvwxyz;b{end}");
+        (from..from + ROWS).map(row).collect()
+    };
+    // By a semicolon the quote is open to the end; no line feed tells that the
+    // delimiter is a comma, and the rows do.
+    let header = "id,\"x;\"";
+    let (one, two) = (rows(0, "\r"), rows(1_000_000, "\r"));
+    let more = "2,b\r3,c\r";
+    for (name, second, extra) in [("unlike", &two, ""), ("alike", &one, more)] {
+        for part in ["plain", "parts"] {
+            let at = |n: usize| match part {
+                "plain" => format!("{name}/plain/{n}.csv"),
+                _ => format!("{name}/parts/p={n}/f.csv"),
+            };
+            dir.file(&at(1), &format!("{header}\r{one}"));
+            dir.file(&at(2), &format!("{header}\r{second}{extra}"));
+            let a = dir.0.join(name).join(part);
+            let a = a.to_str().expect("path");
+            let (code, out, err) = cli(&["head", a, "-n", "2000000", "--csv"]);
+            assert_eq!(code, Some(0), "{a}: {err}");
+            let want = 1 + 2 * ROWS + extra.len() / 4;
+            assert_eq!(out.lines().count(), want, "{a}");
+        }
+    }
+    // An open quote, and a name longer than the window, in two files.
+    let open = format!("id,\"v\n{}", rows(0, "\n"));
+    let long = format!("id,{}\n1,2\n", "v".repeat(17 << 20));
+    for (name, text) in [("open", open), ("long", long)] {
+        dir.file(&format!("{name}/1.csv"), &text);
+        dir.file(&format!("{name}/2.csv"), &text);
+        let a = dir.0.join(name);
+        let a = a.to_str().expect("path");
+        let (code, _, err) = cli(&["compare", a, a, "-k", "id"]);
+        assert_eq!(code, Some(2), "{name}: {err}");
+        assert!(
+            err.contains("its header does not end within 16 MB"),
+            "{err}"
+        );
+    }
+}
+
+/// Where the rows tip the delimiter detected, the refusal names the option
+/// that reads the folder.
+#[test]
+fn a_header_open_by_the_delimiter_detected_alone_is_read_by_the_one_given() {
+    let dir = Dir::new("tipped");
+    dir.file("a/1.csv", "id,\"x;\"\r1,a;b;c;d\r");
+    dir.file("a/2.csv", "id,\"x;\"\r2,e\r");
+    let b = dir.file("b.csv", "id,\"x;\"\n1,a;b;c;d\n2,e\n");
+    let (a, b) = (dir.0.join("a"), b);
+    let (a, b) = (a.to_str().expect("path"), b.to_str().expect("path"));
+    let args = ["compare", a, b, "-k", "id", "--engine", "native"];
+    let (code, _, err) = cli(&args);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.contains("is not ';', give it with --delimiter"),
+        "{err}"
+    );
+    let (code, out, err) = cli(&[&args[..], &["--delimiter", ","]].concat());
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("matched 2 (changed 0)"), "{out}");
+}
+
 /// A header whose quote is never closed is not held whole while its end is
 /// looked for, nor walked again for each of its lines.
 #[test]

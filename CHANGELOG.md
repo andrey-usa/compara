@@ -46,8 +46,10 @@ All notable changes to this project are documented here. The format follows
 - A quote inside a column name, as in `5" pipe`, no longer makes the rows after it
   part of the header when the files of a folder are joined. Such a folder was
   refused, or rows of it were left out.
-- A folder of files whose header opens a quote that is never closed is refused. All
-  of such a file is its header, and two folders of them counted as the same.
+- A folder of CSV files whose header opens a quote that is never closed, by the
+  delimiter given or detected, is refused. All of such a file is its header, and
+  two folders of them counted as the same. So is a folder of two files or more
+  where a header is longer than 16 MB: the rest of it was counted as a row.
 - Bytes that are not UTF-8 are told apart under `--trim`, `--ignore-case` and
   `--tolerance`. Each was read as the same replacement character, so under
   `--encoding latin1 --trim`, `Café` and `Cafè` counted as unchanged, and as keys

@@ -901,10 +901,27 @@ fn header_by(text: &[u8], by: u8, all: bool) -> Option<Header> {
     }
 }
 
-/// What is said of a header that is all of its file.
-fn open_header(name: &str) -> Error {
+/// What is said of a header that is all of its file, read by `by`.
+fn open_header(name: &str, by: u8, given: Option<u8>) -> Error {
+    let detected = match given {
+        Some(_) => String::new(),
+        None => format!(
+            "; if its delimiter is not {:?}, give it with --delimiter",
+            by as char
+        ),
+    };
     Error::input(format!(
-        "{name}: a quote in its header is never closed, so that all of the file is the header"
+        "{name}: a quote in its header is never closed, so that all of the file is the header\
+         {detected}"
+    ))
+}
+
+/// What is said of a header whose end the [`HEADER_WINDOW`] does not have.
+fn long_header(name: &str) -> Error {
+    Error::input(format!(
+        "{name}: its header does not end within {} MB: a quote in it is not closed, or its \
+         delimiter is not told (give it with --delimiter)",
+        HEADER_WINDOW >> 20
     ))
 }
 
@@ -1170,9 +1187,10 @@ struct TableHeader {
     /// Without its line ending or a byte-order mark.
     names: Vec<u8>,
     by: u8,
-    /// Whether a line ending ends it, and not its part or the
-    /// [`HEADER_WINDOW`].
+    /// Whether a line ending ends it, and not its part or the window.
     ends: bool,
+    /// Whether it goes on past the [`HEADER_WINDOW`].
+    cut: bool,
 }
 
 /// Where the header of `text` ends, its line ending included, when it is
@@ -1192,8 +1210,8 @@ fn same_header(text: &[u8], first: &[u8]) -> Option<usize> {
 /// How much of a part is read at first, to tell its format and its header.
 const HEAD: usize = 64 << 10;
 
-/// The most of a text part read to find its header: a part with no line
-/// ending in its first 16 MB has the window taken for its header.
+/// The most of a text part read to find its header. One that does not end
+/// there is refused, but where it is the header of a side's only file.
 const HEADER_WINDOW: u64 = 16 << 20;
 
 /// The largest part read whole into the [`Tail`]'s buffer, checked and
@@ -1683,15 +1701,11 @@ impl Combined {
         if !json {
             let mut all = line.is_empty();
             let header = loop {
-                if let Some(header) = first_record(&line, forced, all) {
+                // What 16 MB do not tell is taken as if they were all there
+                // is: the lines read end where they do.
+                let most = line.len() as u64 >= HEADER_WINDOW;
+                if let Some(header) = first_record(&line, forced, all || most) {
                     break header;
-                }
-                if line.len() as u64 >= HEADER_WINDOW {
-                    return Err(Error::input(format!(
-                        "{name}: its header does not end within {} MB: a quote in it is not \
-                         closed, or its delimiter is not told (give it with --delimiter)",
-                        HEADER_WINDOW >> 20
-                    )));
                 }
                 let enough = 2 * line.len();
                 while !all && line.len() < enough {
@@ -1699,7 +1713,10 @@ impl Combined {
                 }
             };
             if header.open {
-                return Err(open_header(name));
+                return Err(match all {
+                    true => open_header(name, header.by, forced),
+                    false => long_header(name),
+                });
             }
             delimiter = header.by;
             let rows = &line[header.end..];
@@ -1983,36 +2000,50 @@ impl Combined {
             Kind::Json => {}
             Kind::Text => {
                 let met = self.header.as_ref().filter(|first| first.ends);
-                let mut header = met.and_then(|first| {
-                    same_header(head, &first.names).map(|end| Header {
-                        end,
-                        by: first.by,
-                        open: false,
-                    })
-                });
+                let met = met
+                    .and_then(|first| same_header(head, &first.names).map(|end| (end, first.by)));
                 // A header longer than the first 64 KB: read on for it, the
                 // window doubled at a time up to 16 MB and grown with a
                 // check. Read whole at once, a header of 120 KB took a 16 MB
                 // window, and under a heap limit of 4-16 MB that allocation
-                // aborted the process before any engine started.
+                // aborted the process before any engine started. What 16 MB
+                // do not tell is taken as if they were all there is.
                 let most = len.min(HEADER_WINDOW) as usize;
-                while header.is_none() {
+                let (Header { end, by, open }, all) = loop {
                     let have = head.len().min(len as usize);
-                    header = first_record(&head[..have], self.delimiter, have as u64 == len);
-                    if header.is_some() || have >= most {
-                        break;
+                    let all = have as u64 == len;
+                    if let Some((end, by)) = met {
+                        break (
+                            Header {
+                                end,
+                                by,
+                                open: false,
+                            },
+                            all,
+                        );
+                    }
+                    let mut text = &head[..have];
+                    if have >= most && !all {
+                        // A line feed may follow it.
+                        text = text.strip_suffix(b"\r").unwrap_or(text);
+                    }
+                    if let Some(header) = first_record(text, self.delimiter, have >= most) {
+                        break (header, all);
                     }
                     let to = have.saturating_mul(2).min(most);
                     crate::alloc::grow(head, to - have, &what)?;
                     head.resize(to, 0);
                     self.tail.read_at(&mut head[have..], base + have as u64)?;
+                };
+                if open {
+                    return Err(match all {
+                        true => open_header(name, by, self.delimiter),
+                        false => long_header(name),
+                    });
                 }
-                if header.is_some_and(|header| header.open) {
-                    return Err(open_header(name));
-                }
-                let header_len = header.map_or(head.len().min(len as usize), |header| header.end);
-                let by = header.map_or(self.delimiter.unwrap_or(b','), |header| header.by);
-                let ends = header.is_some() && matches!(head[header_len - 1], b'\n' | b'\r');
+                let header_len = end;
+                let ends = matches!(head[..end].last(), Some(b'\n' | b'\r'));
+                let cut = !ends && !all;
                 let header = &head[..header_len];
                 // The engine that ends a row at a line feed alone, `turbo`,
                 // declines a file whose first line ends in a carriage return
@@ -2049,7 +2080,13 @@ impl Combined {
                             names: copy,
                             by,
                             ends,
+                            cut,
                         });
+                    }
+                    // Alone, a part is read by its engine, however long its
+                    // header is; of two, the rest of the second's was a row.
+                    Some(first) if cut || first.cut => {
+                        return Err(long_header(if cut { name } else { &self.first }));
                     }
                     Some(first) => {
                         let by = first.by;
