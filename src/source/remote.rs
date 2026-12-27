@@ -579,7 +579,7 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
     let compressed = objects
         .iter()
         .any(|m| named_compressed(m.location.as_ref()));
-    let (mut combined, temp) = Combined::new()?;
+    let (mut combined, temp) = Combined::new(want.delimiter)?;
     let mut source = Source {
         spec: spec.to_string(),
         path: combined.path.clone(),
