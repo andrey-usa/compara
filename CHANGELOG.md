@@ -33,6 +33,10 @@ All notable changes to this project are documented here. The format follows
 
 - In the report, a key whose rows are the same but for their number says that one
   file has more rows with it.
+- Files in which many keys repeat take longer, since all their rows are compared.
+  With 200,000 rows a side and one key in ten on two rows, `auto` takes 10% more
+  instructions on CSV and 17% more on Parquet
+  ([run 52136870873](https://github.com/andrey-usa/compara/actions/runs/52136870873)).
 
 ## [0.12.0] - 2026-12-27
 
