@@ -2672,7 +2672,7 @@ impl<'o> Repeats<'o> {
 /// The rows held of both files, by their number there.
 fn held_rows<'s>(held: &'s [Packed; 2], opt: &'s Options) -> impl groups::Rows + 's {
     CellRows {
-        at: move |of_a, row| (&held[usize::from(!of_a)], row as usize),
+        at: move |of_a: bool, row: u32| (&held[usize::from(!of_a)], row as usize),
         key_size: opt.key.len(),
         opt,
     }
