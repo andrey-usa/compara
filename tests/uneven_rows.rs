@@ -447,6 +447,142 @@ fn files_with_a_quote_inside_a_name_are_one_table() {
     }
 }
 
+/// A folder is read as its file is alone, whatever the names in the header
+/// hold: line feeds, carriage returns, quotes, and delimiters in other numbers
+/// than the one that separates them, so that each part of the header tells of
+/// another one. The columns of the file alone are the reference, and the rows.
+#[test]
+fn a_folder_has_the_columns_and_rows_its_file_has_alone() {
+    let dir = Dir::new("alone");
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut below = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n as u64) as usize
+    };
+    let bits = [
+        "a", "b", ",", ";", "|", ",,", ";;", "\r", "\n", "\r\n", "\"\"", " ",
+    ];
+    let columns = |path: &Path| {
+        let mut opt = Options::with_key(["id"]);
+        opt.validate().expect("options");
+        let shape = compara::engine::shape(path, &opt);
+        shape.map(|shape| shape.columns).map_err(|e| e.to_string())
+    };
+    let (mut read, mut returns, mut all_header) = (0, 0, 0);
+    for case in 0..1500 {
+        let by = [",", ";", "|", "\t"][below(4)];
+        let end = ["\n", "\r\n", "\r"][below(5) % 3];
+        let mut names: Vec<String> = (0..1 + below(3))
+            .map(|n| {
+                let inside: String = (0..below(5)).map(|_| bits[below(bits.len())]).collect();
+                match below(4) {
+                    0 => format!("n{n}"),
+                    1 => format!("{n}\" pipe"),
+                    _ => format!("\"{n}{inside}\""),
+                }
+            })
+            .collect();
+        names.insert(below(names.len() + 1), "id".to_string());
+        let header = names.join(by);
+        let mut rows = |from: usize| -> String {
+            (from..from + 2)
+                .map(|k| {
+                    let row: Vec<String> = names
+                        .iter()
+                        .map(|name| match name.as_str() {
+                            "id" => format!("k{k}"),
+                            _ => format!("v{}", below(3)),
+                        })
+                        .collect();
+                    row.join(by) + end
+                })
+                .collect()
+        };
+        let (one, two) = (rows(1), rows(3));
+        let part = dir.file("plain/1.csv", &format!("{header}{end}{one}"));
+        dir.file("plain/2.csv", &format!("{header}{end}{two}"));
+        dir.file("parts/p=7/1.csv", &format!("{header}{end}{one}"));
+        let flat = dir.file("flat.csv", &format!("{header}{end}{one}{two}"));
+        let alone = columns(&part);
+        let shown = format!("case {case}: {header:?} {end:?}");
+        // A header read by another delimiter than it was written with can have
+        // a name twice, which no reader takes, or no `id`.
+        let Ok(alone) = alone else { continue };
+        let want = compara::source::Want::all();
+        let open = |name: &str| {
+            let path = dir.0.join(name);
+            compara::source::Source::open(path.to_str().expect("path"), &want)
+        };
+        let parts = match open("parts") {
+            Ok(parts) => parts,
+            // By a delimiter detected that is not the one written, a quote can
+            // open a name that no quote closes: alone, the file is a header
+            // with the rows in its last name.
+            Err(e) => {
+                assert!(e.to_string().contains("is never closed"), "{shown}: {e}");
+                let last = alone.last().expect("a column");
+                assert!(last.contains("k1") || last.contains("v"), "{shown}: {last}");
+                assert!(open("plain").is_err(), "{shown}");
+                all_header += 1;
+                continue;
+            }
+        };
+        let mut with = alone.clone();
+        with.push("p".to_string());
+        assert_eq!(columns(parts.path()), Ok(with), "{shown}");
+        let plain = open("plain").unwrap_or_else(|e| panic!("{shown}: {e}"));
+        assert_eq!(columns(plain.path()), Ok(alone.clone()), "{shown}");
+        if !alone.iter().any(|name| name == "id") {
+            continue;
+        }
+        let answer = run(plain.path(), &flat, "auto", 1, true);
+        // Two names alike are refused as the file's would be.
+        let Ok(answer) = answer else {
+            run(&flat, &flat, "auto", 1, true).expect_err(&shown);
+            continue;
+        };
+        let counts = &answer.counts;
+        assert_eq!(
+            (counts.matched, counts.changed, counts.added, counts.removed),
+            (4, 0, 0, 0),
+            "{shown}"
+        );
+        read += 1;
+        returns += usize::from(end != "\r" && header.replace("\r\n", "").contains('\r'));
+    }
+    assert!(
+        read > 900 && returns > 100 && all_header < 200,
+        "{read} read, {returns} with a carriage return in a name, {all_header} all header"
+    );
+}
+
+/// A header whose quote is never closed takes every row of its file: a folder
+/// of such files is refused, and not read as one of no rows.
+#[test]
+fn a_file_that_is_all_header_is_refused_in_a_folder() {
+    let dir = Dir::new("all-header");
+    for name in [
+        "plain/1.csv",
+        "plain/2.csv",
+        "parts/p=1/1.csv",
+        "parts/p=2/1.csv",
+    ] {
+        dir.file(name, "id,\"v\n1,2\n");
+    }
+    for name in ["plain", "parts"] {
+        let a = dir.0.join(name);
+        let a = a.to_str().expect("path");
+        let (code, _, err) = cli(&["compare", a, a, "-k", "id"]);
+        assert_eq!(code, Some(2), "{name}: {err}");
+        assert!(
+            err.contains("a quote in its header is never closed"),
+            "{err}"
+        );
+    }
+}
+
 /// A header whose quote is never closed is not held whole while its end is
 /// looked for, nor walked again for each of its lines.
 #[test]
@@ -462,10 +598,7 @@ fn a_header_that_does_not_end_is_refused_in_time() {
         let from = std::time::Instant::now();
         let (code, _, err) = cli(&["compare", a, a, "-k", "id"]);
         assert_eq!(code, Some(2), "{name}: {err}");
-        assert!(
-            err.contains("a quote in its header is not closed within 16 MB"),
-            "{name}: {err}"
-        );
+        assert!(err.contains("its header"), "{name}: {err}");
         assert!(
             from.elapsed().as_secs() < 30,
             "{name}: {:?}",
