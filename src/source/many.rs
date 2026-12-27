@@ -3396,7 +3396,7 @@ mod tests {
         // text, of every length across a few blocks, some made of the
         // delimiter or of quotes alone; and every delimiter the reader
         // detects, the quote and a zero byte, which pads the last block.
-        for case in 0..40_000 {
+        for case in 0..if cfg!(miri) { 400 } else { 40_000 } {
             let delimiter = [b',', b';', b'\t', b'|', b'"', 0][case % 6];
             let len = if case % 7 == 0 {
                 rng.below(4 * QUOTE_BLOCK + 2)
@@ -3430,6 +3430,53 @@ mod tests {
             let quotes = record.iter().filter(|&&b| b == b'"').count();
             assert_eq!(quote_open(&record), quotes % 2 == 1, "case {case}");
         }
+    }
+
+    /// The fields that end in a line, and whether a quoted one is open after
+    /// it, are the byte walk's, a line after the other: lines of every length
+    /// across a few registers, with quotes that open, double, close and are
+    /// content. No file, so miri runs it.
+    #[test]
+    fn the_fields_of_a_line_are_counted_as_the_byte_walk_does() {
+        let mut rng = Rng(0x71e5_0fa1);
+        let (mut quotes, mut open) = (Quotes::default(), 0);
+        let rounds = if cfg!(miri) { 300 } else { 40_000 };
+        for case in 0..rounds {
+            let delimiter = b",\t"[case % 2];
+            let pieces: [&[u8]; 6] = [
+                b"a",
+                b"\"",
+                b"\"\"",
+                &[delimiter],
+                &[delimiter, b'"'],
+                b"0123456789012",
+            ];
+            // Few kinds in some lines, so that whole registers have no quote.
+            let kinds = 1 + rng.below(pieces.len());
+            let len = rng.below(QUOTE_BLOCK * 2 + 2);
+            let mut line = Vec::new();
+            while line.len() < len {
+                line.extend_from_slice(pieces[pieces.len() - 1 - rng.below(kinds)]);
+            }
+            line.truncate(len);
+            let (before, mut walked, mut ends) = (quotes, quotes, Vec::new());
+            walked.by_bytes(&line, delimiter, |at| ends.push(at));
+            let text = String::from_utf8_lossy(&line);
+            assert_eq!(
+                quotes.fields_ended(&line, delimiter),
+                ends.len(),
+                "{text:?}"
+            );
+            assert_eq!(quotes.open(), walked.open(), "case {case}: {text:?}");
+            open += usize::from(before.open());
+            let n = 1 + rng.below(ends.len() + 1);
+            let end = ends.get(n - 1).copied().unwrap_or(line.len());
+            assert_eq!(before.end_of_field(&line, delimiter, n), end, "{text:?}");
+        }
+        assert!(
+            open * 5 > rounds && open * 5 < rounds * 4,
+            "{open} of {rounds}"
+        );
     }
 
     /// A part's rows, whatever they hold, keep their fields where they were,
@@ -3467,7 +3514,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("part");
         let (mut short, mut long) = (0, 0);
-        for case in 0..3_000 {
+        for case in 0..if cfg!(miri) { 40 } else { 3_000 } {
             let width = 1 + rng.below(4);
             // The part has the second partition column itself in some cases.
             let own = (case % 3 == 0).then(|| rng.below(width));
@@ -3523,7 +3570,7 @@ mod tests {
             short += shorts;
         }
         assert!(
-            short > 1000 && long > 1000,
+            cfg!(miri) || short > 1000 && long > 1000,
             "{short} short rows, {long} long"
         );
         std::fs::remove_dir_all(&dir).unwrap();
