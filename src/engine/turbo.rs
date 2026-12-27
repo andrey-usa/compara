@@ -55,11 +55,12 @@ use in_order::{Most, made_in_order};
 use slab::{
     Dialect, Slab, push_checked, same_as_written, same_bytes, text_into_checked, text_of_checked,
 };
+pub(crate) use text::detect_delimiter;
 pub(crate) use text::refuse_non_text;
 use text::{
-    KeyBudget, LaterKeys, Names, RowParser, Runs, csv_header, detect_delimiter, guard_span,
-    json_array_row_starts, json_framed, json_header, json_later_keys, json_row_indent,
-    json_rows_match, json_rows_match_at, shared_tail, sniff_dialect,
+    KeyBudget, LaterKeys, Names, RowParser, Runs, csv_header, guard_span, json_array_row_starts,
+    json_framed, json_header, json_later_keys, json_row_indent, json_rows_match,
+    json_rows_match_at, shared_tail, sniff_dialect,
 };
 
 use crate::alloc;
