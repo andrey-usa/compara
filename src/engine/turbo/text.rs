@@ -83,7 +83,7 @@ pub(super) fn json_framed(data: &[u8]) -> bool {
 }
 
 /// Guesses the delimiter from the header line, defaulting to a comma.
-pub(super) fn detect_delimiter(header: &[u8]) -> u8 {
+pub(crate) fn detect_delimiter(header: &[u8]) -> u8 {
     let mut best = b',';
     let mut best_count = -1i64;
     for c in *b",;\t|" {

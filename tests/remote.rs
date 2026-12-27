@@ -2039,6 +2039,90 @@ fn an_answer_past_its_range_is_asked_for_again_and_never_written() {
     }
 }
 
+/// Objects of one side whose columns are in another order each, as files under
+/// a prefix and as a Delta table: every column is matched by its name, also
+/// where only a few columns' ranges are fetched. One cell in 20 differs, so a
+/// column read as another could not look the same.
+#[test]
+fn parquet_objects_with_their_columns_in_another_order_are_one_table() {
+    use compara::gendata::parquet::{Compression, Writer};
+    let dir = std::env::temp_dir().join(format!("compara-remote-{}-{}", std::process::id(), id()));
+    let d = Dir(dir);
+    let names = ["id", "v", "w", "x"];
+    let table = d.0.join("bkt/table");
+    let mut log = String::from(concat!(
+        "{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}\n",
+        "{\"metaData\":{\"id\":\"t\",\"partitionColumns\":[\"day\"],\"configuration\":{}}}\n",
+    ));
+    let mut flat = String::from("day,id,v,w,x\n");
+    let orders = [[0, 1, 2, 3], [3, 1, 0, 2], [2, 3, 1, 0], [0, 1, 2, 3]];
+    for (part, order) in orders.iter().enumerate() {
+        let path = format!("day={part}/0.parquet");
+        std::fs::create_dir_all(table.join(format!("day={part}"))).unwrap();
+        let columns: Vec<&str> = order.iter().map(|&c| names[c]).collect();
+        // Several row groups a file.
+        let mut out = Writer::create(&table.join(&path), &columns, Compression::Zstd, 70).unwrap();
+        for row in 0..200 {
+            let id = part * 1000 + row;
+            let cells = [id, id * 7, id * 11, id * 13].map(|n| n.to_string());
+            out.write_row(order.iter().map(|&c| cells[c].as_str()))
+                .unwrap();
+            let [id, v, w, x] = cells;
+            let w = if row % 20 == 0 { "other" } else { &w };
+            flat.push_str(&format!("{part},{id},{v},{w},{x}\n"));
+        }
+        out.finish().unwrap();
+        log.push_str(&format!(
+            "{{\"add\":{{\"path\":\"{path}\",\"partitionValues\":{{\"day\":\"{part}\"}},\"size\":1}}}}\n"
+        ));
+    }
+    let csv = d.0.join("flat.csv");
+    std::fs::write(&csv, &flat).unwrap();
+    let csv = csv.to_string_lossy().into_owned();
+    let delta = d.0.join("bkt/delta");
+    for part in 0..orders.len() {
+        let to = delta.join(format!("day={part}"));
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::copy(
+            table.join(format!("day={part}/0.parquet")),
+            to.join("0.parquet"),
+        )
+        .unwrap();
+    }
+    std::fs::create_dir(delta.join("_delta_log")).unwrap();
+    std::fs::write(delta.join(format!("_delta_log/{:020}.json", 0)), log).unwrap();
+    // The first file alone has the first's order: its rows against all.
+    let one = d.0.join("bkt/one/day=0");
+    std::fs::create_dir_all(&one).unwrap();
+    std::fs::copy(table.join("day=0/0.parquet"), one.join("0.parquet")).unwrap();
+    let Some(server) = Server::start(&d.0, &[]) else {
+        eprintln!("skipping: no python to run the object server");
+        return;
+    };
+    let env = s3_env(&server.url);
+    let env = borrowed(&env);
+    for engine in ["auto", "turbo"] {
+        for side in ["s3://bkt/table/", "s3://bkt/delta"] {
+            for (more, changed) in [(&[][..], 40), (&["-c", "w"], 40), (&["-c", "v,x"], 0)] {
+                let args = [&["-k", "day,id", "--engine", engine][..], more].concat();
+                let got = compare(side, &csv, &args, &env, None);
+                let what = format!("{side} {args:?}: {} {}", got.1, got.2);
+                assert!(got.2.contains("\"matched\":800"), "{what}");
+                let says = format!("\"changed\":{changed},");
+                assert!(got.2.contains(&says), "{what}");
+                assert_eq!(got.0, i32::from(changed > 0), "{what}");
+            }
+            // Parquet on both sides, which the columnar path reads.
+            let args = ["-k", "day,id", "--engine", engine];
+            let got = compare(side, "s3://bkt/one/", &args, &env, None);
+            let what = format!("{side} {args:?}: {} {}", got.1, got.2);
+            for says in ["\"matched\":200", "\"changed\":0,", "\"removed\":600"] {
+                assert!(got.2.contains(says), "{what}");
+            }
+        }
+    }
+}
+
 /// A prefix, a glob, or a name that is a prefix rather than an object reads
 /// every part under it as one table, the local directory's answer; Parquet
 /// parts only as far as the comparison reads them, gzip parts expanded.
