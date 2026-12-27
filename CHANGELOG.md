@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `compara-gen-data --repeat-keys` writes a pair in which one key in ten has two
+  rows in each file.
+
 ## [0.12.0] - 2026-12-27
 
 ### Changed

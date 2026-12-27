@@ -162,3 +162,55 @@ fn unique_keys_is_the_default_pair_without_its_repeated_rows() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+/// `--repeat-keys`: one key in ten has two rows in each file, the second with
+/// the values of the next key's row, and in B half of them stand the other way
+/// round. So the order of a key's rows is no change, and what is one is told
+/// from the rows of the pair without repeats.
+#[test]
+fn repeat_keys_gives_a_key_in_ten_two_rows_in_each_file() {
+    let dir = std::env::temp_dir().join(format!("compara-gen-often-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let make = |flag: &str, prefix: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+            .args(["--rows", "20k", flag, "--prefix", prefix, "--out-dir"])
+            .arg(&dir)
+            .output()
+            .expect("run compara-gen-data");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}");
+        ["a", "b"].map(|side| {
+            let path = dir.join(format!("{prefix}_{side}.csv"));
+            fs::read_to_string(path).expect("read")
+        })
+    };
+    let (often, unique) = (make("--repeat-keys", "o"), make("--unique-keys", "u"));
+    let mut turned = [0, 0];
+    for (side, (often, unique)) in often.iter().zip(&unique).enumerate() {
+        let (mut rows, mut plain) = (often.lines(), unique.lines().peekable());
+        while let Some(own) = plain.next() {
+            // The rows' numbers end their second column; the header has none.
+            let number = key(own).rsplit('-').next().and_then(|n| n.parse().ok());
+            let first = rows.next().expect("a row");
+            // B's rows past A's last are its own, and none repeats.
+            if !number.is_some_and(|n: usize| n < 20_000 && n % 10 == 4) {
+                assert_eq!(first, own);
+                continue;
+            }
+            let next = plain.peek().expect("the next key's row");
+            let next = format!("{}{}", key(own), &next[key(next).len()..]);
+            let second = rows.next().expect("a second row");
+            let reversed = first != own;
+            turned[side] += usize::from(reversed);
+            let want = if reversed {
+                [&next[..], own]
+            } else {
+                [own, &next]
+            };
+            assert_eq!([first, second], want);
+        }
+        assert_eq!(rows.next(), None);
+    }
+    assert_eq!(turned, [0, 1_000]);
+    let _ = fs::remove_dir_all(dir);
+}
