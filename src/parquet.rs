@@ -57,7 +57,18 @@ const TYPE_FIXED_LEN_BYTE_ARRAY: i64 = 7;
 const ENC_PLAIN: i64 = 0;
 const ENC_PLAIN_DICTIONARY: i64 = 2;
 const ENC_RLE: i64 = 3;
+const ENC_BIT_PACKED: i64 = 4;
 const ENC_RLE_DICTIONARY: i64 = 8;
+/// Those of values that are read here, and those of levels alone, which a
+/// column's footer lists with them.
+const ENCODINGS_READ: [i64; 5] = [
+    ENC_PLAIN,
+    ENC_PLAIN_DICTIONARY,
+    ENC_RLE,
+    ENC_BIT_PACKED,
+    ENC_RLE_DICTIONARY,
+];
+const ENCODING_UNREAD: &str = "only PLAIN and dictionary parquet encodings are read here";
 const CODEC_UNCOMPRESSED: i32 = 0;
 const PAGE_DATA: i64 = 0;
 const PAGE_INDEX: i64 = 1;
@@ -682,6 +693,8 @@ struct ChunkMeta {
     ty: i64,
     /// The number the format has for it, -1 for one past an i32.
     codec: i32,
+    /// Whether it names an encoding of values that is not read here.
+    unread: bool,
     /// Whether the file it came from has the column nullable, where that file
     /// has it in another way than the schema does ([`CHUNK_MARK`]).
     optional: Option<bool>,
@@ -738,6 +751,16 @@ fn read_column_meta(t: &mut Thrift, out: &mut ChunkMeta, notes: &mut impl Notes)
         }
         match id {
             1 => out.ty = t.zigzag()?,
+            2 => {
+                let (of, count) = t.list()?;
+                for _ in 0..count {
+                    if of != T_I32 {
+                        t.skip_nested(of, 1, true)?;
+                    } else if !ENCODINGS_READ.contains(&t.zigzag()?) {
+                        out.unread = true;
+                    }
+                }
+            }
             4 => out.codec = i32::try_from(t.zigzag()?).unwrap_or(-1),
             5 => out.num_values = t.zigzag()?,
             6 => out.total_uncompressed_size = t.zigzag()?,
@@ -2023,6 +2046,19 @@ pub(crate) fn codecs_read(fm: &FileMeta, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Declines a file whose footer gives a column at `slots` an encoding that is
+/// not read here, which reading it would meet at a page: asked before a budget
+/// is refused, so that the one named is for the reader that takes the file. Not
+/// asked of a run that may answer, as a page of nulls alone is read whatever
+/// its encoding.
+pub(crate) fn encodings_read(fm: &FileMeta, slots: &[usize], path: &str) -> Result<()> {
+    let unread = |group: &RowGroupMeta| slots.iter().any(|&at| group.columns[at].unread);
+    if fm.groups.iter().any(unread) {
+        return unsupported(ENCODING_UNREAD, path);
+    }
+    Ok(())
+}
+
 /// Appends a compressed page to `out`, expanded. Snappy is decoded in place by
 /// [`snappy_append`]; gzip, zstd and LZ4 go through the `turbo` reader's
 /// decoders, which hold a page to the size its header gives.
@@ -3148,10 +3184,7 @@ fn byte_run<A: Arena>(
                 } else {
                     // The delta byte array encodings among them, which `turbo`
                     // reads: declined, so `auto` hands the pair to it.
-                    return unsupported(
-                        "only PLAIN and dictionary parquet encodings are read here",
-                        path,
-                    );
+                    return unsupported(ENCODING_UNREAD, path);
                 }
                 seen += h.num_values as i64;
             } else if h.ty != PAGE_INDEX {
@@ -3589,10 +3622,7 @@ fn words_run(
                     alloc::room(&mut got, real, "the values of a parquet page")?;
                     got.extend(idx[..real].iter().map(|&v| u64::from(v != 0).to_le_bytes()));
                 } else {
-                    return unsupported(
-                        "only PLAIN and dictionary parquet encodings are read here",
-                        path,
-                    );
+                    return unsupported(ENCODING_UNREAD, path);
                 }
 
                 if real == n_vals {

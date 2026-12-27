@@ -2743,7 +2743,7 @@ pub(crate) fn compare_staged(
     // every compared column of both files at once.
     let stated = memory::stated(opt.memory);
     let over_budget = |need: &Need, budget: u64, and: &str| {
-        Error::new(format!(
+        Error::input(format!(
             "comparing these files needs about {} here (the key columns and their \
              index{and}, and one column of each file at a time), more than the {} budget",
             crate::source::human(need.at(1)),
@@ -2754,6 +2754,9 @@ pub(crate) fn compare_staged(
     if let Some(budget) = stated
         && need.at(1) > budget
     {
+        // Not a budget for this reader where it does not take the files.
+        parquet::encodings_read(&a_fm, &a_slots, &a_name)?;
+        parquet::encodings_read(&b_fm, &b_slots, &b_name)?;
         return Err(over_budget(&need, budget, ""));
     }
     // As many columns at once as the budget holds (what the machine has free
