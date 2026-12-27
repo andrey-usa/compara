@@ -232,6 +232,7 @@ def main():
 
     titles = {n: title(n) for n in names}
     seconds = MEASURES[0][2]
+    by_rows = doc.get("repeated_by") == "rows"
     once = [inp for inp in inputs if inp.get("keys") != "repeated"]
     repeated = [inp for inp in inputs if inp.get("keys") == "repeated"]
     sizes = sorted({size(i["rows"]): i["bytes"] for i in once}.items(), key=lambda x: -x[1])
@@ -271,11 +272,12 @@ def main():
     if repeated:
         most_repeated = max(repeated, key=lambda i: i["bytes"])["rows"]
         shown = [i for i in repeated if i["rows"] == most_repeated]
+        where = "(guides/choose-the-key.md#what-a-repeated-key-does):"
         page += ["## When keys repeat", "",
                  "In real exports a key can appear twice. Here 1 key in 10,000 repeats, in " + size(most_repeated).lower()
-                 + ", and each tool compares the first row of each key. The other tools have to be told so, which costs "
-                 "them time. compara did so up to 0.12.0, and now [compares all rows of such a key]"
-                 "(guides/choose-the-key.md#what-a-repeated-key-does):", ""]
+                 + (f", and each tool has to compare [all rows of such a key]{where}" if by_rows else
+                    ", and each tool compares the first row of each key. The other tools have to be told so, which costs "
+                    f"them time. compara did so up to 0.12.0, and now [compares all rows of such a key]{where}"), ""]
         page += table(shown, names, titles, wall, seconds) + [""]
         if any(r.get("failed") for i in shown for r in i["tools"].values()):
             page += [f"Out of memory: the tool needed more than the machine's {env['memory_gb']} GB, and was stopped.", ""]
@@ -310,7 +312,10 @@ def main():
     if "clickhouse" in names:
         page += ["- ClickHouse: `clickhouse local` with a full outer join over `file`."]
     if repeated:
-        page += ["- Where keys repeat, DuckDB used `row_number()`, Polars `unique(keep=\"first\")`, and qsv got files that "
+        page += ["- Where keys repeat, DuckDB and Polars counted the rows of the repeated keys and joined the rest. qsv got "
+                 "files with the rows of each key numbered, which isn't counted. ClickHouse didn't run there."
+                 if by_rows else
+                 "- Where keys repeat, DuckDB used `row_number()`, Polars `unique(keep=\"first\")`, and qsv got files that "
                  "`qsv extdedup` had cleaned before. ClickHouse didn't run there."]
     wrote = [i for i in big if i.get("file")]
     if wrote:
