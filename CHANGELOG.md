@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-27
+
 ### Changed
 
 - **A CSV row with more fields than its header stops the run**, exit code 2, with
