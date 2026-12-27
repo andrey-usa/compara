@@ -54,7 +54,7 @@ Separators at the end of a row with nothing after them are no error. In a row wi
 
 ## Text encoding
 
-Files are read as UTF-8. If both files use another encoding, such as Latin-1 or a Windows code page, name it: `--encoding latin1`. The counts are then right, and special characters in the report may look wrong.
+Files are read as UTF-8. If both files use another encoding, such as Latin-1 or a Windows code page, name it: `--encoding latin1`. The counts are then right, and special characters in the report may look wrong. With `--ignore-case`, only A to Z are letters in such files: `É` and `é` count as a change.
 
 If only one of them does, convert that one: `é` is written with other bytes in Latin-1 than in UTF-8, and counts as a change.
 

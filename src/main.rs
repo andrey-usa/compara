@@ -1224,7 +1224,7 @@ fn cmd_columns(argv: &[String]) -> Result<u8> {
     let mut opt = Options::default();
     apply_read_options(&args, &mut opt)?;
 
-    let source = Source::open(first, &Want::footer_only())?;
+    let source = Source::open(first, &Want::footer_only().read_with(&opt))?;
     delimiter_note(&source, &opt);
     let shape = compara::engine::shape(source.path(), &opt).map_err(|e| as_given(e, &[&source]))?;
     for name in &shape.columns {
@@ -1281,7 +1281,7 @@ fn cmd_head(argv: &[String]) -> Result<u8> {
     let mut opt = Options::default();
     apply_read_options(&args, &mut opt)?;
 
-    let source = Source::open(first, &Want::all())?;
+    let source = Source::open(first, &Want::all().read_with(&opt))?;
     delimiter_note(&source, &opt);
     let (columns, rows) =
         compara::engine::head(source.path(), want, &opt).map_err(|e| as_given(e, &[&source]))?;

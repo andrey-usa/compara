@@ -825,28 +825,77 @@ pub(crate) fn compression(head: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// The length of the first record of `text`, its line ending included,
-/// minding quotes: a quoted header field may hold a newline. A carriage
-/// return outside quotes ends it too, with the line feed that follows it if
-/// one does, as the `csv` crate's readers end a row: a part whose lines end
-/// in a carriage return alone had no header found, so its first 16 MB were
+/// Tells where a CSV header ends, a line of it at a time: a line ending inside
+/// a quoted name is the name's, and what opens a quote is the readers' rule
+/// ([`Quotes`]). With the lines cut at any line feed a name of two lines was
+/// half a header, and with every quote taken for one that opens or closes, a
+/// name such as `5" pipe` had the rows after it for its rest.
+struct HeaderWalk {
+    delimiter: u8,
+    quotes: Quotes,
+    /// Whether the delimiter is: given with `--delimiter`, or detected in a
+    /// line that ends in a line feed.
+    told: bool,
+}
+
+impl HeaderWalk {
+    fn new(given: Option<u8>) -> HeaderWalk {
+        HeaderWalk {
+            delimiter: given.unwrap_or(b','),
+            quotes: Quotes::default(),
+            told: given.is_some(),
+        }
+    }
+
+    /// Takes in the header's next line, `text[from..]`, its ending included:
+    /// whether a name is open after it, and the header goes on.
+    ///
+    /// A delimiter not given is detected as the engines detect it: by the
+    /// first line, to its line feed as `turbo` does, or in a file whose lines
+    /// end in a carriage return alone, which `turbo` declines, to that. A line
+    /// is walked once, or twice where the first line feed tells of another
+    /// delimiter than the carriage return in a name before it did.
+    fn goes_on(&mut self, text: &[u8], mut from: usize) -> bool {
+        if !self.told && (from == 0 || text.ends_with(b"\n")) {
+            self.told = text.ends_with(b"\n");
+            let by = detect_delimiter(text);
+            if by != self.delimiter {
+                (self.delimiter, self.quotes, from) = (by, Quotes::default(), 0);
+            }
+        }
+        let mut line = &text[from..];
+        if from == 0 {
+            line = line.strip_prefix(BYTE_ORDER_MARK).unwrap_or(line);
+        }
+        self.quotes.fields_ended(line, self.delimiter);
+        self.quotes.open()
+    }
+}
+
+/// Where the first record of `text` ends, its line ending included, minding
+/// quotes: a quoted header field may hold a newline ([`HeaderWalk`]). A
+/// carriage return outside quotes ends it too, with the line feed that follows
+/// it if one does, as the `csv` crate's readers end a row: a part whose lines
+/// end in a carriage return alone had no header found, so its first 16 MB were
 /// taken for one, and a second such part was refused for a header unlike
 /// the first, or, alike to the byte, blanked out whole. `None` when no line
 /// ending ends it within `text`; a carriage return that is the last byte
 /// of `text` is not taken for one, since a line feed may follow it.
-fn first_record(text: &[u8]) -> Option<usize> {
-    let mut quoted = false;
-    for (i, &b) in text.iter().enumerate() {
-        match b {
-            b'"' => quoted = !quoted,
-            b'\n' if !quoted => return Some(i + 1),
-            b'\r' if !quoted && i + 1 < text.len() => {
-                return Some(i + 1 + usize::from(text[i + 1] == b'\n'));
-            }
-            _ => {}
+fn first_record(text: &[u8], given: Option<u8>) -> Option<usize> {
+    let mut walk = HeaderWalk::new(given);
+    let mut from = 0;
+    loop {
+        let at = from + line_end(&text[from..], true)?;
+        let end = match (text[at], text.get(at + 1)) {
+            (b'\r', None) => return None,
+            (b'\r', Some(b'\n')) => at + 2,
+            _ => at + 1,
+        };
+        if !walk.goes_on(&text[..end], from) {
+            return Some(end);
         }
+        from = end;
     }
-    None
 }
 
 /// Where the first line ending in `bytes` is: the first line feed, or with
@@ -1060,31 +1109,20 @@ pub(crate) fn line_of_row(path: &Path, at: u64) -> std::io::Result<usize> {
     Ok(1 + lines.ended)
 }
 
-/// Whether `bytes` hold an odd number of quotes: a field opened and not yet
-/// closed.
-fn quote_open(bytes: &[u8]) -> bool {
-    // The parity of a count is the parity of the XOR of the blocks' masks.
-    let (blocks, rest) = bytes.as_chunks::<QUOTE_BLOCK>();
-    let mut folded = blocks.iter().fold(0, |x, block| x ^ block_quotes(block));
-    if !rest.is_empty() {
-        let mut block = [0u8; QUOTE_BLOCK];
-        block[..rest.len()].copy_from_slice(rest);
-        folded ^= block_quotes(&block);
-    }
-    folded.count_ones() % 2 == 1
-}
+/// What UTF-8 text may begin with, which is no part of its first field.
+const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 
 /// A header as compared between parts: no byte-order mark, no line ending.
 fn bare_header(h: &[u8]) -> &[u8] {
-    let h = h.strip_prefix(b"\xEF\xBB\xBF".as_slice()).unwrap_or(h);
+    let h = h.strip_prefix(BYTE_ORDER_MARK).unwrap_or(h);
     let h = h.strip_suffix(b"\n").unwrap_or(h);
     h.strip_suffix(b"\r").unwrap_or(h)
 }
 
 /// Whether the header `other` names the columns `first` does, in its order: one
-/// writer puts names in quotes where another does not. Both are read with the
-/// delimiter `first` has by the readers' rule, as the parts' rows will be.
-fn same_names(first: &[u8], other: &[u8], what: &str) -> Result<bool> {
+/// writer puts names in quotes where another does not. Both are read with
+/// `delimiter`, as the parts' rows will be.
+fn same_names(first: &[u8], other: &[u8], delimiter: u8, what: &str) -> Result<bool> {
     /// A field's bytes and whether quotes stood around them; `None` for one
     /// that goes on past its closing quote, which is only ever itself.
     fn name(field: &[u8]) -> Option<(&[u8], bool)> {
@@ -1104,8 +1142,6 @@ fn same_names(first: &[u8], other: &[u8], what: &str) -> Result<bool> {
             kept
         })
     }
-    let line = first.split(|&b| b == b'\n').next().unwrap_or(first);
-    let delimiter = detect_delimiter(line);
     let (mut a, mut b) = (Vec::new(), Vec::new());
     field_spans(first, delimiter, &mut a, what)?;
     field_spans(other, delimiter, &mut b, what)?;
@@ -1358,6 +1394,9 @@ pub(crate) struct Combined {
     pub(crate) parts: usize,
     /// The table's partition columns, from its paths.
     partitions: Vec<String>,
+    /// The delimiter `--delimiter` gave, by which the parts are read; detected
+    /// in each one's header without it.
+    delimiter: Option<u8>,
     /// Whether the text parts end their lines in a carriage return alone, as
     /// the first one's header does.
     cr: Option<bool>,
@@ -1377,7 +1416,7 @@ impl Combined {
 
     /// A new one, and the temporary file it writes: the caller keeps that
     /// for as long as the file is read, which is past this.
-    pub(crate) fn new() -> Result<(Combined, Temp)> {
+    pub(crate) fn new(delimiter: Option<u8>) -> Result<(Combined, Temp)> {
         let (temp, file) = temp_file("combined")?;
         let combined = Combined {
             path: temp.path().to_path_buf(),
@@ -1394,6 +1433,7 @@ impl Combined {
             starts: Vec::new(),
             parts: 0,
             partitions: Vec::new(),
+            delimiter,
             cr: None,
             short_rows: 0,
             room: crate::alloc::Small::new(crate::alloc::FILES),
@@ -1562,6 +1602,7 @@ impl Combined {
         let base = self.tail.end();
         let mut first = true;
         let mut quotes = Quotes::default();
+        let mut walk = HeaderWalk::new(self.delimiter);
         let mut delimiter = b',';
         // CSV: how many fields the part's own header has, and of the row being
         // copied how many have ended and whether it has got its values.
@@ -1600,21 +1641,27 @@ impl Combined {
         let mut cr = false;
         loop {
             line.clear();
-            let read = if first {
-                // A carriage return inside a quoted name does not end the
-                // header; a line feed does, as it did.
-                let mut read = read_line(&mut input, &mut line, true, &what, cannot)?;
-                while line.ends_with(b"\r") && quote_open(&line) {
-                    match read_line(&mut input, &mut line, true, &what, cannot)? {
-                        0 => break,
-                        more => read += more,
+            let mut read = read_line(&mut input, &mut line, first || cr, &what, cannot)?;
+            if first {
+                // A byte-order mark is no part of the first column's name:
+                // left on it, a partition column that stood first was not
+                // found there and was given a second time.
+                let bare = line.strip_prefix(BYTE_ORDER_MARK).unwrap_or(&line);
+                json = lossy(bare, &what)?.trim_start().starts_with('{');
+                let mut from = 0;
+                while !json && read > 0 && walk.goes_on(&line, from) {
+                    if line.len() as u64 >= HEADER_WINDOW {
+                        return Err(Error::input(format!(
+                            "{name}: a quote in its header is not closed within {} MB",
+                            HEADER_WINDOW >> 20
+                        )));
                     }
+                    from = line.len();
+                    read = read_line(&mut input, &mut line, true, &what, cannot)?;
                 }
+                read = line.len();
                 cr = line.ends_with(b"\r");
-                read
-            } else {
-                read_line(&mut input, &mut line, cr, &what, cannot)?
-            };
+            }
             if read == 0 {
                 break;
             }
@@ -1626,17 +1673,9 @@ impl Combined {
             let ending: &[u8] = if ending.is_empty() { b"\n" } else { ending };
             if first {
                 first = false;
-                // A byte-order mark is no part of the first column's name:
-                // left on it, a partition column that stood first was not
-                // found there and was given a second time.
-                let bare = body
-                    .strip_prefix(b"\xEF\xBB\xBF".as_slice())
-                    .unwrap_or(body);
-                let text = lossy(bare, &what)?;
-                let trimmed = text.trim_start();
-                json = trimmed.starts_with('{');
                 if !json {
-                    delimiter = crate::columns::detect_delimiter(&text);
+                    delimiter = walk.delimiter;
+                    let text = lossy(body.strip_prefix(BYTE_ORDER_MARK).unwrap_or(body), &what)?;
                     let fields = format!("the fields of the header of {name}");
                     field_spans(text.as_bytes(), delimiter, &mut spans, &fields)?;
                     width = spans.len();
@@ -1892,7 +1931,7 @@ impl Combined {
             }
             Kind::Json => {}
             Kind::Text => {
-                let mut header_len = first_record(head);
+                let mut header_len = first_record(head, self.delimiter);
                 // A header longer than the first 64 KB: read on for it, the
                 // window doubled at a time up to 16 MB and grown with a
                 // check. Read whole at once, a header of 120 KB took a 16 MB
@@ -1905,7 +1944,7 @@ impl Combined {
                     crate::alloc::grow(head, to - have, &what)?;
                     head.resize(to, 0);
                     self.tail.read_at(&mut head[have..], base + have as u64)?;
-                    header_len = first_record(head);
+                    header_len = first_record(head, self.delimiter);
                 }
                 let header_len = header_len.unwrap_or(head.len().min(len as usize));
                 let header = &head[..header_len];
@@ -1943,8 +1982,14 @@ impl Combined {
                         self.header = Some(copy);
                     }
                     Some(first) => {
+                        // As the engines detect it in the joined file, by the
+                        // first part's first line.
+                        let delimiter = self.delimiter.unwrap_or_else(|| {
+                            let line = line_end(first, cr).unwrap_or(first.len());
+                            detect_delimiter(&first[..line])
+                        });
                         if bare_header(header) != first.as_slice()
-                            && !same_names(first, bare_header(header), &what)?
+                            && !same_names(first, bare_header(header), delimiter, &what)?
                         {
                             // 200 characters are at most 800 bytes: the rest
                             // of a header of megabytes is neither copied nor
@@ -2306,26 +2351,6 @@ unsafe fn spans_wide(
             ends &= ends - 1;
         }
     })
-}
-
-/// The bytes [`quote_open`] takes a block at a time.
-const QUOTE_BLOCK: usize = 64;
-
-/// A block's quotes, a bit a byte. The compiler makes this vector compares and
-/// moves of their sign bits on any x86-64 (SSE2) or aarch64 (NEON): written for
-/// 32 bits it finds them, and written for all 64 at once it shifted each byte's
-/// bit into place on its own.
-#[inline(always)]
-fn block_quotes(block: &[u8; QUOTE_BLOCK]) -> u64 {
-    let half = |half: &[u8; 32]| {
-        let mut mask = 0u32;
-        for (i, &byte) in half.iter().enumerate() {
-            mask |= u32::from(byte == b'"') << i;
-        }
-        u64::from(mask)
-    };
-    let (halves, _) = block.as_chunks::<32>();
-    half(&halves[0]) | half(&halves[1]) << 32
 }
 
 /// Each bit the XOR of itself and every lower bit: set where an odd number
@@ -3023,16 +3048,70 @@ mod tests {
 
     #[test]
     fn headers_are_found_past_quoted_newlines() {
-        assert_eq!(first_record(b"a,b\n1,2\n"), Some(4));
-        assert_eq!(first_record(b"\"a\nx\",b\r\n1,2"), Some(9));
-        assert_eq!(first_record(b"a,b"), None);
+        assert_eq!(first_record(b"a,b\n1,2\n", None), Some(4));
+        assert_eq!(first_record(b"\"a\nx\",b\r\n1,2", None), Some(9));
+        assert_eq!(first_record(b"a,b", None), None);
         assert_eq!(bare_header(b"\xEF\xBB\xBFa,b\r\n"), b"a,b");
         // A carriage return alone ends it, outside quotes, unless it is the
         // last byte there is, where a line feed may follow.
-        assert_eq!(first_record(b"a,b\r1,2\r"), Some(4));
-        assert_eq!(first_record(b"\"a\rx\",b\r1,2"), Some(8));
-        assert_eq!(first_record(b"a,b\r"), None);
+        assert_eq!(first_record(b"a,b\r1,2\r", None), Some(4));
+        assert_eq!(first_record(b"\"a\rx\",b\r1,2", None), Some(8));
+        assert_eq!(first_record(b"a,b\r", None), None);
         assert_eq!(bare_header(b"a,b\r"), b"a,b");
+        // A quote opens a name at its start alone, after the mark too, and
+        // where one starts is the delimiter's to say.
+        assert_eq!(first_record(b"id,5\" pipe\n1,\"a\"\n", None), Some(11));
+        assert_eq!(first_record(b"\xEF\xBB\xBF\"a\nx\",b\n1", None), Some(11));
+        assert_eq!(first_record(b"a~\"b\nc\"\n1~2", Some(b'~')), Some(8));
+        assert_eq!(first_record(b"a~\"b\nc\"\n1~2", None), Some(5));
+        // The first line feed tells of another delimiter than the carriage
+        // return in a name did, and by it the quote is one of the name's.
+        assert_eq!(first_record(b"x;\"a\rb,c,d\n1", None), Some(11));
+    }
+
+    /// What is taken for the header is the first record to the `csv` crate, a
+    /// reader this code has no part in, and the rest are the others.
+    #[test]
+    fn a_header_ends_where_its_reader_ends_it() {
+        let read = |text: &[u8], by: u8| -> Vec<Vec<Vec<u8>>> {
+            csv::ReaderBuilder::new()
+                .has_headers(false)
+                .flexible(true)
+                .delimiter(by)
+                .from_reader(text)
+                .byte_records()
+                .map(|r| r.expect("read").iter().map(<[u8]>::to_vec).collect())
+                .collect()
+        };
+        let mut rng = Rng(0x4ead_e12d);
+        let (mut open, mut none) = (0, 0);
+        let rounds = if cfg!(miri) { 300 } else { 30_000 };
+        for case in 0..rounds {
+            // Detected, it is a comma: nothing else that could be is there.
+            let given = [None, Some(b'~'), Some(b';')][case % 3];
+            let by = given.unwrap_or(b',');
+            let other = if given.is_some() { b',' } else { b'a' };
+            let alphabet = [by, by, b'"', b'"', b'\n', b'\r', b'a', other];
+            // A blank line first is no record to the crate.
+            let mut text = vec![[b'a', b'"', by][rng.below(3)]];
+            text.extend((0..rng.below(40)).map(|_| alphabet[rng.below(alphabet.len())]));
+            let all = read(&text, by);
+            let shown = String::from_utf8_lossy(&text).into_owned();
+            let Some(end) = first_record(&text, given) else {
+                assert!(all.len() <= 1, "case {case}: {shown:?}");
+                none += 1;
+                continue;
+            };
+            let mut parts = read(&text[..end], by);
+            assert_eq!(parts.len(), 1, "case {case}: {shown:?} to {end}");
+            parts.extend(read(&text[end..], by));
+            assert_eq!(parts, all, "case {case}: {shown:?} to {end}");
+            open += usize::from(text[..end - 1].contains(&b'\n'));
+        }
+        assert!(
+            open * 10 > rounds && none * 20 > rounds,
+            "{open} of many lines and {none} without an end, of {rounds}"
+        );
     }
 
     /// Lines read through buffers of every small size, so an ending falls
@@ -3261,7 +3340,7 @@ mod tests {
             Tail::SIZE + 1,
         ];
         for case in 0..60 {
-            let (mut combined, temp) = Combined::new().unwrap();
+            let (mut combined, temp) = Combined::new(None).unwrap();
             let (mut want, mut starts, mut stored) = (Vec::new(), Vec::new(), 0);
             for part in 0..1 + rng.below(12) {
                 let size = match rng.below(3) {
@@ -3345,7 +3424,7 @@ mod tests {
                 zstd::encode_all(text.as_bytes(), 1).unwrap(),
             ] {
                 std::fs::write(&path, &bytes).unwrap();
-                let (mut combined, temp) = Combined::new().unwrap();
+                let (mut combined, temp) = Combined::new(None).unwrap();
                 combined.set_partitions(vec!["day".to_string()]);
                 combined
                     .append_file("part", &path, &["x,1".to_string()])
@@ -3397,6 +3476,9 @@ mod tests {
             Ok(std::borrow::Cow::Borrowed(_))
         ));
     }
+
+    /// The bytes of the widest register a line is walked by.
+    const QUOTE_BLOCK: usize = 64;
 
     /// The fields one after the other, each by the reader's rule, as the
     /// reference: one that starts with a quote runs past the quote that closes
@@ -3467,8 +3549,6 @@ mod tests {
                 "case {case}: {:?}",
                 String::from_utf8_lossy(&record)
             );
-            let quotes = record.iter().filter(|&&b| b == b'"').count();
-            assert_eq!(quote_open(&record), quotes % 2 == 1, "case {case}");
         }
     }
 
@@ -3538,7 +3618,7 @@ mod tests {
             let line = first.split(|&b| b == b'\n').next().unwrap();
             let by = detect_delimiter(line);
             let want = read(&first, by) == read(&other, by);
-            let got = same_names(&first, &other, "a header").expect("room");
+            let got = same_names(&first, &other, by, "a header").expect("room");
             let shown = [&first, &other].map(|h| String::from_utf8_lossy(h).into_owned());
             // Read by another delimiter than it was written with, a field can
             // go on past its closing quote: that is refused, whatever it is.
@@ -3553,7 +3633,7 @@ mod tests {
             cfg!(miri) || same > 5000 && unlike > 5000,
             "{same} {unlike}"
         );
-        let past = same_names(b"\"q\"tail,a", b"qtail,a", "a header");
+        let past = same_names(b"\"q\"tail,a", b"qtail,a", b',', "a header");
         assert!(!past.expect("room"));
     }
 
@@ -3607,8 +3687,9 @@ mod tests {
     /// A part's rows, whatever they hold, keep their fields where they were,
     /// and the partition values stand after the header's last: read back by the
     /// `csv` crate, a reader this code has no part in. Rows short and long,
-    /// quotes that open a field and quotes that are content, values with
-    /// delimiters and line ends, and a partition column the part has itself.
+    /// quotes that open a field and quotes that are content, values and names
+    /// with delimiters and line ends, a delimiter given that is not the one
+    /// detected, and a partition column the part has itself.
     #[test]
     fn a_partition_value_stands_in_its_own_column_in_every_row() {
         let mut rng = Rng(0x9a27_1e55);
@@ -3626,9 +3707,17 @@ mod tests {
             "0123456789012345678901234567890123456789",
             "\"0123456789012345678901234567890,123456789\n0123456789012345678901,23456789\"",
         ];
-        let read = |text: &[u8]| -> Vec<Vec<String>> {
+        let names = [
+            "\"unit\nprice\"",
+            "5\" pipe",
+            "\"a,b\"",
+            "\"\"\"q\"\"\r\nr\"",
+            "\"\n\"",
+        ];
+        let read = |text: &[u8], by: u8| -> Vec<Vec<String>> {
             csv::ReaderBuilder::new()
                 .has_headers(false)
+                .delimiter(by)
                 .flexible(true)
                 .from_reader(text)
                 .records()
@@ -3638,45 +3727,63 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("compara-stands-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("part");
-        let (mut short, mut long) = (0, 0);
+        let (mut short, mut long, mut named) = (0, 0, 0);
         for case in 0..if cfg!(miri) { 40 } else { 3_000 } {
             let width = 1 + rng.below(4);
             // The part has the second partition column itself in some cases.
             let own = (case % 3 == 0).then(|| rng.below(width));
+            let given = [None, Some(b'~'), Some(b';')][case / 2 % 3];
+            let by = given.unwrap_or(b',');
             let mut header: Vec<String> = (0..width).map(|i| format!("c{i}")).collect();
+            if case % 7 < 3 {
+                header[rng.below(width)] = names[rng.below(names.len())].to_string();
+                named += 1;
+            }
             if let Some(own) = own {
                 header[own] = "day".to_string();
             }
             let end = ["\n", "\r\n"][case % 2];
-            let mut text = header.join(",") + end;
+            // With a delimiter given, commas are in values and names alone,
+            // some of them in no quotes, and more in a header than it has of
+            // its own; a value's quotes hold the delimiter too.
+            let sep = (by as char).to_string();
+            let with = |field: &str| match given {
+                Some(_) if field.starts_with('"') => field.replace(',', &format!(",{sep},")),
+                Some(_) => field.replace(' ', ", ,"),
+                None => field.to_string(),
+            };
+            let header: Vec<String> = header.iter().map(|name| with(name)).collect();
+            let mut text = header.join(&sep) + end;
             for _ in 0..rng.below(12) {
                 let fields = if rng.below(3) > 0 {
                     width
                 } else {
                     1 + rng.below(width + 2)
                 };
-                let row: Vec<&str> = (0..fields).map(|_| cells[rng.below(cells.len())]).collect();
-                text += &row.join(",");
+                let row: Vec<String> = (0..fields)
+                    .map(|_| with(cells[rng.below(cells.len())]))
+                    .collect();
+                text += &row.join(&sep);
                 text += end;
             }
             if case % 5 == 0 {
                 text.truncate(text.len() - end.len());
             }
-            let (mut combined, temp) = Combined::new().unwrap();
+            let (mut combined, temp) = Combined::new(given).unwrap();
             combined.set_partitions(vec!["region".to_string(), "day".to_string()]);
-            let values = ["e,u".to_string(), "2026-10".to_string()];
+            let values = ["e,u;~".to_string(), "2026-10".to_string()];
             std::fs::write(&path, &text).unwrap();
             combined.append_file("part", &path, &values).unwrap();
             combined.finish().unwrap();
-            let got = read(&std::fs::read(temp.path()).unwrap());
+            let got = read(&std::fs::read(temp.path()).unwrap(), by);
 
-            let mut want = read(text.as_bytes());
+            let mut want = read(text.as_bytes(), by);
             let mut shorts = 0;
             for (n, row) in want.iter_mut().enumerate() {
                 let [region, day] = if n == 0 {
                     ["region", "day"]
                 } else {
-                    ["e,u", "2026-10"]
+                    ["e,u;~", "2026-10"]
                 };
                 shorts += u64::from(row.len() < width);
                 long += usize::from(row.len() > width);
@@ -3695,8 +3802,8 @@ mod tests {
             short += shorts;
         }
         assert!(
-            cfg!(miri) || short > 1000 && long > 1000,
-            "{short} short rows, {long} long"
+            cfg!(miri) || short > 1000 && long > 1000 && named > 1000,
+            "{short} short rows, {long} long, {named} headers of odd names"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

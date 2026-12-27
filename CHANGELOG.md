@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-27
+
 ### Changed
 
 - **A CSV row with more fields than its header stops the run**, exit code 2, with
@@ -17,10 +19,16 @@ All notable changes to this project are documented here. The format follows
 - A note counts the CSV rows that have fewer fields than their header, whose
   missing ones are read as empty. The JSON summary has both numbers for each side
   in `meta`: `a_short_rows`, `a_long_rows`, `b_short_rows` and `b_long_rows`.
-- `--trim`, `--ignore-case` and `--tolerance` cost little beside a plain compare.
-  With all three, 200,000 rows a side of CSV, NDJSON or Parquet take at most about
-  a third more instructions; they took 3 to 42 times as many, each value being made
-  into a string first. Now `auto` and `turbo` compare a value where it lies.
+- `--trim`, `--ignore-case` and `--tolerance` cost little beside a plain compare
+  with `auto` and `turbo`, which now compare a value where it lies. With all three,
+  200,000 rows a side of CSV, NDJSON or Parquet take 1.1 to 1.35 times the
+  instructions of a plain compare; they took 3 to 42 times as many, each value being
+  made into a string first
+  ([run 52028825972](https://github.com/andrey-usa/compara/actions/runs/52028825972)).
+  `sortmerge` and `native` still make strings.
+- For the library: `Options` has the public field `allow_extra_fields`, and
+  `EngineMeta` has `a_uneven` and `b_uneven`, so code that writes either out field
+  by field needs them. `Want::read_with` opens a folder by a delimiter given.
 
 ### Fixed
 
@@ -29,11 +37,20 @@ All notable changes to this project are documented here. The format follows
   the first column it lacked, one that ended in a separator had none, and neither
   had any row between two quotes in the middle of values, as in `5" nail`. A file
   that begins with a byte order mark and whose first column is the partition's no
-  longer gets that column twice.
+  longer gets that column twice, and a column name with a line break in it no longer
+  has the partition's name put inside it. With the partition's column in the key,
+  such rows counted as added and removed though nothing in them had changed.
+- The CSV files of a folder are joined by the delimiter that `--delimiter` gives. It
+  was detected in their headers all the same, and where it was another one the
+  partition's column became part of the last column.
+- A quote inside a column name, as in `5" pipe`, no longer makes the rows after it
+  part of the header when the files of a folder are joined. Such a folder was
+  refused, or rows of it were left out.
 - Bytes that are not UTF-8 are told apart under `--trim`, `--ignore-case` and
   `--tolerance`. Each was read as the same replacement character, so under
   `--encoding latin1 --trim`, `Café` and `Cafè` counted as unchanged, and as keys
-  they counted as one key met twice.
+  they counted as one key met twice. `--ignore-case` took `É` and `é` in such files
+  for the same in this way: there it folds A to Z alone, and a note says so.
 - Under `--ignore-case` a CSV or Parquet cell that holds JSON is read as JSON
   before its case is dropped. `{"city": "\u00c9vora"}` counted as changed against the
   same object in an NDJSON file.
