@@ -232,6 +232,18 @@ pub(crate) const FEW: u64 = 100;
 /// file may be one long row, and every row may differ), so that refusal says
 /// the budget may be refused again.
 pub(crate) fn budget_hint(least: u64, smaller: Option<(u64, String)>, flag: bool) -> String {
+    let again = smaller.is_some();
+    let mut hint = budgets_hint(least, smaller, flag);
+    if again {
+        hint.push_str(
+            "; with more or longer rows that differ it may be refused again, once they are read",
+        );
+    }
+    hint
+}
+
+/// [`budget_hint`] of a run that `least` holds however many rows differ.
+pub(crate) fn budgets_hint(least: u64, smaller: Option<(u64, String)>, flag: bool) -> String {
     let give = |megabytes: u64| {
         if flag {
             format!("`--memory {megabytes}M`")
@@ -240,13 +252,10 @@ pub(crate) fn budget_hint(least: u64, smaller: Option<(u64, String)>, flag: bool
         }
     };
     let mut hint = format!(": give {} or more", give(least));
-    if let Some((smaller, pairs)) = smaller {
-        if smaller < least {
-            hint.push_str(&format!(", or {} where {pairs}", give(smaller)));
-        }
-        hint.push_str(
-            "; with more or longer rows that differ it may be refused again, once they are read",
-        );
+    if let Some((smaller, pairs)) = smaller
+        && smaller < least
+    {
+        hint.push_str(&format!(", or {} where {pairs}", give(smaller)));
     }
     hint
 }
@@ -376,7 +385,7 @@ impl ReportRoom {
     /// counts more a thread, and is then weighed as that. So is one at or
     /// under the budget refused: that budget gave each thread its own, where
     /// a smaller one, which would answer, gives them one to share.
-    fn least(&self, lists: u64, fixed: u64) -> u64 {
+    pub(crate) fn least(&self, lists: u64, fixed: u64) -> u64 {
         let at = |budget: u64| {
             let named =
                 u128::from(self.rest(budget, lists, fixed)) * 16 / u128::from(16 - self.keep_16);
@@ -451,6 +460,7 @@ impl ReportRoom {
         base: Base,
         threads: u64,
         keep_16: u64,
+        engine: &str,
         what: &str,
         unread: Option<Unread>,
     ) -> Result<u64> {
@@ -474,7 +484,7 @@ impl ReportRoom {
         let floor = room.least(0, 0);
         let (least, smaller) = room.named(opt, unread, floor);
         Err(Error::input(format!(
-            "comparing these files with the turbo engine needs about {least} MB here ({what}), \
+            "comparing these files with the {engine} engine needs about {least} MB here ({what}), \
              more than the {} budget",
             crate::source::human(budget)
         ))

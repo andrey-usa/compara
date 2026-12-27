@@ -411,7 +411,9 @@ fn a_parquet_file_against_more_text_rows_than_sampled_answers_at_a_named_budget(
 
 /// A nullable long text column that is most of a Parquet file, in one page,
 /// against CSV, either one first, and against Parquet. The budgets between a
-/// refusal and the one it names were answered under and not held.
+/// refusal and the one it names were answered under and not held. `auto`
+/// compares the two Parquet files a column at a time, and held a thread's
+/// stack more than the budget it named.
 #[test]
 fn a_long_text_column_holds_the_budget_it_answers_under() {
     let scratch = Scratch::new("long-text");
@@ -433,6 +435,10 @@ fn a_long_text_column_holds_the_budget_it_answers_under() {
         let pair = [a[x].clone(), b[y].clone()];
         for threads in ["1", "4"] {
             let case = format!("{} {}, t{threads}", pair[0], pair[1]);
+            if (x, y) == (1, 1) {
+                let args = ["--engine", "auto", "--threads", threads].map(String::from);
+                over.extend(climbed(&format!("{case}, auto"), &pair, &args, None));
+            }
             let args = ["--engine", "turbo", "--threads", threads].map(String::from);
             over.extend(climbed(&case, &pair, &args, None));
             for memory in (24..=64).step_by(4) {

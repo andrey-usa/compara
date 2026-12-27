@@ -17,6 +17,8 @@ use crate::rowstore::{RowStore, join};
 use crate::sections::{ExportDir, packed_result};
 use crate::strays::{Walk, lone_return, open_quote};
 
+mod budget;
+
 /// Compares two CSV files. With `want_packed`, the report's rows come back
 /// still packed ([`EngineResult::packed`]), for the report to be written
 /// from; without it, as the sections' cells.
@@ -31,6 +33,13 @@ pub fn compare(
     let resolved = resolve(&a_header, &b_header, opt)?;
     let mut phases = Phases::new("");
 
+    let places = |header: &[String]| {
+        crate::columns::places(header, opt.key.iter().chain(&resolved.compared))
+    };
+    let index = [places(&a_header)?, places(&b_header)?];
+    let headers = [&a_header, &b_header];
+    let room = budget::room([a_path, b_path], headers, &index, opt)?;
+
     // Each store's copy of the compared names is made here, before either
     // file is read: a header's worth of names is a storm of small
     // allocations, and made on one thread while the other's reader grew a
@@ -41,29 +50,34 @@ pub fn compare(
     let b_names = crate::parallel::Once::new(crate::alloc::names(&resolved.compared)?);
     // The two files share nothing until the join, so with a second thread to
     // spare they are read at once.
+    let read = |side: usize, path: &Path, names: Vec<String>, what| {
+        let mut store = RowStore::new(opt, names, what)?;
+        let sized = room.is_some();
+        if let Some(room) = &room {
+            room.size(side, &mut store);
+        }
+        read_store(path, headers[side].len(), &index[side], store, sized, opt)
+    };
     let read_b = || {
         let names = b_names
             .take()
             .ok_or_else(|| Error::new("the B file was read twice"))?;
-        read_store(b_path, &b_header, &resolved.compared, names, opt, STORE_B)
+        read(1, b_path, names, STORE_B)
     };
     let (a, b) = if opt.thread_budget() > 1 {
         std::thread::scope(|scope| {
             // Refused a thread, B is read here, after A.
             let b = crate::parallel::spawn(scope, &read_b);
-            let a = read_store(a_path, &a_header, &resolved.compared, a_names, opt, STORE_A);
+            let a = read(0, a_path, a_names, STORE_A);
             let b = b
                 .join()
                 .unwrap_or_else(|_| Err(Error::new("reading the B file panicked")));
             (a, b)
         })
     } else {
-        (
-            read_store(a_path, &a_header, &resolved.compared, a_names, opt, STORE_A),
-            read_b(),
-        )
+        (read(0, a_path, a_names, STORE_A), read_b())
     };
-    let ((a, a_uneven), (b, b_uneven)) = (a?, b?);
+    let ((mut a, a_uneven), (mut b, b_uneven)) = (a?, b?);
     phases.mark("read (2 ways)");
 
     let dup_a = a.duplicate_section()?;
@@ -1110,17 +1124,24 @@ pub(crate) fn headers<R: Read + Seek>(
     rdr.headers()
 }
 
+/// The delimiter `path`, open as `file` and at its start, is read by: the one
+/// given, that of the folder's first file, or the header's own.
+fn delimiter(file: &mut File, path: &Path, opt: &Options) -> Result<u8> {
+    let given = opt.delimiter_byte()?;
+    match given.or_else(|| crate::source::joined_delimiter(path)) {
+        Some(d) => Ok(d),
+        None => {
+            detected(file).map_err(|e| Error::new(format!("cannot read {}: {e}", path.display())))
+        }
+    }
+}
+
 /// Opens a CSV reader with the delimiter forced or sniffed from the header.
 fn reader(path: &Path, opt: &Options) -> Result<csv::Reader<Capped<File>>> {
     let mut file = crate::source::open_input(path)
         .map_err(|e| Error::new(format!("cannot read {}: {e}", path.display())))?;
 
-    let given = opt.delimiter_byte()?;
-    let delimiter = match given.or_else(|| crate::source::joined_delimiter(path)) {
-        Some(d) => d,
-        None => detected(&mut file)
-            .map_err(|e| Error::new(format!("cannot read {}: {e}", path.display())))?,
-    };
+    let delimiter = delimiter(&mut file, path, opt)?;
 
     Ok(csv::ReaderBuilder::new()
         .delimiter(delimiter)
@@ -1176,15 +1197,12 @@ const EXPECT_AFTER: usize = 10_000;
 /// Reads a file straight into a [`RowStore`], projecting and normalising as it goes.
 fn read_store(
     path: &Path,
-    header: &[String],
-    compared: &[String],
-    names: Vec<String>,
+    columns: usize,
+    index: &[Option<usize>],
+    mut store: RowStore,
+    sized: bool,
     opt: &Options,
-    what: [&'static str; 2],
 ) -> Result<(RowStore, Uneven)> {
-    let index = crate::columns::places(header, opt.key.iter().chain(compared))?;
-
-    let mut store = RowStore::new(opt, names, what)?;
     let mut rdr = reader(path, opt)?;
     headers(&mut rdr).map_err(|e| read_error(path, e, "native"))?;
     let size = crate::source::input_metadata(path)
@@ -1194,14 +1212,14 @@ fn read_store(
     let mut read = 0usize;
     let mut uneven = Uneven::default();
     while read_record(&mut rdr, &mut record).map_err(|e| read_error(path, e, "native"))? {
-        hold_to_header(&record, header.len(), path, opt, &mut uneven)?;
+        hold_to_header(&record, columns, path, opt, &mut uneven)?;
         store.add(index.iter().map(|at| at.and_then(|i| record.get(i))), opt)?;
         read += 1;
         // A sample of rows says how long one is, and so about how many the
         // file holds: enough to size the store once rather than let it grow.
         // No row is shorter than a byte a column, which bounds a sample that
         // happens to be short.
-        if read == EXPECT_AFTER {
+        if read == EXPECT_AFTER && !sized {
             let at = rdr.position().byte().max(1);
             let rows = (size / at).saturating_mul(read as u64) + read as u64;
             let most = size / index.len().max(1) as u64 + read as u64;

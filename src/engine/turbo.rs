@@ -7904,6 +7904,14 @@ fn opening_held(inputs: [&Input; 2]) -> u64 {
     names.saturating_add(walked[0].max(walked[1]))
 }
 
+/// The largest page that is expanded for a plan under any budget
+/// ([`parquet::Reader::need`]): what the program holds whatever it is given.
+/// Under a budget of a few megabytes none was, and prefix-shared text counted
+/// at what its pages take stored in the budget named, which was refused again.
+/// A compressed page past this still counts so there: writers end a page at
+/// about a megabyte.
+const LOOKED_AT: u64 = room::PROGRAM;
+
 /// Plans the decode of the Parquet files among `inputs` under the budget
 /// someone stated (`--memory`, `COMPARA_MEMORY`), and refuses, before a page
 /// is read, a pair that budget cannot hold.
@@ -7949,7 +7957,8 @@ fn plan_parquet(
     let [a, b] = inputs.map(|input| match input {
         Input::Parquet { reader, header } => {
             let places = crate::columns::places(header, wanted.iter().copied())?;
-            let need = reader.need(&places, budget.saturating_sub(room::PROGRAM + names))?;
+            let most = budget.saturating_sub(room::PROGRAM + names);
+            let need = reader.need(&places, most.max(LOOKED_AT))?;
             let rows = reader.rows() as u64;
             let index = index_bytes(rows, Offsets::width(need.held));
             Ok::<_, Error>(Some((need, index)))
@@ -8003,7 +8012,7 @@ fn plan_parquet(
         let floor = floor.max(floor - threads(budget) + threads(floor));
         let (least, smaller) = joined_budgets(floor, base, unread, opt);
         let what = lists_named(opt);
-        return Err(Error::new(format!(
+        return Err(Error::input(format!(
             "comparing these files with the turbo engine needs about {} MB here (every \
              compared column of both files decoded into memory, their key indexes, and one \
              column of each at a time{what}), more than the {} budget",
@@ -8125,7 +8134,7 @@ fn unread_rows(
     }
     let least = rows[0].min(rows[1]);
     let budget = crate::memory::stated(opt.memory).unwrap_or(0);
-    let most = budget.saturating_sub(room::PROGRAM);
+    let most = budget.saturating_sub(room::PROGRAM).max(LOOKED_AT);
     // A row of file `at`, by its cells of `names`; `reach` as sampled.
     let reckoned = |at: usize, names: &[&String], reach: usize| {
         let bytes = match inputs[at] {
@@ -8285,7 +8294,7 @@ fn plan_one_sided(
     };
     if floor > budget {
         let what = lists_named(opt);
-        return Err(Error::new(format!(
+        return Err(Error::input(format!(
             "comparing these files with the turbo engine needs about {} MB here (the Parquet \
              file's compared columns decoded into memory, one column at a time, and both files' \
              key indexes{what}), more than the {} budget",
@@ -8440,7 +8449,7 @@ fn plan_text(
     } else {
         None
     };
-    let need = room::ReportRoom::floor(opt, base, others, kept, &what, unread)?;
+    let need = room::ReportRoom::floor(opt, base, others, kept, "turbo", &what, unread)?;
     // Each index may take what was planned for it and half of what the
     // budget has left.
     let spare = Spare {

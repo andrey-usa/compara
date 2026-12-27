@@ -599,6 +599,7 @@ impl groups::Rows for GroupRows<'_> {
             self.weighed.base.joined(bytes),
             self.ctx.opt.thread_budget() as u64,
             self.weighed.keep_16,
+            "turbo",
             "both files' key indexes, the rows of the key that repeats most, and the program \
              and its threads",
             None,

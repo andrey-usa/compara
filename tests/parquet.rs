@@ -1304,6 +1304,51 @@ fn named_memory(said: &str) -> Option<&str> {
     said[at..].split('`').next()
 }
 
+/// Text that shares nearly all of each value with the one before it takes far
+/// more in memory than in the file, and only `turbo` reads it. Under a budget
+/// too small for a page of it, the budget a refusal names counted the text as
+/// it is stored, or under `auto` was the columnar path's, and was refused too.
+#[test]
+fn a_budget_refused_for_prefix_shared_text_names_one_that_answers() {
+    let dir = std::env::temp_dir().join(format!(
+        "compara-pq-shared-{}-{}",
+        std::process::id(),
+        fixture_id()
+    ));
+    std::fs::create_dir_all(&dir).expect("a temp directory");
+    let ids: Vec<String> = (0..4_000).map(|r| r.to_string()).collect();
+    let text = |side: &str| {
+        let text = |r: usize| format!("{}{r:06}{side}", "a long text ".repeat(500));
+        (0..4_000).map(text).collect::<Vec<String>>()
+    };
+    let paths = ["a", "b"].map(|side| {
+        let path = dir.join(format!("{side}.parquet"));
+        let (ids, text) = (Vec::from_iter(ids.iter().map(|v| &**v)), text(side));
+        let text = Vec::from_iter(text.iter().map(|v| &**v));
+        raw_parquet(&path, [(Stored::Plain, &ids), (Stored::Delta, &text)], 0);
+        path
+    });
+    let [a, b] = &paths;
+    let run = |engine: Engine, memory: &str| {
+        let mut opt = Options::with_key(["id"]);
+        opt.engine = engine.to_string();
+        opt.threads = Some(1);
+        opt.memory = compara::memory::parse_size(memory);
+        opt.row_lists = false;
+        compare(a, b, &mut opt).map(|r| r.counts.changed)
+    };
+    let refused = |engine, memory| run(engine, memory).expect_err("48 MB of text").to_string();
+    for memory in ["1M", "8M", "24M"] {
+        let said = refused(Engine::Turbo, memory);
+        let named = named_memory(&said).unwrap_or_else(|| panic!("{said}"));
+        let answered = run(Engine::Turbo, named);
+        assert_eq!(answered.expect(memory), 4_000, "{memory}: {said}");
+        // `auto` says what the reader that takes the file needs, and that alone.
+        assert_eq!(refused(Engine::Auto, memory), said);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A stated budget refuses a Parquet pair, and names the budget that does,
 /// the same from the command line and from a library call, under turbo and
 /// on the columnar path: each thread counts as the budget has the arenas

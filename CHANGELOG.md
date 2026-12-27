@@ -259,6 +259,17 @@ All notable changes to this project are documented here. The format follows
   refused by the column's name. Each value was written out with as many zeros
   as the scale says: a file of four rows ended the run on a signal, or kept it
   busy for minutes.
+- `auto` and `turbo` name a budget that answers for two Parquet files whose text is
+  stored as what it does not share with the value before it, in pages of up to 4 MB.
+  A budget of a few megabytes was refused with one that was refused again, for the
+  text as it is in the file.
+- `auto` says only what `turbo` needs where a budget (`--memory`) is too small for two
+  Parquet files that `turbo` alone reads. It named the budget of the reader that
+  does not take them, and then both.
+- `native` holds the budget (`--memory`) it answers under. It weighed only the rows a
+  report lists, and stored both files whatever they took. Under a stated budget it
+  now counts both files' rows first, and refuses a pair that does not fit with a
+  budget that holds it.
 - `turbo`'s refusal of a budget (`--memory`) before the files are read counts
   the rows a report or an export will hold where 1 row in 100 differs, as long
   as a sample of the files' rows, so the first `--memory` it names answers.
