@@ -2967,7 +2967,8 @@ mod tests {
         let (from, mut refused) = (end - long, 0);
         let sound = &sound[from..end];
         let mut read = Vec::new();
-        for at in from..end {
+        // Miri takes half an hour over all of them.
+        for at in (from..end).step_by(if cfg!(miri) { 131 } else { 1 }) {
             let was = file[at];
             for is in [0x00, 0x10, 0x15, 0x18, 0x19, 0x20, 0xF0] {
                 file[at] = is;
@@ -2986,7 +2987,7 @@ mod tests {
             file[at] = was;
         }
         assert!(read.is_empty(), "{} read: {read:#?}", read.len());
-        assert!(refused > long, "{refused} of {long} bytes");
+        assert!(cfg!(miri) || refused > long, "{refused} of {long} bytes");
     }
 
     /// Files that mean different things by the types they share, or store a
