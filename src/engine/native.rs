@@ -5,10 +5,10 @@
 //! against.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use crate::columns::{detect_delimiter, resolve};
+use crate::columns::resolve;
 use crate::contract::{EngineResult, Uneven};
 use crate::error::{Error, Result};
 use crate::options::Options;
@@ -1115,16 +1115,11 @@ fn reader(path: &Path, opt: &Options) -> Result<csv::Reader<Capped<File>>> {
     let mut file = crate::source::open_input(path)
         .map_err(|e| Error::new(format!("cannot read {}: {e}", path.display())))?;
 
-    let delimiter = match opt.delimiter_byte()? {
+    let given = opt.delimiter_byte()?;
+    let delimiter = match given.or_else(|| crate::source::joined_delimiter(path)) {
         Some(d) => d,
-        None => {
-            // As bytes: a header that is not UTF-8 is for the reader below
-            // to refuse by name, not for this line to fail on.
-            let line = header_line(&mut file)
-                .map_err(|e| Error::new(format!("cannot read {}: {e}", path.display())))?;
-            file.seek(SeekFrom::Start(0))?;
-            detect_delimiter(&String::from_utf8_lossy(&line))
-        }
+        None => detected(&mut file)
+            .map_err(|e| Error::new(format!("cannot read {}: {e}", path.display())))?,
     };
 
     Ok(csv::ReaderBuilder::new()
@@ -1136,32 +1131,22 @@ fn reader(path: &Path, opt: &Options) -> Result<csv::Reader<Capped<File>>> {
         .from_reader(Capped::new(file, delimiter).of(path)?))
 }
 
-/// The most of a header line the delimiter is sniffed from.
+/// The most of a file its delimiter is detected from.
 const HEADER_SNIFF: usize = 64 * 1024;
 
-/// The file's first line, up to either line ending and at most
-/// [`HEADER_SNIFF`] bytes. Read to a `\n` alone, a file whose lines end in a
-/// carriage return was held whole, every time a reader was opened on it: the
-/// read that aborted (exit 134, "memory allocation of 8388608 bytes failed")
-/// for a 50,000-row pair under any heap limit below its size, in `native` and
-/// in `sortmerge`, `auto`'s two engines for such a file. Both sniff with this.
-pub(crate) fn header_line(file: &mut File) -> std::io::Result<Vec<u8>> {
-    let mut r = BufReader::new(file);
-    let mut line = Vec::new();
-    while line.len() < HEADER_SNIFF {
-        let buf = r.fill_buf()?;
-        if buf.is_empty() {
-            break;
-        }
-        let take = buf.len().min(HEADER_SNIFF - line.len());
-        if let Some(end) = buf[..take].iter().position(|&c| c == b'\n' || c == b'\r') {
-            line.extend_from_slice(&buf[..end]);
-            break;
-        }
-        line.extend_from_slice(&buf[..take]);
-        r.consume(take);
-    }
-    Ok(line)
+/// The delimiter detected in the file's first [`HEADER_SNIFF`] bytes, for this
+/// engine and `sortmerge`; the file is left at its start. Its first line read
+/// to a `\n`, a file whose lines end in a carriage return was held whole, every
+/// time a reader was opened on it: the read that aborted (exit 134, "memory
+/// allocation of 8388608 bytes failed") for a 50,000-row pair under any heap
+/// limit below its size, in `auto`'s two engines for such a file.
+pub(crate) fn detected(file: &mut File) -> std::io::Result<u8> {
+    let mut start = Vec::with_capacity(HEADER_SNIFF);
+    file.by_ref()
+        .take(HEADER_SNIFF as u64)
+        .read_to_end(&mut start)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(crate::source::delimiter_from(&start))
 }
 
 fn read_header(path: &Path, opt: &Options) -> Result<Vec<String>> {

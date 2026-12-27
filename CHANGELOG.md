@@ -52,6 +52,17 @@ All notable changes to this project are documented here. The format follows
 
 - `auto` and `turbo` counted one row too many in a CSV whose last line is a carriage
   return and nothing else.
+- The delimiter compara finds by itself is no longer one that stands inside a quoted
+  column name: `"Name, first";"Age, years"` was read by the comma, and the key column
+  was not found.
+- In a CSV whose lines end in a carriage return alone, rows could decide the
+  delimiter: one with `a;b;c;d` under the header `id,"x;"` made it a semicolon, and the
+  file, or a folder with it, was refused. In a folder partitioned by its directories
+  `native` and `sortmerge` could put the partition's value inside a row's own and
+  compare that.
+- All CSV files of a folder are read by the delimiter of the first.
+- A file that is a header with no line ending was refused in a folder of files whose
+  lines end in a carriage return alone.
 
 ## [0.12.0] - 2026-12-27
 

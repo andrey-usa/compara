@@ -46,7 +46,7 @@ mod remote;
 #[cfg(unix)]
 mod sweep;
 
-pub(crate) use many::{line_at, line_of, line_of_row};
+pub(crate) use many::{delimiter_from, delimiter_of, line_at, line_of, line_of_row};
 
 use ledger::{Claim, Claimed};
 #[cfg(feature = "cloud")]
@@ -100,7 +100,7 @@ impl Drop for Source {
         }
         if !self.parts.is_empty() {
             let mut joined = JOINED.lock().unwrap_or_else(|e| e.into_inner());
-            joined.retain(|(path, _)| *path != self.path);
+            joined.retain(|file| file.path != self.path);
         }
     }
 }
@@ -110,17 +110,32 @@ impl Drop for Source {
 /// file, and a note it prints should name the input.
 static GIVEN: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
 
-/// Where the parts start in the local files that several were joined into, for
-/// a reader to look whether a row runs from one part into the next.
-#[allow(clippy::type_complexity)]
-static JOINED: std::sync::Mutex<Vec<(PathBuf, Arc<Vec<u64>>)>> = std::sync::Mutex::new(Vec::new());
+/// A local file that several were joined into, for its readers.
+struct JoinedFile {
+    path: PathBuf,
+    /// Where the parts start, in order: a reader looks whether a row runs from
+    /// one part into the next.
+    starts: Arc<Vec<u64>>,
+    /// The delimiter the parts were read by, where they are CSV.
+    delimiter: Option<u8>,
+}
+
+static JOINED: std::sync::Mutex<Vec<JoinedFile>> = std::sync::Mutex::new(Vec::new());
 
 /// Where the parts joined into `path` start, in order; none for a file read as
 /// it is.
 pub(crate) fn part_starts(path: &Path) -> Arc<Vec<u64>> {
     let joined = JOINED.lock().unwrap_or_else(|e| e.into_inner());
-    let found = joined.iter().find(|(local, _)| local == path);
-    found.map(|(_, starts)| starts.clone()).unwrap_or_default()
+    let found = joined.iter().find(|file| file.path == path);
+    found.map(|file| file.starts.clone()).unwrap_or_default()
+}
+
+/// The delimiter the CSV parts joined into `path` were read by, which is the
+/// one their partition values stand between; `None` for a file read as it is,
+/// whose reader detects its own.
+pub(crate) fn joined_delimiter(path: &Path) -> Option<u8> {
+    let joined = JOINED.lock().unwrap_or_else(|e| e.into_inner());
+    joined.iter().find(|file| file.path == path)?.delimiter
 }
 
 /// What the user called the input `path` holds: `standard input`, the file
@@ -513,7 +528,11 @@ impl Source {
         starts.extend(self.parts.iter().map(|part| part.at));
         starts.sort_unstable();
         let mut joined = JOINED.lock().unwrap_or_else(|e| e.into_inner());
-        joined.push((self.path.clone(), Arc::new(starts)));
+        joined.push(JoinedFile {
+            path: self.path.clone(),
+            starts: Arc::new(starts),
+            delimiter: combined.delimiter(),
+        });
         Ok(())
     }
 
