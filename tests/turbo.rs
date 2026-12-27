@@ -409,18 +409,13 @@ fn trimming_and_folding_still_decide_the_pairs_the_bytes_did_not() {
 
 /// The case the run's own end has to be checked for, which a boundary in the
 /// other file cannot catch. A's last column is quoted and holds a delimiter, so
-/// the field ends on its closing quote; B carries the same bytes but never
-/// closes the quote, and the byte where A's run stops is a newline in B. The
-/// bytes line up and a boundary sits at the end of both, yet the rows differ.
-///
-/// Only the counts are held to the reference here. The input is malformed, and
-/// the two engines already render an unterminated field's value differently --
-/// turbo drops the trailing newline the reference keeps -- which is older than
-/// this shortcut and not what the test is about. What matters is that the pair
-/// is still counted as changed rather than waved through as identical bytes.
+/// the field ends on its closing quote; B carries the same bytes but closes
+/// the quote a row later, and the byte where A's run stops is a newline in B.
+/// The bytes line up and a boundary sits at the end of both, yet the rows
+/// differ.
 #[test]
 fn a_run_ending_inside_a_quoted_field_is_not_a_run() {
-    let f = Fixture::new("k,v\nK1,\"a,b\"\nK2,x\n", "k,v\nK1,\"a,b\nK2,x\n");
+    let f = Fixture::new("k,v\nK1,\"a,b\"\nK2,x\n", "k,v\nK1,\"a,b\nK2,x\"\n");
     let mut counts = Vec::new();
     for engine in [Engine::Native, Engine::Turbo] {
         let mut opt = Options::with_key(["k"]);
@@ -630,22 +625,21 @@ fn text_after_a_closing_quote_is_part_of_the_value() {
     );
 }
 
-/// A quoted field the file ends in -- its quote never closed -- is everything
-/// after the opening quote, the last byte and a final newline included. The
-/// last byte was taken for the closing quote and dropped.
+/// A quoted field the file ends in is read whole, its last byte being the
+/// closing quote or a line's end.
 #[test]
 fn a_quoted_field_the_file_ends_in_is_read_whole() {
-    for tail in ["", "\n", "\r\n", "\"\"", "\"\"\n"] {
+    for tail in ["\"", "\"\n", "\"\r\n", "\"\"\"", "\n\"", "\"\r"] {
         agrees(
-            &format!("id,v\n1,a\n2,\"open{tail}"),
-            &format!("id,v\n1,a\n2,\"open{tail}"),
+            &format!("id,v\n1,a\n2,\"last{tail}"),
+            &format!("id,v\n1,a\n2,\"last{tail}"),
             &["id"],
             false,
             false,
         );
         agrees(
-            &format!("id,v\n1,a\n2,\"open{tail}"),
-            "id,v\n1,a\n2,open\n",
+            &format!("id,v\n1,a\n2,\"last{tail}"),
+            "id,v\n1,a\n2,last\n",
             &["id"],
             false,
             false,
@@ -654,15 +648,15 @@ fn a_quoted_field_the_file_ends_in_is_read_whole() {
     // The same bytes in the other file, where the field runs on: equal bytes
     // up to the end of the first file say nothing about the rest.
     agrees(
-        "id,v,w\n1,a,\"",
-        "id,v,w\n1,a,\"\n2,b,c\n",
+        "id,v,w\n1,a,\"\"",
+        "id,v,w\n1,a,\"\"\n2,b,c\n",
         &["id"],
         false,
         false,
     );
     agrees(
-        "id,v,w\n1,a,\"x",
-        "id,v,w\n1,a,\"x\n2,b,c\n",
+        "id,v,w\n1,a,\"x\"",
+        "id,v,w\n1,a,\"x\"\"\n2,b,c\"\n",
         &["id"],
         false,
         false,

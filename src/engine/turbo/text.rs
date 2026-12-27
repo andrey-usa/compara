@@ -14,7 +14,7 @@
 use super::field::Wide512;
 use super::field::Widest;
 use super::field::{
-    ABSENT, Delims, Field, MAX_FIELD_LEN, Scan, Swar, TOO_LONG, Wide, count_byte, len_of, next_of1,
+    ABSENT, Delims, Field, MAX_FIELD_LEN, Scan, Swar, TOO_LONG, Wide, count_byte, next_of1,
     next_of1_with, next_of2, next_of2_or_control, next_of2_with, next_of3_with, pack, skip_quoted,
     skip_quoted_with,
 };
@@ -175,14 +175,7 @@ pub(super) fn csv_header(slab: &Slab, delimiter: u8, path: &Path) -> Result<(Vec
         let (field, next, unquoted_from) = if pos < end && data[pos] == b'"' {
             let close = skip_quoted(data, pos + 1, end);
             let next = next_of2(data, close, end, delimiter, b'\n');
-            let field = quoted_cell(Swar, data, pos, close, next);
-            (
-                quoted_at_the_end(Swar, data, pos, end)
-                    .filter(|_| next >= end)
-                    .unwrap_or(field),
-                next,
-                close,
-            )
+            (quoted_cell(Swar, data, pos, close, next), next, close)
         } else {
             let next = next_of2(data, pos, end, delimiter, b'\n');
             (plain_field(data, pos, next), next, pos)
@@ -227,6 +220,12 @@ pub(super) fn csv_header(slab: &Slab, delimiter: u8, path: &Path) -> Result<(Vec
         alloc::push(&mut names, name, alloc::COLUMN_NAMES)
             .map_err(|e| whole(e, names.len(), pos))?;
         if next >= end {
+            let mut walk = crate::strays::Walk::new(delimiter, pos as u64);
+            walk.feed(&data[pos..]);
+            if let Some(at) = walk.open() {
+                let line = crate::source::line_of(data, at as usize);
+                return Err(crate::strays::open_quote(path, line));
+            }
             return Ok((names, end));
         }
         if data[next] == b'\n' {
@@ -2124,8 +2123,7 @@ fn quoted_field<S: Scan>(scan: S, data: &[u8], from: usize, to: usize) -> Field 
 }
 
 /// The quoted field that opens at `pos`, its closing quote ending at `close`
-/// and its delimiter or newline at `next`. One the data ends in is
-/// [`quoted_at_the_end`]'s.
+/// and its delimiter or newline at `next`.
 #[inline(always)]
 fn quoted_cell<S: Scan>(scan: S, data: &[u8], pos: usize, close: usize, next: usize) -> Field {
     // Nothing between the two, or a line ending's carriage return: the field
@@ -2134,49 +2132,6 @@ fn quoted_cell<S: Scan>(scan: S, data: &[u8], pos: usize, close: usize, next: us
         return quoted_with_tail(data, pos, next);
     }
     quoted_field(scan, data, pos + 1, close.saturating_sub(1).max(pos + 1))
-}
-
-/// The field at `pos` when it is a quoted one the data ends in, closed by its
-/// last byte or never closed; `None` for any other. Never closed, everything
-/// after the opening quote is the value, the last byte and a final newline
-/// included, as the `csv` crate's readers take it: the last byte was taken
-/// for the closing quote and dropped. A run of quotes at the end closes the
-/// field when it is odd: the pairs before the last are doubled quotes.
-#[cold]
-fn quoted_at_the_end<S: Scan>(scan: S, data: &[u8], pos: usize, end: usize) -> Option<Field> {
-    if pos >= end || data[pos] != b'"' {
-        return None;
-    }
-    let body = pos + 1;
-    if skip_quoted_with(scan, data, body, end) < end {
-        return None;
-    }
-    let quotes = data[body..end]
-        .iter()
-        .rev()
-        .take_while(|&&b| b == b'"')
-        .count();
-    let stop = if quotes % 2 == 1 { end - 1 } else { end };
-    Some(quoted_field(scan, data, body, stop))
-}
-
-/// Stores the field at `pos` again where it is [`quoted_at_the_end`]'s to
-/// read, in the slots of its column. Out of line: it runs once a file.
-#[cold]
-#[inline(never)]
-fn store_at_the_end<S: Scan>(
-    scan: S,
-    data: &[u8],
-    pos: usize,
-    end: usize,
-    slots: &[u32],
-    out: &mut [Field],
-) {
-    if let Some(field) = quoted_at_the_end(scan, data, pos, end) {
-        for slot in slots {
-            out[*slot as usize] = field;
-        }
-    }
 }
 
 /// A quoted field with text between its closing quote and its delimiter:
@@ -3133,6 +3088,14 @@ fn past_fields<S: Scan>(
 }
 
 impl RowParser {
+    /// The byte between a CSV's fields; `None` for JSON.
+    pub(super) fn csv_delimiter(&self) -> Option<u8> {
+        match self {
+            RowParser::Csv { delimiter, .. } => Some(*delimiter),
+            RowParser::Json { .. } => None,
+        }
+    }
+
     pub(super) fn csv(delimiter: u8, source: Vec<Option<usize>>, width: usize) -> Result<Self> {
         let last_needed = source.iter().flatten().copied().max().unwrap_or(0);
         // Inverted once, so storing a field is a lookup rather than a walk of
@@ -3197,15 +3160,9 @@ impl RowParser {
             let next = next_of2(data, close, end, *delimiter, b'\n');
             fields += 1;
             if fields > *width {
-                let holds = match quoted_at_the_end(Swar, data, at, end) {
-                    Some(value) => len_of(value) > 0,
-                    None => {
-                        let value = &data[at..next];
-                        let value = value.strip_suffix(b"\r").unwrap_or(value);
-                        !matches!(value, b"" | b"\"\"")
-                    }
-                };
-                if holds {
+                let value = &data[at..next];
+                let value = value.strip_suffix(b"\r").unwrap_or(value);
+                if !matches!(value, b"" | b"\"\"") {
                     return true;
                 }
             }
@@ -3507,11 +3464,6 @@ impl RowParser {
             column += 1;
 
             if next >= end {
-                // The data ends here, and a quoted field it ends in is read
-                // by its own rule: once a file, not once a field.
-                if let Some(slots) = slots_for.get(column - 1) {
-                    store_at_the_end(scan, data, pos, end, slots, out);
-                }
                 blank_from(out, column);
                 return (end, over(column));
             }

@@ -1115,6 +1115,16 @@ pub(crate) fn line_of(data: &[u8], at: usize) -> usize {
 /// lines counted as [`Lines`] counts them. For a reader that gives a row's
 /// start as where the row before it ended, blank lines and all.
 pub(crate) fn line_of_row(path: &Path, at: u64) -> std::io::Result<usize> {
+    line_in(path, at, |b| !matches!(b, b'\r' | b'\n'))
+}
+
+/// The line (1-based) of byte `at` of `path`, counted so.
+pub(crate) fn line_at(path: &Path, at: u64) -> std::io::Result<usize> {
+    line_in(path, at, |_| true)
+}
+
+/// The line of the first byte at or after `at` that `there` takes.
+fn line_in(path: &Path, at: u64, there: fn(&u8) -> bool) -> std::io::Result<usize> {
     let mut file = super::open_input(path)?;
     let mut lines = Lines::new();
     let mut buf = [0u8; 8 << 10];
@@ -1125,8 +1135,7 @@ pub(crate) fn line_of_row(path: &Path, at: u64) -> std::io::Result<usize> {
             break;
         }
         let from = usize::try_from(at.saturating_sub(pos)).map_or(n, |from| from.min(n));
-        let blank = |b: &u8| matches!(b, b'\r' | b'\n');
-        let row = buf[from..n].iter().position(|b| !blank(b));
+        let row = buf[from..n].iter().position(there);
         lines.count(&buf[..row.map_or(n, |row| from + row)]);
         if row.is_some() {
             break;
