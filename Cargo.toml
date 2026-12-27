@@ -1,6 +1,6 @@
 [package]
 name = "compara"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.90"
 description = "Compare two tables (CSV, NDJSON, Parquet) on a composite key: counts, per-column statistics and a self-contained HTML report."

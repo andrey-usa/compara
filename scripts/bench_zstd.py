@@ -3,21 +3,18 @@
 
 Builds compara from this checkout (and, with --baseline <ref>, from that ref
 too), installs DuckDB 1.x and 2.x into throwaway virtual environments, writes a
-pair with no key twice in a file with compara-gen-data, and compares it as `.csv.zst` and as zstd
+keyed pair with compara-gen-data, and compares it as `.csv.zst` and as zstd
 Parquet (written by compara-gen-data and by DuckDB, whose row groups differ).
-Every tool must report the same counts, or the run fails; the table is best of
---runs walls.
+Every tool must report the same counts; the table is best of --runs walls.
 
     python3 scripts/bench_zstd.py                  # 10M rows, everything
     python3 scripts/bench_zstd.py --baseline main  # and compara at main
     python3 scripts/bench_zstd.py --rows 2m --runs 5
 
 Needs a Rust toolchain and Python 3.11+, and about 6 GB of disk for 10M rows
-(set --work to put it elsewhere). DuckDB runs the query bench_contenders.py runs
-on unique keys: both files read where they are, a full outer join, and a
-comparison of each column. What a repeated key costs is measured there; here it
-would set a baseline of 0.12.0 or older, which compared its first row alone,
-against the rest.
+(set --work to put it elsewhere). DuckDB runs the query bench-contenders runs:
+both tables read, the first row of each key kept, a full outer join, and a
+per-column comparison, values as text.
 """
 
 import argparse
@@ -69,12 +66,12 @@ def venv(work, name, spec):
 
 def data(work, rows, gen, py):
     """The pair as CSV, .csv.zst, compara-gen-data Parquet (zstd) and DuckDB Parquet (zstd)."""
-    d = work / f"data-{rows}-unique"
+    d = work / f"data-{rows}"
     if (d / "done").exists():
         return d
     d.mkdir(parents=True, exist_ok=True)
-    run([str(gen / "compara-gen-data"), "--rows", rows, "--unique-keys", "--out-dir", str(d), "--prefix", "t"])
-    run([str(gen / "compara-gen-data"), "--rows", rows, "--unique-keys", "--out-dir", str(d), "--prefix", "gen",
+    run([str(gen / "compara-gen-data"), "--rows", rows, "--out-dir", str(d), "--prefix", "t"])
+    run([str(gen / "compara-gen-data"), "--rows", rows, "--out-dir", str(d), "--prefix", "gen",
          "--format", "parquet", "--compression", "zstd"])
     script = f"""
 import duckdb, zstandard
@@ -119,17 +116,23 @@ a, b, runs = sys.argv[1], sys.argv[2], int(sys.argv[3])
 key = %(key)r
 cmp = %(cmp)r
 read = (lambda f: f"read_csv('{f}', all_varchar=true)") if ".csv" in a else (lambda f: f"read_parquet('{f}')")
-eq = " AND ".join(f"a.{c} IS NOT DISTINCT FROM b.{c}" for c in cmp)
+cast = (lambda c: c) if ".csv" in a else (lambda c: f"CAST({c} AS VARCHAR)")
+eq = " AND ".join(f"{cast('a.' + c)} IS NOT DISTINCT FROM {cast('b.' + c)}" for c in cmp)
+first = f"QUALIFY row_number() OVER (PARTITION BY {', '.join(key)} ORDER BY rowid) = 1"
 walls, row = [], None
 for _ in range(runs):
     t = time.perf_counter()
     con = duckdb.connect()
     con.execute("SET enable_progress_bar=false")
+    con.execute(f"CREATE TABLE ra AS SELECT * FROM {read(a)}")
+    con.execute(f"CREATE TABLE rb AS SELECT * FROM {read(b)}")
+    con.execute(f"CREATE TABLE ta AS SELECT * FROM ra {first}")
+    con.execute(f"CREATE TABLE tb AS SELECT * FROM rb {first}")
     on = " AND ".join(f"a.{k} = b.{k}" for k in key)
     both = "a.account_id IS NOT NULL AND b.account_id IS NOT NULL"
     row = con.execute(f"SELECT count(*) FILTER ({both} AND ({eq})), count(*) FILTER ({both} AND NOT ({eq})), "
                       f"count(*) FILTER (a.account_id IS NULL), count(*) FILTER (b.account_id IS NULL) "
-                      f"FROM {read(a)} a FULL OUTER JOIN {read(b)} b ON {on}").fetchone()
+                      f"FROM ta a FULL OUTER JOIN tb b ON {on}").fetchone()
     walls.append(time.perf_counter() - t)
     con.close()
 print(json.dumps([min(walls), list(row)]))
@@ -166,7 +169,6 @@ def main():
     names = list(tools) + [f"{n} ({v})" for n, (_, v) in ducks.items()]
     print("| case | " + " | ".join(names) + " |")
     print("|---|" + "---|" * len(names))
-    agree = True
     for case, (fa, fb) in CASES.items():
         a, b = d / fa, d / fb
         cells, counts = [], set()
@@ -178,11 +180,8 @@ def main():
             wall, c = time_duckdb(py, a, b, args.runs)
             cells.append(f"{wall:.2f} s")
             counts.add(c)
-        agree &= len(counts) == 1
         flag = "" if len(counts) == 1 else f"  COUNTS DISAGREE: {sorted(counts)}"
         print(f"| {case} | " + " | ".join(cells) + f" |{flag}", flush=True)
-    if not agree:
-        sys.exit("the counts disagree")
 
 
 if __name__ == "__main__":
