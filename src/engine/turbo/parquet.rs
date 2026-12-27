@@ -659,6 +659,13 @@ impl Reader {
         })
     }
 
+    /// What the pages of column `leaf` expand to, by the footer.
+    fn expanded(&self, leaf: usize) -> u64 {
+        self.row_groups.iter().fold(0, |sum, g| {
+            sum.saturating_add(g.chunks[leaf].total_uncompressed_size.max(0) as u64)
+        })
+    }
+
     /// What reading column `leaf` takes ([`Size`]), every row group of it.
     fn size(&self, leaf: usize, most: u64) -> Size {
         let mut size = Size::default();
@@ -721,7 +728,19 @@ impl Reader {
         let mut arena: Vec<u8> = Vec::new();
         let ways = threads.clamp(1, jobs.len().max(1));
 
-        for wave in jobs.chunks(ways) {
+        let mut rest = &jobs[..];
+        while !rest.is_empty() {
+            let mut wave = &rest[..ways.min(rest.len())];
+            // One column at a time, on this thread, where a wave of them is
+            // not a thread's work: a table of 10,000 columns and 100 rows
+            // started a thread for each.
+            let work = (wave.iter()).fold(0u64, |sum, &(_, leaf)| {
+                sum.saturating_add(self.expanded(leaf))
+            });
+            if work < crate::parallel::OWN_THREAD {
+                wave = &wave[..1];
+            }
+            rest = &rest[wave.len()..];
             let mut decoded: Vec<Result<Decoded>> = Vec::with_capacity(wave.len());
             let held = (fields.capacity() as u64).saturating_mul(FIELD_BYTES);
             let before = arena.len() as u64;
@@ -779,20 +798,35 @@ impl Reader {
             let more = columns.iter().map(|c| c.arena.len()).sum();
             alloc::grow(&mut arena, more, "the decoded values of a Parquet file")?;
 
+            // The offset is the low bits of the word, so moving a column's bytes
+            // into the file's one arena is an addition -- and only the two
+            // sentinels have to be left alone.
+            let mut placed: Vec<(usize, Vec<Field>, u64)> = Vec::with_capacity(columns.len());
             for (i, (&(slot, _), column)) in wave.iter().zip(columns).enumerate() {
-                // The offset is the low bits of the word, so moving a column's
-                // bytes into the file's one arena is an addition — and only the
-                // two sentinels have to be left alone.
                 let base = if moved && i == 0 {
                     0
                 } else {
                     arena.len() as u64
                 };
                 arena.extend_from_slice(&column.arena);
-                // A limited decode stops on a page boundary, so a column can
-                // hold more rows than are wanted, and fewer only if the file
-                // itself does.
-                place(&mut fields, width, slot, &column.fields, base);
+                placed.push((slot, column.fields, base));
+            }
+            // A block of rows takes every column of the wave before the next
+            // block is begun: a column at a time over all of the rows, each
+            // cache line of them came and went once a column. One column alone
+            // is written in one go.
+            let block = match placed.len() {
+                0 | 1 => rows.max(1),
+                _ => (ROWS_AT_ONCE / size_of::<Field>() / width).max(16),
+            };
+            for (b, part) in fields.chunks_mut((block * width).max(1)).enumerate() {
+                for (slot, column, base) in &placed {
+                    // A limited decode stops on a page boundary, so a column
+                    // can hold more rows than are wanted, and fewer only if
+                    // the file itself does.
+                    let column = column.get(b * block..).unwrap_or_default();
+                    place(part, width, *slot, column, *base);
+                }
             }
         }
         // What the last column's text left of the room taken for it goes back.
@@ -802,6 +836,12 @@ impl Reader {
         Ok((fields, arena))
     }
 }
+
+/// The bytes of rows that a wave of columns is written to at a time: a share of
+/// a core's own cache. Timed on 1M rows, `turbo` at 16 threads on 4 cores: 40
+/// columns took 28% less than a column at a time over all of the rows, 10 took
+/// 17% less; from 32 KB to 1 MB the size made no difference.
+const ROWS_AT_ONCE: usize = 256 << 10;
 
 /// Writes a column's fields to `slot` of each row of `fields`, which are
 /// `width` wide, with the offset in each moved up by `base`. Out of line: the

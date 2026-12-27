@@ -819,22 +819,17 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
         opt.ignore.sort_unstable();
         let meta = &result.meta.engine_meta;
         for (side, names) in [("A", &meta.only_in_a), ("B", &meta.only_in_b)] {
-            let left: Vec<&str> = names
-                .iter()
-                .filter(|n| opt.ignore.binary_search(n).is_err())
-                .map(String::as_str)
-                .collect();
-            if left.is_empty() {
-                continue;
-            }
-            let mut list = left.iter().take(12).copied().collect::<Vec<_>>().join(", ");
-            if left.len() > 12 {
-                list.push_str(&format!(", … ({} in all)", left.len()));
-            }
-            tell!(
-                "note: {} only in {side}, not compared: {list}",
-                if left.len() == 1 { "column" } else { "columns" }
-            );
+            let left = || {
+                let left = names.iter().map(String::as_str);
+                left.filter(|n| opt.ignore.binary_search_by(|i| i.as_str().cmp(n)).is_err())
+            };
+            let what = match left().take(2).count() {
+                0 => continue,
+                1 => "column",
+                _ => "columns",
+            };
+            let list = compara::columns::first_names(left());
+            tell!("note: {what} only in {side}, not compared: {list}");
         }
     }
 
@@ -1231,8 +1226,14 @@ fn cmd_columns(argv: &[String]) -> Result<u8> {
     let source = Source::open(first, &Want::footer_only().read_with(&opt))?;
     delimiter_note(&source, &opt);
     let shape = compara::engine::shape(source.path(), &opt).map_err(|e| as_given(e, &[&source]))?;
+    // As they are for a program, which looks for one by its bytes.
+    let terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
     for name in &shape.columns {
-        say!("{name}")?;
+        if terminal {
+            say!("{}", compara::columns::escaped(name))?;
+        } else {
+            say!("{name}")?;
+        }
     }
     // To stderr so the names on stdout stay pipeable on their own.
     match shape.rows {
@@ -1387,30 +1388,35 @@ const CAP: usize = 32;
 /// characters.
 ///
 /// One row is one line: a line break or a tab inside a value is shown as its
-/// escape, or the rows after it no longer line up (`--csv` prints the value as
-/// it is). A longer cell ends in a marker rather than a silent cut: a preview
+/// escape, or the rows after it no longer line up, and so is any control
+/// character, or a terminal would act on it (`--csv` prints the value as it
+/// is). A longer cell ends in a marker rather than a silent cut: a preview
 /// that quietly shortens a value teaches the wrong thing about the data.
 fn clip(cell: &str, shown: &mut String) -> usize {
     shown.clear();
     let (mut count, mut marked) = (0, 0);
+    // Whether `c` had room.
+    let mut push = |c: char| {
+        if count == CAP {
+            shown.truncate(marked);
+            shown.push('…');
+            return false;
+        }
+        shown.push(c);
+        count += 1;
+        if count == CAP - 1 {
+            marked = shown.len();
+        }
+        true
+    };
     for c in cell.chars() {
-        let (first, then) = match c {
-            '\r' => ('\\', Some('r')),
-            '\n' => ('\\', Some('n')),
-            '\t' => ('\\', Some('t')),
-            c => (c, None),
+        let had_room = if c.is_control() {
+            c.escape_default().all(&mut push)
+        } else {
+            push(c)
         };
-        for c in std::iter::once(first).chain(then) {
-            if count == CAP {
-                shown.truncate(marked);
-                shown.push('…');
-                return CAP;
-            }
-            shown.push(c);
-            count += 1;
-            if count == CAP - 1 {
-                marked = shown.len();
-            }
+        if !had_room {
+            return CAP;
         }
     }
     count

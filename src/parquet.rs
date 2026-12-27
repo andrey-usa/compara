@@ -4730,6 +4730,63 @@ mod tests {
         );
     }
 
+    /// A footer that names a cipher, or the key it is signed with, is of an
+    /// encrypted file, and no folder with one is read.
+    #[test]
+    fn a_folder_with_an_encrypted_file_is_refused() {
+        let plain = placed(&[0], true, None);
+        for id in [8, 9] {
+            let mut out = Out { b: plain.clone() };
+            assert_eq!(out.b.pop(), Some(T_STOP));
+            // A field's head in the long form: its type, then its number.
+            out.b.push(T_BINARY);
+            out.zigzag(id);
+            out.b.extend_from_slice(&[1, b'k', T_STOP]);
+            for files in [[&plain, &out.b], [&out.b, &plain]] {
+                let parts = vec![(0, &files[0][..]), (5000, &files[1][..])];
+                let said = merge_footers(&mut Slices(parts), &["one", "two"], 0, None)
+                    .unwrap_err()
+                    .to_string();
+                assert!(said.contains("encrypted parquet files"), "{id}: {said}");
+            }
+        }
+    }
+
+    /// A file with its columns in another order than the first has a chunk for
+    /// each in every row group, or is refused: the chunks are found by place.
+    #[test]
+    fn a_row_group_short_of_a_chunk_is_refused_where_the_columns_are_reordered() {
+        let first = placed(&[0], true, None);
+        // The same length of names, so the file is as sound as it was.
+        let named = |of: &[u8], from: &[u8], to: &[u8]| {
+            let at = of.windows(from.len()).position(|w| w == from).unwrap();
+            [&of[..at], to, &of[at + from.len()..]].concat()
+        };
+        // `id` and `v`, each with the byte of its length before it.
+        let schema = |of: &[u8]| {
+            let of = named(of, b"\x02id", b"\x02??");
+            let of = named(&of, b"\x01v", b"\x02id");
+            named(&of, b"\x02??", b"\x01v")
+        };
+        let other = schema(&first);
+        let of = |two: &[u8]| {
+            let parts = vec![(0, &first[..]), (5000, two)];
+            merge_footers(&mut Slices(parts), &["one", "two"], 0, None)
+        };
+        let whole = of(&other).unwrap();
+        assert_eq!(read_footer(&whole, "whole").unwrap().names, ["id", "v"]);
+        // The list of two chunks, made one of one by leaving out the second.
+        let mut notes = Moved::default();
+        read_footer_noting(&other, "two", &mut notes).unwrap();
+        let (one, two) = (&notes.chunks[0].at, &notes.chunks[1].at);
+        let mut short = other.clone();
+        assert_eq!(short[one.start - 1], 2 << 4 | T_STRUCT);
+        short[one.start - 1] = 1 << 4 | T_STRUCT;
+        short.drain(two.clone());
+        let said = of(&short).unwrap_err().to_string();
+        assert!(said.contains("not a chunk for each column"), "{said}");
+    }
+
     /// Fixtures that differ in page compression, as one file: their bytes one
     /// after another, and a footer of every row group.
     fn joined() -> Vec<(Vec<String>, Vec<u8>)> {

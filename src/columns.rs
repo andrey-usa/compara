@@ -277,14 +277,7 @@ pub(crate) fn shown_name(name: &str, quoted: bool) -> String {
     let mut out = if quoted {
         format!("{start:?}")
     } else {
-        let mut out = String::new();
-        for c in start.chars() {
-            match c.is_control() {
-                true => out.extend(c.escape_default()),
-                false => out.push(c),
-            }
-        }
-        out
+        escaped(start)
     };
     if end < name.len() {
         out.push_str(&format!("… ({} bytes)", name.len()));
@@ -292,10 +285,23 @@ pub(crate) fn shown_name(name: &str, quoted: bool) -> String {
     out
 }
 
+/// `text` with its control characters as escapes: what a terminal is shown of
+/// a file's text.
+pub fn escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c.is_control() {
+            true => out.extend(c.escape_default()),
+            false => out.push(c),
+        }
+    }
+    out
+}
+
 /// The columns a message lists of a file's: the first twelve, [`shown_name`]
 /// each, and where there are more, how many in all. A wide file's names
 /// together are megabytes, which no message needs.
-pub(crate) fn first_names<'a>(names: impl Iterator<Item = &'a str>) -> String {
+pub fn first_names<'a>(names: impl Iterator<Item = &'a str>) -> String {
     const LISTED: usize = 12;
     let (mut list, mut count) = (String::new(), 0);
     for name in names {
