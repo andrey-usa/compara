@@ -97,22 +97,26 @@ fn spilled_runs_match_the_in_memory_sort() {
     assert_eq!(spilled, in_memory, "spilling changed the answer");
 }
 
-/// The row the answer depends on is neither the smallest nor the largest by
-/// value, so a sort that is not stable, or a merge that does not break ties by
-/// run, picks one of the other two.
+/// Key 1 shows the first row of A that is left once its row equal to B's is
+/// paired off: `second`. By value it lies between the other two, so a sort that
+/// is not stable, or a merge that does not break ties by run, shows another.
 #[test]
-fn first_occurrence_survives_a_spill() {
+fn file_order_within_a_key_survives_a_spill() {
     let f = Fixture::new(
         "k,v\n3,c\n1,first\n2,b\n1,second\n1,third\n",
         "k,v\n1,first\n2,b\n3,c\n",
     );
     let result = with_tiny_batches(|| compare_with(&f.a, &f.b, &["k"], Engine::SortMerge));
-    assert_eq!(
-        result.counts.changed, 0,
-        "the first row for key 1 is unchanged"
+    let counts = &result.counts;
+    assert_eq!((counts.changed, counts.changed_dup_keys), (1, 1));
+    assert_eq!((counts.a_dup_keys, counts.a_dup_rows), (1, 3));
+    let changed = serde_json::json!(result.changed).to_string();
+    assert!(
+        changed.contains("second") && !changed.contains("third"),
+        "{changed}"
     );
-    assert_eq!(result.counts.a_dup_keys, 1);
-    assert_eq!(result.counts.a_dup_rows, 3);
+    let reference = compare_with(&f.a, &f.b, &["k"], Engine::Native);
+    assert_eq!(payload(&result), payload(&reference));
 }
 
 /// Quotes, commas, newlines and absent fields all have to survive the round trip

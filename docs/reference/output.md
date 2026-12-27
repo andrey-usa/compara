@@ -5,7 +5,7 @@
 <!-- run -->
 ```console
 $ compara compare examples/orders_2026-08.csv examples/orders_2026-09.csv -k order_id,line_no -i updated_at
-A 800 rows | B 799 rows | matched 787 (changed 102) | added 10 | removed 12 | duplicate keys A 1, B 1 | engine turbo, 0.001s
+A 800 rows | B 799 rows | matched 787 (changed 104, 2 of them repeated keys) | added 10 | removed 12 | duplicate keys A 1, B 1 | engine turbo, 0.001s
 note: column only in B, not compared: carrier
 ```
 
@@ -13,10 +13,10 @@ note: column only in B, not compared: carrier
 |---|---|
 | `A 800 rows`, `B 799 rows` | How many rows the first and the second file have |
 | `matched 787` | Keys that are in both files |
-| `(changed 102)` | Of these, the rows with a difference |
+| `(changed 104, 2 of them repeated keys)` | Of these, the ones with a difference, and how many of them a file has more than once |
 | `added 10` | Keys only in `B` |
 | `removed 12` | Keys only in `A` |
-| `duplicate keys A 1, B 1` | Keys that appear more than once in a file. [Only their first row is compared](../guides/choose-the-key.md#check-that-its-unique) |
+| `duplicate keys A 1, B 1` | Keys that appear more than once in a file. [Their rows are compared as a group](../guides/choose-the-key.md#what-a-repeated-key-does) |
 | `engine turbo, 0.011s` | [How](../concepts/engines.md) it was compared, and how long that took |
 
 ## Exit codes

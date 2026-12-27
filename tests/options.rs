@@ -336,6 +336,10 @@ fn a_key_matches_where_the_options_leave_one_value() {
         };
         let (in_a, in_b) = (count(&left), count(&right));
         let matched = in_a.keys().filter(|k| in_b.contains_key(*k)).count();
+        // Every value is the same, so a key differs where one file has it
+        // more often.
+        let both = in_a.iter().filter_map(|(k, n)| Some((n, in_b.get(k)?)));
+        let changed = both.filter(|(n, m)| n != m).count();
         let repeated = |keys: &HashMap<_, usize>| keys.values().filter(|n| **n > 1).count();
         let want = (
             matched,
@@ -343,13 +347,22 @@ fn a_key_matches_where_the_options_leave_one_value() {
             in_a.len() - matched,
             repeated(&in_a),
             repeated(&in_b),
+            changed,
+            changed,
         );
         for engine in engines {
             let n = run(&pair.0, &pair.1, opt, engine).counts;
-            let got =
-                [n.matched, n.added, n.removed, n.a_dup_keys, n.b_dup_keys].map(|n| n as usize);
-            assert_eq!(got, <[usize; 5]>::from(want), "{}", said(a, b, opt, engine));
-            assert_eq!(n.changed, 0, "{}", said(a, b, opt, engine));
+            let got = [
+                n.matched,
+                n.added,
+                n.removed,
+                n.a_dup_keys,
+                n.b_dup_keys,
+                n.changed,
+                n.changed_dup_keys,
+            ];
+            let got = got.map(|n| n as usize);
+            assert_eq!(got, <[usize; 7]>::from(want), "{}", said(a, b, opt, engine));
         }
     });
     let _ = fs::remove_dir_all(&dir);

@@ -43,7 +43,7 @@ It never changes the files it compares.
 | added | Only in the second file |
 | removed | Only in the first file |
 
-The line of counts gives `matched`, which is unchanged and changed together. A row whose key was there before is a [duplicate](../guides/choose-the-key.md#check-that-its-unique), and isn't compared.
+The line of counts gives `matched`, which is unchanged and changed together. All of them count keys: rows that share one are compared [as a group](../guides/choose-the-key.md#what-a-repeated-key-does), and count once.
 
 ## Which columns are compared
 

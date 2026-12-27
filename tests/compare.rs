@@ -141,7 +141,7 @@ fn a_quoted_empty_field_is_absent() {
 }
 
 #[test]
-fn the_first_occurrence_of_a_duplicated_key_joins() {
+fn a_repeated_key_s_rows_are_all_compared() {
     let f = Fixture::new("k,v\n1,first\n1,second\n2,x\n", "k,v\n1,first\n2,y\n");
     each_engine(|engine| {
         let mut opt = options(&["k"], engine);
@@ -151,8 +151,9 @@ fn the_first_occurrence_of_a_duplicated_key_joins() {
             (1, 2),
             "{engine}"
         );
-        // Only key 2 changed: the first occurrence of key 1 matched.
-        assert_eq!(result.counts.changed, 1, "{engine}");
+        // Key 2, and key 1, whose second row is in A alone.
+        assert_eq!(result.counts.changed, 2, "{engine}");
+        assert_eq!(result.counts.changed_dup_keys, 1, "{engine}");
         assert_eq!(result.dup_a.rows.len(), 1, "{engine}");
         assert_eq!(
             result.dup_a.rows[0].last(),

@@ -130,6 +130,8 @@ runs:
             for k in ("changed", "added", "removed"):
                 out.write(f"{k}={c[k]}\n")
         f = lambda n: f"{n:,}"
+        # An older compara has no count of these.
+        repeated = c.get("changed_dup_keys", 0)
         lines = [
             f"### compara: {'identical' if identical else 'differences'}",
             "",
@@ -137,7 +139,8 @@ runs:
             "",
             "| rows A | rows B | matched | changed | added | removed | duplicate keys A / B |",
             "|---:|---:|---:|---:|---:|---:|---:|",
-            f"| {f(c['a_rows'])} | {f(c['b_rows'])} | {f(c['matched'])} | {f(c['changed'])} | "
+            f"| {f(c['a_rows'])} | {f(c['b_rows'])} | {f(c['matched'])} | {f(c['changed'])}"
+            + (f" ({f(repeated)} repeated keys)" if repeated else "") + " | "
             f"{f(c['added'])} | {f(c['removed'])} | {f(c['a_dup_keys'])} / {f(c['b_dup_keys'])} |",
         ]
         cols = [col for col in s.get("columns", []) if col.get("changed")]

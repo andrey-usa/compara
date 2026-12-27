@@ -41,17 +41,17 @@ The [examples folder](https://github.com/andrey-usa/compara/tree/main/examples) 
 
 ```console
 $ compara compare examples/orders_2026-08.csv examples/orders_2026-09.csv -k order_id,line_no -i updated_at
-A 800 rows | B 799 rows | matched 787 (changed 102) | added 10 | removed 12 | duplicate keys A 1, B 1 | engine turbo, 0.003s
+A 800 rows | B 799 rows | matched 787 (changed 104, 2 of them repeated keys) | added 10 | removed 12 | duplicate keys A 1, B 1 | engine turbo, 0.003s
 note: column only in B, not compared: carrier
 $ echo $?
 1
 ```
 
-102 rows changed, 10 are new and 12 are gone. The exit code `1` says that the tables differ. To see the changes, ask for a report and open it in your browser:
+104 rows changed, 10 are new and 12 are gone. Two of the 104 are keys that one file has more often than the other. The exit code `1` says that the tables differ. To see the changes, ask for a report and open it in your browser:
 
 ```console
 $ compara compare examples/orders_2026-08.csv examples/orders_2026-09.csv -k order_id,line_no -i updated_at -o report.html
-A 800 rows | B 799 rows | matched 787 (changed 102) | added 10 | removed 12 | duplicate keys A 1, B 1 | engine turbo, 0.002s
+A 800 rows | B 799 rows | matched 787 (changed 104, 2 of them repeated keys) | added 10 | removed 12 | duplicate keys A 1, B 1 | engine turbo, 0.002s
 Report: report.html (20 KB)
 note: column only in B, not compared: carrier
 ```
