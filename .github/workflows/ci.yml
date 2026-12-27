@@ -45,6 +45,9 @@ jobs:
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: python3 -m py_compile scripts/*.py packaging/*.py
       - run: python3 scripts/test_perf_gate.py
+      # The short notes on a release's page, which the commit that sets the
+      # version writes.
+      - run: python3 packaging/test_release_notes.py && python3 packaging/release_notes.py
 
   test:
     strategy:

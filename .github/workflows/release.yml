@@ -6,10 +6,12 @@ name: release
 #
 # Releasing: Actions -> release -> Run workflow on main with the version
 # from Cargo.toml (e.g. 0.5.0). The run checks that the version matches
-# Cargo.toml, builds every target, tags v<version> on that commit and creates
-# the release. Pushing a v* tag works too. Running it again for a version
-# whose tag exists rebuilds that tag, replaces the release's files and
-# publishes to any registry that doesn't have that version yet.
+# Cargo.toml and that packaging/release-notes.md has the short notes of that
+# version, builds every target, tags v<version> on that commit and creates
+# the release, whose page begins with those notes. Pushing a v* tag works too.
+# Running it again for a version whose tag exists rebuilds that tag, replaces
+# the release's files and publishes to any registry that doesn't have that
+# version yet; the page keeps its text, but for the line on the binaries.
 #
 # Each registry is switched on by a repository variable (Settings -> Secrets
 # and variables -> Actions -> Variables), once its trusted publisher exists:
@@ -51,6 +53,7 @@ jobs:
       ref: ${{ steps.p.outputs.ref }}
       publish: ${{ steps.p.outputs.publish }}
       prerelease: ${{ steps.p.outputs.prerelease }}
+      page: ${{ steps.p.outputs.page }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -61,6 +64,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_PUBLISH: ${{ inputs.publish }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           fail() { echo "::error title=release::$1"; exit 1; }
           if [ "$EVENT" = workflow_dispatch ]; then
@@ -79,12 +83,23 @@ jobs:
             have=$(git show "$ref:Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
             [ "v$have" = "$tag" ] || fail "$tag does not match Cargo.toml version $have at $ref; bump Cargo.toml first"
           fi
+          # A release that is there keeps its page. A new one needs its notes.
+          page=new
+          if [ -n "$tag" ]; then
+            if there=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq .id 2>&1); then
+              page=kept
+            else
+              case "$there" in *"HTTP 404"*) ;; *) fail "whether $tag has a release: $there" ;; esac
+            fi
+          fi
+          [ "$page" = kept ] || python3 packaging/release_notes.py --ref "$ref"
           case "$tag" in
             *-*) prerelease=true ;;  # v0.5.3-alpha.1, -beta.1, -rc.1: no tap/bucket updates
             *) prerelease=false ;;
           esac
           {
             echo "tag=$tag"; echo "ref=$ref"; echo "publish=$publish"; echo "prerelease=$prerelease"
+            echo "page=$page"
           } >> "$GITHUB_OUTPUT"
           echo "::notice title=release plan::${tag:-dry run} from $ref (publish=$publish, prerelease=$prerelease)"
 
@@ -199,8 +214,48 @@ jobs:
           name: dist-${{ matrix.target }}
           path: dist/
 
-  publish:
+  # The release's page: the notes `plan` checked, then the rustc of the
+  # binaries and this run. In a job of its own, so that a dry run shows the
+  # page and the job that can write runs nothing from the repository.
+  page:
     needs: [plan, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: toolchain
+          pattern: rustc-*
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          REF: ${{ needs.plan.outputs.ref }}
+          PAGE: ${{ needs.plan.outputs.page }}
+        run: |
+          mkdir page
+          run="[run $GITHUB_RUN_ID]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          old=()
+          if [ "$PAGE" = kept ]; then
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .body > old.md
+            old=(--page old.md)
+          fi
+          python3 packaging/release_notes.py --ref "$REF" --toolchain toolchain --run "$run" "${old[@]}" > page/page.md
+          {
+            echo "The page of ${TAG:-a release} ($PAGE):"; echo
+            cat page/page.md
+            [ "$PAGE" = kept ] || { echo; echo "(Then GitHub's own notes: the pull requests, and a link to every commit.)"; }
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: page
+          path: page/
+
+  publish:
+    needs: [plan, build, page]
     if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     permissions:
@@ -215,9 +270,8 @@ jobs:
           merge-multiple: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          path: toolchain
-          pattern: rustc-*
-          merge-multiple: true
+          path: page
+          name: page
       # Signed build provenance for every archive: `gh attestation verify
       # <file> -R <owner>/<repo>`. (Public repositories only on GitHub's
       # free plans.)
@@ -231,30 +285,18 @@ jobs:
           TAG: ${{ needs.plan.outputs.tag }}
           REF: ${{ needs.plan.outputs.ref }}
           PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+          PAGE: ${{ needs.plan.outputs.page }}
         run: |
           ls -la dist
-          # The notes' first line names the rustc of the binaries and this
-          # run; a rebuild replaces that line and leaves the rest.
-          run="[run $GITHUB_RUN_ID]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
-          rustcs=$(cut -d' ' -f2- toolchain/*.txt | sort -u)
-          if [ "$(echo "$rustcs" | wc -l)" = 1 ]; then
-            built="Binaries built by $rustcs in $run."
-          else
-            built="Binaries built in $run by $(cat toolchain/*.txt | paste -sd';' - | sed 's/;/; /g')."
-          fi
           if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # Creates the tag on the planned commit when it doesn't exist yet.
             case "$REF" in refs/*) target="$GITHUB_SHA" ;; *) target="$REF" ;; esac
-            flags=(--title "$TAG" --generate-notes --notes "$built" --target "$target")
+            flags=(--title "$TAG" --generate-notes --notes "$(cat page/page.md)" --target "$target")
             [ "$PRERELEASE" = true ] && flags+=(--prerelease)
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" "${flags[@]}"
-          else
-            gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq .body > notes.md
-            { echo "$built"; echo
-              awk 'drop && /^$/ { drop = 0; next } { drop = 0 } /^Binaries built / { drop = 1; next } { print }' notes.md
-            } > notes-new.md
-            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file notes-new.md
-          fi
+          elif [ "$PAGE" = kept ]; then
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file page/page.md
+          fi   # else an earlier attempt of this run made it, with this page
           gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/*
           echo "::notice title=release::$TAG published with $(ls dist | wc -l) files: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
 
