@@ -290,10 +290,17 @@ impl<'a> Thrift<'a> {
     #[inline(always)]
     fn field(&mut self, id: &mut i16, last: &mut i16) -> Result<u8> {
         let h = self.byte()?;
-        if h == 0 {
+        let ty = h & 0x0F;
+        if ty == T_STOP {
+            // Only a byte of 0 ends a struct. With a field number beside it,
+            // it is a field of no type, and what follows would be read as the
+            // outer struct's: a footer with one damaged byte was read here,
+            // in a directory, and refused as a file alone.
+            if h != 0 {
+                return fail("a field of no type in the parquet metadata", self.path);
+            }
             return Ok(T_STOP);
         }
-        let ty = h & 0x0F;
         let delta = (h & 0xF0) >> 4;
         *id = if delta == 0 {
             self.zigzag()? as i16

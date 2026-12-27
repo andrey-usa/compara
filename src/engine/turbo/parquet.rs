@@ -2950,6 +2950,45 @@ mod tests {
         }
     }
 
+    /// A file whose footer this reader refuses alone is refused as the first
+    /// or a later one of a directory too, whose footers are joined by a reader
+    /// of their own: every byte of one changed to each byte that ends a struct, has no
+    /// type or starts a field, a string or a list.
+    #[test]
+    fn a_footer_refused_alone_is_refused_in_a_directory() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/formats/a_dict_snappy.parquet"
+        );
+        let mut file = std::fs::read(path).unwrap();
+        let sound = file.clone();
+        let end = file.len() - 8;
+        let long = u32::from_le_bytes(file[end..end + 4].try_into().unwrap()) as usize;
+        let (from, mut refused) = (end - long, 0);
+        let sound = &sound[from..end];
+        let mut read = Vec::new();
+        for at in from..end {
+            let was = file[at];
+            for is in [0x00, 0x10, 0x15, 0x18, 0x19, 0x20, 0xF0] {
+                file[at] = is;
+                if let Err(e) = read_metadata(&file, from..end) {
+                    refused += 1;
+                    let (one, two) = (&file[from..end], sound);
+                    for parts in [[(0, two), (0, one)], [(0, one), (0, two)]] {
+                        let joined = crate::parquet::merge_footers(&parts, &["one", "two"])
+                            .and_then(|footer| read_metadata(&footer, 0..footer.len()));
+                        if joined.is_ok() {
+                            read.push(format!("byte {} is {is:#x}: {e}", at - from));
+                        }
+                    }
+                }
+            }
+            file[at] = was;
+        }
+        assert!(read.is_empty(), "{} read: {read:#?}", read.len());
+        assert!(refused > long, "{refused} of {long} bytes");
+    }
+
     /// Files that mean different things by the types they share, or store a
     /// column in other types, joined: each value reads as it does in its own
     /// file, no column of two kinds has one for the columnar path, and what
