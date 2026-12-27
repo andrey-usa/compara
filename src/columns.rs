@@ -19,15 +19,29 @@ pub struct Resolved {
     pub only_in_b: Vec<String>,
 }
 
+/// What a list of `names` holds.
+pub(crate) fn names_listed(names: &[String]) -> u64 {
+    let of = |name: &String| (size_of::<String>() + crate::alloc::block(name.len()).max(32)) as u64;
+    names.iter().map(of).sum()
+}
+
+/// What a CSV reader holds of the header `names`: two records of it, the text
+/// and the cells' ends, each in a buffer doubled to.
+pub(crate) fn names_read(names: &[String]) -> u64 {
+    let text = names.iter().map(|name| name.len() as u64).sum::<u64>();
+    let ends = (names.len() as u64).next_power_of_two() * 8;
+    2 * (text.next_power_of_two() + ends)
+}
+
 impl Resolved {
-    /// Turns the resolution into the contract's [`EngineMeta`]. The names are
-    /// copied with a check: a header's field can be megabytes long.
-    pub fn meta(&self, key: &[String], a_cols: usize, b_cols: usize) -> Result<EngineMeta> {
+    /// Turns the resolution into the contract's [`EngineMeta`], which takes
+    /// its names: a header's field can be megabytes long.
+    pub fn meta(self, key: &[String], a_cols: usize, b_cols: usize) -> Result<EngineMeta> {
         Ok(EngineMeta {
-            key: key.to_vec(),
-            compared: crate::alloc::names(&self.compared)?,
-            only_in_a: crate::alloc::names(&self.only_in_a)?,
-            only_in_b: crate::alloc::names(&self.only_in_b)?,
+            key: crate::alloc::names(key)?,
+            compared: self.compared,
+            only_in_a: self.only_in_a,
+            only_in_b: self.only_in_b,
             a_cols,
             b_cols,
             a_uneven: Uneven::default(),

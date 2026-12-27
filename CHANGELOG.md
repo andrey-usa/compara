@@ -52,6 +52,9 @@ All notable changes to this project are documented here. The format follows
   prefix it has no room for is refused before most of them are fetched.
 - `turbo`, which also compares a Parquet file with a CSV one, writes a Parquet file's
   columns into its rows a block of rows at a time.
+- A column's name is held fewer times, and an export's header is written from the names
+  where they are. Files of thousands of columns or of long names take less memory, and
+  a smaller budget (`--memory`) answers for them.
 - Two Parquet files start no more threads than their columns are work for. `auto` at
   `--threads 1` started one for every compared column and `turbo` one for every
   column of both files, which for a table of thousands of columns was most of the run.
@@ -259,6 +262,10 @@ All notable changes to this project are documented here. The format follows
   refused by the column's name. Each value was written out with as many zeros
   as the scale says: a file of four rows ended the run on a signal, or kept it
   busy for minutes.
+- A stated budget (`--memory`) is held where the columns' names are most of what a run
+  holds: JSON files of many long names, an export of thousands of Parquet columns, and
+  `sortmerge` on tens of thousands of columns. They could hold more than the budget
+  they answered under.
 - `auto` and `turbo` name a budget that answers for two Parquet files whose text is
   stored as what it does not share with the value before it, in pages of up to 4 MB.
   A budget of a few megabytes was refused with one that was refused again, for the

@@ -85,7 +85,7 @@ use crate::options::{Engine, Options};
 use crate::parallel;
 use crate::phases::Phases;
 use crate::rowstore::Packed;
-use crate::sections::{ExportDir, changed_headers, csv_record, packed_result, row_headers};
+use crate::sections::{ExportDir, ExportHeader, csv_record, packed_result};
 
 /// Below this there is nothing to divide: finding the chunk boundaries would
 /// cost more than the parsing it splits.
@@ -5393,9 +5393,9 @@ fn join_tail(
         // The added and removed rows are every row, in key order: their
         // export files are written from the lists.
         let dir = ExportDir::of(opt)?;
-        let cols = row_headers(&opt.key, compared)?;
+        let header = ExportHeader::row(&opt.key, compared);
         for (name, list) in [("added.csv", &added_rows), ("removed.csv", &removed_rows)] {
-            export_list(&dir, name, &cols, list, threads)?;
+            export_list(&dir, name, header, list, threads)?;
         }
     }
     removed_rows.set_total(removed.total);
@@ -5653,8 +5653,8 @@ fn export_changed(
     room: Option<&std::sync::Arc<ReportRoom>>,
 ) -> Result<RowList> {
     let dir = ExportDir::of(opt)?;
-    let both = changed_headers(&opt.key, sides.compared)?;
-    let mut out = ExportFile::open(&dir, "changed.csv", &both)?;
+    let header = ExportHeader::changed(&opt.key, sides.compared);
+    let mut out = ExportFile::open(&dir, "changed.csv", header)?;
     let (key_size, nc) = (ctx.key_size, ctx.nc);
 
     // The keys, in pick order: one buffer, and per key column where the
@@ -5789,13 +5789,13 @@ const FETCH_ROWS: usize = 64;
 fn export_list(
     dir: &ExportDir,
     name: &str,
-    header: &[String],
+    header: ExportHeader<'_>,
     list: &RowList,
     threads: usize,
 ) -> Result<()> {
     let mut out = ExportFile::open(dir, name, header)?;
     // A comma or a line feed for each cell beside its text.
-    let text = |r: usize| list.text(r).len() + header.len();
+    let text = |r: usize| list.text(r).len() + header.width();
     let part = |run: Range<usize>| -> Result<Vec<u8>> {
         let mut rows = Vec::new();
         // What `csv_record` asks past a row's last byte, too, and for a row
@@ -5804,7 +5804,7 @@ fn export_list(
         let mut bytes = run.clone().map(text).sum::<usize>() + 2;
         if run.len() == 1 {
             let quotes = list.text(run.start).bytes().filter(|&b| b == b'"');
-            bytes += quotes.count() + 2 * header.len();
+            bytes += quotes.count() + 2 * header.width();
         }
         alloc::room(&mut rows, bytes, "exported rows")?;
         let mut few = alloc::sized(run.len().min(FETCH_ROWS), "exported rows")?;
@@ -5840,7 +5840,7 @@ struct ExportFile {
 }
 
 impl ExportFile {
-    fn open(dir: &ExportDir, name: &str, header: &[String]) -> Result<Self> {
+    fn open(dir: &ExportDir, name: &str, header: ExportHeader<'_>) -> Result<Self> {
         let path = dir.path(name);
         let out = dir
             .file(name, header)?
@@ -6661,6 +6661,14 @@ fn read_ahead(a: &Side, rows: usize, threads: usize, stop: &AtomicBool) {
     });
 }
 
+/// The columns read of each file: the key's, then the compared ones.
+fn wanted_of<'n>(opt: &'n Options, resolved: &'n Resolved) -> Result<Vec<&'n String>> {
+    let width = opt.key.len() + resolved.compared.len();
+    let mut wanted = alloc::sized(width, alloc::COLUMN_NAMES)?;
+    wanted.extend(opt.key.iter().chain(&resolved.compared));
+    Ok(wanted)
+}
+
 /// The fused compare: B's index is built first on the full thread budget, then
 /// A's sweep joins each row as it finds it.
 #[allow(clippy::too_many_arguments)]
@@ -6669,11 +6677,10 @@ fn compare_fused(
     b_input: Input,
     paths: [&Path; 2],
     opt: &Options,
-    resolved: &Resolved,
+    resolved: Resolved,
     key_size: usize,
     a_cols: usize,
     b_cols: usize,
-    wanted: &[&String],
     total: usize,
     release: bool,
     want_packed: bool,
@@ -6681,6 +6688,7 @@ fn compare_fused(
     dup_room: Option<Arc<DupRoom>>,
     names: u64,
 ) -> Result<EngineResult> {
+    let wanted = wanted_of(opt, &resolved)?;
     let nc = resolved.compared.len();
     let exporting = opt.export_dir.is_some();
 
@@ -6691,8 +6699,8 @@ fn compare_fused(
         Input::Parquet { .. } => b',',
     };
     let json_text = a_input.is_json() != b_input.is_json();
-    let mut b = b_input.project(wanted, key_size, plan.lanes, plan.rooms[1].as_ref())?;
-    let mut a = a_input.project(wanted, key_size, plan.lanes, plan.rooms[0].as_ref())?;
+    let mut b = b_input.project(&wanted, key_size, plan.lanes, plan.rooms[1].as_ref())?;
+    let mut a = a_input.project(&wanted, key_size, plan.lanes, plan.rooms[0].as_ref())?;
     b.slab.set_json_text(json_text);
     a.slab.set_json_text(json_text);
     (a.dups, b.dups) = (dup_room.clone(), dup_room);
@@ -7866,12 +7874,12 @@ fn text_rows_likely(input: &Input, rows: u64, windows: usize, size: usize) -> u6
 ///
 /// A name is held in its file's header and in the lists made of it, and what
 /// is looked up by it takes a word or more a column. Measured under one arena
-/// on pairs of one row, of 5,000 to 40,000 columns and names of 6 to 10,000
-/// bytes, CSV and newline-delimited JSON, at 1, 4 and 16 threads: a column of
-/// one file took two copies of its name and 104 B, and one compared four
-/// copies more and 98 B, or 145 B with a report. A Parquet file's footer keeps
-/// about 100 B more a column until its pages are read. `sortmerge`'s count (its own
-/// `names_held`) is of its readers, and comes to half of this.
+/// on pairs of one row, of 5,000 to 40,000 columns and names of 6 to 3,000
+/// bytes, at 1 and 4 threads, with nothing written, a report and an export: a
+/// column of both files took 3.8 to 4.3 copies of its name in CSV and Parquet
+/// and up to 5.0 in newline-delimited JSON, whose parser looks its columns up
+/// by name, and 230 to 440 B more. Counted are two copies for each file and one
+/// where it is compared.
 fn names_held(inputs: [&Input; 2], compared: &[String]) -> u64 {
     let block = |name: &String| alloc::block(name.len()).max(32) as u64;
     let each = |names: &[String], copies: u64, more: u64| {
@@ -7879,7 +7887,7 @@ fn names_held(inputs: [&Input; 2], compared: &[String]) -> u64 {
             sum.saturating_add(copies * block(name) + more)
         })
     };
-    inputs.iter().fold(each(compared, 4, 145), |sum, input| {
+    inputs.iter().fold(each(compared, 1, 145), |sum, input| {
         let more = match input {
             Input::Text { .. } => 110,
             Input::Parquet { .. } => 210,
@@ -8524,8 +8532,7 @@ pub(crate) fn compare_staged(
     let key_size = opt.key.len();
     let a_cols = a_input.header().len();
     let b_cols = b_input.header().len();
-    let mut wanted: Vec<&String> = alloc::sized(width, alloc::COLUMN_NAMES)?;
-    wanted.extend(opt.key.iter().chain(&resolved.compared));
+    let wanted = wanted_of(opt, &resolved)?;
 
     // The fused join gives each file the whole budget in turn; the ordinary
     // join reads the two at once, half each.
@@ -8565,11 +8572,10 @@ pub(crate) fn compare_staged(
             b_input,
             [a_path, b_path],
             opt,
-            &resolved,
+            resolved,
             key_size,
             a_cols,
             b_cols,
-            &wanted,
             total,
             past_memory,
             want_packed,
