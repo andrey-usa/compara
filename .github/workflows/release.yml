@@ -258,6 +258,21 @@ jobs:
           gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/*
           echo "::notice title=release::$TAG published with $(ls dist | wc -l) files: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
 
+  # The site says which release its pages describe, and the push to main built
+  # it before this run made the tag: until it is built again it says that they
+  # are ahead of the release before. A tag made with this token starts no
+  # workflow, a dispatch does.
+  site:
+    needs: [plan, publish]
+    if: needs.plan.outputs.publish == 'true' && needs.plan.outputs.prerelease != 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - run: gh workflow run pages.yml -R "$GITHUB_REPOSITORY" --ref main
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   # The container image, from the Linux binaries above: ghcr.io/<repo> for
   # linux/amd64 and linux/arm64, tagged with the version, major.minor and
   # `latest` (a prerelease gets only its version), with build provenance and
