@@ -22,8 +22,9 @@ inference, compression and row groups), each written in a child process
 before any timing; the page says what each file holds. The pairs the
 generator writes by default repeat 0.01% of a file's keys, rows otherwise the
 same, and stay as rows of their own (CSV, and compara-gen-data's Parquet):
-there a key that appears twice in one file is compared by its first row, as
-compara does, and each other tool has to be told so, which costs it time.
+there the rows of a key are compared as a group, as compara does: the key is
+unchanged if its rows are the same on both sides, in any order, each as often.
+Each other tool has to be told so, which costs it time.
 
 Each contender gets compara's semantics: values compared as text in CSV and
 by value (in the file's types) in Parquet, and an empty field equal only to
@@ -48,10 +49,12 @@ inside the process from the first read to the counts, so the interpreter's
 start and the import are not charged to them. On unique keys DuckDB reads
 each file where it is (read_csv with all_varchar, or read_parquet) into a
 FULL OUTER JOIN, and Polars scans both into a full join (its lazy API, which
-its streaming engine did not beat). On repeated keys DuckDB loads each CSV
-into a table once for a row order and keeps each key's first row by rowid
-(by file_row_number on Parquet, read where it is), and Polars adds
-unique(keep="first"). compara's time is the whole process.
+its streaming engine did not beat). On repeated keys both find the keys that
+either file has twice, count those keys' rows by all their values and join the
+counts, and join the rest as unique keys are joined. Of the ways that give the
+right counts it was the fastest in each: on five million rows Polars took 4.0 s
+so and DuckDB 5.5 s, where keeping each key's first row alone, which compares
+less, took 9.6 s and 6.8 s (local, CSV). compara's time is the whole process.
 --qsv adds qsv (dathere/qsv, its release binary) on the CSV inputs only: `qsv diff`
 reads CSV alone, and has no way to leave a column out, so the ignored column is
 cut from both files first with `qsv select`, outside the timing (the page says
@@ -59,8 +62,9 @@ so). Only the `qsv diff` process is timed, writing its diff to a file as compara
 does not; its counts are read back from that output afterwards (qsv diff lists
 the rows that differ, so unchanged is the left file's rows, from `qsv count`,
 less the changed and removed). qsv requires unique keys, so on the pairs that
-repeat a few the same untimed step keeps each key's first row with
-`qsv extdedup --select`.
+repeat a few the untimed step also adds a column that numbers a key's rows in
+the order of their values, and it is part of qsv's key: a key's rows are the
+same on both sides if the first equals the first, and so on.
 --clickhouse adds clickhouse-local (ClickHouse's official release binary) on
 the unique-key pairs, timed as a whole process: the `file` table function on
 both inputs where they are (CSV as String columns), a FULL OUTER JOIN with
@@ -106,35 +110,43 @@ con = duckdb.connect()
 # Its progress bar, drawn for a query that runs a few seconds, goes to stdout
 # and ran into the result line the harness reads.
 con.execute("SET enable_progress_bar = false")
-if keys == "unique":
-    # No key twice in a file: each file is read where it is and joined as it is.
-    src = {s: (f"read_csv('{p}', all_varchar = true)" if fmt == "csv" else f"read_parquet('{p}')")
-           for s, p in (("a", a), ("b", b))}
-    first = ""
-else:
-    if fmt == "csv":
-        # A CSV row has no number in DuckDB until it is in a table: load each
-        # file once, then take each key's first row by rowid, which is file order.
-        for t, p in (("ra", a), ("rb", b)):
-            con.execute(f"CREATE TABLE {t} AS SELECT * FROM read_csv('{p}', all_varchar = true)")
-        src, order = {"a": "ra", "b": "rb"}, "rowid"
-    else:
-        # Parquet is read where it is, each row numbered from the file.
-        src = {s: f"read_parquet('{p}', file_row_number = true)" for s, p in (("a", a), ("b", b))}
-        order = "file_row_number"
-    first = f"QUALIFY row_number() OVER (PARTITION BY {', '.join(key)} ORDER BY {order}) = 1"
+# Each file is read where it is.
+src = {s: (f"read_csv('{p}', all_varchar = true)" if fmt == "csv" else f"read_parquet('{p}')")
+       for s, p in (("a", a), ("b", b))}
 cols = [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM {src['a']}").fetchall()]
-cmp = [c for c in cols if c not in key and c != ignore and c != "file_row_number"]
+cmp = [c for c in cols if c not in key and c != ignore]
 eq = " AND ".join(f"ta.{c} IS NOT DISTINCT FROM tb.{c}" for c in cmp)
 on = " AND ".join(f"ta.{k} = tb.{k}" for k in key)
-row = con.execute(f'''
-  WITH ta AS (SELECT * FROM {src['a']} {first}), tb AS (SELECT * FROM {src['b']} {first})
-  SELECT
-    count(*) FILTER (ta.{key[0]} IS NOT NULL AND tb.{key[0]} IS NOT NULL AND ({eq})),
-    count(*) FILTER (ta.{key[0]} IS NOT NULL AND tb.{key[0]} IS NOT NULL AND NOT ({eq})),
-    count(*) FILTER (ta.{key[0]} IS NULL),
-    count(*) FILTER (tb.{key[0]} IS NULL)
-  FROM ta FULL OUTER JOIN tb ON {on}''').fetchone()
+def joined(ta, tb):
+    return con.execute(f'''
+      SELECT
+        count(*) FILTER (ta.{key[0]} IS NOT NULL AND tb.{key[0]} IS NOT NULL AND ({eq})),
+        count(*) FILTER (ta.{key[0]} IS NOT NULL AND tb.{key[0]} IS NOT NULL AND NOT ({eq})),
+        count(*) FILTER (ta.{key[0]} IS NULL),
+        count(*) FILTER (tb.{key[0]} IS NULL)
+      FROM {ta} ta FULL OUTER JOIN {tb} tb ON {on}''').fetchone()
+if keys == "unique":
+    # No key twice in a file: joined as they are.
+    row = joined(src["a"], src["b"])
+else:
+    # The keys that a file has twice; their rows, each with how often it is
+    # there; and the rest, joined as unique keys are.
+    k, c = ", ".join(key), ", ".join(cmp)
+    con.execute("CREATE TEMP TABLE twice AS " + " UNION ".join(
+        f"SELECT {k} FROM {src[s]} GROUP BY {k} HAVING count(*) > 1" for s in "ab"))
+    for s in "ab":
+        con.execute(f"CREATE TEMP TABLE rows_{s} AS SELECT {k}, {c}, count(*) AS times FROM {src[s]} "
+                    f"SEMI JOIN twice USING ({k}) GROUP BY {k}, {c}")
+    once = joined(*(f"(SELECT * FROM {src[s]} ANTI JOIN twice USING ({k}))" for s in "ab"))
+    either = ", ".join(f"coalesce(ta.{x}, tb.{x})" for x in key)
+    groups = con.execute(f'''
+      WITH key AS (
+        SELECT bool_and(ta.times IS NOT DISTINCT FROM tb.times) AS same,
+               bool_or(ta.times IS NOT NULL) AS in_a, bool_or(tb.times IS NOT NULL) AS in_b
+        FROM rows_a ta FULL OUTER JOIN rows_b tb ON {on} AND {eq} GROUP BY {either})
+      SELECT count(*) FILTER (in_a AND in_b AND same), count(*) FILTER (in_a AND in_b AND NOT same),
+             count(*) FILTER (NOT in_a), count(*) FILTER (NOT in_b) FROM key''').fetchone()
+    row = [x + y for x, y in zip(once, groups)]
 wall = time.perf_counter() - t0
 print(json.dumps({"wall_s": wall, "counts": dict(zip(("unchanged", "changed", "added", "removed"), row))}))
 """
@@ -147,16 +159,28 @@ t0 = time.perf_counter()
 scan = (lambda p: pl.scan_csv(p, infer_schema=False)) if fmt == "csv" else pl.scan_parquet
 la, lb = scan(a), scan(b)
 cmp = [c for c in la.collect_schema().names() if c not in key and c != ignore]
-if keys != "unique":
-    # A key twice in a file is compared by its first row.
-    la = la.unique(subset=key, keep="first")
-    lb = lb.unique(subset=key, keep="first")
-j = la.join(lb, on=key, how="full", suffix="_b", coalesce=False)
-in_a, in_b = pl.col(key[0]).is_not_null(), pl.col(key[0] + "_b").is_not_null()
-diff = pl.any_horizontal([pl.col(c).ne_missing(pl.col(c + "_b")) for c in cmp])
-r = j.select(
-    unchanged=(in_a & in_b & ~diff).sum(), changed=(in_a & in_b & diff).sum(),
-    added=(~in_a).sum(), removed=(~in_b).sum()).collect().row(0, named=True)
+def counted(t, in_a, in_b, same):
+    return t.select(unchanged=(in_a & in_b & same).sum(), changed=(in_a & in_b & ~same).sum(),
+                    added=(~in_a).sum(), removed=(~in_b).sum())
+def joined(la, lb):
+    diff = pl.any_horizontal([pl.col(c).ne_missing(pl.col(c + "_b")) for c in cmp])
+    return counted(la.join(lb, on=key, how="full", suffix="_b", coalesce=False),
+                   pl.col(key[0]).is_not_null(), pl.col(key[0] + "_b").is_not_null(), ~diff)
+if keys == "unique":
+    r = joined(la, lb).collect().row(0, named=True)
+else:
+    # The keys that a file has twice; their rows, each with how often it is
+    # there; and the rest, joined as unique keys are.
+    twice = pl.concat(pl.collect_all([t.group_by(key).len().filter(pl.col("len") > 1).select(key)
+                                      for t in (la, lb)])).unique().lazy()
+    ra, rb = (t.join(twice, on=key, how="semi").group_by(key + cmp).len("times") for t in (la, lb))
+    times, times_b = pl.col("times"), pl.col("times_b")
+    groups = (ra.join(rb, on=key + cmp, how="full", suffix="_b", coalesce=True, nulls_equal=True)
+              .group_by(key).agg(same=times.eq_missing(times_b).all(), in_a=times.is_not_null().any(),
+                                 in_b=times_b.is_not_null().any()))
+    once = joined(*(t.join(twice, on=key, how="anti") for t in (la, lb)))
+    once, groups = pl.collect_all([once, counted(groups, pl.col("in_a"), pl.col("in_b"), pl.col("same"))])
+    r = {k: v + groups[k][0] for k, v in once.row(0, named=True).items()}
 wall = time.perf_counter() - t0
 print(json.dumps({"wall_s": wall, "counts": {k: int(v) for k, v in r.items()}}))
 """
@@ -177,6 +201,26 @@ import duckdb
 duckdb.sql(f"COPY (SELECT * FROM read_csv('{sys.argv[1]}')) TO '{sys.argv[2]}' (FORMAT parquet)")
 """,
 }
+
+# A CSV for qsv diff, which wants each key once: without the ignored column, and
+# with a column that numbers the rows of a key in the order of their values (1 on
+# a key that is there once). The rows stay in the file's order. Prints how many
+# keys the file has.
+NUMBER_ROWS = r"""
+import sys
+import duckdb
+src, dst, key, ignore, nth = sys.argv[1:]
+con = duckdb.connect()
+con.execute("SET enable_progress_bar = false")
+con.execute(f"CREATE TABLE t AS SELECT * EXCLUDE ({ignore}) FROM read_csv('{src}', all_varchar = true)")
+cols = ", ".join(r[0] for r in con.execute("DESCRIBE t").fetchall())
+con.execute(f"CREATE TABLE n AS SELECT t.rowid AS at, row_number() OVER (PARTITION BY {key} ORDER BY {cols}) AS nth FROM t "
+            f"SEMI JOIN (SELECT {key} FROM t GROUP BY {key} HAVING count(*) > 1) USING ({key})")
+con.execute(f"COPY (SELECT t.*, coalesce(n.nth, 1) AS {nth} FROM t LEFT JOIN n ON n.at = t.rowid ORDER BY t.rowid) "
+            f"TO '{dst}' (FORMAT csv, HEADER)")
+print(con.execute(f"SELECT count(*) FROM (SELECT DISTINCT {key} FROM t)").fetchone()[0])
+"""
+NTH = "nth_of_key"
 
 # What a Parquet file holds, for the page: its row groups, compression and column types.
 DESCRIBE_PARQUET = r"""
@@ -348,56 +392,57 @@ def compara_cmd(binary, a, b, out_json):
 QSV_DIFF_OPTS = []
 
 
-def qsv_diff_cmd(binary, a, b):
+def qsv_diff_cmd(binary, a, b, keys):
     """qsv diff on two files whose ignored column is already gone. Its options,
     from `qsv diff --help`: -k names the key columns (the same in both files),
     -j defaults to every CPU, and the diff goes to stdout (run_one's file)."""
-    return [binary, "diff", "-k", ",".join(KEY), *QSV_DIFF_OPTS, a, b]
+    key = KEY if keys == "unique" else KEY + [NTH]
+    return [binary, "diff", "-k", ",".join(key), *QSV_DIFF_OPTS, a, b]
 
 
-def qsv_prepare(binary, a, b, work, dedup):
+def qsv_prepare(binary, a, b, work, keys):
     """Not timed. qsv diff has no option to skip a column, so each file goes through
     `qsv select '!IGNORE'`. It also says its keys MUST be unique: on a pair that repeats
-    keys (dedup), `qsv extdedup --select KEY` then keeps a key's first row, as compara
-    compares it. Returns the two new paths, their row counts and the seconds spent."""
+    keys, NUMBER_ROWS cuts the column and numbers a key's rows, for the number to be
+    part of the key. Returns the two new paths, how many keys each has and the seconds
+    spent."""
     t0 = time.perf_counter()
-    outs = []
+    outs, held = [], []
     for src in (a, b):
-        base = os.path.join(work, "qsv_" + os.path.basename(src))
-        # qsv reads a file's format from its extension, so the cut keeps `.csv`.
-        cut = os.path.join(work, "qsvcut_" + os.path.basename(src))
-        subprocess.run([binary, "select", f"!{IGNORE}", "-o", cut if dedup else base, src], check=True)
-        if dedup:
-            subprocess.run([binary, "extdedup", "--select", ",".join(KEY), cut, base], check=True)
-            os.remove(cut)
-        outs.append(base)
-    rows = [int(subprocess.run([binary, "count", p], check=True, capture_output=True, text=True).stdout)
-            for p in outs]
-    return outs[0], outs[1], rows, time.perf_counter() - t0
+        out = os.path.join(work, "qsv_" + os.path.basename(src))
+        if keys == "unique":
+            subprocess.run([binary, "select", f"!{IGNORE}", "-o", out, src], check=True)
+            count = [binary, "count", out]
+        else:
+            count = [sys.executable, "-c", NUMBER_ROWS, src, out, ",".join(KEY), IGNORE, NTH]
+        held.append(int(subprocess.run(count, check=True, stdout=subprocess.PIPE, text=True).stdout))
+        outs.append(out)
+    return outs[0], outs[1], held, time.perf_counter() - t0
 
 
-def qsv_counts(out_path, rows_a, rows_b):
+def qsv_counts(out_path, keys_a, keys_b):
     """Counts from qsv diff's output: a header `diffresult,<columns>`, then `-` (left)
     and `+` (right) rows. A key with both is changed, only `-` removed, only `+`
-    added; unchanged is what is left of the left file's rows."""
+    added; unchanged is what is left of the left file's keys. Where a key's rows are
+    numbered, a file has the key if it has its first row: that one is in the output
+    with the file's sign, or, equal on both sides, not at all."""
     import csv
     seen = {}
     with open(out_path, newline="") as f:
         rd = csv.reader(f)
-        head = next(rd, None)
-        if head is None:
-            kx = None
-        else:
-            kx = [head.index(k) for k in KEY]
+        head = next(rd, [])
+        kx = [head.index(k) for k in KEY] if head else []
+        nth = head.index(NTH) if NTH in head else None
         for row in rd:
             k = tuple(row[i] for i in kx)
-            seen[k] = seen.get(k, 0) | (1 if row[0] == "-" else 2)
-    changed = sum(1 for v in seen.values() if v == 3)
+            first = nth is None or row[nth] == "1"
+            seen[k] = seen.get(k, 0) | ((1 if row[0] == "-" else 2) if first else 0)
     removed = sum(1 for v in seen.values() if v == 1)
     added = sum(1 for v in seen.values() if v == 2)
-    unchanged = rows_a - changed - removed
-    if unchanged + changed + added != rows_b:
-        sys.exit(f"qsv: {unchanged}+{changed}+{added} rows do not add up to the right file's {rows_b}: "
+    changed = len(seen) - removed - added
+    unchanged = keys_a - changed - removed
+    if unchanged + changed + added != keys_b:
+        sys.exit(f"qsv: {unchanged}+{changed}+{added} keys do not add up to the right file's {keys_b}: "
                  "a key twice in a file?")
     return {"unchanged": unchanged, "changed": changed, "added": added, "removed": removed}
 
@@ -408,7 +453,7 @@ def contender(name, binary, pair, work, memory_max=None):
         out_json = os.path.join(work, "compara-counts.json")
         cmd = compara_cmd(binary, a, b, out_json)
     elif name == "qsv":
-        cmd = qsv_diff_cmd(binary, a, b)
+        cmd = qsv_diff_cmd(binary, a, b, pair["keys"])
     elif name == "clickhouse":
         cmd = [binary, "local", "--query", clickhouse_query(a, b, fmt, pair["columns"])]
     else:
@@ -464,7 +509,7 @@ def bench(args, pair):
     qsv_prep = None
     if args.qsv and fmt == "csv":
         names.append("qsv")
-        qa, qb, qrows, prep_s = qsv_prepare(args.qsv, a, b, args.work, dedup=pair["keys"] != "unique")
+        qa, qb, held, prep_s = qsv_prepare(args.qsv, a, b, args.work, pair["keys"])
         qsv_prep = {"prep_s": round(prep_s, 3)}
         cmds["qsv"] = contender("qsv", args.qsv, {**pair, "a": qa, "b": qb}, args.work, args.memory_max)
         files["qsv"] = [qa, qb]
@@ -503,7 +548,7 @@ def bench(args, pair):
                 elif n == "qsv":
                     if code != 0:
                         sys.exit(f"qsv failed on {tag} (exit {code}): {err}")
-                    counts[n] = qsv_counts(os.path.join(args.work, "run.out"), qrows[0], qrows[1])
+                    counts[n] = qsv_counts(os.path.join(args.work, "run.out"), *held)
                 elif n == "clickhouse":
                     if code != 0:
                         sys.exit(f"clickhouse failed on {tag} (exit {code}): {err}")
@@ -532,7 +577,7 @@ def bench(args, pair):
         # The headline is the first state's median; every state's is kept under "cache".
         results[n] = {**by[states[0]], "cache": by, "runs": runs[n], "counts": counts[n]}
         if n == "qsv":
-            results[n].update(qsv_prep)  # the select and count before the timing, for the record
+            results[n].update(qsv_prep)  # what was done to its files before the timing, for the record
     if qsv_prep:
         for p in (qa, qb):
             os.remove(p)
@@ -705,7 +750,9 @@ def main():
     doc = {"generated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
            "run_id": os.environ.get("GITHUB_RUN_ID"), "commit": os.environ.get("GITHUB_SHA"),
            "columns": 20, "key": KEY, "ignore": IGNORE, "runs": args.runs, "cache": args.cache.split(","),
-           "env": env(), "versions": versions(args), "inputs": []}
+           # How a key that a file has twice was compared: by all its rows. Runs before this
+           # said so compared the first.
+           "repeated_by": "rows", "env": env(), "versions": versions(args), "inputs": []}
     formats = args.formats.split(",")
     for rows in args.rows.split(","):
         for keys in args.keys.split(","):
