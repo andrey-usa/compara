@@ -659,6 +659,13 @@ impl Reader {
         })
     }
 
+    /// What the pages of column `leaf` expand to, by the footer.
+    fn expanded(&self, leaf: usize) -> u64 {
+        self.row_groups.iter().fold(0, |sum, g| {
+            sum.saturating_add(g.chunks[leaf].total_uncompressed_size.max(0) as u64)
+        })
+    }
+
     /// What reading column `leaf` takes ([`Size`]), every row group of it.
     fn size(&self, leaf: usize, most: u64) -> Size {
         let mut size = Size::default();
@@ -721,7 +728,19 @@ impl Reader {
         let mut arena: Vec<u8> = Vec::new();
         let ways = threads.clamp(1, jobs.len().max(1));
 
-        for wave in jobs.chunks(ways) {
+        let mut rest = &jobs[..];
+        while !rest.is_empty() {
+            let mut wave = &rest[..ways.min(rest.len())];
+            // One column at a time, on this thread, where a wave of them is
+            // not a thread's work: a table of 10,000 columns and 100 rows
+            // started a thread for each.
+            let work = (wave.iter()).fold(0u64, |sum, &(_, leaf)| {
+                sum.saturating_add(self.expanded(leaf))
+            });
+            if work < crate::parallel::OWN_THREAD {
+                wave = &wave[..1];
+            }
+            rest = &rest[wave.len()..];
             let mut decoded: Vec<Result<Decoded>> = Vec::with_capacity(wave.len());
             let held = (fields.capacity() as u64).saturating_mul(FIELD_BYTES);
             let before = arena.len() as u64;

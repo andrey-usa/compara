@@ -730,6 +730,20 @@ where
     }
 }
 
+/// The work a thread is started for, in bytes a Parquet file's pages expand
+/// to: decoding fewer is done before a thread has started and ended. Measured
+/// on pairs of 40 columns, both files of a column read at once or in turn:
+/// columns of 1 KB took half the time in turn, of 60 KB 17% less, of 125 KB
+/// 10% less, of 250 KB the same and of 1 MB a fifth more.
+pub(crate) const OWN_THREAD: u64 = 128 << 10;
+
+/// How many of `threads` threads `work` ([`OWN_THREAD`]) is worth, this one
+/// among them.
+pub(crate) fn worth(threads: usize, work: u64) -> usize {
+    let most = usize::try_from(work / OWN_THREAD).unwrap_or(usize::MAX);
+    threads.min(most).max(1)
+}
+
 /// [`spawn`], for the common shape of one task per part index.
 pub fn spawn_at<'s, 'e, T, F>(scope: &'s Scope<'s, 'e>, f: &'s F, part: usize) -> Task<'s, T>
 where
@@ -767,6 +781,16 @@ impl<T> Once<T> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn no_thread_is_started_for_less_than_its_work() {
+        for (work, of_four) in [(0, 1), (1, 1), (2, 2), (3, 3), (4, 4), (9, 4)] {
+            assert_eq!(worth(4, work * OWN_THREAD), of_four, "{work}");
+        }
+        assert_eq!(worth(4, 2 * OWN_THREAD - 1), 1);
+        assert_eq!(worth(1, u64::MAX), 1);
+        assert_eq!(worth(4, u64::MAX), 4);
+    }
 
     #[test]
     fn a_thread_gives_its_place_back_once_whichever_ends_last() {

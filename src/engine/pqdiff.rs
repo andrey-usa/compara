@@ -191,6 +191,12 @@ fn value_checked(c: Look<'_>, opt: &Options, what: &str) -> Result<Val> {
     Ok(Some(text))
 }
 
+/// The rows of a file from which its keys are indexed, or looked up in the
+/// other's index, beside the other file's and not after them: with fewer it is
+/// done before a thread has started. Measured: 4,000 rows took 3% less time
+/// one file after the other, 8,000 rows 1%, and 16,000 took 5% more.
+const OWN_ROWS: usize = 1 << 13;
+
 /// What an export block's refusal names.
 const EXPORT_BLOCK: &str = "a block of an export file's rows";
 
@@ -2252,7 +2258,9 @@ fn on_lanes<T: Default + Send>(
         }
     };
     let panics = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..lanes).map(|_| parallel::spawn(scope, &work)).collect();
+        // One lane runs here rather than waiting on a thread of its own.
+        let handles: Vec<_> = (1..lanes).map(|_| parallel::spawn(scope, &work)).collect();
+        work();
         // Each is joined, whichever panicked: one left would panic the scope.
         handles.into_iter().filter_map(|h| h.join().err()).count()
     });
@@ -2798,7 +2806,15 @@ pub(crate) fn compare_staged(
         // a side to a thread is the floor `--threads 1` gets everywhere, the
         // C port's reading of it too. One lane read the four key columns of a
         // 2M pair one after another, 0.14 s against the C port's 0.04 s.
-        let lanes = threads.max(2).clamp(1, jobs.len().max(1));
+        let work = |&(from_b, j): &(bool, usize)| {
+            if from_b {
+                b_meta.expanded[b_slots[j]]
+            } else {
+                a_meta.expanded[a_slots[j]]
+            }
+        };
+        let work = jobs.iter().map(work).fold(0u64, u64::saturating_add);
+        let lanes = parallel::worth(threads.max(2).clamp(1, jobs.len().max(1)), work);
         let gathered: Vec<Vec<(usize, Result<parquet::Column>)>> = std::thread::scope(|scope| {
             // One lane runs here rather than waiting on a thread of its own.
             let rest: Vec<_> = (1..lanes)
@@ -2888,11 +2904,15 @@ pub(crate) fn compare_staged(
     // --- the join ---------------------------------------------------------
     let per_side = (threads / 2).max(1);
     let build_b = || build_index(&as_id, &b_keys, opt, per_side);
-    let (ai, bi) = std::thread::scope(|scope| {
-        let bh = parallel::spawn(scope, &build_b);
-        let a = build_index(&as_id, &a_keys, opt, per_side);
-        (a, bh.join().unwrap_or_else(|_| Err(panicked())))
-    });
+    let (ai, bi) = if b_keys.rows < OWN_ROWS {
+        (build_index(&as_id, &a_keys, opt, per_side), build_b())
+    } else {
+        std::thread::scope(|scope| {
+            let bh = parallel::spawn(scope, &build_b);
+            let a = build_index(&as_id, &a_keys, opt, per_side);
+            (a, bh.join().unwrap_or_else(|_| Err(panicked())))
+        })
+    };
     let (mut ai, mut bi) = (ai?, bi?);
     phases.mark("index build (2 ways)");
 
@@ -3026,14 +3046,21 @@ pub(crate) fn compare_staged(
     };
 
     let (a_parts, b_parts) = std::thread::scope(|scope| {
-        let ah: Vec<_> = (0..a_ways)
+        // A's first range runs here, as a lane does, and B's one of few keys.
+        let ah: Vec<_> = (1..a_ways)
             .map(|p| parallel::spawn_at(scope, &a_range, p))
             .collect();
-        let bh: Vec<_> = (0..b_ways)
-            .map(|p| parallel::spawn_at(scope, &b_range, p))
-            .collect();
+        let bh: Vec<_> = if b_ways == 1 && bi.firsts.len() < OWN_ROWS {
+            vec![parallel::Task::Done(b_range(0))]
+        } else {
+            (0..b_ways)
+                .map(|p| parallel::spawn_at(scope, &b_range, p))
+                .collect()
+        };
+        let first = parallel::Task::Done(a_range(0));
         (
-            ah.into_iter()
+            std::iter::once(first)
+                .chain(ah)
                 .map(|h| h.join().unwrap_or_else(|_| Err(panicked())))
                 .collect::<Result<Vec<_>>>(),
             bh.into_iter()
@@ -3250,7 +3277,7 @@ pub(crate) fn compare_staged(
     let read_b =
         |c: usize, ways: usize| parquet::read_column(&b_map, &b_fm, b_slots[c], &b_name, ways);
     let read_pair = |c: usize| -> Result<(Col<'_>, Col<'_>)> {
-        let (a, b) = if per < 2 {
+        let (a, b) = if per < 2 || b_meta.expanded[b_slots[c]] < parallel::OWN_THREAD {
             (read_a(c, 1), read_b(c, 1))
         } else {
             let b_side = || read_b(c, per / 2);
@@ -3395,6 +3422,9 @@ pub(crate) fn compare_staged(
             Ok(out)
         }
     };
+    // No more lanes than there is a thread's work for.
+    let work = (order.iter()).fold(0u64, |sum, (work, _)| sum.saturating_add(work.0));
+    let lanes = parallel::worth(lanes, work);
     // The lanes take the columns in `order`.
     let mut cols: Vec<ColOut> = on_lanes(nc, lanes, |at| order[at].1, column)?;
     let mut any = any.into_inner().unwrap_or_else(|e| e.into_inner());
