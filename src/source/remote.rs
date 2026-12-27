@@ -403,17 +403,31 @@ struct Part {
     name: String,
     reader: Reader,
     size: u64,
-    tail: Vec<u8>,
+    /// How many of its last bytes came with its size.
+    end: u64,
+    /// The last eight of them: a Parquet file's length of footer and mark.
+    last: [u8; 8],
     etag: Option<String>,
+    /// Where it begins in the joined file.
+    base: u64,
 }
 
 impl Part {
-    /// `range` of it, for a local file it starts at `shift` in.
-    fn job(&self, range: Range<u64>, shift: u64) -> Job<'_> {
+    fn is_parquet(&self) -> bool {
+        self.size >= 12 && self.last.ends_with(b"PAR1")
+    }
+
+    /// Where the bytes begin that came with its size.
+    fn end_at(&self) -> u64 {
+        self.size - self.end
+    }
+
+    /// `range` of it, for its place in the joined file.
+    fn job(&self, range: Range<u64>) -> Job<'_> {
         Job {
             reader: &self.reader,
             range,
-            shift,
+            shift: self.base,
             etag: self.etag.as_deref(),
             size: self.size,
             spec: &self.name,
@@ -601,7 +615,9 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
         cap.needs(listed_bytes, spec)?;
         append_whole(&store, root, &objects, &values_of, &mut combined).await?;
     } else {
-        // The end of every object first: sizes, versions, Parquet footers.
+        // The end of every object first: sizes, versions, Parquet footers. Each
+        // is written to its place as it comes, and none is kept: they are 64 KB
+        // an object, and a prefix can have thousands.
         let mut parts: Vec<Part> = alloc::sized(objects.len(), FILES)?;
         let mut ends = futures::stream::iter(objects.iter().map(|m| {
             // Its name and its key, kept with its end.
@@ -616,21 +632,68 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
                     .await
                     .map_err(|e| e.into_error(&name))?
                     .ranged(&name)?;
-                Ok::<_, Error>(Part {
+                let mut last = [0; 8];
+                if let Some(bytes) = tail.last_chunk() {
+                    last = *bytes;
+                }
+                let part = Part {
                     name,
                     reader,
                     size,
-                    tail,
+                    end: tail.len() as u64,
+                    last,
                     etag,
-                })
+                    base: 0,
+                };
+                Ok::<_, Error>((part, tail))
             }
         }))
         .buffered(concurrency());
-        while let Some(part) = ends.try_next().await? {
+        let mut parquet = false;
+        // How many of the objects are read from the joined file, and how much
+        // of them the cap has been asked for.
+        let (mut used, mut asked) = (0, 0);
+        while let Some((mut part, tail)) = ends.try_next().await? {
+            let i = parts.len();
+            if i == 0 {
+                parquet = part.is_parquet();
+                used = match parquet {
+                    // Downloaded whole, below.
+                    false if combined.has_partitions() => 0,
+                    // Text for `columns` needs the header, which the first has.
+                    false if want.footer_only => 1,
+                    _ => objects.len(),
+                };
+                let ends = objects[..used].iter().map(|m| m.size.min(TAIL)).sum();
+                combined.claim.take_download(ends, spec)?;
+                // Asked before anything is written, not found out from a full
+                // disk. Of text all is read, and of Parquet more than the ends.
+                asked = match parquet {
+                    true => ends,
+                    false => objects[..used].iter().map(|m| m.size).sum(),
+                };
+                cap.needs(asked, spec)?;
+            }
+            if used > 0 && part.is_parquet() != parquet {
+                return Err(Error::new(format!(
+                    "{} is {} but {} is {}; the parts of one side must be of one format",
+                    part.name,
+                    if parquet { "not Parquet" } else { "Parquet" },
+                    parts[0].name,
+                    if parquet { "Parquet" } else { "not" }
+                )));
+            }
+            if i < used {
+                // One written to since it was listed can be longer.
+                let more = part.end.saturating_sub(objects[i].size.min(TAIL));
+                combined.claim.take_download(more, spec)?;
+                part.base = combined.reserve(part.size + u64::from(!parquet));
+                write_at(&combined.file, &tail, part.base + part.end_at())?;
+            }
             parts.push(part);
         }
-        let parquet = parts[0].size >= 12 && parts[0].tail.ends_with(b"PAR1");
-        if !parquet && combined.has_partitions() {
+        drop(ends);
+        if used == 0 {
             // Text gets its partition values written into every row, so it
             // is downloaded whole and rewritten into place rather than read
             // in place.
@@ -652,34 +715,9 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
             cap.keep();
             return Ok(source);
         }
-        if let Some(odd) = parts
-            .iter()
-            .find(|p| (p.size >= 12 && p.tail.ends_with(b"PAR1")) != parquet)
-        {
-            return Err(Error::new(format!(
-                "{} is {} but {} is {}; the parts of one side must be of one format",
-                odd.name,
-                if parquet { "not Parquet" } else { "Parquet" },
-                parts[0].name,
-                if parquet { "Parquet" } else { "not" }
-            )));
-        }
-        // Text for `columns` needs the header, which the first part has.
-        let parts = if !parquet && want.footer_only {
-            &parts[..1]
-        } else {
-            &parts[..]
-        };
-        let tails: u64 = parts.iter().map(|p| p.tail.len() as u64).sum();
-        combined.claim.take_download(tails, spec)?;
-        let mut bases = alloc::sized(parts.len(), FILES)?;
-        for p in parts {
-            bases.push(combined.reserve(p.size + u64::from(!parquet)));
-        }
+        let parts = &parts[..used];
+        let tails: u64 = parts.iter().map(|p| p.end).sum();
         combined.file.set_len(combined.end())?;
-        for (p, &base) in parts.iter().zip(&bases) {
-            write_at(&combined.file, &p.tail, base + p.size - p.tail.len() as u64)?;
-        }
         let mut jobs: Vec<Job> = Vec::new();
         let mut columns = String::new();
         if parquet {
@@ -687,18 +725,17 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
             let mut footers: Vec<Job> = Vec::new();
             let mut footer_at = alloc::sized(parts.len(), FILES)?;
             let mut longest: Option<(u64, &str)> = None;
-            for (p, &base) in parts.iter().zip(&bases) {
-                let at = footer_place(&p.tail, p.size, &p.name)?;
-                let tail_at = p.size - p.tail.len() as u64;
-                if at < tail_at {
+            for p in parts {
+                let at = footer_place(&p.last, p.size, &p.name)?;
+                if at < p.end_at() {
                     if longest.is_none_or(|(len, _)| len < p.size - at) {
                         longest = Some((p.size - at, &p.name));
                     }
-                    let job = p.job(at..tail_at, base);
+                    let job = p.job(at..p.end_at());
                     alloc::push(&mut footers, job, FILES)?;
                 }
                 footer_at.push(at);
-                write_at(&combined.file, b"PAR1", base)?;
+                write_at(&combined.file, b"PAR1", p.base)?;
             }
             if let Some((len, name)) = longest {
                 footer_room(len, name)?;
@@ -708,7 +745,7 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
                 .map(|j| j.range.end - j.range.start)
                 .sum::<u64>()
                 + tails;
-            cap.needs(footer_bytes, spec)?;
+            cap.needs(footer_bytes.saturating_sub(asked), spec)?;
             // And the four bytes each part begins with, written above.
             let first = 4 * parts.len() as u64;
             combined
@@ -718,25 +755,23 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
             let mut wanted = 0;
             // The footers read back, one at a time.
             let mut read = Vec::new();
-            for ((p, &base), &at) in parts.iter().zip(&bases).zip(&footer_at) {
-                let (names, chunks) =
-                    footer(&p.tail, p.size, at, (&combined.file, base), &mut read)
-                        .and_then(|f| crate::parquet::chunk_ranges(f, &|n| want.needs(n)))
-                        .map_err(|e| e.context(format!("{}: ", p.name)))?;
+            for (p, &at) in parts.iter().zip(&footer_at) {
+                let (names, chunks) = footer(&[], p.size, at, (&combined.file, p.base), &mut read)
+                    .and_then(|f| crate::parquet::chunk_ranges(f, &|n| want.needs(n)))
+                    .map_err(|e| e.context(format!("{}: ", p.name)))?;
                 if columns.is_empty() {
                     wanted = names.iter().filter(|n| want.needs(n)).count();
                     columns = format!(", {wanted} of {} columns", names.len());
                 }
-                for range in coalesce(chunks, p.size - p.tail.len() as u64) {
-                    alloc::push(&mut jobs, p.job(range, base), FILES)?;
+                for range in coalesce(chunks, p.end_at()) {
+                    alloc::push(&mut jobs, p.job(range), FILES)?;
                 }
             }
             let _ = wanted;
         } else {
-            for (p, &base) in parts.iter().zip(&bases) {
-                let rest = p.size - p.tail.len() as u64;
-                if rest > 0 {
-                    alloc::push(&mut jobs, p.job(0..rest, base), FILES)?;
+            for p in parts {
+                if p.end_at() > 0 {
+                    alloc::push(&mut jobs, p.job(0..p.end_at()), FILES)?;
                 }
             }
         }
@@ -744,16 +779,17 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
             .iter()
             .map(|j| j.range.end - j.range.start)
             .sum::<u64>()
-            + parts.iter().map(|p| p.tail.len() as u64).sum::<u64>();
+            + tails;
         // The tails are taken with the footers where those were fetched.
-        cap.needs(fetched - if parquet { tails } else { 0 }, spec)?;
+        let before = if parquet { tails } else { asked };
+        cap.needs(fetched.saturating_sub(before), spec)?;
         room_for(fetched, spec)?;
         let ranges = jobs.iter().map(|j| j.range.end - j.range.start).sum();
         combined.claim.take_download(ranges, spec)?;
         fetch_jobs(jobs, &combined.file, spec).await?;
         combined.claim.written();
-        for (i, (p, &base)) in parts.iter().zip(&bases).enumerate() {
-            combined.placed(&p.name, base, p.size, !parquet, values_of(i))?;
+        for (i, p) in parts.iter().enumerate() {
+            combined.placed(&p.name, p.base, p.size, !parquet, values_of(i))?;
         }
         let secs = started.elapsed().as_secs_f64();
         if public {
