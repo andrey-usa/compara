@@ -39,6 +39,9 @@ All notable changes to this project are documented here. The format follows
   same object in an NDJSON file.
 - CSV files of one side whose headers differ only in the quotes around names,
   `id,v` and `"id","v"`, are read as one table. They were refused.
+- A Parquet file whose footer is damaged is refused in a directory as it is alone.
+  A changed byte that gives a field no type was taken there for the end of the
+  field's struct.
 - A download is no longer stopped now and then because "other writers are filling"
   a nearly full temporary directory when the writer was the run itself, reading its
   other input.
