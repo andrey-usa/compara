@@ -19,15 +19,29 @@ pub struct Resolved {
     pub only_in_b: Vec<String>,
 }
 
+/// What a list of `names` holds.
+pub(crate) fn names_listed(names: &[String]) -> u64 {
+    let of = |name: &String| (size_of::<String>() + crate::alloc::block(name.len()).max(32)) as u64;
+    names.iter().map(of).sum()
+}
+
+/// What a CSV reader holds of the header `names`: two records of it, the text
+/// and the cells' ends, each in a buffer doubled to.
+pub(crate) fn names_read(names: &[String]) -> u64 {
+    let text = names.iter().map(|name| name.len() as u64).sum::<u64>();
+    let ends = (names.len() as u64).next_power_of_two() * 8;
+    2 * (text.next_power_of_two() + ends)
+}
+
 impl Resolved {
-    /// Turns the resolution into the contract's [`EngineMeta`]. The names are
-    /// copied with a check: a header's field can be megabytes long.
-    pub fn meta(&self, key: &[String], a_cols: usize, b_cols: usize) -> Result<EngineMeta> {
+    /// Turns the resolution into the contract's [`EngineMeta`], which takes
+    /// its names: a header's field can be megabytes long.
+    pub fn meta(self, key: &[String], a_cols: usize, b_cols: usize) -> Result<EngineMeta> {
         Ok(EngineMeta {
-            key: key.to_vec(),
-            compared: crate::alloc::names(&self.compared)?,
-            only_in_a: crate::alloc::names(&self.only_in_a)?,
-            only_in_b: crate::alloc::names(&self.only_in_b)?,
+            key: crate::alloc::names(key)?,
+            compared: self.compared,
+            only_in_a: self.only_in_a,
+            only_in_b: self.only_in_b,
             a_cols,
             b_cols,
             a_uneven: Uneven::default(),
@@ -126,39 +140,19 @@ pub fn resolve(a_cols: &[String], b_cols: &[String], opt: &Options) -> Result<Re
     }
     // A name with a space at either end is shown in quotes: `id ` in a
     // list reads as `id`, the name that was asked for and not found.
-    let shown = |cols: &[String]| {
-        let mut list = cols
-            .iter()
-            .take(12)
-            .map(|c| shown_name(c, c.trim() != c))
-            .collect::<Vec<_>>()
-            .join(", ");
-        if cols.len() > 12 {
-            list.push_str(&format!(", … ({} in all)", cols.len()));
-        }
-        list
-    };
+    let shown = |cols: &[String]| first_of(cols, |c| shown_name(c, c.trim() != c));
     // Looked up by name, not searched for: a table of sixty thousand columns
     // searched a list of sixty thousand for each of them, at every step here.
     let a_has: Names = set(a_cols)?;
     let b_has: Names = set(b_cols)?;
     for (side, cols, has) in [("A", a_cols, &a_has), ("B", b_cols, &b_has)] {
-        let missing: Vec<&str> = opt
-            .key
-            .iter()
-            .filter(|k| !has.contains(k.as_str()))
-            .map(String::as_str)
-            .collect();
-        if !missing.is_empty() {
+        let missing = (opt.key.iter().map(String::as_str)).filter(|k| !has.contains(k));
+        if missing.clone().next().is_some() {
             return Err(Error::input(format!(
                 "key column {} not in {side} (its columns: {}){}",
-                missing
-                    .iter()
-                    .map(|k| shown_name(k, true))
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                first_of(missing.clone(), |k| shown_name(k, true)),
                 shown(cols),
-                near(&missing, cols.iter())
+                near(missing, cols.iter())
             )));
         }
     }
@@ -173,19 +167,15 @@ pub fn resolve(a_cols: &[String], b_cols: &[String], opt: &Options) -> Result<Re
     // In *neither* file, not in both: `--ignore` is subtractive, so naming a
     // column that only one side has is a real name doing no harm -- it is not
     // compared either way. Only a name nothing has can be a mistake.
-    let unknown: Vec<&str> = opt
-        .ignore
-        .iter()
-        .filter(|c| !a_has.contains(c.as_str()) && !b_has.contains(c.as_str()))
-        .map(String::as_str)
-        .collect();
-    if !unknown.is_empty() {
+    let unknown = (opt.ignore.iter().map(String::as_str))
+        .filter(|c| !a_has.contains(c) && !b_has.contains(c));
+    if unknown.clone().next().is_some() {
         return Err(Error::input(format!(
             "ignore column(s) present in neither file: {} (A has: {}; B has: {}){}",
-            shown_names(&unknown),
+            first_names(unknown.clone()),
             shown(a_cols),
             shown(b_cols),
-            near(&unknown, a_cols.iter().chain(b_cols))
+            near(unknown, a_cols.iter().chain(b_cols))
         )));
     }
 
@@ -197,17 +187,14 @@ pub fn resolve(a_cols: &[String], b_cols: &[String], opt: &Options) -> Result<Re
     let requested: Vec<String> = match &opt.compare {
         None => common,
         Some(wanted) => {
-            let bad: Vec<&str> = wanted
-                .iter()
-                .filter(|c| !(a_has.contains(c.as_str()) && b_has.contains(c.as_str())))
-                .map(String::as_str)
-                .collect();
-            if !bad.is_empty() {
+            let bad = (wanted.iter().map(String::as_str))
+                .filter(|c| !(a_has.contains(c) && b_has.contains(c)));
+            if bad.clone().next().is_some() {
                 return Err(Error::input(format!(
                     "compare column(s) not present in both files: {} (in both: {}){}",
-                    shown_names(&bad),
+                    first_names(bad.clone()),
                     shown(&common),
-                    near(&bad, common.iter())
+                    near(bad, common.iter())
                 )));
             }
             crate::alloc::names(wanted)?
@@ -298,16 +285,24 @@ pub fn escaped(text: &str) -> String {
     out
 }
 
-/// The columns a message lists of a file's: the first twelve, [`shown_name`]
-/// each, and where there are more, how many in all. A wide file's names
-/// together are megabytes, which no message needs.
+/// The names a message lists, of a file's columns or of those asked for: the
+/// first twelve, [`shown_name`] each, and where there are more, how many in
+/// all. A wide file's names together are megabytes, which no message needs.
 pub fn first_names<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    first_of(names, |name| shown_name(name, false))
+}
+
+/// [`first_names`] of anything a message lists, each as `shown` writes it.
+pub(crate) fn first_of<T>(
+    items: impl IntoIterator<Item = T>,
+    shown: impl Fn(T) -> String,
+) -> String {
     const LISTED: usize = 12;
     let (mut list, mut count) = (String::new(), 0);
-    for name in names {
+    for item in items {
         if count < LISTED {
             list.push_str(if count > 0 { ", " } else { "" });
-            list.push_str(&shown_name(name, false));
+            list.push_str(&shown(item));
         }
         count += 1;
     }
@@ -315,14 +310,6 @@ pub fn first_names<'a>(names: impl Iterator<Item = &'a str>) -> String {
         list.push_str(&format!(", … ({count} in all)"));
     }
     list
-}
-
-/// A list of names asked for, as a message shows it: [`shown_name`] each.
-fn shown_names(list: &[&str]) -> String {
-    list.iter()
-        .map(|n| shown_name(n, false))
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// For a name that was asked for and is not among `cols`: the column that is
@@ -333,42 +320,42 @@ fn shown_names(list: &[&str]) -> String {
 ///
 /// The columns are gone through once however many names are missing: a
 /// profile's list of names can be as long as the header.
-fn near<'a>(missing: &[&str], cols: impl Iterator<Item = &'a String>) -> String {
+fn near<'a, 'm>(
+    missing: impl Iterator<Item = &'m str> + Clone,
+    cols: impl Iterator<Item = &'a String> + Clone,
+) -> String {
     let fold = |s: &str| s.trim().to_lowercase();
+    // A character's lower case is a byte at least and three at most for its
+    // two, and the character four at most, so two names whose lengths are more
+    // than six times apart cannot fold to one: either is passed over before
+    // its lower case is made, which for a long name is a copy as long.
+    let longest = cols.clone().map(|c| c.trim().len()).max().unwrap_or(0);
+    let missing = missing.filter(|name| name.trim().len() <= longest.saturating_mul(6));
     // The first column that folds as each missing name does.
     let mut first: HashMap<String, Option<&String>> = HashMap::new();
-    if crate::alloc::map_room(&mut first, missing.len(), LOOKUP).is_err() {
+    let (names, text) = missing.clone().fold((0, 0), |(names, text), name| {
+        (names + 1, text + 2 * crate::alloc::block(name.len()))
+    });
+    let room = crate::alloc::map_room(&mut first, names, LOOKUP).is_ok()
+        && crate::alloc::tried(text).is_some();
+    if !room {
         return String::new(); // The message says what is wrong without it.
     }
-    first.extend(missing.iter().map(|name| (fold(name), None)));
-    // A character's lower case is a byte at least and the character four at
-    // most, so a column more than four times as long as the longest name's
-    // lower case cannot fold to any: it is passed over before its lower case
-    // is made, which for a long name is a copy as long.
+    first.extend(missing.clone().map(|name| (fold(name), None)));
     let longest = first.keys().map(String::len).max().unwrap_or(0);
-    for c in cols.filter(|c| c.trim().len() <= longest.saturating_mul(4)) {
+    for c in cols.filter(|c| c.trim().len() <= longest.saturating_mul(6)) {
         if let Some(slot) = first.get_mut(&fold(c)) {
             slot.get_or_insert(c);
         }
     }
-    let found: Vec<String> = missing
-        .iter()
-        .filter_map(|name| {
-            let c = (*first.get(&fold(name))?)?;
-            Some(format!(
-                "{} for {}",
-                shown_name(c, true),
-                shown_name(name, true)
-            ))
-        })
-        .collect();
+    let found = missing.filter_map(|name| Some(((*first.get(&fold(name))?)?, name)));
+    let found = first_of(found, |(c, name)| {
+        format!("{} for {}", shown_name(c, true), shown_name(name, true))
+    });
     if found.is_empty() {
-        String::new()
+        found
     } else {
-        format!(
-            "; a name is matched exactly, case and spaces included: there is {}",
-            found.join(", ")
-        )
+        format!("; a name is matched exactly, case and spaces included: there is {found}")
     }
 }
 
@@ -1071,8 +1058,8 @@ mod tests {
             &err[err.len().saturating_sub(300)..]
         );
         assert_eq!(
-            near(&["id"], names(&["ID"]).iter()),
-            near(&["id"], names(&[&big, "ID"]).iter())
+            near(["id"].into_iter(), names(&["ID"]).iter()),
+            near(["id"].into_iter(), names(&[&big, "ID"]).iter())
         );
     }
 

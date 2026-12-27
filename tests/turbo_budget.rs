@@ -23,6 +23,10 @@
 //! rows were counted in the columns that differ, where `changed.csv` has every
 //! compared one: 200,000 rows of 20 columns, one of them changed in each row,
 //! were exported at 164 MB under a budget of 54.
+//!
+//! A name was held up to nine times over, four of them in lists that nothing
+//! read or that were there already: a JSON file of 5,000 names of 1,000 bytes
+//! was answered at 49 MB under a budget of 45.
 #![cfg(target_os = "linux")]
 
 use std::path::PathBuf;
@@ -238,6 +242,7 @@ fn a_wide_table_holds_the_budget_it_answers_under() {
         (false, 20_000, 12, 1, true),
         (false, 20_000, 60, 1, false),
         (true, 5_000, 12, 300, true),
+        (true, 5_000, 1_000, 1, true),
     ] {
         let pair = scratch.pair("wide", |last| {
             let of = if both { 'c' } else { last };
@@ -282,7 +287,7 @@ fn a_parquet_pair_holds_the_budget_it_answers_under() {
     use compara::gendata::parquet::{Compression, Writer};
     let scratch = Scratch::new("columnar");
     let mut over = Vec::new();
-    for (rows, columns) in [(4, 5_000), (40_000, 12)] {
+    for (rows, columns) in [(4, 5_000), (4, 20_000), (40_000, 12)] {
         let names: Vec<String> = (0..columns).map(|c| format!("column_{c}")).collect();
         let names: Vec<&str> = ["id"]
             .into_iter()

@@ -58,7 +58,7 @@ use crate::parallel;
 use crate::parquet;
 use crate::phases::Phases;
 use crate::report::Checked;
-use crate::sections::{ExportDir, export_headers, packed_result};
+use crate::sections::{ExportDir, ExportHeader, packed_result};
 use repeats::{Kept, Repeats};
 
 /// True when both paths are Parquet, so the caller knows to come here.
@@ -908,15 +908,15 @@ fn cells_bytes(cells: &Cells) -> u64 {
 /// twenty columns, 40 MB for one of twenty thousand.
 fn columns_held(files: [&parquet::Meta<'_>; 2], compared: &[String], exporting: bool) -> u64 {
     /// The copies of a compared column's name: the resolved columns', the
-    /// tally's, the headers of the added, the removed and the changed rows,
-    /// two of these, and the answer's own.
-    const NAMES: usize = 7;
+    /// tally's and the answer's copy of it, and the header of the added and
+    /// removed rows.
+    const NAMES: usize = 4;
     // Its two places, its cost and its turn, its tally, and what it came to.
     let column = size_of::<([usize; 2], u64, (u64, usize))>()
         + (size_of::<ColumnStat>() - size_of::<String>())
         + size_of::<ColOut>()
         + if exporting {
-            size_of::<(Sides, [&Cells; 4])>()
+            size_of::<(Sides, [&Cells; 4], Stashed<'_>)>()
         } else {
             0
         };
@@ -924,9 +924,8 @@ fn columns_held(files: [&parquet::Meta<'_>; 2], compared: &[String], exporting: 
         .iter()
         .map(|meta| meta.listed + (meta.names.len() * size_of::<Option<ValueKind>>()) as u64)
         .sum::<u64>();
-    // `price (A)` is four bytes more than its name.
     compared.iter().fold(read, |sum, name| {
-        let name = size_of::<String>() + alloc::block(name.len() + 4);
+        let name = size_of::<String>() + alloc::block(name.len());
         sum.saturating_add((column + NAMES * name) as u64)
     })
 }
@@ -1999,7 +1998,7 @@ impl Listed {
         &self,
         dir: &ExportDir,
         name: &str,
-        header: &[String],
+        header: ExportHeader<'_>,
         cols: &[&Cells],
         threads: usize,
     ) -> Result<()> {
@@ -2017,7 +2016,7 @@ impl Listed {
         // only quoting grows it from there, checked.
         let sized = |lo: usize, hi: usize| -> usize {
             let fields = self.keys.iter().chain(cols.iter().copied());
-            fields.map(|c| c.span(lo, hi)).sum::<usize>() + (hi - lo) * header.len()
+            fields.map(|c| c.span(lo, hi)).sum::<usize>() + (hi - lo) * header.width()
         };
         let encode = |(lo, hi): (usize, usize)| -> Result<Vec<u8>> {
             let mut text: Vec<u8> = alloc::sized(sized(lo, hi), EXPORT_BLOCK)?;
@@ -2216,6 +2215,11 @@ impl ColOut {
         }
     }
 }
+
+/// A compared column's two sides, kept for the export or not: a list of the one
+/// pair, taken with a check and gone with it. In the place itself they were
+/// 392 bytes for each column of a wide table, kept or not, and counted nowhere.
+type Stashed<'f> = Mutex<Vec<(Col<'f>, Col<'f>)>>;
 
 /// What a refused list of an entry a compared column says it was for.
 const EACH_COLUMN: &str = "the list of what each compared column came to";
@@ -3250,15 +3254,15 @@ pub(crate) fn compare_staged(
     // bytes × 2 sides per word column while it is held, so it is taken only
     // when the memory budget leaves room for it with margin; otherwise the
     // export falls back to the second read.
+    let own = alloc::block(size_of::<(Col<'_>, Col<'_>)>()) as u64;
     let stash_bytes: u64 = (0..nc)
-        .map(|c| a_meta.held[a_slots[c]] + b_meta.held[b_slots[c]])
+        .map(|c| a_meta.held[a_slots[c]] + b_meta.held[b_slots[c]] + own)
         .sum();
     let stash = exporting
         && memory::available(opt.memory).saturating_sub(floor) >= stash_bytes + stash_bytes / 4;
     // A place for each column's two sides, where they are kept.
     let kept = if stash { nc } else { 0 };
-    let stashed: Vec<Mutex<Option<(Col<'_>, Col<'_>)>>> =
-        listed(kept, (0..kept).map(|_| Mutex::new(None)))?;
+    let stashed: Vec<Stashed<'_>> = listed(kept, (0..kept).map(|_| Mutex::new(Vec::new())))?;
     // A copy of the repeated keys' cells. Within a tolerance the rows are paired
     // off from it: it takes what the budget leaves. Else it only saves reading
     // columns again, so it is as much as the columns in flight at most, and
@@ -3334,7 +3338,7 @@ pub(crate) fn compare_staged(
     // The columns the export keeps are let go.
     let let_go = || {
         for slot in &stashed {
-            slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
         }
     };
     // Whether the export's changed cells are to be counted.
@@ -3414,9 +3418,10 @@ pub(crate) fn compare_staged(
             // no second read of the file.
             if stash && fits {
                 let mut slot = stashed[c].lock().unwrap_or_else(|e| e.into_inner());
-                // Asked with the slot in hand: let go since, it stays empty.
+                // Asked with the slot in hand: let go since, it stays empty, as
+                // it does where there is no room for it: it is read again then.
                 if report_room.keeps() {
-                    *slot = Some((a_col, b_col));
+                    *slot = listed(1, std::iter::once((a_col, b_col))).unwrap_or_default();
                 }
             }
             out.began = (began - phase_start).as_secs_f64();
@@ -3506,7 +3511,7 @@ pub(crate) fn compare_staged(
             let (xs, ys) = (&pair_a[npairs..], &pair_b[npairs..]);
             let slot = stashed.get(c);
             let slot = slot.map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()));
-            if let Some((a, b)) = slot.as_ref().and_then(|slot| slot.as_ref()) {
+            if let Some((a, b)) = slot.as_ref().and_then(|slot| slot.first()) {
                 compare(a, b, xs, ys)?;
             } else if let Some((a, b)) = kept_rows.at(c) {
                 compare(a, b, &at_a, &at_b)?;
@@ -3608,7 +3613,7 @@ pub(crate) fn compare_staged(
         let gathered = |c: usize| -> Result<Sides> {
             let kept = stashed.get(c).and_then(|slot| {
                 let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-                slot.take()
+                std::mem::take(&mut *slot).pop()
             });
             let (a_col, b_col) = match kept {
                 Some(pair) => pair,
@@ -3644,13 +3649,14 @@ pub(crate) fn compare_staged(
         phases.mark("export cells");
 
         let dir = ExportDir::of(opt)?;
-        let (plain, both) = export_headers(opt, compared)?;
+        let row = ExportHeader::row(&opt.key, compared);
         let added_cols: Vec<&Cells> = listed(nc, cols.iter().map(|c| &c.export_added))?;
-        added_list.write(&dir, "added.csv", &plain, &added_cols, threads)?;
+        added_list.write(&dir, "added.csv", row, &added_cols, threads)?;
         let removed_cols: Vec<&Cells> = listed(nc, cols.iter().map(|c| &c.export_removed))?;
-        removed_list.write(&dir, "removed.csv", &plain, &removed_cols, threads)?;
+        removed_list.write(&dir, "removed.csv", row, &removed_cols, threads)?;
         let changed_cols: Vec<&Cells> = listed(2 * nc, sides.iter().flat_map(|(a, b)| [a, b]))?;
-        changed_list.write(&dir, "changed.csv", &both, &changed_cols, threads)?;
+        let changed = ExportHeader::changed(&opt.key, compared);
+        changed_list.write(&dir, "changed.csv", changed, &changed_cols, threads)?;
         phases.mark("export write");
     }
     drop(export_lists);

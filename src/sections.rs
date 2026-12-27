@@ -20,12 +20,11 @@ pub fn assemble(
     dup_a: Section,
     dup_b: Section,
     opt: &Options,
-    compared: &[String],
 ) -> Result<EngineResult> {
     if opt.export_dir.is_some() {
-        export(&ExportDir::of(opt)?, &joined, opt, compared)?;
+        export(&ExportDir::of(opt)?, &joined, opt, &meta.compared)?;
     }
-    sections(meta, joined, dup_a, dup_b, opt, compared)
+    sections(meta, joined, dup_a, dup_b, opt)
 }
 
 /// The capped report sections alone, for an engine that writes its export
@@ -36,9 +35,8 @@ pub fn sections(
     dup_a: Section,
     dup_b: Section,
     opt: &Options,
-    compared: &[String],
 ) -> Result<EngineResult> {
-    let cols = row_headers(&opt.key, compared)?;
+    let cols = row_headers(&opt.key, &meta.compared)?;
     Ok(EngineResult {
         meta,
         counts: joined.counts,
@@ -94,28 +92,70 @@ pub fn packed_result(
     })
 }
 
-/// The columns of the export files: an added or removed row is the key and
-/// the compared columns ([`row_headers`]), and a changed row puts the two
-/// sides of each compared column side by side ([`changed_headers`]), which the
-/// sparse report payload cannot show.
-pub fn export_headers(opt: &Options, compared: &[String]) -> Result<(Vec<String>, Vec<String>)> {
-    Ok((
-        row_headers(&opt.key, compared)?,
-        changed_headers(&opt.key, compared)?,
-    ))
-}
-
-/// The header of an added or removed row: the key, then the compared
-/// columns. The names are copied with a check, as every name copy is: a
-/// header's field can be megabytes long.
+/// The header of an added or removed row in the report: the key, then the
+/// compared columns. The names are copied with a check, as every name copy
+/// is: a header's field can be megabytes long.
 pub fn row_headers(key: &[String], compared: &[String]) -> Result<Vec<String>> {
     crate::alloc::names_with(key, compared, &[""])
 }
 
-/// The header of a changed row in the export: the key, then each compared
-/// column's A and B side, `price (A)` and `price (B)`, copied with a check.
-pub fn changed_headers(key: &[String], compared: &[String]) -> Result<Vec<String>> {
-    crate::alloc::names_with(key, compared, &[" (A)", " (B)"])
+/// The header of an export file, written from the names where they are: a
+/// name can be megabytes long, and copied for the three files each was held
+/// three times over while their rows were written.
+#[derive(Clone, Copy)]
+pub struct ExportHeader<'n> {
+    key: &'n [String],
+    compared: &'n [String],
+    /// What follows a compared column's name in each of its fields.
+    sides: &'static [&'static str],
+}
+
+impl<'n> ExportHeader<'n> {
+    /// Of an added or removed row: the key, then the compared columns.
+    pub fn row(key: &'n [String], compared: &'n [String]) -> Self {
+        ExportHeader {
+            key,
+            compared,
+            sides: &[""],
+        }
+    }
+
+    /// Of a changed row: the key, then the two sides of each compared column
+    /// side by side, `price (A)` and `price (B)`, which the sparse report
+    /// payload cannot show.
+    pub fn changed(key: &'n [String], compared: &'n [String]) -> Self {
+        ExportHeader {
+            key,
+            compared,
+            sides: &[" (A)", " (B)"],
+        }
+    }
+
+    /// How many fields it has, as each row of its file does.
+    pub fn width(&self) -> usize {
+        self.key.len() + self.compared.len() * self.sides.len()
+    }
+
+    fn write(&self, w: &mut csv::Writer<Output>) -> Result<()> {
+        for name in self.key {
+            w.write_field(name)?;
+        }
+        let mut field: Vec<u8> = Vec::new();
+        for name in self.compared {
+            for side in self.sides {
+                field.clear();
+                crate::alloc::room(
+                    &mut field,
+                    name.len() + side.len(),
+                    crate::alloc::COLUMN_NAME,
+                )?;
+                field.extend_from_slice(name.as_bytes());
+                field.extend_from_slice(side.as_bytes());
+                w.write_field(&field)?;
+            }
+        }
+        Ok(w.write_record(None::<&[u8]>)?)
+    }
 }
 
 /// Creates the export directory if it is missing.
@@ -157,31 +197,24 @@ impl ExportDir {
         self.path.join(name)
     }
 
-    /// Opens the export file `name` and writes its header, as
-    /// [`export_file`] does; committed, it is held with the run's other
-    /// outputs where the options hold them ([`Options::held`]).
-    pub fn file(&self, name: &str, header: &[String]) -> Result<csv::Writer<Output>> {
+    /// Opens the export file `name` and writes its header. Every engine
+    /// writes through this, so the files are quoted and terminated the same
+    /// way whichever path produced them.
+    ///
+    /// The file goes through [`Output`]: it reaches its name only when the
+    /// writer is committed, and a link at the name is refused. Committed, it
+    /// is held with the run's other outputs where the options hold them
+    /// ([`Options::held`]).
+    pub fn file(&self, name: &str, header: ExportHeader<'_>) -> Result<csv::Writer<Output>> {
         let out = match &self.staged {
             Some(dir) => Output::create_in(dir, name)?,
             None => Output::create(&self.path(name))?,
         }
         .held_by(self.held.as_ref());
         let mut w = csv::Writer::from_writer(out);
-        w.write_record(header)?;
+        header.write(&mut w)?;
         Ok(w)
     }
-}
-
-/// Opens one export file and writes its header. Every engine writes through
-/// this, so the files are quoted and terminated the same way whichever path
-/// produced them.
-///
-/// The file goes through [`Output`]: it reaches its name only when the
-/// writer is committed, and a link at the name is refused.
-pub fn export_file(path: &Path, header: &[String]) -> Result<csv::Writer<Output>> {
-    let mut w = csv::Writer::from_writer(Output::create(path)?);
-    w.write_record(header)?;
-    Ok(w)
 }
 
 /// Flushes an export file and puts it at its name.
@@ -192,7 +225,7 @@ pub fn finish_export(w: csv::Writer<Output>, path: &Path) -> Result<()> {
 }
 
 /// Appends one record of an export file to `out`, byte for byte as the
-/// writer [`export_file`] makes writes it: fields joined by commas, a field
+/// writer [`ExportDir::file`] makes writes it: fields joined by commas, a field
 /// holding a comma, a quote, a carriage return or a line feed quoted with its
 /// quotes doubled, a record of one empty field written `""`, a line feed at
 /// the end. `None` is written empty.
@@ -267,17 +300,13 @@ fn needs_quotes(bytes: &[u8]) -> bool {
 }
 
 fn export(dir: &ExportDir, joined: &Joined, opt: &Options, compared: &[String]) -> Result<()> {
-    let (cols, both) = export_headers(opt, compared)?;
-    write_rows(dir, "added.csv", &cols, joined.added.iter(), |row, i| {
+    let row = ExportHeader::row(&opt.key, compared);
+    write_rows(dir, "added.csv", row, joined.added.iter(), |row, i| {
         row.get(i).and_then(Cell::value)
     })?;
-    write_rows(
-        dir,
-        "removed.csv",
-        &cols,
-        joined.removed.iter(),
-        |row, i| row.get(i).and_then(Cell::value),
-    )?;
+    write_rows(dir, "removed.csv", row, joined.removed.iter(), |row, i| {
+        row.get(i).and_then(Cell::value)
+    })?;
 
     if joined.changed_written {
         return Ok(());
@@ -285,7 +314,8 @@ fn export(dir: &ExportDir, joined: &Joined, opt: &Options, compared: &[String]) 
     // A changed row is its key, then each compared column's A and B values.
     let key_size = opt.key.len();
     let pairs = joined.changed_a.iter().zip(&joined.changed_b);
-    write_rows(dir, "changed.csv", &both, pairs, |(ar, br), i| {
+    let changed = ExportHeader::changed(&opt.key, compared);
+    write_rows(dir, "changed.csv", changed, pairs, |(ar, br), i| {
         let at = match i.checked_sub(key_size) {
             None => ar.get(i),
             Some(m) if m / 2 < compared.len() => [ar, br][m % 2].get(key_size + m / 2),
@@ -305,16 +335,16 @@ fn export(dir: &ExportDir, joined: &Joined, opt: &Options, compared: &[String]) 
 pub(crate) fn write_rows<'a, R: Copy>(
     dir: &ExportDir,
     name: &str,
-    header: &[String],
+    header: ExportHeader<'_>,
     rows: impl Iterator<Item = R>,
     field: impl Fn(R, usize) -> Option<&'a str>,
 ) -> Result<()> {
     let mut w = dir.file(name, header)?;
     // Sixteen bytes a column: 1.6 MB at 100,000 columns.
-    let mut record: Vec<&str> = crate::alloc::sized(header.len(), "an exported row")?;
+    let mut record: Vec<&str> = crate::alloc::sized(header.width(), "an exported row")?;
     for row in rows {
         record.clear();
-        for i in 0..header.len() {
+        for i in 0..header.width() {
             record.push(field(row, i).unwrap_or(""));
         }
         w.write_record(&record)?;

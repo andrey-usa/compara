@@ -12,10 +12,12 @@
 //!
 //! The file format is shared with the other implementations.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::alloc;
 use crate::error::{Error, Result};
 use crate::options::Options;
 
@@ -39,15 +41,16 @@ pub struct Profile {
 
 impl Profile {
     /// Lays the profile down under the command line, which then overrides it.
-    pub fn apply_to(&self, opt: &mut Options) {
-        if let Some(v) = &self.key {
-            opt.key = v.clone();
+    /// Its lists of names are moved: a copy of one is as long as the file.
+    pub fn apply_to(self, opt: &mut Options) {
+        if let Some(v) = self.key {
+            opt.key = v;
         }
-        if let Some(v) = &self.compare {
-            opt.compare = Some(v.clone());
+        if let Some(v) = self.compare {
+            opt.compare = Some(v);
         }
-        if let Some(v) = &self.ignore {
-            opt.ignore = v.clone();
+        if let Some(v) = self.ignore {
+            opt.ignore = v;
         }
         if let Some(v) = self.trim {
             opt.trim = v;
@@ -70,11 +73,11 @@ impl Profile {
         if let Some(v) = self.delimiter {
             opt.delimiter = Some(v);
         }
-        if let Some(v) = &self.encoding {
-            opt.encoding = v.clone();
+        if let Some(v) = self.encoding {
+            opt.encoding = v;
         }
-        if let Some(v) = &self.engine {
-            opt.engine = v.clone();
+        if let Some(v) = self.engine {
+            opt.engine = v;
         }
     }
 }
@@ -109,8 +112,10 @@ pub fn find(explicit: Option<&str>) -> Result<(Option<PathBuf>, HashMap<String, 
             continue;
         }
         let text = read(&path)?;
-        let profiles = parse(&text)
-            .map_err(|e| Error::input(format!("cannot parse {}: {e}", path.display())))?;
+        let profiles = parse(&text).map_err(|e| match e.is_out_of_memory() {
+            true => e.context(format!("cannot read {}: ", path.display())),
+            false => Error::input(format!("cannot parse {}: {e}", path.display())),
+        })?;
         return Ok((Some(path), profiles));
     }
     match explicit {
@@ -154,19 +159,18 @@ fn shown(text: &str) -> String {
 /// The refusal for a profile name the config file does not have, with what
 /// it does have: a name is usually one letter off one of them.
 pub fn not_found(name: &str, file: Option<&Path>, profiles: &HashMap<String, Profile>) -> Error {
-    let mut names: Vec<&str> = profiles.keys().map(String::as_str).collect();
-    names.sort_unstable();
-    let more = match names.len().saturating_sub(20) {
-        0 => String::new(),
-        more => format!(" and {more} more"),
+    let mut names: Vec<&str> = match alloc::sized(profiles.len(), VALUE) {
+        Ok(names) => names,
+        Err(e) => return e,
     };
-    names.truncate(20);
+    names.extend(profiles.keys().map(String::as_str));
+    names.sort_unstable();
     let has = match (file, names.is_empty()) {
         (None, _) => "no compara.toml here or in ~/.config/compara; --config PATH names one".into(),
         (Some(path), true) => format!("{} has no [profiles.NAME] table", path.display()),
         (Some(path), false) => {
-            let names: Vec<String> = names.into_iter().map(shown).collect();
-            format!("{} has: {}{more}", path.display(), names.join(", "))
+            let names = crate::columns::first_names(names.into_iter());
+            format!("{} has: {names}", path.display())
         }
     };
     Error::input(format!("profile not found: {name} ({has})"))
@@ -188,6 +192,18 @@ const KEYS: [&str; 12] = [
     "engine",
 ];
 
+/// What a refused allocation says it was for. A list of names can be most of
+/// the file, and be taken with little left.
+const VALUE: &str = "a file of profiles";
+
+/// Room for `extra` bytes more in `text`, with a check, amortised.
+fn text_room(text: &mut String, extra: usize) -> Result<()> {
+    if text.capacity() - text.len() >= extra || text.try_reserve(extra).is_ok() {
+        return Ok(());
+    }
+    Err(alloc::refuse(VALUE, text.len().saturating_add(extra)))
+}
+
 /// Parses the profile tables out of a config file's text.
 ///
 /// Everything in a `[profiles.NAME]` table is read or refused: a key this
@@ -198,7 +214,8 @@ const KEYS: [&str; 12] = [
 pub fn parse(text: &str) -> Result<HashMap<String, Profile>> {
     let mut out: HashMap<String, Profile> = HashMap::new();
     // The table the lines are in, held rather than looked up by its name for
-    // every key: that read a long name again on every line.
+    // every key: that read a long name again on every line. Beside it its name
+    // as an error shows it.
     let mut current: Option<(String, &mut Profile)> = None;
     let mut lines = text.lines().enumerate();
     while let Some((n, raw_line)) = lines.next() {
@@ -220,7 +237,8 @@ pub fn parse(text: &str) -> Result<HashMap<String, Profile>> {
             current = match name.strip_prefix("profiles.") {
                 Some(profile) => {
                     let name = text_of(profile.trim()).map_err(at)?;
-                    Some((name.clone(), out.entry(name).or_default()))
+                    alloc::map_room(&mut out, 1, VALUE).map_err(at)?;
+                    Some((shown(&name), out.entry(name).or_default()))
                 }
                 None => None,
             };
@@ -231,8 +249,7 @@ pub fn parse(text: &str) -> Result<HashMap<String, Profile>> {
         };
         let Some((key, value)) = line.split_once('=') else {
             return Err(at(Error::new(format!(
-                "expected `key = value` in profile {}, got: {}",
-                shown(name),
+                "expected `key = value` in profile {name}, got: {}",
                 shown(line)
             ))));
         };
@@ -241,7 +258,7 @@ pub fn parse(text: &str) -> Result<HashMap<String, Profile>> {
         // time, `key = [` was an empty key and the lines under it were
         // dropped. Each line is looked at once for the closing bracket: from
         // the list's start every time, a megabyte of lines took minutes.
-        let mut value = value.trim().to_string();
+        let mut value = Cow::Borrowed(value.trim());
         let mut list = ListScan::default();
         let mut seen = 0;
         while value.starts_with('[') && !list.closes_in(&value[seen..]) {
@@ -252,8 +269,17 @@ pub fn parse(text: &str) -> Result<HashMap<String, Profile>> {
                     shown(key.trim())
                 ))));
             };
-            value.push(' ');
-            value.push_str(strip_comment(more).trim());
+            let more = strip_comment(more).trim();
+            let whole = match &mut value {
+                Cow::Owned(whole) => whole,
+                Cow::Borrowed(first) => {
+                    value = Cow::Owned(alloc::string(first, VALUE).map_err(at)?);
+                    value.to_mut()
+                }
+            };
+            text_room(whole, more.len() + 1).map_err(at)?;
+            whole.push(' ');
+            whole.push_str(more);
         }
         assign(profile, name, key.trim(), &value).map_err(at)?;
     }
@@ -262,12 +288,13 @@ pub fn parse(text: &str) -> Result<HashMap<String, Profile>> {
 
 fn assign(profile: &mut Profile, name: &str, key: &str, raw: &str) -> Result<()> {
     let list = || -> Result<Vec<String>> {
-        let items = if raw.starts_with('[') {
+        let mut items = if raw.starts_with('[') {
             list_of(raw)?
         } else {
             vec![text_of(raw)?]
         };
-        Ok(items.into_iter().filter(|s| !s.is_empty()).collect())
+        items.retain(|s| !s.is_empty());
+        Ok(items)
     };
     let flag = || match raw {
         "true" => Ok(true),
@@ -295,17 +322,18 @@ fn assign(profile: &mut Profile, name: &str, key: &str, raw: &str) -> Result<()>
         "encoding" => profile.encoding = Some(text_of(raw)?),
         "engine" => profile.engine = Some(text_of(raw)?),
         _ => {
+            // Two edits change a name's length by two characters at most.
             let meant = KEYS
                 .iter()
+                .filter(|k| key.len() <= k.len() + 8)
                 .map(|k| (distance(key, k), k))
                 .filter(|(d, _)| *d <= 2)
                 .min()
                 .map(|(_, k)| format!(" (did you mean `{k}`?)"))
                 .unwrap_or_default();
             return Err(Error::new(format!(
-                "unknown key `{}` in profile {}{meant}: a profile sets {}",
+                "unknown key `{}` in profile {name}{meant}: a profile sets {}",
                 shown(key),
-                shown(name),
                 KEYS.join(", ")
             )));
         }
@@ -377,7 +405,7 @@ fn string_at(raw: &str) -> Result<(String, &str)> {
     let mut chars = raw.char_indices();
     match chars.next() {
         Some((_, '\'')) => match raw[1..].find('\'') {
-            Some(end) => Ok((raw[1..1 + end].to_string(), &raw[end + 2..])),
+            Some(end) => Ok((alloc::string(&raw[1..1 + end], VALUE)?, &raw[end + 2..])),
             None => Err(Error::new(format!(
                 "a string is never closed: {}",
                 shown(raw)
@@ -386,6 +414,7 @@ fn string_at(raw: &str) -> Result<(String, &str)> {
         Some((_, '"')) => {
             let mut out = String::new();
             while let Some((i, c)) = chars.next() {
+                text_room(&mut out, c.len_utf8())?;
                 match c {
                     '"' => return Ok((out, &raw[i + 1..])),
                     '\\' => match chars.next().map(|(_, e)| e) {
@@ -429,7 +458,7 @@ fn string_at(raw: &str) -> Result<(String, &str)> {
         }
         _ => {
             let end = raw.find([',', ']']).unwrap_or(raw.len());
-            Ok((raw[..end].trim().to_string(), &raw[end..]))
+            Ok((alloc::string(raw[..end].trim(), VALUE)?, &raw[end..]))
         }
     }
 }
@@ -450,7 +479,7 @@ fn list_of(raw: &str) -> Result<Vec<String>> {
             };
         }
         let (item, after) = string_at(rest)?;
-        items.push(item);
+        alloc::push(&mut items, item, VALUE)?;
         rest = after.trim_start();
         match rest.strip_prefix(',') {
             Some(after) => rest = after.trim_start(),

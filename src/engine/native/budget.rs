@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use super::{Quoting, Scan};
 use crate::alloc;
+use crate::columns::{names_listed, names_read};
 use crate::engine::Engine;
 use crate::engine::room::{self, Base, List, ReportRoom, Unread};
 use crate::error::{Error, Result};
@@ -145,25 +146,15 @@ impl Counted {
 
 /// What the names of the files' columns hold, as many lists of them as there
 /// are at once: each header's, twice more in the buffers its reader keeps it
-/// in, and of the compared ones the two stores' and five of what was resolved
-/// and tallied, and with an export its two headers. A column also has its
-/// places in the files and its tallies.
-fn names_held(headers: [&Vec<String>; 2], exporting: bool) -> u64 {
-    let list = |header: &Vec<String>| {
-        let of = |name: &String| size_of::<String>() as u64 + rowstore::block(name.len() as u64);
-        header.iter().map(of).sum::<u64>()
-    };
-    let read = |header: &Vec<String>| {
-        let text = header.iter().map(|name| name.len() as u64).sum::<u64>();
-        let ends = (header.len() as u64).next_power_of_two() * 8;
-        2 * (text.next_power_of_two() + ends)
-    };
-    let [a, b] = headers.map(list);
-    let copies = if exporting { 10 } else { 7 };
+/// in, and of the compared ones the two stores', the resolved, the tallied and
+/// the header of the report's rows. A column also has its places in the files
+/// and its tallies.
+fn names_held(headers: [&Vec<String>; 2]) -> u64 {
+    let [a, b] = headers.map(|header| names_listed(header));
     let columns = headers.map(|header| header.len() as u64);
     a + b
-        + copies * a.min(b)
-        + headers.map(read).iter().sum::<u64>()
+        + 5 * a.min(b)
+        + headers.iter().map(|header| names_read(header)).sum::<u64>()
         + 16 * (columns[0] + columns[1])
         + 96 * columns[0].min(columns[1])
 }
@@ -232,7 +223,7 @@ pub(super) fn room(
         columns: width,
         bytes: side.text,
     };
-    let names = names_held(headers, opt.export_dir.is_some());
+    let names = names_held(headers);
     let base = |more: u64| {
         let held = sum(&|side| rowstore::stored(side.rows, side.text, width) + side.record());
         Base::of(rows, held.saturating_add(names).saturating_add(more))

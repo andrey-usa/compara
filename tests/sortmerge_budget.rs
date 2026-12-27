@@ -146,14 +146,15 @@ fn exported(dir: &Path) -> Vec<u8> {
 fn a_sort_merge_holds_the_budget_it_answers_under() {
     let scratch = Scratch::new("long");
     // Rows of 10 KB; rows of 100 KB, whose runs' heads outgrow a batch; rows
-    // of 1 MB, each as long as a batch; and 20,000 columns, whose names are
-    // most of what is held; and rows of 8 MB, whose freed buffers a thread's
-    // own arena keeps.
+    // of 1 MB, each as long as a batch; and 20,000 columns and 40,000, whose
+    // names are most of what is held; and rows of 8 MB, whose freed buffers a
+    // thread's own arena keeps.
     for (rows, cells, length) in [
         (4_000, 20, 500),
         (400, 4, 25_000),
         (40, 4, 250_000),
         (50, 20_000, 1),
+        (1, 40_000, 1),
         (6, 1, 8_000_000),
     ] {
         let pair = scratch.pair(rows, cells, length, "\n");

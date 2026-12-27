@@ -22,7 +22,8 @@ All notable changes to this project are documented here. The format follows
 - With `--tolerance`, rows of one key that are too many and too alike to be paired
   off, thousands of them, are an error, exit code 2, that names the key.
 - For the library: `Counts` has the public field `changed_dup_keys`, so code that
-  writes it out field by field needs it.
+  writes it out field by field needs it. `Profile::apply_to` takes the profile itself,
+  and `Want::for_options` returns a `Result`.
 - **A quote that is never closed in a CSV stops the run**, exit code 2, with its line.
   Every row after it was read as part of one value and was not compared: a file of
   two rows with `1,"a` in the first counted as one row, and as unchanged beside
@@ -52,6 +53,9 @@ All notable changes to this project are documented here. The format follows
   prefix it has no room for is refused before most of them are fetched.
 - `turbo`, which also compares a Parquet file with a CSV one, writes a Parquet file's
   columns into its rows a block of rows at a time.
+- A column's name is held fewer times, and an export's header is written from the names
+  where they are. Files of thousands of columns or of long names take less memory, and
+  a smaller budget (`--memory`) answers for them.
 - Two Parquet files start no more threads than their columns are work for. `auto` at
   `--threads 1` started one for every compared column and `turbo` one for every
   column of both files, which for a table of thousands of columns was most of the run.
@@ -259,6 +263,14 @@ All notable changes to this project are documented here. The format follows
   refused by the column's name. Each value was written out with as many zeros
   as the scale says: a file of four rows ended the run on a signal, or kept it
   busy for minutes.
+- A profile's long list of names no longer ends the run on a signal at a tight heap
+  limit (`ulimit -d`, a container's), and nor does one after `-k`, `-c` or `-i`. A
+  refusal names the first twelve that were not found and how many there are: for 10,000
+  it repeated them all, 150 KB.
+- A stated budget (`--memory`) is held where the columns' names are most of what a run
+  holds: JSON files of many long names, an export of thousands of Parquet columns, and
+  `sortmerge` on tens of thousands of columns. They could hold more than the budget
+  they answered under.
 - `auto` and `turbo` name a budget that answers for two Parquet files whose text is
   stored as what it does not share with the value before it, in pages of up to 4 MB.
   A budget of a few megabytes was refused with one that was refused again, for the

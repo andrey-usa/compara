@@ -30,7 +30,7 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 
 use crate::buffered::{Buffered, Flushed};
-use crate::columns::{differs_text, resolve};
+use crate::columns::{differs_text, names_listed, names_read, resolve};
 use crate::contract::{Cell, CellDiff, ColumnStat, Counts, EngineResult, Section, Uneven, Val};
 use crate::engine::key_order::KeyOrder;
 use crate::engine::room::{self, CELLS_ROWS_16, HELD_ROWS_16, ReportRoom, diff_bytes, row_bytes};
@@ -40,7 +40,7 @@ use crate::options::Options;
 use crate::phases::Phases;
 use crate::report::{Checked, PackedRow, PayloadHead, ReportSections, Rows};
 use crate::rowstore::{CellRows, Joined, Packed, fit};
-use crate::sections::{ExportDir, assemble, changed_headers, finish_export, row_headers};
+use crate::sections::{ExportDir, ExportHeader, assemble, finish_export, row_headers};
 use crate::source::WorkDir;
 
 /// How much memory a batch may occupy before it is spilled: its packed text,
@@ -252,7 +252,7 @@ pub(crate) fn compare_after(
     (meta.a_uneven, meta.b_uneven) = (a_uneven, b_uneven);
     let (dup_a, dup_b) = (dup_a.section()?, dup_b.section()?);
     let out = match joined {
-        Some(joined) => assemble(meta, joined, dup_a, dup_b, opt, &resolved.compared)?,
+        Some(joined) => assemble(meta, joined, dup_a, dup_b, opt)?,
         None => {
             let packed = packed.expect("a packed join");
             let counts = packed.counts;
@@ -432,18 +432,28 @@ struct Weigh {
     likely: [Side; 2],
 }
 
-/// What the names of the files' columns hold: in the readers, whose buffers
-/// double, in the lists made of them and with each column's tallies. Measured
-/// on one-row pairs of 20,000 and 40,000 columns, past the rest of
-/// [`Weigh::need_at`]: with names of 10 bytes, 120 B a column of both files and
-/// 4.3 B a byte of their names at one thread; 142 and 7.1 with both files read
-/// at once.
+/// What the names of the files' columns hold: each header's list, that of the
+/// compared ones, and what reading a file takes for its header, of both files
+/// where they are read at once: its reader's buffers, and in each of the two
+/// batches it fills, which are given the file's size, room for the header's
+/// text. Once they are read, three more lists of the compared names, tallied,
+/// over the report's rows and in the answer. A column also has its places in
+/// the files and its tallies.
 fn names_held(headers: [&Vec<String>; 2], at_once: bool) -> u64 {
-    let columns = headers.iter().map(|h| h.len() as u64).sum::<u64>();
-    let text = headers.iter().copied().flatten();
-    let text = text.fold(0u64, |sum, name| sum.saturating_add(name.len() as u64 + 1));
-    let (a_column, a_byte) = if at_once { (150, 8) } else { (125, 5) };
-    (columns * a_column).saturating_add(text.saturating_mul(a_byte))
+    let [a, b] = headers.map(|header| names_listed(header));
+    let [read_a, read_b] = headers.map(|header| {
+        let text = header.iter().map(|name| name.len() as u64 + 1).sum::<u64>();
+        names_read(header).saturating_add(2 * text)
+    });
+    let read = if at_once {
+        read_a.saturating_add(read_b)
+    } else {
+        read_a.max(read_b)
+    };
+    let columns = headers.map(|header| header.len() as u64);
+    (a + b + a.min(b))
+        .saturating_add(read.max(3 * a.min(b)))
+        .saturating_add(16 * (columns[0] + columns[1]) + 96 * columns[0].min(columns[1]))
 }
 
 /// What a thread's own arena takes, but for the blocks it keeps once freed:
@@ -2123,8 +2133,8 @@ fn merge_join(
     // file, so each changed row goes straight to it and is dropped.
     let mut changed_out = match (&opt.export_dir, exporting) {
         (Some(_), true) => {
-            let both = changed_headers(&opt.key, compared)?;
-            Some(ExportDir::of(opt)?.file("changed.csv", &both)?)
+            let header = ExportHeader::changed(&opt.key, compared);
+            Some(ExportDir::of(opt)?.file("changed.csv", header)?)
         }
         _ => None,
     };
@@ -2324,7 +2334,6 @@ pub struct PackedReport {
     pub changed: PackedList,
     pub added: PackedList,
     pub removed: PackedList,
-    both: Vec<String>,
 }
 
 impl PackedReport {
@@ -2341,9 +2350,10 @@ impl PackedReport {
     /// held packed: by this engine's merge, or by `native` and `turbo` from
     /// the rows they picked out of their stores.
     ///
-    /// The headers' names are copied with a check: a header's field can be
-    /// megabytes long, and these copies come after the join, beside the rows
-    /// it kept (a 6 MB name aborted here at 96 and 128 MB).
+    /// The headers' names are copied with a check, and once, the added rows'
+    /// header being the removed rows' too: a header's field can be megabytes
+    /// long, and this copy comes after the join, beside the rows it kept (a
+    /// 6 MB name aborted here at 96 and 128 MB).
     pub(crate) fn new(
         counts: Counts,
         columns: Vec<ColumnStat>,
@@ -2352,15 +2362,13 @@ impl PackedReport {
         compared: &[String],
     ) -> Result<PackedReport> {
         let [changed, added, removed] = lists.map(Into::into);
-        let rows = row_headers(key, compared)?;
-        let both = changed_headers(key, compared)?;
+        let rows = Arc::new(row_headers(key, compared)?);
         Ok(PackedReport {
             counts,
             columns,
-            changed: PackedList::new(changed, crate::alloc::names(key)?),
-            added: PackedList::new(added, crate::alloc::names(&rows)?),
+            changed: PackedList::new(changed, Arc::new(crate::alloc::names(key)?)),
+            added: PackedList::new(added, Arc::clone(&rows)),
             removed: PackedList::new(removed, rows),
-            both,
         })
     }
 
@@ -2381,6 +2389,10 @@ impl PackedReport {
             // The cap and one more, which says it was reached: a list held
             // for an export holds every row.
             let rows = rows.into_first_cells(max.saturating_add(1))?;
+            let cols = match Arc::try_unwrap(cols) {
+                Ok(own) => own,
+                Err(shared) => crate::alloc::names(shared.iter())?,
+            };
             Ok(Section::capped(cols, rows, max))
         };
         Ok((section(changed)?, section(added)?, section(removed)?))
@@ -2420,23 +2432,17 @@ impl PackedReport {
             dup_b: Rows::Cells(dup_b),
         }
     }
-
-    /// The columns of the added and removed rows' export files, and of the
-    /// changed rows'.
-    pub fn export_cols(&self) -> (Vec<String>, Vec<String>) {
-        (self.added.cols.clone(), self.both.clone())
-    }
 }
 
 /// One list of the report, its rows still packed.
 #[derive(Debug)]
 pub struct PackedList {
     rows: RowList,
-    cols: Vec<String>,
+    cols: Arc<Vec<String>>,
 }
 
 impl PackedList {
-    fn new(rows: RowList, cols: Vec<String>) -> Self {
+    fn new(rows: RowList, cols: Arc<Vec<String>>) -> Self {
         PackedList { rows, cols }
     }
 }
@@ -3996,7 +4002,7 @@ mod tests {
                         assert_eq!(whole, text, "{what} row {r}");
                         assert_eq!(list.text(r), text, "{what} row {r}");
                     }
-                    let list = PackedList::new(list, Vec::new());
+                    let list = PackedList::new(list, Arc::default());
                     let json = String::from_utf8(list.json().unwrap()).unwrap();
                     let rows: Vec<String> = want
                         .iter()
@@ -4146,7 +4152,7 @@ mod tests {
                 list.set_total(part.len() as i64);
                 list
             });
-            PackedList::new(RowList::of(lists.collect()).unwrap(), Vec::new())
+            PackedList::new(RowList::of(lists.collect()).unwrap(), Arc::default())
         };
         let added = |rows: &[[Option<&str>; 2]]| {
             let mut list = Capped::new(3, false, ADDED, 2);
@@ -4154,7 +4160,7 @@ mod tests {
                 list.hold_cells(row.iter().copied()).unwrap();
             }
             list.set_total(rows.len() as i64);
-            PackedList::new(list.into(), Vec::new())
+            PackedList::new(list.into(), Arc::default())
         };
         let one: [Diff; 2] = [(0, Some("x"), None), (2, Some("y"), Some("z"))];
         let rows = [("a", &one[..]), ("b", &one[..1]), ("c", &one[..])];
@@ -4194,7 +4200,7 @@ mod tests {
                 for _ in 0..pushed {
                     list.push_row(&row).unwrap();
                 }
-                let list = PackedList::new(list.into(), vec!["c".to_string()]);
+                let list = PackedList::new(list.into(), Arc::new(vec!["c".to_string()]));
                 assert_eq!(list.len(), pushed.min(cap), "cap {cap}, {pushed} rows");
                 assert_eq!(list.truncated(), pushed > cap, "cap {cap}, {pushed} rows");
             }

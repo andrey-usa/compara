@@ -325,12 +325,12 @@ pub fn parse_delimiter(value: &str) -> Result<Option<char>> {
 
 /// Splits `"a, b ,c"` into a list; an empty string yields nothing at all.
 pub fn parse_list(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
+    listed(value).map(str::to_string).collect()
+}
+
+/// [`parse_list`]'s names, for a caller that keeps them with a check.
+pub fn listed(value: &str) -> impl Iterator<Item = &str> {
+    value.split(',').map(str::trim).filter(|s| !s.is_empty())
 }
 
 /// What `--encoding` means here, for a name given: nothing to say for UTF-8,

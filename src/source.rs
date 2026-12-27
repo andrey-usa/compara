@@ -187,20 +187,20 @@ impl Want {
     /// columns -- all but the ignored ones, or those `--compare` names. A
     /// superset of what the engines resolve, never less: a column present on
     /// one side only is fetched and then not compared.
-    pub fn for_options(opt: &Options) -> Self {
+    pub fn for_options(opt: &Options) -> Result<Self> {
         let sorted = |list: &Vec<String>| {
-            let mut list = list.clone();
+            let mut list = crate::alloc::names(list)?;
             list.sort_unstable();
-            list
+            Ok::<_, Error>(list)
         };
-        Want {
-            key: sorted(&opt.key),
-            compare: opt.compare.as_ref().map(sorted),
-            ignore: sorted(&opt.ignore),
+        Ok(Want {
+            key: sorted(&opt.key)?,
+            compare: opt.compare.as_ref().map(sorted).transpose()?,
+            ignore: sorted(&opt.ignore)?,
             footer_only: false,
             delimiter: None,
         }
-        .read_with(opt)
+        .read_with(opt))
     }
 
     /// The same, of files read with these options: a delimiter they give is
@@ -2559,12 +2559,12 @@ mod tests {
     fn a_want_reads_the_key_and_what_is_compared() {
         let mut opt = Options::with_key(["id"]);
         opt.ignore = vec!["updated_at".into(), "id".into()];
-        let w = Want::for_options(&opt);
+        let w = Want::for_options(&opt).expect("room");
         assert!(w.needs("id"), "a key column is read even when ignored");
         assert!(!w.needs("updated_at"));
         assert!(w.needs("amount"));
         opt.compare = Some(vec!["amount".into()]);
-        let w = Want::for_options(&opt);
+        let w = Want::for_options(&opt).expect("room");
         assert!(w.needs("amount") && w.needs("id") && !w.needs("note"));
         assert!(!Want::footer_only().needs("id"));
         assert!(Want::all().needs("anything"));

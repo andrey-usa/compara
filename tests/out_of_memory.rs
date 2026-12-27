@@ -3175,3 +3175,86 @@ fn a_pair_handed_to_sortmerge_answers_every_run_with_room_to_spare() {
     let _ = fs::remove_dir_all(&dir);
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
+
+/// Ten thousand names under `ignore` in a profile, or after `-i`, in the
+/// order they are met: the text they are read from, the list, the copy the
+/// readers look names up in, and the refusal, which repeated them all. Each
+/// was taken unchecked, and the run ended on signal 6 at a heap limit the
+/// same pair is compared under without them.
+#[test]
+fn a_long_list_of_names_is_taken_with_checks_and_refused_in_a_few_words() {
+    const NAMES: usize = 10_000;
+    let fx = Fixture::new();
+    let pair = ["a", "b"].map(|side| {
+        let path = fx.dir.join(format!("{side}.csv"));
+        fs::write(&path, format!("id,v\n1,{side}\n")).expect("a file");
+        path
+    });
+    let names = |of: &dyn Fn(usize) -> String, between: &str| {
+        let names: Vec<String> = (0..NAMES).map(of).collect();
+        names.join(between)
+    };
+    let profile = |file: &str, list: String| {
+        let path = fx.dir.join(file);
+        let text = format!("[profiles.p]\nkey = \"id\"\nignore = {list}\n");
+        fs::write(&path, text).expect("a profile");
+        vec!["--config".into(), path.display().to_string()]
+    };
+    let quoted = |i| format!("\"unknown_{i:05}\"");
+    let cases: [(&str, Vec<String>, bool); 5] = [
+        (
+            "a profile's list on one line",
+            profile("line.toml", format!("[{}]", names(&quoted, ", "))),
+            false,
+        ),
+        (
+            "a profile's list on many",
+            profile("lines.toml", format!("[\n{},\n]", names(&quoted, ",\n"))),
+            false,
+        ),
+        (
+            "a column the files have, named again and again",
+            profile("known.toml", format!("[{}]", names(&|_| "'v'".into(), ","))),
+            true,
+        ),
+        (
+            "one name as long as the file",
+            profile("long.toml", format!("'{}'", "x".repeat(1_000_000))),
+            false,
+        ),
+        (
+            "a list on the command line",
+            vec!["-i".into(), names(&|i| format!("u{i:05}"), ",")],
+            false,
+        ),
+    ];
+    let mut ended = Vec::new();
+    for (case, args, known) in &cases {
+        let by_key = args[0] == "-i";
+        for kb in (2_560..=8_192).step_by(256) {
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(format!("ulimit -d {kb}; exec \"$0\" \"$@\""))
+                .arg(env!("CARGO_BIN_EXE_compara"))
+                .arg("compare")
+                .args(&pair)
+                .args(["--threads", "1"])
+                .args(if by_key { ["-k", "id"] } else { ["-p", "p"] })
+                .args(args)
+                .env("COMPARA_CONTAIN", "0")
+                .env_remove("COMPARA_MEMORY")
+                .output()
+                .expect("compara runs");
+            let said = String::from_utf8_lossy(&out.stderr);
+            let start: String = said.chars().take(200).collect();
+            match out.status.code() {
+                Some(0) if *known => {}
+                Some(2) if said.contains("out of memory") => {}
+                Some(2) if !known && said.contains("present in neither file") => {}
+                other => ended.push(format!("{case} at {kb} KB: {other:?}, {start}")),
+            }
+            assert!(said.len() < 2_000, "{} bytes: {start}", said.len());
+        }
+    }
+    assert!(ended.is_empty(), "{}", ended.join("\n"));
+}

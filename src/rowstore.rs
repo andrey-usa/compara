@@ -22,7 +22,7 @@ use crate::keyhash;
 use crate::memory::beside_promises;
 use crate::normal;
 use crate::options::Options;
-use crate::sections::{ExportDir, export_headers, write_rows};
+use crate::sections::{ExportDir, ExportHeader, write_rows};
 
 /// Rows of text cells, laid end to end in one buffer.
 ///
@@ -1246,19 +1246,15 @@ pub fn join<'s>(a: &'s RowStore, b: &'s RowStore, opt: &Options) -> Result<Join<
 impl Join<'_> {
     /// Writes the uncapped export files, a row at a time from the stores.
     pub fn export(&self, dir: &ExportDir, opt: &Options, compared: &[String]) -> Result<()> {
-        let (cols, both) = export_headers(opt, compared)?;
+        let row = ExportHeader::row(&opt.key, compared);
         let (a, b) = (&self.a.rows, &self.b.rows);
-        write_rows(
-            dir,
-            "added.csv",
-            &cols,
-            self.added.iter().copied(),
-            |r, i| b.cell(r as usize, i),
-        )?;
+        write_rows(dir, "added.csv", row, self.added.iter().copied(), |r, i| {
+            b.cell(r as usize, i)
+        })?;
         write_rows(
             dir,
             "removed.csv",
-            &cols,
+            row,
             self.removed.iter().copied(),
             |r, i| a.cell(r as usize, i),
         )?;
@@ -1267,7 +1263,7 @@ impl Join<'_> {
         write_rows(
             dir,
             "changed.csv",
-            &both,
+            ExportHeader::changed(&opt.key, compared),
             self.changed.iter().copied(),
             |(ra, rb), i| {
                 let ((a, ra), (b, rb)) = (self.a.row(ra), self.b.row(rb));

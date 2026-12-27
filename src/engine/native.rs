@@ -87,9 +87,9 @@ pub fn compare(
     if opt.export_dir.is_some() {
         joined.export(&ExportDir::of(opt)?, opt, &resolved.compared)?;
     }
+    let packed = joined.into_packed(opt, &resolved.compared)?;
     let mut meta = resolved.meta(&opt.key, a_header.len(), b_header.len())?;
     (meta.a_uneven, meta.b_uneven) = (a_uneven, b_uneven);
-    let packed = joined.into_packed(opt, &resolved.compared)?;
     // The rows the report shows are copied out: the stores go here, before
     // the report or the cells are made from the copies.
     drop((a, b));
