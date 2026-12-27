@@ -36,6 +36,8 @@ usage: compara-gen-data [options]
                         it is written plain (default 131072)
       --unique-keys     no key twice in a file: the recipe without its 0.01%
                         repeated rows, every other row the same
+      --repeat-keys     one key in ten twice in each file, and half of these
+                        with their two rows the other way round in B
   -h, --help            this
 
 Writes <prefix>_a.<ext> and <prefix>_b.<ext>. Fifty million rows of CSV is
@@ -73,13 +75,16 @@ fn run() -> compara::Result<()> {
             println!("{USAGE}");
             std::process::exit(0);
         }
-        if flag == "--unique-keys" {
+        if flag == "--unique-keys" || flag == "--repeat-keys" {
             if inline.is_some() {
                 return Err(compara::Error::new(format!(
-                    "--unique-keys takes no value, got: {arg}\n\n{USAGE}"
+                    "{flag} takes no value, got: {arg}\n\n{USAGE}"
                 )));
             }
-            keys = Keys::Unique;
+            keys = match flag.as_str() {
+                "--unique-keys" => Keys::Unique,
+                _ => Keys::Often,
+            };
             i += 1;
             continue;
         }
