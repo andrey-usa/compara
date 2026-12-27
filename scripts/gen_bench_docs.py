@@ -272,9 +272,10 @@ def main():
         most_repeated = max(repeated, key=lambda i: i["bytes"])["rows"]
         shown = [i for i in repeated if i["rows"] == most_repeated]
         page += ["## When keys repeat", "",
-                 "In real exports a key can appear twice. compara takes the first row of each key. The other tools have to be "
-                 "told so, which costs them time. Here 1 key in 10,000 repeats, in "
-                 + size(most_repeated).lower() + ":", ""]
+                 "In real exports a key can appear twice. Here 1 key in 10,000 repeats, in " + size(most_repeated).lower()
+                 + ", and each tool compares the first row of each key. The other tools have to be told so, which costs "
+                 "them time. compara did so up to 0.12.0, and now [compares all rows of such a key]"
+                 "(guides/choose-the-key.md#what-a-repeated-key-does):", ""]
         page += table(shown, names, titles, wall, seconds) + [""]
         if any(r.get("failed") for i in shown for r in i["tools"].values()):
             page += [f"Out of memory: the tool needed more than the machine's {env['memory_gb']} GB, and was stopped.", ""]

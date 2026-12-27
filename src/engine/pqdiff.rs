@@ -40,6 +40,8 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use memmap2::Mmap;
 
+mod repeats;
+
 use super::turbo::parquet::{ValueKind, value_kinds};
 use crate::alloc;
 use crate::columns::{compare_keys, places, resolve};
@@ -57,6 +59,7 @@ use crate::parquet;
 use crate::phases::Phases;
 use crate::report::Checked;
 use crate::sections::{ExportDir, export_headers, packed_result};
+use repeats::{Kept, Repeats};
 
 /// True when both paths are Parquet, so the caller knows to come here.
 pub fn is_parquet(path: &Path) -> bool {
@@ -732,6 +735,10 @@ struct ReportRoom {
     /// removed rows, and the export's changed cells to come.
     cells: std::sync::atomic::AtomicU64,
     changed: std::sync::atomic::AtomicU64,
+    /// The copies of the repeated keys' cells that a tolerance has made. Not
+    /// taken off once they are gone: what was turned away beside them must be
+    /// refused at the end.
+    copied: std::sync::atomic::AtomicU64,
     /// What they are, in a refusal.
     what: &'static str,
 }
@@ -762,6 +769,7 @@ impl ReportRoom {
             0
         };
         self.base
+            .saturating_add(self.copied.load(AtomicOrdering::Relaxed))
             .saturating_add(threads)
             .saturating_add(kept.max(in_flight).max(again))
             .saturating_add(memory_sixteenths(cells, REPORT_HELD_16))
@@ -1330,6 +1338,8 @@ struct Index {
     /// Per row, how many more times the key that first appears there
     /// appears again; empty while no key has.
     extra: Vec<u32>,
+    /// Each row whose key an earlier one has: that key's first row, over it.
+    later: Vec<u64>,
     /// Per distinct key, for probing the other side.
     hashes: Vec<u64>,
     rows: i64,
@@ -1507,6 +1517,8 @@ fn build_index(as_id: &[bool], s: &KeySide<'_>, opt: &Options, threads: usize) -
                         ix.extra = alloc::filled(0u32, n, "a repeat count per row")?;
                     }
                     ix.extra[first] += 1;
+                    let later = (first as u64) << 32 | r as u64;
+                    alloc::push(&mut ix.later, later, crate::groups::ROWS)?;
                     if ix.extra[first] == 1 {
                         ix.dup_keys += 1;
                         ix.dup_rows += 1; // the first occurrence counts once the key repeats
@@ -2165,6 +2177,40 @@ struct ColOut {
     compare: f64,
 }
 
+impl ColOut {
+    /// What the cells kept for the report and the export hold.
+    fn cells_held(&self) -> u64 {
+        let cells = [
+            &self.held_a,
+            &self.held_b,
+            &self.added_vals,
+            &self.removed_vals,
+            &self.export_added,
+            &self.export_removed,
+        ];
+        let held = list_bytes(self.held.capacity(), 8);
+        cells
+            .iter()
+            .fold(held, |sum, c| sum.saturating_add(cells_bytes(c)))
+    }
+
+    /// Past the budget: the run is refused once every column is counted, and
+    /// keeps nothing until then.
+    fn let_go(&mut self) {
+        self.held = Vec::new();
+        for cells in [
+            &mut self.held_a,
+            &mut self.held_b,
+            &mut self.added_vals,
+            &mut self.removed_vals,
+            &mut self.export_added,
+            &mut self.export_removed,
+        ] {
+            *cells = Cells::default();
+        }
+    }
+}
+
 /// What a refused list of an entry a compared column says it was for.
 const EACH_COLUMN: &str = "the list of what each compared column came to";
 
@@ -2317,6 +2363,250 @@ fn scan_mask(neq: &[u8], base: usize, mut hit: impl FnMut(usize)) {
     }
 }
 
+/// How a pair's two cells are told apart, decided once per column.
+enum Way {
+    /// Both sides dictionary encoded: the two dictionaries go into one id
+    /// space, and the per-row work is two gathers and an integer compare.
+    Coded { amap: Vec<i32>, bmap: Vec<i32> },
+    /// Words of one kind on both sides: two cells read the same exactly when
+    /// their words are equal, so no cell is written out to find that it did
+    /// not change.
+    Words,
+    /// Byte arrays, compared as they are stored.
+    Bytes,
+    /// Stored in two forms: every pair is read as text.
+    Unlike,
+}
+
+impl Way {
+    /// For few pairs beside the column's rows: the cells of two dictionaries
+    /// are compared as they are stored, and neither is coded whole for it.
+    fn of_few(a: &Col<'_>, b: &Col<'_>, opt: &Options) -> Result<Way> {
+        if a.c.dictionary && b.c.dictionary {
+            return Ok(Way::Bytes);
+        }
+        Way::of(a, b, opt)
+    }
+
+    fn of(a: &Col<'_>, b: &Col<'_>, opt: &Options) -> Result<Way> {
+        Ok(if a.c.dictionary && b.c.dictionary {
+            let mut ids = Ids::for_dicts(a, b, opt)?;
+            let amap = code(a, &mut ids, opt)?;
+            let bmap = code(b, &mut ids, opt)?;
+            Way::Coded { amap, bmap }
+        } else if a.c.words.is_some() && b.c.words.is_some() {
+            Way::Words
+        } else if a.c.words.is_some() || b.c.words.is_some() {
+            Way::Unlike
+        } else {
+            Way::Bytes
+        })
+    }
+}
+
+/// Pairs of rows a column is compared at.
+struct Pairs<'p> {
+    /// The rows of the column's two sides.
+    xs: &'p [i32],
+    ys: &'p [i32],
+    /// Which of the run's pairs is the first of them.
+    from: usize,
+    /// The threads that compare them.
+    ways: usize,
+}
+
+/// Compares a column at `pairs`, into what it came to: how many changed, were
+/// blanked and were filled, and the cells of the changed pairs that the report
+/// shows, `key` giving a pair's. A bit for each pair that changed.
+fn tell(
+    (a_col, b_col): (&Col<'_>, &Col<'_>),
+    way: &Way,
+    pairs: &Pairs<'_>,
+    opt: &Options,
+    key: impl Fn(&usize, &mut Vec<u8>) -> Result<()>,
+    out: &mut ColOut,
+) -> Result<Vec<u64>> {
+    let &Pairs {
+        xs: pa,
+        ys: pb,
+        from,
+        ways,
+    } = pairs;
+    let npairs = pa.len();
+    let mut bits = alloc::filled(0u64, npairs.div_ceil(64), "one bit per pair in the column")?;
+    // Whether a pair that is told apart so may be no change under the options,
+    // and is read to find out: the ids are of what `--trim` and
+    // `--ignore-case` leave, and a word has nothing for them.
+    let asks = match way {
+        Way::Coded { .. } | Way::Words => opt.tolerance > 0.0,
+        Way::Bytes => normal::rewrites(opt) || opt.tolerance > 0.0,
+        Way::Unlike => true,
+    } && !a_col.kind.is_some_and(ValueKind::is_uuid);
+
+    // One block of pairs from `base`: a byte per pair, set where the
+    // column differs.
+    let fill = |base: usize, neq: &mut [u8]| {
+        let m = neq.len();
+        let (xs, ys) = (&pa[base..base + m], &pb[base..base + m]);
+        match way {
+            Way::Coded { amap, bmap } => {
+                let (aix, bix) = (&a_col.c.index, &b_col.c.index);
+                for (i, ne) in neq.iter_mut().enumerate() {
+                    // Safety: every pair row is a row of its side's
+                    // column, every non-negative index was validated
+                    // against its dictionary at decode, and a map
+                    // holds one id per entry.
+                    let (ka, kb) = unsafe {
+                        (
+                            *aix.get_unchecked(*xs.get_unchecked(i) as usize),
+                            *bix.get_unchecked(*ys.get_unchecked(i) as usize),
+                        )
+                    };
+                    // Safety: see above.
+                    let xa = if ka < 0 {
+                        -1
+                    } else {
+                        unsafe { *amap.get_unchecked(ka as usize) }
+                    };
+                    // Safety: see above.
+                    let xb = if kb < 0 {
+                        -1
+                    } else {
+                        unsafe { *bmap.get_unchecked(kb as usize) }
+                    };
+                    *ne = (xa != xb) as u8;
+                }
+            }
+            Way::Words => {
+                let (Some(aw), Some(bw)) = (&a_col.c.words, &b_col.c.words) else {
+                    unreachable!("words on both sides");
+                };
+                for i in 0..m {
+                    if let Some(&soon) = ys.get(i + PREFETCH_AHEAD) {
+                        prefetch_at(bw.values.as_ptr().wrapping_add(soon as usize).cast());
+                    }
+                    neq[i] = (aw.values[xs[i] as usize] != bw.values[ys[i] as usize]) as u8;
+                }
+                if !aw.nulls.is_empty() || !bw.nulls.is_empty() {
+                    for i in 0..m {
+                        neq[i] |= (aw.is_null(xs[i] as usize) != bw.is_null(ys[i] as usize)) as u8;
+                    }
+                }
+            }
+            Way::Bytes => bytes_differ(a_col, xs, b_col, ys, neq),
+            Way::Unlike => neq.fill(1),
+        }
+        if asks {
+            ask_options(a_col, xs, b_col, ys, opt, neq);
+        }
+    };
+    // The pairs in `lo..hi`, a block at a time: where the column
+    // differs, as bits in `bits`, whose first word is pair `lo`'s
+    // (`lo` is a multiple of 64). The pairs are written straight
+    // into the bits the report and the export read, rather than first
+    // listed: a list of every changed pair was eight bytes a pair, and
+    // twice that while it doubled, so a column that changed in every
+    // row held 3 MB more than its two sides for the 200,000-row pair.
+    let scan = |lo: usize, hi: usize, bits: &mut [u64]| {
+        let mut neq = [0u8; BLOCK];
+        let mut base = lo;
+        while base < hi {
+            let m = BLOCK.min(hi - base);
+            fill(base, &mut neq[..m]);
+            scan_mask(&neq[..m], base - lo, |p| bits[p >> 6] |= 1u64 << (p & 63));
+            base += m;
+        }
+    };
+    // The column's threads, which read its two sides, compare it too,
+    // each a run of whole blocks into its own words, so the result is
+    // the single pass's.
+    let ways = if npairs >= 1 << 16 { ways.max(1) } else { 1 };
+    if ways == 1 {
+        scan(0, npairs, &mut bits);
+    } else {
+        // A run is whole blocks, and so whole words.
+        let step = npairs.div_ceil(ways).div_ceil(BLOCK) * BLOCK;
+        let runs: Vec<Mutex<&mut [u64]>> = bits.chunks_mut(step / 64).map(Mutex::new).collect();
+        let part = |k: usize| {
+            if let Some(run) = runs.get(k) {
+                let mut run = run.lock().unwrap_or_else(|e| e.into_inner());
+                scan(
+                    (k * step).min(npairs),
+                    ((k + 1) * step).min(npairs),
+                    &mut run,
+                );
+            }
+        };
+        let finished = std::thread::scope(|scope| {
+            let others: Vec<_> = (1..runs.len())
+                .map(|k| parallel::spawn_at(scope, &part, k))
+                .collect();
+            part(0);
+            others.into_iter().all(|h| h.join().is_ok())
+        });
+        if !finished {
+            return Err(panicked());
+        }
+    }
+    let changed: usize = bits.iter().map(|w| w.count_ones() as usize).sum();
+
+    // The report's changed cells, sized once: up to fifty thousand of
+    // them, a few megabytes a column. Where the column differs in more
+    // pairs than that, the pairs with the least keys: the report shows
+    // the changed pairs with the least keys, and each of those where
+    // this column differs is among this column's least.
+    // Without a report, none: the counts come from the bits, and a
+    // pair that changes in every column held the first cap+1 cells of
+    // each, 41 MB for 50,000 pairs where the bits took 13.
+    let most = if opt.row_lists {
+        changed.min(opt.max_rows.saturating_add(1))
+    } else {
+        0
+    };
+    let shown = if changed > most && most > 0 {
+        let mut least = Least::new(most, "the changed cells the report shows");
+        let mut key = |p: &usize, out: &mut Vec<u8>| key(&(from + p), out);
+        each_set(&bits, |p| least.offer(p, &mut key))?;
+        least.finish(&mut key)?
+    } else {
+        Vec::new()
+    };
+    let mut next = shown.iter().copied().peekable();
+    alloc::grow(&mut out.held, most, "the changed cells the report shows")?;
+    for cells in [&mut out.held_a, &mut out.held_b] {
+        cells.what = CHANGED_CELL;
+        alloc::grow(&mut cells.ends, most, CHANGED_CELL)?;
+    }
+    out.changed += changed as i64;
+    let (mut blanked, mut filled) = (0i64, 0i64);
+    let before = out.held.len();
+    let (held_p, held_a, held_b) = (&mut out.held, &mut out.held_a, &mut out.held_b);
+    each_set(&bits, |p| {
+        let x = a_col.at(pa[p] as usize);
+        let y = b_col.at(pb[p] as usize);
+        if absent(y, opt) {
+            blanked += 1;
+        }
+        if absent(x, opt) {
+            filled += 1;
+        }
+        let held = if shown.is_empty() {
+            held_p.len() - before < most
+        } else {
+            next.next_if_eq(&p).is_some()
+        };
+        if held {
+            held_a.push(x, opt)?;
+            held_b.push(y, opt)?;
+            held_p.push(from + p);
+        }
+        Ok(())
+    })?;
+    out.blanked += blanked;
+    out.filled += filled;
+    Ok(bits)
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -2444,21 +2734,23 @@ pub(crate) fn compare_staged(
     // so it says what to do. It does not offer `--engine turbo`, which holds
     // every compared column of both files at once.
     let stated = memory::stated(opt.memory);
-    if let Some(budget) = stated
-        && need.at(1) > budget
-    {
-        return Err(Error::new(format!(
+    let over_budget = |need: &Need, budget: u64, and: &str| {
+        Error::new(format!(
             "comparing these files needs about {} here (the key columns and their \
-             index, and one column of each file at a time), more than the {} budget",
+             index{and}, and one column of each file at a time), more than the {} budget",
             crate::source::human(need.at(1)),
             crate::source::human(budget)
         ))
-        .with_hint(budget_hint(need.at(1), opt)));
+        .with_hint(budget_hint(need.at(1), opt))
+    };
+    if let Some(budget) = stated
+        && need.at(1) > budget
+    {
+        return Err(over_budget(&need, budget, ""));
     }
     // As many columns at once as the budget holds (what the machine has free
     // when none is stated), one at least.
     let lanes = need.lanes_in(memory::available(opt.memory), threads);
-    let floor = need.at(1);
 
     // --- keys -------------------------------------------------------------
     //
@@ -2601,7 +2893,7 @@ pub(crate) fn compare_staged(
         let a = build_index(&as_id, &a_keys, opt, per_side);
         (a, bh.join().unwrap_or_else(|_| Err(panicked())))
     });
-    let (ai, bi) = (ai?, bi?);
+    let (mut ai, mut bi) = (ai?, bi?);
     phases.mark("index build (2 ways)");
 
     // Both directions split over contiguous ranges of one side's distinct keys.
@@ -2807,8 +3099,41 @@ pub(crate) fn compare_staged(
         None
     };
 
+    let matched = pair_a.len();
+    let words = matched.div_ceil(64);
+
+    // --- the keys that repeat ---------------------------------------------
+    //
+    // Their rows are compared as groups, not pair by pair. Taken out of the
+    // pairs here, those that differ come back behind the others, as the pair
+    // each shows, once every column is read.
+    let repeats = Repeats::of(&mut ai, &mut bi, &mut pair_a, &mut pair_b)?;
+    let (mut need, mut lanes) = (need, lanes);
+    // Within a tolerance the groups' rows are paired off from a copy of them.
+    let within = opt.tolerance > 0.0 && repeats.is_some();
+    if let Some(repeats) = &repeats {
+        // What each column came to is held twice while the groups that differ
+        // are added to it, and a copy has its place.
+        let place = if within { repeats::Kept::PLACE } else { 0 };
+        let column = size_of::<Mutex<ColOut>>() as u64 + place;
+        need.held = need
+            .held
+            .saturating_add(repeats.bytes())
+            .saturating_add(column.saturating_mul(nc as u64));
+        if let Some(budget) = stated {
+            if need.at(1) > budget {
+                return Err(over_budget(
+                    &need,
+                    budget,
+                    ", the rows of the repeated keys",
+                ));
+            }
+            lanes = need.lanes_in(budget, threads);
+        }
+        phases.mark("repeated keys");
+    }
+    let floor = need.at(1);
     let npairs = pair_a.len();
-    let words = npairs.div_ceil(64);
 
     // --- the compared columns, one at a time ------------------------------
     //
@@ -2883,7 +3208,7 @@ pub(crate) fn compare_staged(
     // In place, columns of as much work in their own order.
     order.sort_unstable();
     let compared = &resolved.compared;
-    let (pa, pb) = (&pair_a, &pair_b);
+    let (pa, pb) = (pair_a.as_slice(), pair_b.as_slice());
     let (added_held, removed_held) = (&added.held, &removed.held);
     // A matched pair's key, A's row's, for the lists that keep the least keys.
     let pair_key =
@@ -2904,6 +3229,22 @@ pub(crate) fn compare_staged(
     let kept = if stash { nc } else { 0 };
     let stashed: Vec<Mutex<Option<(Col<'_>, Col<'_>)>>> =
         listed(kept, (0..kept).map(|_| Mutex::new(None)))?;
+    // A copy of the repeated keys' cells. Within a tolerance the rows are paired
+    // off from it: it takes what the budget leaves. Else it only saves reading
+    // columns again, so it is as much as the columns in flight at most, and
+    // none beside columns kept whole, under a stated budget, or where a heap
+    // limit leaves less than four times that.
+    let room = match &repeats {
+        None => 0,
+        Some(_) if within => stated.map_or(u64::MAX, |b| b.saturating_sub(need.at(lanes))),
+        Some(_) if stash || stated.is_some() => 0,
+        Some(_) => {
+            let in_flight = need.at(lanes).saturating_sub(need.held);
+            let ample = memory::headroom().is_none_or(|room| in_flight <= room / 4);
+            if ample { in_flight } else { 0 }
+        }
+    };
+    let kept_rows = Kept::new(if within || room > 0 { nc } else { 0 }, room)?;
     let read_a =
         |c: usize, ways: usize| parquet::read_column(&a_map, &a_fm, a_slots[c], &a_name, ways);
     let read_b =
@@ -2953,6 +3294,7 @@ pub(crate) fn compare_staged(
         column: need.costs.first().copied().unwrap_or(0),
         cells: std::sync::atomic::AtomicU64::new(0),
         changed: std::sync::atomic::AtomicU64::new(0),
+        copied: std::sync::atomic::AtomicU64::new(0),
         what: match (opt.row_lists, exporting) {
             (true, true) => "the report's and the export's rows",
             (false, _) => "the export's rows",
@@ -2975,217 +3317,48 @@ pub(crate) fn compare_staged(
     let column = |c: usize| -> Result<ColOut> {
         {
             let mut out = ColOut::default();
-            let mut bits = alloc::filled(0u64, words, "one bit per pair in the column")?;
             let began = std::time::Instant::now();
             let (a_col, b_col) = read_pair(c)?;
             let read_done = std::time::Instant::now();
 
-            // How a pair's two cells are told apart, decided once per column.
-            enum Way<'c> {
-                // Both sides dictionary encoded: the two dictionaries go into
-                // one id space, and the per-row work is two gathers and an
-                // integer compare.
-                Coded {
-                    amap: Vec<i32>,
-                    bmap: Vec<i32>,
-                },
-                // Words of one kind on both sides: two cells read the same
-                // exactly when their words are equal, so no cell is written
-                // out to find that it did not change.
-                Words {
-                    aw: &'c parquet::Words,
-                    bw: &'c parquet::Words,
-                },
-                // Byte arrays, compared as they are stored.
-                Bytes,
-                // Stored in two forms: every pair is read as text.
-                Unlike,
-            }
-            let way = if a_col.c.dictionary && b_col.c.dictionary {
-                let mut ids = Ids::for_dicts(&a_col, &b_col, opt)?;
-                let amap = code(&a_col, &mut ids, opt)?;
-                let bmap = code(&b_col, &mut ids, opt)?;
-                drop(ids);
-                Way::Coded { amap, bmap }
-            } else if let (Some(aw), Some(bw)) = (&a_col.c.words, &b_col.c.words) {
-                Way::Words { aw, bw }
-            } else if a_col.c.words.is_some() || b_col.c.words.is_some() {
-                Way::Unlike
-            } else {
-                Way::Bytes
+            let way = Way::of(&a_col, &b_col, opt)?;
+            let pairs = Pairs {
+                xs: pa,
+                ys: pb,
+                from: 0,
+                ways: per,
             };
-            // Whether a pair that is told apart so may be no change under the
-            // options, and is read to find out: the ids are of what `--trim`
-            // and `--ignore-case` leave, and a word has nothing for them.
-            let asks = match way {
-                Way::Coded { .. } | Way::Words { .. } => opt.tolerance > 0.0,
-                Way::Bytes => normal::rewrites(opt) || opt.tolerance > 0.0,
-                Way::Unlike => true,
-            } && !a_col.kind.is_some_and(ValueKind::is_uuid);
-
-            // One block of pairs from `base`: a byte per pair, set where the
-            // column differs.
-            let fill = |base: usize, neq: &mut [u8]| {
-                let m = neq.len();
-                let (xs, ys) = (&pa[base..base + m], &pb[base..base + m]);
-                match &way {
-                    Way::Coded { amap, bmap } => {
-                        let (aix, bix) = (&a_col.c.index, &b_col.c.index);
-                        for (i, ne) in neq.iter_mut().enumerate() {
-                            // Safety: every pair row is a row of its side's
-                            // column, every non-negative index was validated
-                            // against its dictionary at decode, and a map
-                            // holds one id per entry.
-                            let (ka, kb) = unsafe {
-                                (
-                                    *aix.get_unchecked(*xs.get_unchecked(i) as usize),
-                                    *bix.get_unchecked(*ys.get_unchecked(i) as usize),
-                                )
-                            };
-                            // Safety: see above.
-                            let xa = if ka < 0 {
-                                -1
-                            } else {
-                                unsafe { *amap.get_unchecked(ka as usize) }
-                            };
-                            // Safety: see above.
-                            let xb = if kb < 0 {
-                                -1
-                            } else {
-                                unsafe { *bmap.get_unchecked(kb as usize) }
-                            };
-                            *ne = (xa != xb) as u8;
-                        }
-                    }
-                    Way::Words { aw, bw } => {
-                        for i in 0..m {
-                            if let Some(&soon) = ys.get(i + PREFETCH_AHEAD) {
-                                prefetch_at(bw.values.as_ptr().wrapping_add(soon as usize).cast());
-                            }
-                            neq[i] = (aw.values[xs[i] as usize] != bw.values[ys[i] as usize]) as u8;
-                        }
-                        if !aw.nulls.is_empty() || !bw.nulls.is_empty() {
-                            for i in 0..m {
-                                neq[i] |= (aw.is_null(xs[i] as usize) != bw.is_null(ys[i] as usize))
-                                    as u8;
-                            }
-                        }
-                    }
-                    Way::Bytes => bytes_differ(&a_col, xs, &b_col, ys, neq),
-                    Way::Unlike => neq.fill(1),
-                }
-                if asks {
-                    ask_options(&a_col, xs, &b_col, ys, opt, neq);
-                }
-            };
-            // The pairs in `lo..hi`, a block at a time: where the column
-            // differs, as bits in `bits`, whose first word is pair `lo`'s
-            // (`lo` is a multiple of 64). The pairs are written straight
-            // into the bits the report and the export read, rather than first
-            // listed: a list of every changed pair was eight bytes a pair, and
-            // twice that while it doubled, so a column that changed in every
-            // row held 3 MB more than its two sides for the 200,000-row pair.
-            let scan = |lo: usize, hi: usize, bits: &mut [u64]| {
-                let mut neq = [0u8; BLOCK];
-                let mut base = lo;
-                while base < hi {
-                    let m = BLOCK.min(hi - base);
-                    fill(base, &mut neq[..m]);
-                    scan_mask(&neq[..m], base - lo, |p| bits[p >> 6] |= 1u64 << (p & 63));
-                    base += m;
-                }
-            };
-            // The column's threads, which read its two sides, compare it too,
-            // each a run of whole blocks into its own words, so the result is
-            // the single pass's.
-            let ways = if npairs >= 1 << 16 { per.max(1) } else { 1 };
-            if ways == 1 {
-                scan(0, npairs, &mut bits);
-            } else {
-                // A run is whole blocks, and so whole words.
-                let step = npairs.div_ceil(ways).div_ceil(BLOCK) * BLOCK;
-                let runs: Vec<Mutex<&mut [u64]>> =
-                    bits.chunks_mut(step / 64).map(Mutex::new).collect();
-                let part = |k: usize| {
-                    if let Some(run) = runs.get(k) {
-                        let mut run = run.lock().unwrap_or_else(|e| e.into_inner());
-                        scan(
-                            (k * step).min(npairs),
-                            ((k + 1) * step).min(npairs),
-                            &mut run,
-                        );
-                    }
-                };
-                let finished = std::thread::scope(|scope| {
-                    let others: Vec<_> = (1..runs.len())
-                        .map(|k| parallel::spawn_at(scope, &part, k))
-                        .collect();
-                    part(0);
-                    others.into_iter().all(|h| h.join().is_ok())
-                });
-                if !finished {
-                    return Err(panicked());
-                }
-            }
-            let changed: usize = bits.iter().map(|w| w.count_ones() as usize).sum();
-            if changed > 0 {
+            let bits = tell((&a_col, &b_col), &way, &pairs, opt, pair_key, &mut out)?;
+            if out.changed > 0 {
                 let mut any = any.lock().unwrap_or_else(|e| e.into_inner());
                 for (w, v) in any.iter_mut().zip(&bits) {
                     *w |= *v;
                 }
             }
-
-            // The report's changed cells, sized once: up to fifty thousand of
-            // them, a few megabytes a column. Where the column differs in more
-            // pairs than that, the pairs with the least keys: the report shows
-            // the changed pairs with the least keys, and each of those where
-            // this column differs is among this column's least.
-            // Without a report, none: the counts come from the bits, and a
-            // pair that changes in every column held the first cap+1 cells of
-            // each, 41 MB for 50,000 pairs where the bits took 13.
-            let most = if opt.row_lists {
-                changed.min(cap.saturating_add(1))
-            } else {
-                0
-            };
-            let shown = if changed > most && most > 0 {
-                let mut least = Least::new(most, "the changed cells the report shows");
-                let mut key = pair_key;
-                each_set(&bits, |p| least.offer(p, &mut key))?;
-                least.finish(&mut key)?
-            } else {
-                Vec::new()
-            };
-            let mut next = shown.iter().copied().peekable();
-            alloc::grow(&mut out.held, most, "the changed cells the report shows")?;
-            out.held_a = Cells::with_room(most, CHANGED_CELL)?;
-            out.held_b = Cells::with_room(most, CHANGED_CELL)?;
-            out.changed = changed as i64;
-            let (mut blanked, mut filled) = (0i64, 0i64);
-            let (held_p, held_a, held_b) = (&mut out.held, &mut out.held_a, &mut out.held_b);
-            each_set(&bits, |p| {
-                let x = a_col.at(pa[p] as usize);
-                let y = b_col.at(pb[p] as usize);
-                if absent(y, opt) {
-                    blanked += 1;
+            if let Some(repeats) = &repeats {
+                if !within {
+                    let cells = repeats::Cells2 {
+                        a: &a_col,
+                        b: &b_col,
+                        way: &way,
+                        opt,
+                    };
+                    repeats.split(c, &cells)?;
                 }
-                if absent(x, opt) {
-                    filled += 1;
+                match kept_rows.keep(c, repeats, &a_col, &b_col) {
+                    Some(bytes) if within => {
+                        report_room.copied.fetch_add(bytes, AtomicOrdering::Relaxed);
+                    }
+                    // `turbo`, which holds every row, pairs them off instead.
+                    None if within => {
+                        return Err(Error::unsupported(
+                            "the rows of the repeated keys do not fit beside the columns, \
+                             to be paired off within --tolerance",
+                        ));
+                    }
+                    _ => {}
                 }
-                let held = if shown.is_empty() {
-                    held_p.len() < most
-                } else {
-                    next.next_if_eq(&p).is_some()
-                };
-                if held {
-                    held_a.push(x, opt)?;
-                    held_b.push(y, opt)?;
-                    held_p.push(p);
-                }
-                Ok(())
-            })?;
-            out.blanked = blanked;
-            out.filled = filled;
+            }
 
             // The rows that reach the report as added or removed need every
             // column's value, and this is the only time this column is in
@@ -3198,35 +3371,13 @@ pub(crate) fn compare_staged(
                 out.export_added = added_list.cells(&b_col, |r| r, opt)?;
                 out.export_removed = removed_list.cells(&a_col, |r| r, opt)?;
             }
-            let fits = report_room.add(
-                list_bytes(out.held.capacity(), 8)
-                    .saturating_add(cells_bytes(&out.held_a))
-                    .saturating_add(cells_bytes(&out.held_b))
-                    .saturating_add(cells_bytes(&out.added_vals))
-                    .saturating_add(cells_bytes(&out.removed_vals))
-                    .saturating_add(cells_bytes(&out.export_added))
-                    .saturating_add(cells_bytes(&out.export_removed)),
-                0,
-                let_go,
-            );
+            let fits = report_room.add(out.cells_held(), 0, let_go);
             if gathering {
                 let ((a, long_a), (b, long_b)) = (a_col.written_most(opt), b_col.written_most(opt));
                 (out.written, out.longest) = (a + b, long_a.max(long_b));
             }
             if !fits {
-                // Past the budget: the run is refused once every column is
-                // counted, and keeps nothing until then.
-                out.held = Vec::new();
-                for cells in [
-                    &mut out.held_a,
-                    &mut out.held_b,
-                    &mut out.added_vals,
-                    &mut out.removed_vals,
-                    &mut out.export_added,
-                    &mut out.export_removed,
-                ] {
-                    *cells = Cells::default();
-                }
+                out.let_go();
             }
             // Kept for the export's gather below instead of dropped: with the
             // changed pairs known, their cells come out of these columns with
@@ -3246,14 +3397,109 @@ pub(crate) fn compare_staged(
     };
     // The lanes take the columns in `order`.
     let mut cols: Vec<ColOut> = on_lanes(nc, lanes, |at| order[at].1, column)?;
-    let any = any.into_inner().unwrap_or_else(|e| e.into_inner());
+    let mut any = any.into_inner().unwrap_or_else(|e| e.into_inner());
+    phases.mark("compared columns (par)");
+
+    // --- the groups that differ -------------------------------------------
+    //
+    // Each is one more changed pair, behind the others. Which rows it shows is
+    // known only now, so its cells are compared here, out of what the pass
+    // kept of them or of the column read again.
+    let copied = report_room.copied.load(AtomicOrdering::Relaxed);
+    let whole = repeats::Whole {
+        columns: &kept_rows,
+        opt,
+        holds: &|bytes| {
+            let held = need.held.saturating_add(copied).saturating_add(bytes);
+            match stated.filter(|&budget| held > budget) {
+                Some(budget) => Err(Error::input(format!(
+                    "pairing off the rows of the key that repeats most within --tolerance needs \
+                     about {} here, more than the {} budget",
+                    crate::source::human(held),
+                    crate::source::human(budget)
+                ))
+                .with_hint(budget_hint(held, opt))),
+                None => Ok(()),
+            }
+        },
+        key: &|row| {
+            let cells = a_keys.col.iter();
+            let cells: Vec<Val> = cells.map(|c| value_of(c.at(row as usize), opt)).collect();
+            crate::groups::named(cells.iter().map(Option::as_deref))
+        },
+    };
+    let differing = match &repeats {
+        Some(repeats) => repeats.differing(threads, within.then_some(&whole))?,
+        None => Vec::new(),
+    };
+    if let Some(repeats) = repeats.filter(|_| !differing.is_empty()) {
+        let split = |side: fn(&(i32, i32)) -> i32| {
+            let mut out = alloc::sized(differing.len(), crate::groups::ROWS)?;
+            out.extend(differing.iter().map(side));
+            Ok::<Vec<i32>, Error>(out)
+        };
+        // The rows shown, by their places among the groups', and as rows.
+        let (at_a, at_b) = (split(|at| at.0)?, split(|at| at.1)?);
+        // No more than were taken out, so in the room those left.
+        pair_a.extend(at_a.iter().map(|&at| repeats.a[at as usize]));
+        pair_b.extend(at_b.iter().map(|&at| repeats.b[at as usize]));
+        for p in npairs..pair_a.len() {
+            any[p >> 6] |= 1 << (p & 63);
+        }
+        let pair_key = |p: &usize, out: &mut Vec<u8>| {
+            encode_key(&a_keys, key_size, pair_a[*p] as usize, opt, out)
+        };
+        let told: Vec<Mutex<ColOut>> = listed(nc, cols.into_iter().map(Mutex::new))?;
+        let again = |c: usize| -> Result<ColOut> {
+            let mut out = std::mem::take(&mut *told[c].lock().unwrap_or_else(|e| e.into_inner()));
+            let before = out.cells_held();
+            let mut compare = |a: &Col<'_>, b: &Col<'_>, xs: &[i32], ys: &[i32]| -> Result<()> {
+                let pairs = Pairs {
+                    xs,
+                    ys,
+                    from: npairs,
+                    ways: per,
+                };
+                tell(
+                    (a, b),
+                    &Way::of_few(a, b, opt)?,
+                    &pairs,
+                    opt,
+                    pair_key,
+                    &mut out,
+                )
+                .map(|_| ())
+            };
+            let (xs, ys) = (&pair_a[npairs..], &pair_b[npairs..]);
+            let slot = stashed.get(c);
+            let slot = slot.map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()));
+            if let Some((a, b)) = slot.as_ref().and_then(|slot| slot.as_ref()) {
+                compare(a, b, xs, ys)?;
+            } else if let Some((a, b)) = kept_rows.at(c) {
+                compare(a, b, &at_a, &at_b)?;
+            } else {
+                let (a, b) = read_pair(c)?;
+                compare(&a, &b, xs, ys)?;
+            }
+            drop(slot);
+            if !report_room.add(out.cells_held().saturating_sub(before), 0, let_go) {
+                out.let_go();
+            }
+            Ok(out)
+        };
+        cols = on_lanes(nc, lanes, |at| order[at].1, again)?;
+        phases.mark("repeated keys that differ");
+    }
+    drop(kept_rows);
+    let (pa, pb) = (pair_a.as_slice(), pair_b.as_slice());
+    let pair_key =
+        |p: &usize, out: &mut Vec<u8>| encode_key(&a_keys, key_size, pa[*p] as usize, opt, out);
     // An export's changed cells are still to be counted: refused now, the run
     // would name a budget that they are refused under.
     if !exporting {
         report_room.check(opt)?;
     }
 
-    phases.mark("compared columns (par)");
     *stage = Stage::Comparing;
     if phases.on() {
         phases.detail(&format!("{lanes} at once, {per} thread(s) each"));
@@ -3280,10 +3526,14 @@ pub(crate) fn compare_staged(
     let mut keep: Vec<usize> = Vec::new();
     if opt.row_lists && changed_total > cap as i64 + 1 {
         const SHOWN: &str = "the changed rows the report shows";
-        let mut held: Vec<usize> = alloc::sized(cols.iter().map(|c| c.held.len()).sum(), SHOWN)?;
+        let each: usize = cols.iter().map(|c| c.held.len()).sum();
+        let mut held: Vec<usize> = alloc::sized(each + pa.len() - npairs, SHOWN)?;
         for c in &cols {
             held.extend_from_slice(&c.held);
         }
+        // A repeated key's pair may differ in no column: one file has the row
+        // once more.
+        held.extend(npairs..pa.len());
         held.sort_unstable();
         held.dedup();
         let mut least = Least::new(cap.saturating_add(1), SHOWN);
@@ -3549,14 +3799,13 @@ pub(crate) fn compare_staged(
         (empty_dups(), empty_dups())
     };
 
-    let matched = npairs as i64;
     let counts = Counts {
         a_rows: ai.rows,
         b_rows: bi.rows,
         a_keys: ai.unique(),
         b_keys: bi.unique(),
-        matched,
-        unchanged: matched - changed_total,
+        matched: matched as i64,
+        unchanged: matched as i64 - changed_total,
         changed: changed_total,
         added: added.total,
         removed: removed.total,
@@ -3564,6 +3813,7 @@ pub(crate) fn compare_staged(
         a_dup_rows: ai.dup_rows,
         b_dup_keys: bi.dup_keys,
         b_dup_rows: bi.dup_rows,
+        changed_dup_keys: differing.len() as i64,
     };
 
     let packed = PackedReport::new(counts, columns, lists, &opt.key, &resolved.compared)?;
@@ -3653,6 +3903,7 @@ mod tests {
             column: 0,
             cells: std::sync::atomic::AtomicU64::new(0),
             changed: std::sync::atomic::AtomicU64::new(0),
+            copied: std::sync::atomic::AtomicU64::new(0),
             what: "the export's rows",
         };
         let threads = |budget: u64| room.need_at(budget, 0, 0, 0) - (150 << 20);
@@ -3682,6 +3933,7 @@ mod tests {
             column: 0,
             cells: std::sync::atomic::AtomicU64::new(0),
             changed: std::sync::atomic::AtomicU64::new(0),
+            copied: std::sync::atomic::AtomicU64::new(0),
             what: "the report's rows",
         };
         // No budget stated: nothing is weighed.
@@ -3771,6 +4023,7 @@ mod tests {
             column: 2 << 20,
             cells: std::sync::atomic::AtomicU64::new(0),
             changed: std::sync::atomic::AtomicU64::new(0),
+            copied: std::sync::atomic::AtomicU64::new(0),
             what: "the export's rows",
         };
         // None kept: a column read again, or blocks as large as the cells they
@@ -3818,6 +4071,7 @@ mod tests {
             column: 6 << 20,
             cells: std::sync::atomic::AtomicU64::new(0),
             changed: std::sync::atomic::AtomicU64::new(0),
+            copied: std::sync::atomic::AtomicU64::new(0),
             what: "the export's rows",
         };
         assert_eq!(room(None).need_at(0, 0, 0, 0), 10 << 20);

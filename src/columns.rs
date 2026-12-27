@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use crate::contract::{EngineMeta, Uneven, Val};
 use crate::error::{Error, Result};
+use crate::keyhash;
 use crate::options::Options;
 
 /// Which columns take part, and which exist on only one side.
@@ -453,6 +454,27 @@ impl Typed {
             Typed::Text => false,
             Typed::Number => matches!((decimal(a), decimal(b)), (Some(x), Some(y)) if x == y),
             Typed::Instant => matches!((instant(a), instant(b)), (Some(x), Some(y)) if x == y),
+        }
+    }
+
+    /// The value a present cell's bytes hold, folded into the hash `h`: two
+    /// that are [`Typed::same_value`] alike. `None` for one that holds none.
+    pub(crate) fn hash_value(self, v: &[u8], h: u64, mul: u64) -> Option<u64> {
+        let text = std::str::from_utf8(v).ok()?;
+        let fold = |h, bytes: &[u8]| {
+            bytes.chunks(8).fold(h, |h, word| {
+                let mut eight = [0; 8];
+                eight[..word.len()].copy_from_slice(word);
+                keyhash::word(h, u64::from_le_bytes(eight), mul)
+            })
+        };
+        match self {
+            Typed::Text => None,
+            Typed::Number => decimal(text).map(|(negative, digits, scale)| {
+                let h = keyhash::word(h, scale as u64 ^ u64::from(negative) << 63, mul);
+                fold(h, &digits)
+            }),
+            Typed::Instant => instant(text).map(|text| fold(h, text.as_bytes())),
         }
     }
 

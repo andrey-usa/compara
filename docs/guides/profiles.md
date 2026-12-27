@@ -15,7 +15,7 @@ Then `-p` and the name stand for all of them:
 
 ```console
 $ compara compare examples/orders_2026-08.csv examples/orders_2026-09.csv -p orders
-A 800 rows | B 799 rows | matched 787 (changed 87) | added 10 | removed 12 | duplicate keys A 1, B 1 | engine turbo, 0.004s
+A 800 rows | B 799 rows | matched 787 (changed 89, 2 of them repeated keys) | added 10 | removed 12 | duplicate keys A 1, B 1 | engine turbo, 0.004s
 ```
 
 The file can hold as many profiles as you like. An option on the command line wins over the same one in the profile.

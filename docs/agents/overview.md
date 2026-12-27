@@ -18,7 +18,7 @@ order_id  line_no  sku     qty  unit_price  status    ship_date   region  update
 SO-00001  1        SKU109  13   197.03      open      2026-08-27  APAC    2026-08-31 10:00
 SO-00001  2        SKU106  12   176.92      invoiced  2026-08-07  EMEA    2026-08-31 10:00
 $ compara compare examples/orders_2026-08.csv examples/orders_2026-09.csv -k order_id,line_no
-A 800 rows | B 799 rows | matched 787 (changed 787) | added 10 | removed 12 | duplicate keys A 1, B 1 | engine turbo, 0.001s
+A 800 rows | B 799 rows | matched 787 (changed 787, 2 of them repeated keys) | added 10 | removed 12 | duplicate keys A 1, B 1 | engine turbo, 0.001s
 note: column only in B, not compared: carrier
 ```
 
@@ -36,7 +36,7 @@ Then it looks at some of the rows:
 
 ```console
 $ compara compare examples/orders_2026-08.csv examples/orders_2026-09.csv -k order_id,line_no -c status --export-dir diff
-A 800 rows | B 799 rows | matched 787 (changed 60) | added 10 | removed 12 | duplicate keys A 1, B 1 | engine turbo, 0.009s
+A 800 rows | B 799 rows | matched 787 (changed 62, 2 of them repeated keys) | added 10 | removed 12 | duplicate keys A 1, B 1 | engine turbo, 0.009s
 $ head -3 diff/changed.csv
 order_id,line_no,status (A),status (B)
 SO-00001,1,open,shipped

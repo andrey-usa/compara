@@ -103,6 +103,8 @@ const fmt=n=>n.toLocaleString();
 const pl=(n,w)=>fmt(n)+' '+w+(n==1?'':'s');
 const esc=s=>s==null?'':String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const cellv=v=>v==null?'<span class="nil">empty</span>':esc(v);
+// A changed key without a changed cell: every row of the one file has an equal row in the other, which has more.
+const MORE='One file has more rows with this key',more=`<span class="nil">${MORE}</span>`;
 const dupRows=[...D.dup_a.rows.map(r=>['A',...r]),...D.dup_b.rows.map(r=>['B',...r])];
 const TABS=[
  {id:'changed',label:'Changed',n:C.changed,cols:[...K,'Differences'],rows:D.changed.rows,trunc:D.changed.truncated},
@@ -130,6 +132,7 @@ app.innerHTML=`
  <div class="files">
   <span><b>A</b> ${esc(M.a.name)}: ${pl(C.a_rows,'row')}, ${pl(C.a_keys,'key')}${C.a_dup_keys?`, <span class="warn">${fmt(C.a_dup_keys)} duplicated (${pl(C.a_dup_rows,'row')})</span>`:''}</span>
   <span><b>B</b> ${esc(M.b.name)}: ${pl(C.b_rows,'row')}, ${pl(C.b_keys,'key')}${C.b_dup_keys?`, <span class="warn">${fmt(C.b_dup_keys)} duplicated (${pl(C.b_dup_rows,'row')})</span>`:''}</span>
+  ${C.changed_dup_keys?`<span>${fmt(C.changed_dup_keys)} of the changed keys ${C.changed_dup_keys==1?'is':'are'} in a file more than once: their rows are compared in any order, and the first without an equal row is shown</span>`:''}
   ${M.only_in_a.length||M.only_in_b.length?`<span class="warn">Columns not compared: ${M.only_in_a.length?`only in A: ${M.only_in_a.map(esc).join(', ')}`:''}${M.only_in_a.length&&M.only_in_b.length?'; ':''}${M.only_in_b.length?`only in B: ${M.only_in_b.map(esc).join(', ')}`:''}</span>`:''}
  </div>
 </section>
@@ -170,7 +173,7 @@ function paint(){
   let h='';
   for(let i=start;i<end;i++){const r=rows[i];
     h+=`<div class="row${i===S.sel?' sel':''}" data-i="${i}">`;
-    if(t.id==='changed'){h+=r.slice(0,NK).map(v=>`<div class="cell k">${cellv(v)}</div>`).join('')+`<div class="cell">${r[NK].map(c=>`<span class="chg"><b>${esc(CMP[c[0]])}</b><s>${cellv(c[1])}</s><i>${cellv(c[2])}</i></span>`).join('')}</div>`;}
+    if(t.id==='changed'){h+=r.slice(0,NK).map(v=>`<div class="cell k">${cellv(v)}</div>`).join('')+`<div class="cell">${r[NK].map(c=>`<span class="chg"><b>${esc(CMP[c[0]])}</b><s>${cellv(c[1])}</s><i>${cellv(c[2])}</i></span>`).join('')||more}</div>`;}
     else{const kn=t.id==='dups'?NK+1:NK;h+=r.map((v,j)=>`<div class="cell${j<kn?' k':''}">${cellv(v)}</div>`).join('');}
     h+='</div>';}
   box.innerHTML=h;
@@ -187,7 +190,8 @@ function setTab(id){S.tab=id;S.sort=null;S.col=null;S.sel=-1;closeDrawer();
   build();}
 function openDrawer(i){const t=tab(),r=S.view[i];if(!r||t.id==='columns')return;S.sel=i;paint();
   let body='';
-  if(t.id==='changed')body=`<table><tr><th>Column</th><th>A</th><th>B</th></tr>${r[NK].map(c=>`<tr><td>${esc(CMP[c[0]])}</td><td class="a">${cellv(c[1])}</td><td class="b">${cellv(c[2])}</td></tr>`).join('')}</table>`;
+  if(t.id==='changed'&&!r[NK].length)body=`<p class="nil">${MORE}, and the rows are equal otherwise. The Duplicate keys tab counts them.</p>`;
+  else if(t.id==='changed')body=`<table><tr><th>Column</th><th>A</th><th>B</th></tr>${r[NK].map(c=>`<tr><td>${esc(CMP[c[0]])}</td><td class="a">${cellv(c[1])}</td><td class="b">${cellv(c[2])}</td></tr>`).join('')}</table>`;
   else body=`<table>${t.cols.map((c,j)=>`<tr><th>${esc(c)}</th><td>${cellv(r[j])}</td></tr>`).join('')}</table>`;
   const keyv=(t.id==='dups'?r.slice(1,NK+1):r.slice(0,NK)).map(v=>v==null?'':v).join(' / ');
   dr.innerHTML=`<h2><span>${esc(keyv)}</span><button id="cp" title="Copy key">Copy key</button><button id="cl" title="Close (Esc)">Close</button></h2>${body}`;dr.hidden=false;
@@ -195,7 +199,7 @@ function openDrawer(i){const t=tab(),r=S.view[i];if(!r||t.id==='columns')return;
 function closeDrawer(){dr.hidden=true;if(S.sel>=0){S.sel=-1;paint();}}
 function download(){const t=tab();if(t.id==='columns')return;const cq=v=>{v=v==null?'':String(v);return /[",\r\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v;};
   let lines=[];
-  if(t.id==='changed'){lines.push([...K,'column','A','B'].map(cq).join(','));S.view.forEach(r=>r[NK].forEach(c=>lines.push([...r.slice(0,NK),CMP[c[0]],c[1],c[2]].map(cq).join(','))));}
+  if(t.id==='changed'){lines.push([...K,'column','A','B'].map(cq).join(','));S.view.forEach(r=>(r[NK].length?r[NK]:[[]]).forEach(c=>lines.push([...r.slice(0,NK),CMP[c[0]],c[1],c[2]].map(cq).join(','))));}
   else{lines.push(t.cols.map(cq).join(','));S.view.forEach(r=>lines.push(r.map(cq).join(',')));}
   const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([lines.join('\n')],{type:'text/csv'}));a.download=`${t.id}.csv`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);}
 

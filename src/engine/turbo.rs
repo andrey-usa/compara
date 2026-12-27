@@ -37,6 +37,7 @@ mod encoding;
 mod field;
 mod in_order;
 pub(crate) mod parquet;
+mod repeats;
 mod slab;
 mod text;
 mod thrift;
@@ -52,6 +53,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use field::{ABSENT, Field, MAX_FIELD_LEN, TOO_LONG, Widest, count_byte, count_lines, next_of1};
 pub(crate) use field::{Scan, Wide};
 use in_order::{Most, made_in_order};
+use repeats::{Groups, Repeats};
 use slab::{
     Dialect, Slab, push_checked, same_as_written, same_bytes, text_into_checked, text_of_checked,
 };
@@ -73,6 +75,7 @@ use crate::engine::sortmerge::{
     ADDED, Capped as ReportList, Filling, PackedReport, REMOVED, RowList,
 };
 use crate::error::{Error, Result};
+use crate::groups;
 use crate::keyhash;
 use crate::least::{self, Gate, Least};
 use crate::normal;
@@ -483,6 +486,11 @@ fn hash_bytes(bytes: &[u8], seed: u64, mul: u64) -> u64 {
 }
 
 /// A hash of the bytes equality would compare, so the two cannot disagree.
+///
+/// In line, or each key column of each row of both files calls it: 1.5 to 4.4%
+/// more instructions on the perf gate's pairs once the groups' rows
+/// ([`repeats`]) are hashed with it too.
+#[inline(always)]
 fn hash_field(
     slab: &Slab,
     f: Field,
@@ -748,13 +756,14 @@ fn parallel_insert(threads: usize) -> bool {
 }
 
 /// One region's outcome in a parallel insertion: repeated keys' counts and
-/// values by their first row, the rows that repeated a key, and whether the
-/// region filled past what its probe can be trusted to end in.
+/// values by their first row, the rows that repeated a key each under that
+/// row ([`repeats::word`]), and whether the region filled past what its probe
+/// can be trusted to end in.
 #[derive(Default)]
 struct Region {
     counts: HashMap<i32, u32>,
     dups: DupKeys,
-    later: Vec<i32>,
+    later: Vec<u64>,
     dup_keys: i64,
     dup_rows: i64,
     overfull: bool,
@@ -1563,11 +1572,12 @@ struct RowIndex {
     uneven: Uneven,
     dup_keys: i64,
     dup_rows: i64,
-    /// Rows that repeated an already-seen key, in file order. Only kept when
-    /// the fused join asked for them: the sweep joins every row as though it
-    /// were first, and these are joined again afterwards and subtracted.
-    later: Vec<i32>,
-    track_later: bool,
+    /// Rows that repeated an already-seen key, in file order, each under its
+    /// key's position ([`repeats::word`]): compared with the key's other rows
+    /// as a group ([`Repeats`]), which takes them out of here.
+    later: Vec<u64>,
+    /// Whether the fused join's sweep joined the rows as it found them.
+    swept: bool,
     /// Each repeated key's values, decoded when the insertion found the
     /// repeat: the key was just read to prove it, and the duplicate section
     /// would otherwise read it again, from disk once the file is past page
@@ -1587,13 +1597,16 @@ impl RowIndex {
             Offsets::Mid(v) => v.capacity(),
             Offsets::Wide(v) => v.capacity() * 8,
         };
+        // A row that repeats a key takes a word in `later` and leaves its
+        // places in the two lists of keys, as much together, untouched: the
+        // larger of what they have and what the three of them use.
+        let keys = (self.first_row.capacity() + self.occurrences.capacity()) * 4;
+        let used = (self.first_row.len() + self.occurrences.len()) * 4 + self.later.capacity() * 8;
         let lists = offsets
             + self.row_hash.capacity() * 4
             + self.row_check.capacity()
             + self.table.capacity() * 4
-            + self.first_row.capacity() * 4
-            + self.occurrences.capacity() * 4
-            + self.later.capacity() * 4;
+            + keys.max(used);
         lists as u64
     }
 
@@ -1764,7 +1777,7 @@ impl RowIndex {
             dup_keys: 0,
             dup_rows: 0,
             later: Vec::new(),
-            track_later: sink.is_some(),
+            swept: sink.is_some(),
             dups: DupKeys::new(key_size),
             keep_dup_keys: opt.row_lists,
             proofs: 0,
@@ -2057,7 +2070,7 @@ impl RowIndex {
         rows: usize,
         width: u8,
         key_size: usize,
-        track_later: bool,
+        swept: bool,
         keep_dup_keys: bool,
     ) -> Result<Self> {
         let cap = table_slots(rows);
@@ -2081,7 +2094,7 @@ impl RowIndex {
             dup_keys: 0,
             dup_rows: 0,
             later: Vec::new(),
-            track_later,
+            swept,
             dups: DupKeys::new(key_size),
             keep_dup_keys,
             proofs: 0,
@@ -2199,11 +2212,8 @@ impl RowIndex {
                             }
                         }
                         self.dup_rows += 1;
-                        // The fused join joined this row as though it were
-                        // first; it is joined again afterwards and subtracted.
-                        if self.track_later {
-                            alloc::push(&mut self.later, row, "a repeated key's row")?;
-                        }
+                        let later = repeats::word(key, row);
+                        alloc::push(&mut self.later, later, groups::ROWS)?;
                         return Ok(());
                     }
                 }
@@ -2359,7 +2369,7 @@ impl RowIndex {
             }
         }
 
-        let mut later = Vec::new();
+        let mut later: Vec<u64> = Vec::new();
         for region in regions_out {
             for (row, n) in region.counts {
                 occurrences[position(row as usize)] = n;
@@ -2371,14 +2381,12 @@ impl RowIndex {
             }
             self.dup_keys += region.dup_keys;
             self.dup_rows += region.dup_rows;
-            if later.is_empty() {
-                later = region.later;
-            } else {
-                alloc::grow(&mut later, region.later.len(), "a repeated key's row")?;
-                later.extend_from_slice(&region.later);
-            }
+            alloc::grow(&mut later, region.later.len(), groups::ROWS)?;
+            later.extend(region.later.into_iter().map(|later| {
+                let (first, row) = repeats::parts(later);
+                repeats::word(position(first), row)
+            }));
         }
-        later.sort_unstable();
 
         self.table = table;
         self.region_mask = size - 1;
@@ -2423,7 +2431,6 @@ impl RowIndex {
         // rather than the region waiting on each in turn: with the next
         // file's read-ahead queued on the disk, 7,500 such waits took B's
         // insertion at 150M rows from 4.6s to 10.2s.
-        let mut matched: Vec<(usize, usize)> = Vec::new();
         let mut repeated: Vec<usize> = Vec::new();
         // Only one row in `regions` is this region's, so look that much
         // further ahead for the next line to fetch.
@@ -2462,7 +2469,8 @@ impl RowIndex {
                         side.slab.will_need(self.row_at.get(row) as usize, PAGE);
                         side.slab
                             .will_need(self.row_at.get(candidate) as usize, PAGE);
-                        alloc::push(&mut matched, (row, candidate), "a matched row")?;
+                        let later = repeats::word(candidate, row as i32);
+                        alloc::push(&mut out.later, later, groups::ROWS)?;
                         let n = out.counts.entry(candidate as i32).or_insert(1);
                         *n += 1;
                         if *n == 2 {
@@ -2473,9 +2481,6 @@ impl RowIndex {
                             }
                         }
                         out.dup_rows += 1;
-                        if self.track_later {
-                            alloc::push(&mut out.later, row as i32, "a repeated key's row")?;
-                        }
                         break;
                     }
                 }
@@ -2486,8 +2491,9 @@ impl RowIndex {
         // Equal stored hashes over different keys: common now that the
         // stored hash is 32 bits, and then the serial insertion, which
         // proves each match before it takes it, has the answer.
-        for &(row, candidate) in &matched {
-            side.keys_at(self.row_at.get(row), key_size, &mut mine);
+        for &later in &out.later {
+            let (candidate, row) = repeats::parts(later);
+            side.keys_at(self.row_at.get(row as usize), key_size, &mut mine);
             side.keys_at(self.row_at.get(candidate), key_size, &mut probe);
             if !(0..key_size).all(|i| same(&side.slab, probe[i], &side.slab, mine[i], opt)) {
                 out.unproven = true;
@@ -2671,6 +2677,7 @@ impl RowIndex {
     ///
     /// The boundary is what makes the run a whole number of columns rather than
     /// a truncation of one: without it `12,3` would match a row opening `12,34`.
+    #[inline(always)]
     fn row_matches(&self, side: &Side, candidate: i32, bytes: &[u8], delimiter: u8) -> bool {
         let data = side.slab.data();
         let from = self.row_at.get(candidate as usize) as usize;
@@ -3899,6 +3906,8 @@ struct Part {
     /// ([`settle_picks`]).
     keys_most: u64,
     changed_total: i64,
+    /// How many of those are in a file more than once ([`repeats::settle`]).
+    changed_dup_keys: i64,
     removed_total: i64,
     /// The rows the report may show, copied while the fused sweep has them in
     /// memory. Empty unless `Kept::on`.
@@ -4327,6 +4336,7 @@ impl Part {
             removed_keys: PickKeys::default(),
             keys_most: 0,
             changed_total: 0,
+            changed_dup_keys: 0,
             removed_total: 0,
             kept: Kept {
                 last_mate: -1,
@@ -4352,12 +4362,13 @@ impl Part {
             self.filled_per[i] += other.filled_per[i];
         }
         self.changed_total += other.changed_total;
+        self.changed_dup_keys += other.changed_dup_keys;
         self.removed_total += other.removed_total;
     }
 
-    /// Takes another part's counts back out: the later-duplicate correction.
-    /// A repeated key's first row stays matched, so the caller marks nothing.
-    /// The picks are not touched; a repeat's are dropped in `fused_picks`.
+    /// Takes another part's counts back out: those of the rows of repeated
+    /// keys, which the fused sweep joined as though each were a key's one row.
+    /// The picks are not touched; those rows' are dropped in `fused_picks`.
     fn sub(&mut self, other: &Part) {
         self.matched -= other.matched;
         for i in 0..self.changed_per.len() {
@@ -4924,7 +4935,8 @@ fn join_setup<'a>(
 /// Joins A's rows against B's index. `beside` is what the run holds that
 /// this join neither made nor counts, for a stated budget's room: the fused
 /// join's state and lists, where the forced fused join checks itself
-/// against this one; nothing otherwise.
+/// against this one; nothing otherwise. `repeats` are both files' rows that
+/// repeat a key, which are compared first, each key's as a group.
 #[allow(clippy::too_many_arguments)]
 fn join(
     a: &Side,
@@ -4935,7 +4947,8 @@ fn join(
     compared: &[String],
     exporting: bool,
     threads: usize,
-    beside: Beside,
+    mut beside: Beside,
+    repeats: Repeats,
 ) -> Result<PackedReport> {
     let (mut ctx, seen) = join_setup(a, b, bi, opt, compared.len(), exporting)?;
     ctx.ai = Some(ai);
@@ -4946,6 +4959,10 @@ fn join(
     // thread shares, and the join stopped scaling on it: 0.92 s at one thread,
     // 0.41 s at four, on a 2M-row NDJSON pair.
     let seen = if ctx.keep_picks { seen } else { Vec::new() };
+    let weighed = beside.weighed([(a, ai), (b, bi)], opt, exporting, &seen);
+    let mut groups = repeats::settle(&ctx, ai, &seen, repeats, threads, weighed)?;
+    beside.making = beside.making.max(groups.most);
+    let grouped = std::mem::take(&mut groups.parts);
 
     let a_keys = ai.first_row.len();
     let a_ways = ways_for(a_keys);
@@ -4960,26 +4977,30 @@ fn join(
         let lo = a_keys * p / a_ways;
         let hi = a_keys * (p + 1) / a_ways;
         let keys = &ai.first_row[lo..hi];
-        for (i, &row) in keys.iter().enumerate() {
-            if let Some(&soon) = keys.get(i + PREFETCH_AHEAD) {
-                bi.prefetch(ai.row_hash[soon as usize]);
+        // Every key but those whose rows were compared as a group.
+        for run in groups.between(keys) {
+            for (i, &row) in run.clone().zip(&keys[run]) {
+                if let Some(&soon) = keys.get(i + PREFETCH_AHEAD) {
+                    bi.prefetch(ai.row_hash[soon as usize]);
+                }
+                // The hash is the one the sweep computed for this row: the same
+                // bytes through the same function, so computing it again here
+                // would be a second pass over every key in the file for the
+                // same number.
+                let hash = ai.row_hash[row as usize];
+                join_row(
+                    &ctx,
+                    &mut out,
+                    &mut scratch,
+                    row,
+                    ai.row_at.get(row as usize) as usize,
+                    row_end(ai, row, data_len),
+                    hash,
+                    ai.row_check[row as usize],
+                    i,
+                    &seen,
+                );
             }
-            // The hash is the one the sweep computed for this row: the same
-            // bytes through the same function, so computing it again here would
-            // be a second pass over every key in the file for the same number.
-            let hash = ai.row_hash[row as usize];
-            join_row(
-                &ctx,
-                &mut out,
-                &mut scratch,
-                row,
-                ai.row_at.get(row as usize) as usize,
-                row_end(ai, row, data_len),
-                hash,
-                ai.row_check[row as usize],
-                i,
-                &seen,
-            );
         }
         settle_picks(&ctx, &mut out)?;
         Ok(out)
@@ -5000,6 +5021,7 @@ fn join(
     let parts: Vec<Part> = parts
         .into_iter()
         .map(|(_, part)| part)
+        .chain(grouped.into_iter().map(Ok))
         .collect::<Result<_>>()?;
     join_tail(
         a, ai, b, bi, opt, compared, exporting, threads, &ctx, &seen, parts, None, beside,
@@ -5016,12 +5038,30 @@ fn join(
 struct Beside {
     held: u64,
     /// What the sections of repeated keys held while they were made
-    /// ([`DupSections::making`]), and what their keys held while a fused
+    /// ([`DupSections::making`]) or the rows of repeated keys while they were
+    /// compared ([`Groups::most`]), and what their keys held while a fused
     /// sweep made its picks.
     making: u64,
     indexing: u64,
     kept: bool,
     again: bool,
+}
+
+impl Beside {
+    /// What a group's lists are weighed beside ([`repeats::settle`]).
+    fn weighed(
+        &self,
+        sides: [(&Side, &RowIndex); 2],
+        opt: &Options,
+        exporting: bool,
+        seen: &[AtomicU64],
+    ) -> repeats::Weighed {
+        let held = self.held.saturating_add(size_of_val(seen) as u64);
+        repeats::Weighed {
+            base: report_base(sides, opt, exporting, held),
+            keep_16: if self.kept { 16 / KEPT_SHARE } else { 0 },
+        }
+    }
 }
 
 /// Everything after A's parts are joined: B's walk over the seen bitmap,
@@ -5205,12 +5245,13 @@ fn join_tail(
             removed.keys_most
         );
     }
-    let mut matched = 0i64;
+    let (mut matched, mut changed_dup_keys) = (0i64, 0i64);
     let mut changed_per = alloc::filled(0i64, nc, TALLIES)?;
     let mut blanked_per = alloc::filled(0i64, nc, TALLIES)?;
     let mut filled_per = alloc::filled(0i64, nc, TALLIES)?;
     for part in &parts {
         matched += part.matched;
+        changed_dup_keys += part.changed_dup_keys;
         for i in 0..nc {
             changed_per[i] += part.changed_per[i];
             blanked_per[i] += part.blanked_per[i];
@@ -5375,6 +5416,7 @@ fn join_tail(
         a_dup_rows: ai.dup_rows,
         b_dup_keys: bi.dup_keys,
         b_dup_rows: bi.dup_rows,
+        changed_dup_keys,
     };
 
     PackedReport::new(
@@ -5438,7 +5480,7 @@ fn report_base(
     // The fused join makes its picks and copies of rows as it sweeps, in
     // the room the reading takes, rather than after it is given back: what
     // the allocator kept counts beside the lists there, not under them.
-    if sides.iter().any(|(_, index)| index.track_later) {
+    if sides.iter().any(|(_, index)| index.swept) {
         base = base.and(base.retained);
     }
     if exporting {
@@ -5942,8 +5984,8 @@ fn fused_forced() -> bool {
         .unwrap_or(false)
 }
 
-/// What the fused sweep hands on: the folded totals (later duplicates already
-/// subtracted), A's index, the row-join context the sweep ran under, and B's
+/// What the fused sweep hands on: the folded totals (repeated keys' rows
+/// compared as groups), A's index, the row-join context the sweep ran under, and B's
 /// seen bitmap, which the tail's B round reads.
 struct FusedJoin<'x> {
     totals: Part,
@@ -5952,6 +5994,10 @@ struct FusedJoin<'x> {
     ai: RowIndex,
     ctx: JoinCtx<'x>,
     seen: Vec<AtomicU64>,
+    /// The most the rows of repeated keys held while they were compared.
+    grouping: u64,
+    /// Those rows once more, for the join that checks a forced one.
+    repeats: Repeats,
 }
 
 /// What the fused join's bitmap of B's matched rows holds, beside a join
@@ -5964,6 +6010,7 @@ fn fused_held(seen: &[AtomicU64]) -> u64 {
 ///
 /// Each sweep worker owns its part's counts and picks, so no row takes a lock;
 /// the parts come back with the chunks and are folded.
+#[allow(clippy::too_many_arguments)]
 fn fused_join<'x>(
     a: &'x Side,
     b: &'x Side,
@@ -5971,6 +6018,8 @@ fn fused_join<'x>(
     opt: &'x Options,
     nc: usize,
     threads: usize,
+    b_later: Vec<u64>,
+    names: u64,
 ) -> Result<FusedJoin<'x>> {
     let key_size = opt.key.len();
     let (ctx, seen) = join_setup(a, b, bi, opt, nc, false)?;
@@ -5989,20 +6038,40 @@ fn fused_join<'x>(
             budget: crate::memory::stated(opt.memory),
         }),
     };
-    let (ai, mut parts) =
+    let (mut ai, mut parts) =
         RowIndex::build_trailing(a, key_size, opt, threads, "A ", Some(&sink), None, None)?;
     for swept in &mut parts {
         swept.part.refusal()?;
     }
 
-    // The rows that turned out to repeat a key were joined as though first;
-    // join them again and subtract. Re-marking the same seen bits changes
-    // nothing: the first row with this key is still matched.
+    // The sweep joined every row as its key's only one. Those of the keys in
+    // both files that are not are compared as groups, and joined again to be
+    // taken back, as are the rows of A that repeat a key B has not. Marking the
+    // same rows of B seen again changes nothing.
+    let repeats = Repeats::of(&mut ai, b_later);
+    let beside = Beside {
+        held: names,
+        kept: ctx.keep_picks,
+        ..Beside::default()
+    };
+    let weighed = beside.weighed([(a, &ai), (b, bi)], opt, false, &seen);
+    let mut passed: Vec<i32> = Vec::new();
+    alloc::grow(&mut passed, repeats.in_a().len(), groups::ROWS)?;
+    passed.extend(repeats.in_a());
+    let again = if fused_forced() {
+        repeats.copied()?
+    } else {
+        Repeats::default()
+    };
+    let groups = repeats::settle(&ctx, &ai, &seen, repeats, threads, weighed)?;
+    alloc::grow(&mut passed, groups.firsts.len(), groups::ROWS)?;
+    passed.extend(&groups.firsts);
+    passed.sort_unstable();
     let mut neg = Part::blank(nc)?;
     {
         let mut scratch = RowScratch::new(width, runs_len)?;
         let data_len = a.slab.data().len();
-        for (k, &row) in ai.later.iter().enumerate() {
+        for (k, &row) in passed.iter().enumerate() {
             join_row(
                 &ctx,
                 &mut neg,
@@ -6025,6 +6094,9 @@ fn fused_join<'x>(
         totals.add(&swept.part);
     }
     totals.sub(&neg);
+    for part in &groups.parts {
+        totals.add(part);
+    }
     // What the sweep's parts' keys took while they chose, as many at once as
     // the join's parts' ([`join_tail`]): the join after the sweep counts it.
     totals.keys_most = most_at_once(
@@ -6036,8 +6108,9 @@ fn fused_join<'x>(
             .map_or(threads, |gate| gate.width().min(threads)),
     );
     if ctx.keep_picks {
-        totals.changed = fused_picks(&ctx, &ai, &seen, &parts, PickList::Changed)?;
-        totals.removed = fused_picks(&ctx, &ai, &seen, &parts, PickList::Removed)?;
+        let picks = |list| fused_picks(&ctx, &ai, &seen, &parts, &passed, &groups, list);
+        totals.changed = picks(PickList::Changed)?;
+        totals.removed = picks(PickList::Removed)?;
     }
     let kept = if ctx.keep_picks {
         KeptRows::new(a, b, parts)
@@ -6050,6 +6123,8 @@ fn fused_join<'x>(
         ctx,
         seen,
         kept,
+        grouping: groups.most,
+        repeats: again,
     })
 }
 
@@ -6456,22 +6531,24 @@ impl PickList {
 /// The rows one list of the report keeps, from the fused sweep's parts.
 ///
 /// The ordinary join's list is the `cap + 1` rows with the least keys among
-/// the rows that are their key's first. Each sweep part kept its chunk's
-/// least `cap + 1`, repeats included: dropping the repeats leaves the least
-/// of the part's first rows where the part kept every row it found, or kept
-/// no repeat. Otherwise the places the repeats held may belong to rows the
-/// part turned away, so that part's rows are joined again, repeats passed
-/// over -- a part of A read twice, against all of it.
+/// the keys' one rows and the pairs of the groups that differ. Each sweep part
+/// kept its chunk's least `cap + 1`, the rows of repeated keys included, which
+/// are `passed` over: dropping those leaves the least of the part's others
+/// where the part kept every row it found, or kept none of them. Otherwise the
+/// places they held may belong to rows the part turned away, so that part's
+/// rows are joined again without them -- a part of A read twice, against all
+/// of it.
 fn fused_picks(
     ctx: &JoinCtx,
     ai: &RowIndex,
     seen: &[AtomicU64],
     parts: &[SweptPart],
+    passed: &[i32],
+    groups: &Groups,
     list: PickList,
 ) -> Result<Vec<Pick>> {
     let want = ctx.cap + 1;
-    // `later` is in file order: the insertion walks the rows in it.
-    let repeat = |row: usize| ai.later.binary_search(&(row as i32)).is_ok();
+    let repeat = |row: usize| passed.binary_search(&(row as i32)).is_ok();
     let data_len = ctx.a.slab.data().len();
     let runs_len = ctx.runs.as_ref().map_or(0, Runs::len);
     let mut key = |p: &Pick, out: &mut Vec<u8>| {
@@ -6484,6 +6561,11 @@ fn fused_picks(
         )
     };
     let mut least = Least::new(want, list.what());
+    for part in &groups.parts {
+        for pick in list.of(part).0 {
+            least.offer(*pick, &mut key)?;
+        }
+    }
     for swept in parts {
         let (held, total) = list.of(&swept.part);
         let turned_away = total > held.len() as i64;
@@ -6665,7 +6747,8 @@ fn compare_fused(
     // B's repeated keys go to its duplicate section, which reads them while
     // the join still holds B's index.
     let b_dups = std::mem::take(&mut bi.dups);
-    let mut fused = fused_join(&a, &b, &bi, opt, nc, total)?;
+    let b_later = std::mem::take(&mut bi.later);
+    let mut fused = fused_join(&a, &b, &bi, opt, nc, total, b_later, names)?;
 
     let mut phases = Phases::new("");
     let kept_16 = if fused.kept.is_some() {
@@ -6679,7 +6762,7 @@ fn compare_fused(
     let held = names.saturating_add(dups.held);
     let beside = Beside {
         held,
-        making: dups.making,
+        making: dups.making.max(fused.grouping),
         indexing: dups.indexing,
         kept: fused.kept.is_some(),
         again: false,
@@ -6703,9 +6786,11 @@ fn compare_fused(
                 ),
                 ..beside
             },
+            std::mem::take(&mut fused.repeats),
         )?;
         let same = fused.totals.matched == check.counts.matched
             && fused.totals.changed_total == check.counts.changed
+            && fused.totals.changed_dup_keys == check.counts.changed_dup_keys
             && fused.totals.removed_total == check.counts.removed
             && (0..nc).all(|i| {
                 fused.totals.changed_per[i] == check.columns[i].changed
@@ -6759,6 +6844,7 @@ fn compare_fused(
                         .saturating_add(joined.held()),
                     ..beside
                 },
+                std::mem::take(&mut fused.repeats),
             )?;
             if joined.counts != check.counts
                 || joined.columns != check.columns
@@ -8564,6 +8650,8 @@ pub(crate) fn compare_staged(
         drop(std::mem::take(&mut ai.occurrences));
         drop(std::mem::take(&mut bi.occurrences));
     }
+    let b_later = std::mem::take(&mut bi.later);
+    let repeats = Repeats::of(&mut ai, b_later);
     let joined = join(
         &a,
         &ai,
@@ -8578,6 +8666,7 @@ pub(crate) fn compare_staged(
             making: dups.making,
             ..Beside::default()
         },
+        repeats,
     )?;
     let [dup_a, dup_b] = dups.sections([(&a, &ai), (&b, &bi)], opt)?;
 

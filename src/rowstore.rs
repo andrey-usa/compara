@@ -10,12 +10,15 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use crate::columns::differs_text;
+use crate::columns::{as_number, differs_text};
 use crate::contract::{Cell, ColumnStat, Counts, Section, Val};
 use crate::engine::room::{self, HELD_ROWS_16, ReportRoom};
 use crate::engine::sortmerge::{ADDED, CHANGED, Capped, PackedReport, REMOVED};
 use crate::error::{Error, Result};
+use crate::groups::{self, Rows};
+use crate::keyhash;
 use crate::memory::beside_promises;
+use crate::normal;
 use crate::options::Options;
 use crate::sections::{ExportDir, export_headers, write_rows};
 
@@ -718,6 +721,10 @@ pub struct RowStore {
     rows: Packed,
     /// Per row of `rows`, how many rows of the file carry its key.
     counts: Vec<u32>,
+    /// The rows after a key's first, in file order, and the first's row in
+    /// `rows`: they are compared with the other file's as a group.
+    later: Packed,
+    later_of: Vec<u32>,
     /// Each key's row in `rows`.
     index: KeyIndex,
     total: i64,
@@ -739,6 +746,8 @@ impl RowStore {
             key_size: opt.key.len(),
             max_rows: opt.max_rows,
             rows: Packed::new(opt.key.len() + compared.len()),
+            later: Packed::new(opt.key.len() + compared.len()),
+            later_of: Vec::new(),
             compared,
             counts: Vec::new(),
             index: KeyIndex::default(),
@@ -777,10 +786,42 @@ impl RowStore {
         let hash = rows.key_hash(last, ks);
         if let Some(first) = self.index.find(hash, |r| rows.key_eq(r, rows, last, ks)) {
             self.counts[first] += 1;
+            self.later.push_row_of(&self.rows, last)?;
+            crate::alloc::push(&mut self.later_of, first as u32, groups::ROWS)?;
             self.rows.pop();
         } else {
             self.index.insert(hash, last, self.what[1])?;
             crate::alloc::push(&mut self.counts, 1, self.what[1])?;
+        }
+        Ok(())
+    }
+
+    /// Row `row`: a key's first by its number in `rows`, the later ones after
+    /// all of those, in file order.
+    fn row(&self, row: u32) -> (&Packed, usize) {
+        match (row as usize).checked_sub(self.rows.len()) {
+            None => (&self.rows, row as usize),
+            Some(later) => (&self.later, later),
+        }
+    }
+
+    /// The later rows by their key's first row, then in file order.
+    fn by_first(&self) -> Result<Vec<u32>> {
+        let mut order = crate::alloc::sized(self.later_of.len(), groups::ROWS)?;
+        order.extend(0..self.later_of.len() as u32);
+        order.sort_unstable_by_key(|&later| (self.later_of[later as usize], later));
+        Ok(order)
+    }
+
+    /// The rows of the key whose first is `first`, into `out`, from the later
+    /// ones in the order [`RowStore::by_first`] gave.
+    fn group(&self, by_first: &[u32], first: u32, out: &mut Vec<u32>) -> Result<()> {
+        out.clear();
+        crate::alloc::push(out, first, groups::ROWS)?;
+        let of = |later: &u32| self.later_of[*later as usize];
+        let from = by_first.partition_point(|later| of(later) < first);
+        for &later in by_first[from..].iter().take_while(|l| of(l) == first) {
+            crate::alloc::push(out, self.rows.len() as u32 + later, groups::ROWS)?;
         }
         Ok(())
     }
@@ -922,7 +963,8 @@ fn stores_base(stores: [&RowStore; 2], beside: u64, opt: &Options) -> room::Base
     }
     let (rows, held) = stores.iter().fold((0u64, beside), |(rows, held), store| {
         let index = (store.index.slots.capacity() + store.index.hashes.capacity()) * 8;
-        let bytes = store.rows.held() + store.counts.capacity() * 4 + index;
+        let later = store.later.held() + store.later_of.capacity() * 4;
+        let bytes = store.rows.held() + later + store.counts.capacity() * 4 + index;
         (
             rows.saturating_add(store.rows.len() as u64),
             held.saturating_add(bytes as u64),
@@ -956,7 +998,10 @@ pub fn join<'s>(a: &'s RowStore, b: &'s RowStore, opt: &Options) -> Result<Join<
     } else {
         opt.thread_budget().max(1)
     };
-    let parts = in_ranges(a.rows.len(), ways, |range| join_range(a, b, opt, range));
+    let by_first = [a.by_first()?, b.by_first()?];
+    let parts = in_ranges(a.rows.len(), ways, |range| {
+        join_range(a, b, &by_first, opt, range)
+    });
     let added_parts = in_ranges(b.rows.len(), ways, |range| {
         let mut added = Vec::new();
         for rb in range {
@@ -976,9 +1021,10 @@ pub fn join<'s>(a: &'s RowStore, b: &'s RowStore, opt: &Options) -> Result<Join<
     let mut filled_per = crate::alloc::filled(0i64, nc, TALLIES)?;
     let mut changed_parts = Vec::with_capacity(parts.len());
     let mut removed_parts = Vec::with_capacity(parts.len());
-    let mut matched = 0i64;
+    let (mut matched, mut changed_dup_keys) = (0i64, 0i64);
     for part in parts {
         let part = part?;
+        changed_dup_keys += part.changed_dup_keys;
         for i in 0..nc {
             changed_per[i] += part.changed_per[i];
             blanked_per[i] += part.blanked_per[i];
@@ -1015,8 +1061,8 @@ pub fn join<'s>(a: &'s RowStore, b: &'s RowStore, opt: &Options) -> Result<Join<
             .then(x.cmp(&y))
     });
     in_key_order(&mut changed, ordered, |&(x, _), &(y, _)| {
-        ar.key_order(x as usize, ar, y as usize, key_size)
-            .then(x.cmp(&y))
+        let ((ax, i), (ay, j)) = (a.row(x), a.row(y));
+        ax.key_order(i, ay, j, key_size).then(x.cmp(&y))
     });
 
     let counts = Counts {
@@ -1033,6 +1079,7 @@ pub fn join<'s>(a: &'s RowStore, b: &'s RowStore, opt: &Options) -> Result<Join<
         a_dup_rows: a.duplicate_rows(),
         b_dup_keys: b.duplicate_keys(),
         b_dup_rows: b.duplicate_rows(),
+        changed_dup_keys,
     };
 
     Ok(Join {
@@ -1072,13 +1119,14 @@ impl Join<'_> {
             "changed.csv",
             &both,
             self.changed.iter().copied(),
-            |(ra, rb), i| match i.checked_sub(key_size) {
-                None => a.cell(ra as usize, i),
-                Some(m) if m / 2 < compared.len() && m % 2 == 0 => {
-                    a.cell(ra as usize, key_size + m / 2)
+            |(ra, rb), i| {
+                let ((a, ra), (b, rb)) = (self.a.row(ra), self.b.row(rb));
+                match i.checked_sub(key_size) {
+                    None => a.cell(ra, i),
+                    Some(m) if m / 2 < compared.len() && m % 2 == 0 => a.cell(ra, key_size + m / 2),
+                    Some(m) if m / 2 < compared.len() => b.cell(rb, key_size + m / 2),
+                    Some(_) => None,
                 }
-                Some(m) if m / 2 < compared.len() => b.cell(rb as usize, key_size + m / 2),
-                Some(_) => None,
             },
         )
     }
@@ -1134,16 +1182,16 @@ impl Join<'_> {
         // The compared columns of a changed row that differ, reused row to row.
         let mut differing: Vec<u32> = crate::alloc::sized(a.compared.len(), CHANGED[0])?;
         for &(ra, rb) in &self.changed[..shown(self.changed.len())] {
-            let (ra, rb) = (ra as usize, rb as usize);
+            let ((ar, ra), (br, rb)) = (a.row(ra), b.row(rb));
             differing.clear();
             for i in 0..a.compared.len() {
                 let c = key_size + i;
-                let (x, y) = (a.rows.cell(ra, c), b.rows.cell(rb, c));
+                let (x, y) = (ar.cell(ra, c), br.cell(rb, c));
                 if x != y && differs_text(x, y, opt) {
                     differing.push(i as u32);
                 }
             }
-            changed.hold_changed_of(&a.rows, ra, &b.rows, rb, key_size, &differing)?;
+            changed.hold_changed_of(ar, ra, br, rb, key_size, &differing)?;
         }
         changed.set_total(self.counts.changed);
         if let Some(room) = room {
@@ -1185,9 +1233,74 @@ struct Part {
     changed: Vec<(u32, u32)>,
     removed: Vec<u32>,
     matched: i64,
+    changed_dup_keys: i64,
 }
 
-fn join_range(a: &RowStore, b: &RowStore, opt: &Options, rows: Range<usize>) -> Result<Part> {
+/// Rows held as the text of their cells, compared as a group: `at` says where
+/// a row of A's (or of B's) is held.
+pub(crate) struct CellRows<'o, L> {
+    pub(crate) at: L,
+    pub(crate) key_size: usize,
+    pub(crate) opt: &'o Options,
+}
+
+impl<'s, L: Fn(bool, u32) -> (&'s Packed, usize)> CellRows<'_, L> {
+    /// The cell's number, where the tolerance applies to it.
+    fn number(&self, rows: &Packed, row: usize, i: usize) -> Option<f64> {
+        if self.opt.tolerance > 0.0 {
+            as_number(rows.cell(row, i))
+        } else {
+            None
+        }
+    }
+}
+
+impl<'s, L: Fn(bool, u32) -> (&'s Packed, usize)> Rows for CellRows<'_, L> {
+    fn same(&mut self, a: u32, b: u32) -> bool {
+        let ((a, ra), (b, rb)) = ((self.at)(true, a), (self.at)(false, b));
+        (self.key_size..a.width()).all(|i| {
+            a.cell_bytes(ra, i) == b.cell_bytes(rb, i)
+                || !differs_text(a.cell(ra, i), b.cell(rb, i), self.opt)
+        })
+    }
+
+    fn hash(&mut self, of_a: bool, row: u32) -> u64 {
+        let (rows, row) = (self.at)(of_a, row);
+        let keys = keyhash::keys();
+        (self.key_size..rows.width()).fold(keys.start, |h, i| {
+            let kind = |n: u64| keyhash::word(h, n, keys.mul);
+            match rows.cell_bytes(row, i) {
+                None => kind(1),
+                Some(_) if self.number(rows, row, i).is_some() => kind(2),
+                Some(v) => normal::hash(v, kind(3), keys.mul, self.opt),
+            }
+        })
+    }
+
+    fn carries(&self) -> bool {
+        self.opt.tolerance <= 0.0
+    }
+
+    fn tolerance(&self) -> f64 {
+        self.opt.tolerance
+    }
+
+    fn numbers(&mut self, of_a: bool, row: u32, out: &mut Vec<Option<f64>>) -> Result<()> {
+        let (rows, row) = (self.at)(of_a, row);
+        crate::alloc::room(out, rows.width() - self.key_size, groups::ROWS)?;
+        out.extend((self.key_size..rows.width()).map(|i| self.number(rows, row, i)));
+        Ok(())
+    }
+}
+
+/// `by_first` is each store's later rows ([`RowStore::by_first`]).
+fn join_range(
+    a: &RowStore,
+    b: &RowStore,
+    by_first: &[Vec<u32>; 2],
+    opt: &Options,
+    rows: Range<usize>,
+) -> Result<Part> {
     let key_size = opt.key.len();
     let nc = a.compared.len();
     let mut out = Part {
@@ -1197,7 +1310,10 @@ fn join_range(a: &RowStore, b: &RowStore, opt: &Options, rows: Range<usize>) -> 
         changed: Vec::new(),
         removed: Vec::new(),
         matched: 0,
+        changed_dup_keys: 0,
     };
+    let repeats = by_first.iter().any(|later| !later.is_empty());
+    let (mut group_a, mut group_b) = (Vec::new(), Vec::new());
     for ra in rows {
         let hash = a.rows.key_hash(ra, key_size);
         let found = b
@@ -1209,13 +1325,34 @@ fn join_range(a: &RowStore, b: &RowStore, opt: &Options, rows: Range<usize>) -> 
         };
         out.matched += 1;
 
+        // The two rows compared: the key's one in each file, or the ones that
+        // are left of its group.
         let mut differ = false;
+        let mut pair = (ra as u32, rb as u32);
+        if repeats && (a.counts[ra] > 1 || b.counts[rb] > 1) {
+            a.group(&by_first[0], ra as u32, &mut group_a)?;
+            b.group(&by_first[1], rb as u32, &mut group_b)?;
+            let mut rows = CellRows {
+                at: |of_a, row| if of_a { a.row(row) } else { b.row(row) },
+                key_size,
+                opt,
+            };
+            let key = || groups::named((0..key_size).map(|i| a.rows.cell(ra, i)));
+            let settled = groups::settle(&mut rows, &group_a, &group_b)?;
+            let Some(left) = settled.pair(&group_a, &group_b, key)? else {
+                continue;
+            };
+            pair = left;
+            differ = true;
+            out.changed_dup_keys += 1;
+        }
+        let ((ar, ra), (br, rb)) = (a.row(pair.0), b.row(pair.1));
         for i in 0..nc {
             // Equal text is never a difference, with or without a tolerance.
-            if a.rows.cell_bytes(ra, key_size + i) == b.rows.cell_bytes(rb, key_size + i) {
+            if ar.cell_bytes(ra, key_size + i) == br.cell_bytes(rb, key_size + i) {
                 continue;
             }
-            let (x, y) = (a.rows.cell(ra, key_size + i), b.rows.cell(rb, key_size + i));
+            let (x, y) = (ar.cell(ra, key_size + i), br.cell(rb, key_size + i));
             if differs_text(x, y, opt) {
                 if y.is_none() {
                     out.blanked_per[i] += 1;
@@ -1228,7 +1365,7 @@ fn join_range(a: &RowStore, b: &RowStore, opt: &Options, rows: Range<usize>) -> 
             }
         }
         if differ {
-            crate::alloc::push(&mut out.changed, (ra as u32, rb as u32), "the changed rows")?;
+            crate::alloc::push(&mut out.changed, pair, "the changed rows")?;
         }
     }
     Ok(out)

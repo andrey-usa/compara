@@ -34,6 +34,10 @@ pub struct Counts {
     pub a_dup_rows: i64,
     pub b_dup_keys: i64,
     pub b_dup_rows: i64,
+    /// How many of the changed keys are in one of the files more than once.
+    /// The rows of such a key are compared as a group, in any order; it counts
+    /// once, as changed where they cannot all be paired with an equal row.
+    pub changed_dup_keys: i64,
 }
 
 /// How one compared column fared across the matched rows.
@@ -309,6 +313,7 @@ struct SummaryCounts {
     b_keys: i64,
     b_rows: i64,
     changed: i64,
+    changed_dup_keys: i64,
     matched: i64,
     removed: i64,
     unchanged: i64,
@@ -327,6 +332,7 @@ impl SummaryCounts {
             b_keys: c.b_keys,
             b_rows: c.b_rows,
             changed: c.changed,
+            changed_dup_keys: c.changed_dup_keys,
             matched: c.matched,
             removed: c.removed,
             unchanged: c.unchanged,
@@ -479,6 +485,7 @@ mod tests {
                 a_dup_rows: 0,
                 b_dup_keys: 0,
                 b_dup_rows: 0,
+                changed_dup_keys: 0,
             },
             columns: vec![
                 ColumnStat {

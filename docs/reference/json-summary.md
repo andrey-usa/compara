@@ -33,6 +33,7 @@ $ compara compare old.csv new.csv -k id --json - 2>/dev/null | jq '{counts, colu
     "b_keys": 3,
     "b_rows": 3,
     "changed": 1,
+    "changed_dup_keys": 0,
     "matched": 2,
     "removed": 1,
     "unchanged": 1
@@ -61,7 +62,8 @@ $ compara compare old.csv new.csv -k id --json - 2>/dev/null | jq '{counts, colu
 | `a_rows`, `b_rows` | The rows of each file |
 | `a_keys`, `b_keys` | The different keys of each file |
 | `matched` | Keys that are in both files |
-| `unchanged`, `changed` | The matched rows without and with a difference |
+| `unchanged`, `changed` | The matched keys without and with a difference |
+| `changed_dup_keys` | The changed keys that a file has more than once. [Their rows are compared as a group](../guides/choose-the-key.md#what-a-repeated-key-does) |
 | `added`, `removed` | Keys only in the second file, and only in the first |
 | `a_dup_keys`, `b_dup_keys` | Keys that appear more than once in a file |
 | `a_dup_rows`, `b_dup_rows` | The rows that have those keys |

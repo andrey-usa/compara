@@ -43,7 +43,7 @@ In the table above the files were in memory already, as after a first read. Here
 
 ## When keys repeat
 
-In real exports a key can appear twice. compara takes the first row of each key. The other tools have to be told so, which costs them time. Here 1 key in 10,000 repeats, in ten million rows:
+In real exports a key can appear twice. Here 1 key in 10,000 repeats, in ten million rows, and each tool compares the first row of each key. The other tools have to be told so, which costs them time. compara did so up to 0.12.0, and now [compares all rows of such a key](guides/choose-the-key.md#what-a-repeated-key-does):
 
 <!-- bars -->
 | Tool | CSV, 3.7 GB | Parquet by compara-gen-data, 1.6 GB |

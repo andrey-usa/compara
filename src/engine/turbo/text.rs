@@ -2722,6 +2722,7 @@ pub(super) fn shared_tail(a: &RowParser, b: &RowParser) -> Option<(usize, u8, us
 /// the same `data[from..to]` the field-offset path builds -- so the proof's
 /// boundary check in `row_matches` applies unchanged. A guard that is the
 /// row's last column ends at the newline instead of a delimiter.
+#[inline(always)]
 pub(super) fn guard_span(
     data: &[u8],
     lo: usize,
@@ -2879,6 +2880,7 @@ impl Runs {
     /// Where each run starts in this row and how many bytes it takes, through
     /// the byte that closes it, into `out`. `false` where the row ends first,
     /// which falls back to the parse.
+    #[inline(always)]
     pub(super) fn of_row(
         &self,
         data: &[u8],
@@ -2991,6 +2993,7 @@ impl Runs {
     /// Whether B's row `b[lo..hi]` holds each of A's runs where its own gaps
     /// put it. A run's bytes include the byte that closes it, so equal bytes
     /// leave B at the start of its next field, as they leave A.
+    #[inline(always)]
     pub(super) fn matches(
         &self,
         a: &[u8],

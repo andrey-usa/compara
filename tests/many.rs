@@ -1379,7 +1379,8 @@ fn two_parts_alike_whose_lines_end_in_a_carriage_return_are_both_read() {
     let one = gen_dir.join("p_a.csv").to_string_lossy().into_owned();
     let path = |s: &str| d.0.join(s).to_string_lossy().into_owned();
     let want = compare(&path("twins-lf"), &one, &KEY);
-    assert_eq!(want.0, 0, "{}", want.1);
+    // Every row is in A twice and in B once.
+    assert_eq!(want.0, 1, "{}", want.1);
     let rows = |summary: &str| -> u64 {
         let v: serde_json::Value = serde_json::from_str(summary).unwrap();
         v["counts"]["a_rows"].as_u64().unwrap()

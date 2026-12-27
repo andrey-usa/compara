@@ -740,8 +740,12 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
     }
 
     let c = &result.counts;
+    let repeated = match c.changed_dup_keys {
+        0 => String::new(),
+        n => format!(", {} of them repeated keys", comma(n)),
+    };
     let line = format!(
-        "A {} | B {} | matched {} (changed {}) | added {} | removed {} | \
+        "A {} | B {} | matched {} (changed {}{repeated}) | added {} | removed {} | \
          duplicate keys A {}, B {} | engine {}, {:.3}s",
         rows(c.a_rows),
         rows(c.b_rows),
