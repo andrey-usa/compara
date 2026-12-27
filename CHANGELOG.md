@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-27
+
 ### Breaking
 
 - **Rows of a repeated key that differ make the run exit 1.** Of a key met more than
