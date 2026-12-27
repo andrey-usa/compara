@@ -632,14 +632,137 @@ fn a_header_the_window_does_not_tell_takes_no_rows() {
     }
 }
 
-/// Where the rows tip the delimiter detected, the refusal names the option
-/// that reads the folder.
+/// The rows of a file whose lines end in a carriage return alone come before
+/// its first line feed, up to which the delimiter was looked for: one that they
+/// tipped it to opened a quote inside a name, and the file was refused by the
+/// default engine and in a folder.
+#[test]
+fn rows_have_no_say_in_the_delimiter() {
+    let dir = Dir::new("rows-tip");
+    let one = dir.file("a/1.csv", "id,\"x;\"\r1,a;b;c;d\r");
+    let same = dir.file("one.csv", "id,\"x;\"\n1,a;b;c;d\n");
+    dir.file("a/2.csv", "id,\"x;\"\r2,e\r");
+    let both = dir.file("both.csv", "id,\"x;\"\n1,a;b;c;d\n2,e\n");
+    dir.file("p/p=1/1.csv", "id,\"x;\"\r1,a;b;c;d\r");
+    let part = dir.file("part.csv", "id,\"x;\",p\n1,a;b;c;d,1\n");
+    // Closed in a row, by which the partition's value went into the row's.
+    let row = "1,\"a;b;c\nd\"";
+    let closed = dir.file("closed.csv", &format!("id,\"x;\"\r{row}\r2,e\r"));
+    let as_one = dir.file("as-one.csv", &format!("id,\"x;\"\n{row}\n2,e\n"));
+    dir.file("c/p=1/1.csv", &format!("id,\"x;\"\r{row}\r2,e\r"));
+    let in_part = dir.file("in-part.csv", &format!("id,\"x;\",p\n{row},1\n2,e,1\n"));
+    let folder = |name: &str| dir.0.join(name);
+    for (a, b) in [
+        (one, same),
+        (folder("a"), both),
+        (folder("p"), part),
+        (closed, as_one),
+        (folder("c"), in_part),
+    ] {
+        let (a, b) = (a.to_str().expect("path"), b.to_str().expect("path"));
+        for engine in ENGINES.into_iter().filter(|&e| e != "turbo") {
+            let (code, out, err) = cli(&["compare", a, b, "-k", "id", "--engine", engine]);
+            assert_eq!(code, Some(0), "{a}, {engine}: {out}{err}");
+            assert!(out.contains("(changed 0)"), "{a}, {engine}: {out}");
+            assert!(!err.contains("only in"), "{a}, {engine}: {err}");
+        }
+        let (code, _, err) = cli(&["compare", a, b, "-k", "id", "--engine", "turbo"]);
+        assert_eq!(code, Some(2), "{a}: {err}");
+        assert!(err.contains("with a carriage return alone"), "{a}: {err}");
+        let ((_, shown, _), (_, want, _)) =
+            (cli(&["head", a, "--csv"]), cli(&["head", b, "--csv"]));
+        assert_eq!(shown, want, "{a}");
+    }
+}
+
+/// A delimiter inside a quoted name is part of it: counted, it made a comma of
+/// the semicolon here. And `native` and `sortmerge` looked for the delimiter to
+/// the first carriage return, one inside a name too.
+#[test]
+fn a_delimiter_inside_a_name_is_not_counted() {
+    let dir = Dir::new("in-names");
+    for (at, (header, rows, columns)) in [
+        (
+            "id;\"v, x\";\"y, z\"",
+            "1;2,3;4\n4;5;6\n",
+            "id\nv, x\ny, z\n",
+        ),
+        ("id;\"a,b,c\rd\";v", "1;2;3\n4;5;6\n", "id\na,b,c\rd\nv\n"),
+        ("id\t\"a;b;c\"", "1\t2\n4\t5\n", "id\na;b;c\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let one = dir.file(&format!("{at}.csv"), &format!("{header}\n{rows}"));
+        let (first, second) = rows.split_at(rows.find('\n').expect("a row") + 1);
+        dir.file(&format!("plain{at}/1.csv"), &format!("{header}\n{first}"));
+        dir.file(&format!("plain{at}/2.csv"), &format!("{header}\n{second}"));
+        dir.file(
+            &format!("parts{at}/p=1/1.csv"),
+            &format!("{header}\n{rows}"),
+        );
+        for (a, more) in [
+            (one, ""),
+            (dir.0.join(format!("plain{at}")), ""),
+            (dir.0.join(format!("parts{at}")), "p\n"),
+        ] {
+            let a = a.to_str().expect("path");
+            let (_, out, err) = cli(&["columns", a]);
+            assert_eq!(out, format!("{columns}{more}"), "{err}");
+            for engine in ENGINES {
+                let args = ["compare", a, a, "-k", "id", "--engine", engine];
+                let (code, out, err) = cli(&args);
+                assert_eq!(code, Some(0), "{a}, {engine}: {out}{err}");
+                assert!(out.contains("matched 2 (changed 0)"), "{engine}: {out}");
+            }
+        }
+    }
+}
+
+/// A header with a quote inside a name does not tell its delimiter, and the text
+/// around it does: of a folder the first file's, for every file and for the
+/// engine that reads them as one.
+#[test]
+fn a_folder_is_read_by_the_delimiter_of_its_first_file() {
+    let dir = Dir::new("of-the-first");
+    let (header, tips) = ("id,5\" pipe,\"x;\"", "2,g,a;b;c;d;e;f;g;h;i;j;k\r");
+    dir.file("plain/1.csv", &format!("{header}\r1,e,f\r"));
+    // The same names, the first in quotes.
+    let other = header.replace("id", "\"id\"");
+    dir.file("plain/2.csv", &format!("{other}\r{tips}"));
+    dir.file("parts/p=1/1.csv", &format!("{header}\r1,e,f\r"));
+    dir.file("parts/p=2/1.csv", &format!("{header}\r{tips}"));
+    // By the first carriage return it would be a comma.
+    let header = "id;5\" pipe;\"a,b,c\rd\";v";
+    dir.file("inside/1.csv", &format!("{header}\n1;2;3;4\n2;2;3;4\n"));
+    // The partition's own name has as many as the header.
+    dir.file("named/a,b,c=1/1.csv", "id;5\" pipe\n1;2\n2;3\n");
+    for (name, columns, turbo) in [
+        ("plain", "id\n5\" pipe\nx;\n", false),
+        ("parts", "id\n5\" pipe\nx;\np\n", false),
+        ("inside", "id\n5\" pipe\na,b,c\rd\nv\n", true),
+        ("named", "id\n5\" pipe\na,b,c\n", true),
+    ] {
+        let a = dir.0.join(name);
+        let a = a.to_str().expect("path");
+        let (_, out, err) = cli(&["columns", a]);
+        assert_eq!(out, columns, "{err}");
+        for engine in ENGINES.into_iter().filter(|&e| e != "turbo" || turbo) {
+            let (code, out, err) = cli(&["compare", a, a, "-k", "id", "--engine", engine]);
+            assert_eq!(code, Some(0), "{name}, {engine}: {out}{err}");
+            assert!(out.contains("matched 2 (changed 0)"), "{engine}: {out}");
+        }
+    }
+}
+
+/// Where the delimiter detected leaves the header open, the refusal names the
+/// option that reads the folder.
 #[test]
 fn a_header_open_by_the_delimiter_detected_alone_is_read_by_the_one_given() {
     let dir = Dir::new("tipped");
-    dir.file("a/1.csv", "id,\"x;\"\r1,a;b;c;d\r");
-    dir.file("a/2.csv", "id,\"x;\"\r2,e\r");
-    let b = dir.file("b.csv", "id,\"x;\"\n1,a;b;c;d\n2,e\n");
+    dir.file("a/1.csv", "id,x;y;\"z\n1,a\n");
+    dir.file("a/2.csv", "id,x;y;\"z\n2,e\n");
+    let b = dir.file("b.csv", "id,x;y;\"z\n1,a\n2,e\n");
     let (a, b) = (dir.0.join("a"), b);
     let (a, b) = (a.to_str().expect("path"), b.to_str().expect("path"));
     let args = ["compare", a, b, "-k", "id", "--engine", "native"];
@@ -652,6 +775,92 @@ fn a_header_open_by_the_delimiter_detected_alone_is_read_by_the_one_given() {
     let (code, out, err) = cli(&[&args[..], &["--delimiter", ","]].concat());
     assert_eq!(code, Some(0), "{out}{err}");
     assert!(out.contains("matched 2 (changed 0)"), "{out}");
+}
+
+/// A part that is its header alone, with no line ending, ends no line another
+/// way than the parts before it: it was refused as one of line feeds.
+#[test]
+fn a_part_that_is_a_header_with_no_line_ending_adds_nothing() {
+    let dir = Dir::new("header-alone");
+    for (name, end) in [("lf", "\n"), ("crlf", "\r\n"), ("cr", "\r")] {
+        for (at, part) in [
+            ("plain", ["1", "2", "3"]),
+            ("parts", ["p=1/f", "p=2/f", "p=3/f"]),
+        ] {
+            let name = format!("{name}-{at}");
+            for (part, text) in part.iter().zip([
+                format!("id,v{end}1,a{end}"),
+                "id,v".to_string(),
+                format!("id,v{end}2,b{end}"),
+            ]) {
+                dir.file(&format!("{name}/{part}.csv"), &text);
+            }
+            let a = dir.0.join(&name);
+            let a = a.to_str().expect("path");
+            for engine in ENGINES.into_iter().filter(|&e| e != "turbo" || end != "\r") {
+                let (code, out, err) = cli(&["compare", a, a, "-k", "id", "--engine", engine]);
+                assert_eq!(code, Some(0), "{name}, {engine}: {out}{err}");
+                assert!(out.contains("A 2 rows | B 2 rows"), "{name}: {out}");
+            }
+        }
+    }
+}
+
+/// The parts of a table whose header is the first one's to the byte are read as
+/// it was, whatever their rows hold, beside a partition as in a plain folder:
+/// one was refused for a header that its rows, by the delimiter they tipped it
+/// to, left open, or for line ends that were a line feed inside a value.
+#[test]
+fn a_part_with_the_first_ones_header_is_read_as_the_first_one() {
+    let dir = Dir::new("met");
+    let rows = [
+        ("a-tipped", "id,\"x;\"", "2,a;b;c;d", "2,a;b;c;d"),
+        (
+            "a-line-feed",
+            "id,\"x;\"",
+            "2,\"a;b;c\nd\"",
+            "2,\"a;b;c\nd\"",
+        ),
+        ("two-lines", "id,\"x;\ny\"", "2,a;b;c;d", "2,a;b;c;d"),
+        ("a-return-in-it", "id,\"x;\ry\"", "2,a;b;c;d", "2,a;b;c;d"),
+        (
+            "the-partitions-own",
+            "p,id,\"x;\"",
+            "9,2,a;b;c;d",
+            "2,2,a;b;c;d",
+        ),
+    ];
+    for ((name, header, row, whole), mark) in rows.iter().flat_map(|r| [(r, ""), (r, "\u{feff}")]) {
+        let has = header.starts_with("p,");
+        let name = format!("{name}{}", mark.len());
+        let first = if has { "8,1,e" } else { "1,e" };
+        dir.file(
+            &format!("{name}/p=1/f.csv"),
+            &format!("{header}\r{first}\r"),
+        );
+        dir.file(
+            &format!("{name}/p=2/f.csv"),
+            &format!("{mark}{header}\r{row}\r"),
+        );
+        // No row, with a line end and without one.
+        dir.file(&format!("{name}/p=3/f.csv"), &format!("{header}\r"));
+        dir.file(&format!("{name}/p=4/f.csv"), header);
+        let b = if has {
+            format!("{header}\n1,1,e\n{whole}\n")
+        } else {
+            format!("{header},p\n1,e,1\n{whole},2\n")
+        };
+        let b = dir.file(&format!("{name}.csv"), &b);
+        let a = dir.0.join(&name);
+        for engine in ENGINES.into_iter().filter(|&e| e != "turbo") {
+            let (a, b) = (a.to_str().expect("path"), b.to_str().expect("path"));
+            let args = ["compare", a, b, "-k", "id", "--engine", engine];
+            let (code, out, err) = cli(&args);
+            assert_eq!(code, Some(0), "{name}, {engine}: {out}{err}");
+            assert!(out.contains("matched 2 (changed 0)"), "{engine}: {out}");
+            assert!(!err.contains("only in"), "{name}, {engine}: {err}");
+        }
+    }
 }
 
 /// A header whose quote is never closed is not held whole while its end is

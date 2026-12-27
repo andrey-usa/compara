@@ -103,7 +103,7 @@ Another compiler changes the instruction counts without any change to our code. 
 
 ## Releases
 
-1. Set `version` in `Cargo.toml` and write the changelog's entry, on `main`.
+1. Set `version` in `Cargo.toml`, write the changelog's entry, and write `packaging/release-notes.md`, the short notes that the release's page begins with, all on `main`. `python3 packaging/release_notes.py` checks them.
 2. Run the `release` workflow with that version. It builds every target, makes the tag and the GitHub release, and publishes to each registry that is switched on.
 
 These variables of the repository switch a registry on:

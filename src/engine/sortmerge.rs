@@ -698,20 +698,13 @@ fn sampled(
 // ---------------------------------------------------------------------------
 
 fn reader(path: &Path, opt: &Options) -> Result<csv::Reader<crate::engine::native::Capped<File>>> {
-    use std::io::{Seek, SeekFrom};
-
     let mut file = crate::source::open_input(path)
         .map_err(|e| Error::new(format!("cannot read {}: {e}", path.display())))?;
-    let delimiter = match opt.delimiter_byte()? {
+    let given = opt.delimiter_byte()?;
+    let delimiter = match given.or_else(|| crate::source::joined_delimiter(path)) {
         Some(d) => d,
-        None => {
-            // As bytes: a header that is not UTF-8 is for the reader below
-            // to refuse by name, not for this line to fail on.
-            let line = crate::engine::native::header_line(&mut file)
-                .map_err(|e| Error::new(format!("cannot read {}: {e}", path.display())))?;
-            file.seek(SeekFrom::Start(0))?;
-            crate::columns::detect_delimiter(&String::from_utf8_lossy(&line))
-        }
+        None => crate::engine::native::detected(&mut file)
+            .map_err(|e| Error::new(format!("cannot read {}: {e}", path.display())))?,
     };
     Ok(csv::ReaderBuilder::new()
         .delimiter(delimiter)

@@ -7439,12 +7439,10 @@ impl Input {
                 names_unique: !repeats,
             });
         }
-        let delimiter = match opt.delimiter_byte()? {
+        let given = opt.delimiter_byte()?;
+        let delimiter = match given.or_else(|| crate::source::joined_delimiter(path)) {
             Some(d) => d,
-            None => {
-                let data = slab.data();
-                detect_delimiter(&data[..next_of1(data, 0, data.len(), b'\n')])
-            }
+            None => crate::source::delimiter_of(slab.data()),
         };
         let (header, from) = csv_header(&slab, delimiter, path)?;
         Ok(Input::Text {
