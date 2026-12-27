@@ -387,6 +387,38 @@ fn a_file_that_is_not_utf8_is_refused_as_that_by_the_text_engines() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Under another encoding only A to Z are letters to `--ignore-case`, and a
+/// note says so beside the one that calls the counts right.
+#[test]
+fn ignore_case_says_which_letters_another_encoding_has() {
+    let dir = std::env::temp_dir().join(format!("compara-test-{}", unique()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let (a, b) = (dir.join("a.csv"), dir.join("b.csv"));
+    fs::write(&a, b"id,v\n1,CAF\xe9\n2,\xc9\n").expect("write a");
+    fs::write(&b, b"id,v\n1,caf\xe9\n2,\xe9\n").expect("write b");
+    for (encoding, noted) in [("latin1", true), ("utf-8", false)] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_compara"))
+            .args([Path::new("compare"), &a, &b])
+            .args(["-k", "id", "--ignore-case", "--encoding", encoding])
+            .output()
+            .expect("run compara");
+        let (text, err) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(
+            text.contains("matched 2 (changed 1)"),
+            "{encoding}: {text}{err}"
+        );
+        assert_eq!(
+            err.contains("--ignore-case takes A to Z alone for letters"),
+            noted,
+            "{encoding}: {err}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn bad_options_are_rejected() {
     type Mutate = fn(&mut Options);
