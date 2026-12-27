@@ -1557,7 +1557,9 @@ fn parquet_files_whose_joined_footer_does_not_fit_are_refused() {
     let ends = |table: &str| {
         let path = d.0.join(table).to_string_lossy().into_owned();
         let mut footers = 0;
-        for mb in (6..=18).step_by(2).chain([64]) {
+        // Under a lower limit the list of the files is refused first, and
+        // under a higher one what the engine takes.
+        for mb in [6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 64] {
             let (code, err, _) = compare_under(Some(mb << 10), &path, &path, &KEY);
             let refused = code == 2 && err.contains("out of memory");
             assert!(

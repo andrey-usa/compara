@@ -1534,6 +1534,45 @@ pub(crate) struct PartStart {
 }
 
 /// The one file the parts become, written in part order.
+/// A Parquet part of the joined file: where it starts there, where its
+/// metadata does and how long it is, its name, and its partition values.
+struct PartFooter {
+    base: u64,
+    at: u64,
+    len: usize,
+    name: String,
+    values: Vec<String>,
+}
+
+/// The parts' footers as [`crate::parquet::merge_footers`] asks for them, read
+/// back from the joined file, where they are.
+struct Footers<'a> {
+    parts: &'a [PartFooter],
+    tail: &'a mut Tail,
+}
+
+impl crate::parquet::Parts for Footers<'_> {
+    fn footer(&mut self, part: usize, meta: &mut Vec<u8>) -> Result<u64> {
+        let part = &self.parts[part];
+        meta.clear();
+        if meta.capacity() < part.len {
+            // Given back first: grown, it would be copied, and both held.
+            *meta = Vec::new();
+            let what = format!("the parquet footer of {}", part.name);
+            crate::alloc::grow(meta, part.len, &what)?;
+        }
+        meta.resize(part.len, 0);
+        self.tail.read_at(meta, part.at)?;
+        Ok(part.base)
+    }
+
+    fn place(&mut self, bytes: &[u8]) -> Result<u64> {
+        let at = self.tail.end();
+        self.tail.append(bytes, "a column of partition values")?;
+        Ok(at)
+    }
+}
+
 pub(crate) struct Combined {
     pub(crate) path: PathBuf,
     pub(crate) file: File,
@@ -1555,9 +1594,8 @@ pub(crate) struct Combined {
     /// first of them was found to have: detected again in a later part, its
     /// rows could make it another.
     by: Option<u8>,
-    /// Per Parquet part: where it starts, its metadata, its name, and its
-    /// partition values.
-    footers: Vec<(u64, Vec<u8>, String, Vec<String>)>,
+    /// Per Parquet part, what its footer is read by once all are there.
+    footers: Vec<PartFooter>,
     /// What maps a line the joined file's reader names back to the part it
     /// falls in, in part order.
     starts: Vec<PartStart>,
@@ -2104,18 +2142,18 @@ impl Combined {
                         "{name}: the parquet footer is longer than the file"
                     )));
                 }
-                let mut meta = crate::alloc::filled(
-                    0u8,
-                    meta_len as usize,
-                    &format!("the parquet footer of {name}"),
-                )?;
-                self.tail.read_at(&mut meta, base + len - 8 - meta_len)?;
                 self.room.take(name.len())?;
                 self.room.take(std::mem::size_of_val(values))?;
                 for value in values {
                     self.room.take(value.len())?;
                 }
-                let footer = (base, meta, name.to_string(), values.to_vec());
+                let footer = PartFooter {
+                    base,
+                    at: base + len - 8 - meta_len,
+                    len: meta_len as usize,
+                    name: name.to_string(),
+                    values: values.to_vec(),
+                };
                 crate::alloc::push(&mut self.footers, footer, crate::alloc::FILES)?;
                 if spare {
                     self.add_at(b"\0", base + len, name)?;
@@ -2279,25 +2317,20 @@ impl Combined {
             let count = footers.len();
             // The values taken, not copied: a few strings a part.
             let mut values: Vec<Vec<String>> = crate::alloc::sized(count, crate::alloc::FILES)?;
-            values.extend(footers.iter_mut().map(|f| std::mem::take(&mut f.3)));
-            let mut parts: Vec<(u64, &[u8])> = crate::alloc::sized(count, crate::alloc::FILES)?;
-            parts.extend(footers.iter().map(|(b, m, ..)| (*b, m.as_slice())));
+            values.extend(footers.iter_mut().map(|f| std::mem::take(&mut f.values)));
             let mut names: Vec<&str> = crate::alloc::sized(count, crate::alloc::FILES)?;
-            names.extend(footers.iter().map(|f| f.2.as_str()));
-            let meta = if self.partitions.is_empty() {
-                crate::parquet::merge_footers(&parts, &names)?
-            } else {
-                let partitions = crate::parquet::Partitions {
-                    names: &self.partitions,
-                    values: &values,
-                };
-                let tail = &mut self.tail;
-                crate::parquet::merge_footers_with(&parts, &names, &partitions, &mut |bytes| {
-                    let at = tail.end();
-                    tail.append(bytes, "a column of partition values")?;
-                    Ok(at)
-                })?
+            names.extend(footers.iter().map(|f| f.name.as_str()));
+            let partitions = crate::parquet::Partitions {
+                names: &self.partitions,
+                values: &values,
             };
+            let partitions = (!self.partitions.is_empty()).then_some(&partitions);
+            let long = footers.iter().map(|f| f.len).sum();
+            let mut parts = Footers {
+                parts: &footers,
+                tail: &mut self.tail,
+            };
+            let meta = crate::parquet::merge_footers(&mut parts, &names, long, partitions)?;
             let what = "the joined parquet footer";
             self.tail.append(&meta, what)?;
             self.tail.append(&(meta.len() as u32).to_le_bytes(), what)?;

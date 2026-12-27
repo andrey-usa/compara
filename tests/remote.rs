@@ -769,6 +769,100 @@ fn a_long_footer_is_read_or_refused_under_a_heap_limit() {
     assert!(server.sent() - sent < 1 << 20, "the footer was fetched");
 }
 
+/// The ends of a prefix's objects, 64 KB of each, are not all held until the
+/// last one is there: 400 of them, 25 MB, are read under a limit of 24 MB.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_ends_of_a_prefixs_objects_are_not_all_held() {
+    const OBJECTS: usize = 400;
+    let f = fixture("1k", &["--format", "parquet", "--compression", "none"]);
+    let bucket = f.0.join("bkt");
+    let csv = format!("id,v\n{}", "1234567,7654321\n".repeat(4_500));
+    std::fs::write(bucket.join("t_a.csv"), csv).unwrap();
+    for format in ["csv", "parquet"] {
+        let one = bucket.join(format!("t_a.{format}"));
+        assert!(std::fs::metadata(&one).unwrap().len() > 64 << 10);
+        std::fs::create_dir(bucket.join(format)).unwrap();
+        for i in 0..OBJECTS {
+            std::fs::hard_link(&one, bucket.join(format!("{format}/{i:03}.{format}"))).unwrap();
+        }
+    }
+    let Some(server) = Server::start(&f.0, &[]) else {
+        eprintln!("skipping: no python to run the object server");
+        return;
+    };
+    let env = s3_env(&server.url);
+    for format in ["csv", "parquet"] {
+        let args = ["columns", &format!("s3://bkt/{format}/")];
+        let (code, err) = run_under(24, &args, &borrowed(&env));
+        assert_eq!(code, Some(0), "{format}: {err}");
+    }
+    // They are written as they come, so room for them is asked for before.
+    let mut env = borrowed(&env);
+    env.push(("COMPARA_MAX_DOWNLOAD", "8M"));
+    for format in ["csv", "parquet"] {
+        let side = format!("s3://bkt/{format}/");
+        let before = server.sent();
+        let (code, err) = run_under(128, &["compare", &side, &side, "-k", "id"], &env);
+        assert_eq!(code, Some(2), "{format}: {err}");
+        assert!(err.contains("refused before it began"), "{format}: {err}");
+        let sent = server.sent() - before;
+        assert!(sent < 8 << 20, "{format}: {sent} bytes were sent");
+    }
+}
+
+/// The columns of a prefix of text are its first object's header: of the
+/// others no more is read than their ends. And one that has text and Parquet is
+/// refused, whichever comes first, with the object that is not as the first.
+#[test]
+fn a_prefix_is_of_one_format_and_its_text_columns_are_the_first_objects() {
+    let f = fixture("1k", &["--format", "parquet"]);
+    let bucket = f.0.join("bkt");
+    let parquet = std::fs::read(bucket.join("t_a.parquet")).unwrap();
+    let csv = format!("id,v\n{}", "1234567,7654321\n".repeat(20_000));
+    for dir in ["csv", "first", "later"] {
+        std::fs::create_dir(bucket.join(dir)).unwrap();
+        for i in 0..6 {
+            std::fs::write(bucket.join(format!("{dir}/{i}")), &csv).unwrap();
+        }
+    }
+    std::fs::write(bucket.join("first/0"), &parquet).unwrap();
+    std::fs::write(bucket.join("later/4"), &parquet).unwrap();
+    let Some(server) = Server::start(&f.0, &[]) else {
+        eprintln!("skipping: no python to run the object server");
+        return;
+    };
+    let env = s3_env(&server.url);
+    let columns = |dir: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_compara"))
+            .args(["columns", &format!("s3://bkt/{dir}/")])
+            .envs(borrowed(&env))
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), err)
+    };
+    let (code, err) = columns("csv");
+    assert_eq!(code, Some(0), "{err}");
+    server.settle();
+    let most = csv.len() as u64 + 6 * (64 << 10);
+    assert!(server.sent() < most, "{} bytes, {most}", server.sent());
+    for (dir, says) in [
+        (
+            "first",
+            "s3://bkt/first/1 is not Parquet but s3://bkt/first/0 is Parquet",
+        ),
+        (
+            "later",
+            "s3://bkt/later/4 is Parquet but s3://bkt/later/0 is not",
+        ),
+    ] {
+        let (code, err) = columns(dir);
+        assert_eq!(code, Some(2), "{dir}: {err}");
+        assert!(err.contains(says), "{dir}: {err}");
+    }
+}
+
 /// A Parquet object that says its footer is longer than it is itself, alone
 /// or under a prefix, is refused for that, whatever length it says.
 #[test]

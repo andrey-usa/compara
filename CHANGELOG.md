@@ -6,8 +6,6 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.13.0] - 2026-12-27
-
 ### Breaking
 
 - **Rows of a repeated key that differ make the run exit 1.** Of a key met more than
@@ -49,6 +47,11 @@ All notable changes to this project are documented here. The format follows
   With 200,000 rows a side and one key in ten on two rows, `auto` takes 10% more
   instructions on CSV and 17% more on Parquet
   ([run 52136870873](https://github.com/andrey-usa/compara/actions/runs/52136870873)).
+- Of the objects under a prefix, or matching a pattern, the ends are no longer all held
+  in memory at once, 64 KB of each. They go to the temporary file as they come, and a
+  prefix it has no room for is refused before most of them are fetched.
+- The footers of a folder's Parquet files are read one at a time, each parsed once. All
+  were held, and parsed twice, before the first row was read.
 
 ### Fixed
 

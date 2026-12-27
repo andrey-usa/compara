@@ -2976,8 +2976,13 @@ mod tests {
                     refused += 1;
                     let (one, two) = (&file[from..end], sound);
                     for parts in [[(0, two), (0, one)], [(0, one), (0, two)]] {
-                        let joined = crate::parquet::merge_footers(&parts, &["one", "two"])
-                            .and_then(|footer| read_metadata(&footer, 0..footer.len()));
+                        let joined = crate::parquet::merge_footers(
+                            &mut crate::parquet::Slices(parts.to_vec()),
+                            &["one", "two"],
+                            0,
+                            None,
+                        )
+                        .and_then(|footer| read_metadata(&footer, 0..footer.len()));
                         if joined.is_ok() {
                             read.push(format!("byte {} is {is:#x}: {e}", at - from));
                         }
