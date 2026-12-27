@@ -8440,7 +8440,7 @@ fn plan_text(
     } else {
         None
     };
-    let need = room::ReportRoom::floor(opt, base, others, kept, &what, unread)?;
+    let need = room::ReportRoom::floor(opt, base, others, kept, "turbo", &what, unread)?;
     // Each index may take what was planned for it and half of what the
     // budget has left.
     let spare = Spare {

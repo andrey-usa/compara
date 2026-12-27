@@ -97,12 +97,14 @@ fn named<'a>(said: &'a str, flag: &str) -> Option<&'a str> {
 fn a_report_past_a_stated_budget_is_refused_naming_values_that_answer() {
     let pair = Pair::new("report");
     let report = pair.report();
-    for engine in ["turbo", "sortmerge", "native"] {
-        let (code, said) = pair.run(engine, &["--memory", BUDGET, "-o", &report]);
+    // `native` holds both files whole, which takes 38 MB before any report row.
+    for (engine, budget) in [("turbo", BUDGET), ("sortmerge", BUDGET), ("native", "48M")] {
+        let (code, said) = pair.run(engine, &["--memory", budget, "-o", &report]);
         assert_eq!(code, 2, "{engine}: {said}");
+        let past = budget.replace('M', ".0 MB budget");
         assert!(
             said.contains("the report's rows need")
-                && said.contains("more than the 24.0 MB budget"),
+                && said.contains(&format!("more than the {past}")),
             "{engine}: {said}"
         );
         // Said as what the options ask for, not as an engine failing.
@@ -110,17 +112,10 @@ fn a_report_past_a_stated_budget_is_refused_naming_values_that_answer() {
         let memory = named(&said, "--memory").unwrap_or_else(|| panic!("{engine}: {said}"));
         let (code, again) = pair.run(engine, &["--memory", memory, "-o", &report]);
         assert_eq!(code, 1, "{engine} at the named --memory {memory}: {again}");
-        // `native` holds both files whole, past the budget before any report
-        // row, so no number of rows holds it.
-        if let Some(rows) = named(&said, "--max-rows") {
-            let (code, again) = pair.run(
-                engine,
-                &["--memory", BUDGET, "--max-rows", rows, "-o", &report],
-            );
-            assert_eq!(code, 1, "{engine} at the named --max-rows {rows}: {again}");
-        } else {
-            assert_eq!(engine, "native", "{said}");
-        }
+        let rows = named(&said, "--max-rows").unwrap_or_else(|| panic!("{engine}: {said}"));
+        let args = ["--memory", budget, "--max-rows", rows, "-o", &report];
+        let (code, again) = pair.run(engine, &args);
+        assert_eq!(code, 1, "{engine} at the named --max-rows {rows}: {again}");
     }
 }
 

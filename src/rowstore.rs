@@ -9,6 +9,8 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use crate::columns::{as_number, differs_text};
 use crate::contract::{Cell, ColumnStat, Counts, Section, Val};
@@ -631,6 +633,15 @@ struct KeyIndex {
 }
 
 impl KeyIndex {
+    /// The slots of a table made for `keys` keys.
+    fn slots(keys: usize) -> usize {
+        let least = keys.saturating_mul(2).saturating_add(1);
+        least
+            .checked_next_power_of_two()
+            .unwrap_or(usize::MAX)
+            .max(1024)
+    }
+
     fn slot(hash: u64, row: usize) -> u64 {
         (hash & 0xFFFF_FFFF_0000_0000) | (row as u64 + 1)
     }
@@ -661,7 +672,7 @@ impl KeyIndex {
     /// Makes room for `keys` keys, so a table that would have doubled its way
     /// there -- a pass over every key at each step -- is sized once.
     fn reserve(&mut self, keys: usize) {
-        let size = (keys * 2 + 1).next_power_of_two().max(1024);
+        let size = Self::slots(keys);
         let mut slots = Vec::new();
         if size <= self.slots.len() || slots.try_reserve_exact(size).is_err() {
             return;
@@ -730,6 +741,100 @@ pub struct RowStore {
     total: i64,
     /// What a refusal to grow names: the rows, and the key index.
     what: [&'static str; 2],
+    /// Under a stated budget, what it leaves for `later` and the list of
+    /// duplicate keys, and what that list holds.
+    room: Option<Arc<Later>>,
+    listed: u64,
+}
+
+/// What a store of `rows` rows of `width` cells and `text` bytes holds, each
+/// key on one row, sized once ([`RowStore::within`]).
+pub(crate) fn stored(rows: u64, text: u64, width: u64) -> u64 {
+    // An end a cell and a start, and the key's count and hash.
+    let a_row = width.saturating_mul(4).saturating_add(8 + 4 + 8);
+    let slots = KeyIndex::slots(usize::try_from(rows).unwrap_or(usize::MAX)) as u64;
+    text.saturating_add(rows.saturating_mul(a_row))
+        .saturating_add(slots.saturating_mul(8))
+}
+
+/// The most the join's lists of `rows` rows of either file hold: a row
+/// removed or added is one of four bytes, and a changed one, of both files,
+/// eight. A list doubles as it fills; those of several threads are put
+/// together in one that is made beside them. Measured with every one of 1.1M
+/// rows different: 1.9 times the rows' own on a thread, 2.5 times on four.
+pub(crate) fn joined(rows: u64, threads: usize) -> u64 {
+    let times = if threads > 1 { 3 } else { 2 };
+    rows.saturating_mul(4 * times)
+}
+
+/// The most the rows after their key's first hold, where every one of `rows`
+/// is: in buffers that double, the rows, their key's row, and what comparing
+/// them as a group takes.
+pub(crate) fn later_most(rows: u64, text: u64, width: u64) -> u64 {
+    let a_row = width.saturating_mul(4).saturating_add(8 + 4 + GROUPED);
+    let once = text.saturating_add(rows.saturating_mul(a_row));
+    once.saturating_mul(2)
+}
+
+/// The most the list of a file's duplicate keys holds ([`listed`]), where
+/// every one of its rows is of one.
+pub(crate) fn listed_most(rows: u64, text: u64, key: u64, max_rows: usize) -> u64 {
+    let keys = (rows / 2).min(max_rows as u64);
+    let a_key = listed((0..key).map(|_| 0)).saturating_add(key * BLOCK);
+    (text / 2).saturating_add(keys.saturating_mul(a_key))
+}
+
+/// What a row of that list holds of a key whose cells are as long as `cells`
+/// says: a value each and the count, in a list of its own.
+fn listed(cells: impl Iterator<Item = u64>) -> u64 {
+    let of = |held: u64, cell: u64| held + size_of::<Cell>() as u64 + block(cell);
+    let row = (size_of::<Vec<Cell>>() + size_of::<Cell>()) as u64;
+    cells.fold(row + BLOCK, of)
+}
+
+/// The most the C library adds to a block, and what it gives one of `bytes`.
+const BLOCK: u64 = 24;
+
+pub(crate) fn block(bytes: u64) -> u64 {
+    (bytes.saturating_add(BLOCK) & !15).max(32)
+}
+
+/// What comparing a row as one of its key's group takes, for each row after
+/// the first: its place in the order of the keys, in the group's lists, and
+/// its hash there.
+const GROUPED: u64 = 40;
+
+/// The room a stated budget leaves both stores for the rows after their key's
+/// first, and the refusal where it is not enough.
+pub(crate) struct Later {
+    room: u64,
+    /// What the run holds beside its stores all the while: the columns' names.
+    names: u64,
+    taken: AtomicU64,
+    said: String,
+    hint: String,
+}
+
+impl Later {
+    pub(crate) fn new(room: u64, names: u64, said: String, hint: String) -> Later {
+        Later {
+            room,
+            names,
+            taken: AtomicU64::new(0),
+            said,
+            hint,
+        }
+    }
+
+    /// Takes `bytes` of the room. What is over is over in whichever order the
+    /// two files' rows come.
+    fn take(&self, bytes: u64) -> Result<()> {
+        let was = self.taken.fetch_add(bytes, AtomicOrdering::Relaxed);
+        if was.saturating_add(bytes) <= self.room {
+            return Ok(());
+        }
+        Err(Error::input(self.said.clone()).with_hint(self.hint.clone()))
+    }
 }
 
 impl RowStore {
@@ -753,7 +858,35 @@ impl RowStore {
             index: KeyIndex::default(),
             total: 0,
             what,
+            room: None,
+            listed: 0,
         })
+    }
+
+    /// Sizes the store once for `rows` rows of `text` bytes in all, as
+    /// [`stored`] counts it, for a stated budget; the rows after their key's
+    /// first draw on `later`.
+    pub(crate) fn within(&mut self, rows: usize, text: usize, later: Arc<Later>) {
+        self.index.reserve(rows);
+        self.rows.reserve_text(text);
+        self.rows.reserve(rows, 0);
+        let _ = self.counts.try_reserve(rows);
+        self.room = Some(later);
+    }
+
+    /// What the rows after their key's first hold ([`later_most`]) with room
+    /// for one more of `text` bytes, or with `None` as they are.
+    fn later_held(&self, text: Option<usize>) -> u64 {
+        let of = |len: usize, cap: usize, more: usize| match text {
+            Some(_) if cap - len < more => amortised(len, cap, more),
+            _ => cap,
+        };
+        let later = &self.later;
+        let text = of(later.text.len(), later.text.capacity(), text.unwrap_or(0));
+        let ends = of(later.ends.len(), later.ends.capacity(), later.width);
+        let starts = of(later.starts.len(), later.starts.capacity(), 1);
+        let keys = of(self.later_of.len(), self.later_of.capacity(), 1) as u64;
+        (text + ends * 4 + starts * 8) as u64 + keys * (4 + GROUPED)
     }
 
     /// Makes room for about `rows` rows, which a caller that can estimate them
@@ -785,6 +918,10 @@ impl RowStore {
         let (rows, ks) = (&self.rows, self.key_size);
         let hash = rows.key_hash(last, ks);
         if let Some(first) = self.index.find(hash, |r| rows.key_eq(r, rows, last, ks)) {
+            if let Some(room) = &self.room {
+                let with = self.later_held(Some(self.rows.text_of(last).len()));
+                room.take(with - self.later_held(None))?;
+            }
             self.counts[first] += 1;
             self.later.push_row_of(&self.rows, last)?;
             crate::alloc::push(&mut self.later_of, first as u32, groups::ROWS)?;
@@ -855,7 +992,7 @@ impl RowStore {
     /// Ordered as row numbers, and only the rows shown become values: every
     /// duplicated key was copied out first, a `String` a cell, and sorted as
     /// copies.
-    pub fn duplicate_section(&self) -> Result<Section> {
+    pub fn duplicate_section(&mut self) -> Result<Section> {
         let what = "the duplicate keys";
         let dups = self.duplicate_keys() as usize;
         let mut entries: Vec<u32> = crate::alloc::sized(dups, what)?;
@@ -874,6 +1011,17 @@ impl RowStore {
                 .then_with(|| rows.key_order(x, rows, y, ks))
                 .then(x.cmp(&y))
         });
+        if let Some(room) = &self.room {
+            let cells = |&row: &u32| {
+                listed((0..ks).map(|i| {
+                    rows.cell_bytes(row as usize, i)
+                        .map_or(0, |c| c.len() as u64)
+                }))
+            };
+            let held = shown.iter().map(cells).sum::<u64>() + bytes_of::<u32>(dups) as u64;
+            room.take(held)?;
+            self.listed = held;
+        }
         let mut out: Vec<Vec<Cell>> = crate::alloc::sized(shown.len(), what)?;
         for &row in shown {
             let row = row as usize;
@@ -954,8 +1102,8 @@ pub struct Join<'s> {
 
 /// What `native` holds besides the report's lists, for a stated budget's
 /// [`ReportRoom`], counted from what it holds: each store's rows, counts and
-/// key index as allocated, the join's lists of rows (`beside`), the program's
-/// own and what the allocator kept of the reading ([`room::Base`]). Nothing
+/// key index as allocated, its list of duplicate keys, the join's lists of
+/// rows (`beside`), the columns' names, the program's own and what the allocator kept of the reading ([`room::Base`]). Nothing
 /// without a stated budget.
 fn stores_base(stores: [&RowStore; 2], beside: u64, opt: &Options) -> room::Base {
     if crate::memory::stated(opt.memory).is_none() {
@@ -967,9 +1115,11 @@ fn stores_base(stores: [&RowStore; 2], beside: u64, opt: &Options) -> room::Base
         let bytes = store.rows.held() + later + store.counts.capacity() * 4 + index;
         (
             rows.saturating_add(store.rows.len() as u64),
-            held.saturating_add(bytes as u64),
+            held.saturating_add(bytes as u64 + store.listed),
         )
     });
+    let names = stores[0].room.as_ref().map_or(0, |room| room.names);
+    let held = held.saturating_add(names);
     let input = |store: &RowStore| crate::memory::Input::Text {
         rows: store.rows.len() as u64,
         columns: store.rows.width() as u64,
