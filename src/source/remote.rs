@@ -638,7 +638,7 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
             cap.needs(listed_bytes, spec)?;
             append_whole(&store, root, &objects, &values_of, &mut combined).await?;
             let size = combined.finish()?;
-            source.joined(&mut combined);
+            source.joined(&mut combined)?;
             let _ = size;
             source.steps.push(format!(
                 "downloaded {} in {} objects in {:.1}s",
@@ -768,7 +768,7 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
         ));
     }
     let size = combined.finish()?;
-    source.joined(&mut combined);
+    source.joined(&mut combined)?;
     let _ = size;
     source
         .steps

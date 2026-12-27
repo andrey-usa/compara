@@ -46,7 +46,7 @@ mod remote;
 #[cfg(unix)]
 mod sweep;
 
-pub(crate) use many::{line_of, line_of_row};
+pub(crate) use many::{line_at, line_of, line_of_row};
 
 use ledger::{Claim, Claimed};
 #[cfg(feature = "cloud")]
@@ -98,6 +98,10 @@ impl Drop for Source {
         if let Ok(mut given) = GIVEN.lock() {
             given.retain(|(path, _)| *path != self.path);
         }
+        if !self.parts.is_empty() {
+            let mut joined = JOINED.lock().unwrap_or_else(|e| e.into_inner());
+            joined.retain(|(path, _)| *path != self.path);
+        }
     }
 }
 
@@ -105,6 +109,19 @@ impl Drop for Source {
 /// standard input, a compressed file, a URL. An engine is handed the local
 /// file, and a note it prints should name the input.
 static GIVEN: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Where the parts start in the local files that several were joined into, for
+/// a reader to look whether a row runs from one part into the next.
+#[allow(clippy::type_complexity)]
+static JOINED: std::sync::Mutex<Vec<(PathBuf, Arc<Vec<u64>>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Where the parts joined into `path` start, in order; none for a file read as
+/// it is.
+pub(crate) fn part_starts(path: &Path) -> Arc<Vec<u64>> {
+    let joined = JOINED.lock().unwrap_or_else(|e| e.into_inner());
+    let found = joined.iter().find(|(local, _)| local == path);
+    found.map(|(_, starts)| starts.clone()).unwrap_or_default()
+}
 
 /// What the user called the input `path` holds: `standard input`, the file
 /// or URL given, or the path itself for a file read where it is.
@@ -489,9 +506,15 @@ impl Source {
     }
 
     /// What is asked of the file later of the parts it was joined from.
-    fn joined(&mut self, combined: &mut many::Combined) {
+    fn joined(&mut self, combined: &mut many::Combined) -> Result<()> {
         self.parts = combined.part_starts();
         self.short_rows = combined.short_rows();
+        let mut starts = crate::alloc::sized(self.parts.len(), crate::alloc::FILES)?;
+        starts.extend(self.parts.iter().map(|part| part.at));
+        starts.sort_unstable();
+        let mut joined = JOINED.lock().unwrap_or_else(|e| e.into_inner());
+        joined.push((self.path.clone(), Arc::new(starts)));
+        Ok(())
     }
 
     /// What was done to get the local file, one line a step (`downloaded
@@ -568,7 +591,7 @@ impl Source {
             source.stored += combined.append_file(&file.display().to_string(), file, values)?;
         }
         combined.finish()?;
-        source.joined(&mut combined);
+        source.joined(&mut combined)?;
         source.steps.push(format!(
             "{}{note} in {:.1}s",
             combined.note(),

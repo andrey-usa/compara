@@ -23,6 +23,16 @@ All notable changes to this project are documented here. The format follows
   off, thousands of them, are an error, exit code 2, that names the key.
 - For the library: `Counts` has the public field `changed_dup_keys`, so code that
   writes it out field by field needs it.
+- **A quote that is never closed in a CSV stops the run**, exit code 2, with its line.
+  Every row after it was read as part of one value and was not compared: a file of
+  two rows with `1,"a` in the first counted as one row, and as unchanged beside
+  itself. In a folder of files the next file's first quote closed it; now the file
+  is named. `compara head` says the same of the rows it shows.
+- **A carriage return outside quotes that no line feed follows stops the run too**, in
+  a CSV whose header ends in a line feed. `auto` and `turbo` dropped it at the end
+  of a value, so that `a` and a carriage return were equal to `a`, and kept it
+  elsewhere, where `sortmerge` and `native` ended the row. Files in which every line
+  ends in a carriage return alone are read as before.
 
 ### Added
 
@@ -33,6 +43,15 @@ All notable changes to this project are documented here. The format follows
 
 - In the report, a key whose rows are the same but for their number says that one
   file has more rows with it.
+- Files in which many keys repeat take longer, since all their rows are compared.
+  With 200,000 rows a side and one key in ten on two rows, `auto` takes 10% more
+  instructions on CSV and 17% more on Parquet
+  ([run 52136870873](https://github.com/andrey-usa/compara/actions/runs/52136870873)).
+
+### Fixed
+
+- `auto` and `turbo` counted one row too many in a CSV whose last line is a carriage
+  return and nothing else.
 
 ## [0.12.0] - 2026-12-27
 

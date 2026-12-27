@@ -13,7 +13,7 @@ compara looks at a file's content to see what it is. The two sides can be of [di
 
 - A value in quotes can hold separators and line breaks. Two quotes inside it stand for one.
 - A quote in the middle of a value is a normal character, as in `5" nail`.
-- Lines end the Unix way or the Windows way.
+- Lines end the Unix way or the Windows way, or, in every line of a file, in a carriage return alone, as old Mac programs wrote it.
 - A [byte order mark](https://en.wikipedia.org/wiki/Byte_order_mark) at the beginning is skipped.
 - `--delimiter` names a separator that compara doesn't find by itself.
 
@@ -51,6 +51,34 @@ note: 1 row of B has more fields than its header: the extra ones are not compare
 ```
 
 Separators at the end of a row with nothing after them are no error. In a row with fewer values than the header, the missing ones are read as empty, and a note counts these rows too.
+
+### Quotes and line ends that don't add up
+
+A quote that is never closed is an error, with the line it's on. Every row after it would be part of one value, and wouldn't be compared:
+
+<!-- run -->
+```csv
+# old.csv
+id,name,price
+1,"Desk lamp,39.00
+2,Mug,14.00
+```
+
+```csv
+# new.csv
+id,name,price
+1,Desk lamp,39.00
+2,Mug,12.50
+```
+
+```console
+$ compara compare old.csv new.csv -k id
+error: old.csv: line 2 opens a quote that is never closed, so the rows after it would be read as one value: close it, or put a value that holds a quote in quotes and double that quote ("5"" pipe")
+```
+
+So is a carriage return outside quotes with no line feed after it, in a file whose first line ends the Unix or the Windows way. Some programs end the row there, others drop the character, so the row can't be read for sure. In quotes it's a character like any other.
+
+In a folder of files, the message names the file.
 
 ## Text encoding
 

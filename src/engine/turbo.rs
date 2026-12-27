@@ -39,6 +39,7 @@ mod in_order;
 pub(crate) mod parquet;
 mod repeats;
 mod slab;
+mod stops;
 mod text;
 mod thrift;
 
@@ -57,6 +58,7 @@ use repeats::{Groups, Repeats};
 use slab::{
     Dialect, Slab, push_checked, same_as_written, same_bytes, text_into_checked, text_of_checked,
 };
+use stops::{CsvText, Stops};
 pub(crate) use text::refuse_non_text;
 pub(crate) use text::{DELIMITERS, detect_delimiter};
 use text::{
@@ -3131,18 +3133,17 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
         let mut fields = vec![ABSENT; key_size.max(1)];
         let mut whole_fields = alloc::filled(ABSENT, side.width, ROW_SCRATCH)?;
         let mut pos = begin;
-        // Where the next release of what this chunk has read starts, where
-        // the file is released as it is read (`Slab::release_as_read`), and
-        // where the sweep is to make it: never, where the file is not. One
-        // comparison a row; testing whether the file is released and how far
-        // the sweep has come since took two more instructions a row on the
-        // perf gate's 200k-row pair once the presize moved out of the loop.
-        let mut released = begin;
-        let mut next_release = if side.slab.releasing() {
-            begin.saturating_add(RELEASE_STEP)
-        } else {
-            usize::MAX
-        };
+        // A carriage return that is all of the file's last line ends it, with
+        // nothing on it. Asked in the loop it took five instructions a row.
+        let last = data.len() - usize::from(data.ends_with(b"\n\r"));
+        let stop = stop.min(last);
+        // Where the sweep next has more to do than read a row, the release of
+        // what it has read among it. One comparison a row; testing whether
+        // the file is released and how far the sweep has come since took two
+        // more instructions a row on the perf gate's 200k-row pair once the
+        // presize moved out of the loop.
+        let mut stops = Stops::new(side, keys.csv_delimiter(), widest, begin, stop);
+        let mut next_stop = stops.next();
         // Rows that *start* in this chunk belong to it; the last one is finished
         // past the boundary rather than cut in half.
         while pos < stop {
@@ -3160,7 +3161,7 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
             }
             let (next, over) = keys.parse_as::<true>(widest, data, pos, data.len(), &mut fields);
             if over != 0 {
-                uneven_row(side, keys, pos..next, over, opt, &mut chunk.uneven)?;
+                uneven_row(&mut stops, keys, pos..next, over, opt, &mut chunk.uneven)?;
             }
             // A field cannot be longer than the row that holds it, so only a row
             // over the cap can hide an over-long column the key parser did not
@@ -3174,10 +3175,7 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
                     whole_fields.contains(&TOO_LONG)
                 })
             {
-                return Err(Error::new(format!(
-                    "a field larger than {MAX_FIELD_LEN} bytes is more than this engine packs; \
-                     use --engine native"
-                )));
+                return Err(stops.too_long(pos..next));
             }
             let hash = match plain_keys
                 .then(|| key_hash_plain::<JSON_TEXT>(data, &fields[..key_size], hash_keys))
@@ -3210,13 +3208,12 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
             if next <= pos {
                 break; // no progress: a malformed tail rather than an endless loop
             }
-            pos = next;
-            // Everything behind `pos` has been parsed and, in the fused join,
+            // Everything behind `next` has been parsed and, in the fused join,
             // joined.
-            if pos >= next_release {
-                released = side.slab.release(released, pos);
-                next_release = released.saturating_add(RELEASE_STEP);
+            if next >= next_stop {
+                next_stop = stops.pass(pos..next)?;
             }
+            pos = next;
         }
         // The chunk's last row ends where the sweep stopped.
         if let (Some(s), Some((part, scratch))) = (sink, fused.as_mut())
@@ -3237,23 +3234,27 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
         if let (Some(s), Some((_, scratch))) = (sink, fused.as_mut()) {
             settle_b(s.ctx, scratch);
         }
-        side.slab.release(released, pos);
+        stops.finish(pos);
+        let pos = if pos == last { data.len() } else { pos };
         Ok((chunk, pos, fused.map(|(part, _)| part)))
     })
 }
 
 /// Counts, or refuses, the row that is `row` of the file, with `over` fields
-/// more than the header, or fewer where that is negative ([`Uneven::row`]).
+/// more than the header, or fewer where that is negative ([`Uneven::row`]):
+/// for what else is wrong with it first, which may be why.
 #[cold]
 #[inline(never)]
 fn uneven_row(
-    side: &Side,
+    stops: &mut Stops<'_>,
     keys: &RowParser,
     row: std::ops::Range<usize>,
     over: isize,
     opt: &Options,
     uneven: &mut Uneven,
 ) -> Result<()> {
+    stops.row(row.clone())?;
+    let side = stops.side;
     let data = side.slab.data();
     let extra = over > 0 && keys.extra_holds(&data[row.clone()], over.unsigned_abs());
     let line = || crate::source::line_of(data, row.start);
@@ -8807,12 +8808,20 @@ pub fn head(path: &Path, want: usize, opt: &Options) -> Result<(Vec<String>, Vec
             };
             let data = slab.data();
             let end = data.len();
+            // A last line that is only a carriage return is no row.
+            let last = end - usize::from(data.ends_with(b"\n\r"));
             let mut at = from;
+            let text = parser.csv_delimiter().map(|delimiter| CsvText {
+                data,
+                delimiter,
+                path,
+            });
+            let parts = crate::source::part_starts(path);
             let mut fields = alloc::filled(ABSENT, width, ROW_SCRATCH)?;
             let mut room = preview_room(width, want);
             // Not sized for `want`: it is any number, and the file ends.
             let mut out = Vec::new();
-            while at < end && out.len() < want {
+            while at < last && out.len() < want {
                 // A line with nothing on it is not a row, here as in a comparison.
                 match data[at] {
                     b'\n' => {
@@ -8825,7 +8834,11 @@ pub fn head(path: &Path, want: usize, opt: &Options) -> Result<(Vec<String>, Vec
                     }
                     _ => {}
                 }
+                let start = at;
                 at = parser.parse(data, at, end, &mut fields);
+                if let Some(text) = &text {
+                    text.hold(start..at, &parts)?;
+                }
                 alloc::push(&mut out, render_row(&slab, &fields, &mut room)?, PREVIEW)?;
                 fields.iter_mut().for_each(|f| *f = ABSENT);
             }
