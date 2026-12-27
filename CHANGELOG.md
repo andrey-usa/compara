@@ -50,6 +50,8 @@ All notable changes to this project are documented here. The format follows
 - Of the objects under a prefix, or matching a pattern, the ends are no longer all held
   in memory at once, 64 KB of each. They go to the temporary file as they come, and a
   prefix it has no room for is refused before most of them are fetched.
+- The footers of a folder's Parquet files are read one at a time, each parsed once. All
+  were held, and parsed twice, before the first row was read.
 
 ### Fixed
 

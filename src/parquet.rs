@@ -713,7 +713,23 @@ pub(crate) struct FileMeta {
     rows: i64,
 }
 
-fn read_column_meta(t: &mut Thrift, out: &mut ChunkMeta) -> Result<()> {
+/// What the reading of a footer is asked to note besides what it keeps:
+/// nothing, but where the footer is joined to others ([`Moved`]).
+trait Notes {
+    /// A chunk's place in the file, an i64 at `at` in the footer.
+    fn offset(&mut self, _at: Range<usize>, _value: i64) -> Result<()> {
+        Ok(())
+    }
+    /// A chunk that has just been read, all of it at `at`; `elsewhere`, that
+    /// it names a file its data is in.
+    fn chunk(&mut self, _at: Range<usize>, _elsewhere: bool) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl Notes for () {}
+
+fn read_column_meta(t: &mut Thrift, out: &mut ChunkMeta, notes: &mut impl Notes) -> Result<()> {
     let (mut id, mut last, mut seen) = (0i16, 0i16, 0u32);
     loop {
         let ty = t.field_of(&COLUMN_FIELDS, &mut seen, &mut id, &mut last)?;
@@ -726,22 +742,43 @@ fn read_column_meta(t: &mut Thrift, out: &mut ChunkMeta) -> Result<()> {
             5 => out.num_values = t.zigzag()?,
             6 => out.total_uncompressed_size = t.zigzag()?,
             7 => out.total_compressed_size = t.zigzag()?,
-            9 => out.data_page_offset = t.zigzag()?,
-            11 => out.dictionary_page_offset = t.zigzag()?,
+            // Of the index page and the bloom filter: places too.
+            9 | 10 | 11 | 14 if ty == T_I64 => {
+                let from = t.at;
+                let value = t.zigzag()?;
+                notes.offset(from..t.at, value)?;
+                match id {
+                    9 => out.data_page_offset = value,
+                    11 => out.dictionary_page_offset = value,
+                    _ => {}
+                }
+            }
             _ => t.skip(ty)?,
         }
     }
 }
 
-fn read_chunk(t: &mut Thrift, out: &mut ChunkMeta) -> Result<()> {
+fn read_chunk(t: &mut Thrift, out: &mut ChunkMeta, notes: &mut impl Notes) -> Result<()> {
+    let begin = t.at;
+    let mut elsewhere = false;
     let (mut id, mut last, mut seen) = (0i16, 0i16, 0u32);
     loop {
         let ty = t.field_of(&CHUNK_FIELDS, &mut seen, &mut id, &mut last)?;
         if ty == T_STOP {
-            return Ok(());
+            return notes.chunk(begin..t.at, elsewhere);
         }
         match id {
-            3 => read_column_meta(t, out)?,
+            1 => {
+                elsewhere = true;
+                t.skip(ty)?;
+            }
+            // Of the chunk itself and its two indexes.
+            2 | 4 | 6 if ty == T_I64 => {
+                let from = t.at;
+                let value = t.zigzag()?;
+                notes.offset(from..t.at, value)?;
+            }
+            3 => read_column_meta(t, out, notes)?,
             CHUNK_MARK if ty == T_BINARY => {
                 out.optional = Own::marked(t.binary()?).map(Own::nullable);
             }
@@ -754,6 +791,7 @@ fn read_row_group(
     t: &mut Thrift,
     out: &mut RowGroupMeta,
     room: &mut Option<alloc::Small>,
+    notes: &mut impl Notes,
 ) -> Result<()> {
     let (mut id, mut last, mut seen) = (0i16, 0i16, 0u32);
     loop {
@@ -770,7 +808,7 @@ fn read_row_group(
                 out.columns = alloc::sized(n, LISTED)?;
                 for _ in 0..n {
                     let mut chunk = ChunkMeta::default();
-                    read_chunk(t, &mut chunk)?;
+                    read_chunk(t, &mut chunk, notes)?;
                     out.columns.push(chunk);
                 }
             }
@@ -822,6 +860,10 @@ pub(crate) fn read_file_meta(data: &[u8], path: &str) -> Result<FileMeta> {
 /// footer, where they add up, room for them is asked for a block at a time
 /// ([`alloc::Small`]).
 fn read_footer(meta: &[u8], path: &str) -> Result<FileMeta> {
+    read_footer_noting(meta, path, &mut ())
+}
+
+fn read_footer_noting(meta: &[u8], path: &str, notes: &mut impl Notes) -> Result<FileMeta> {
     let mut t = Thrift::new(meta, path);
     let mut room = (meta.len() > alloc::Small::BLOCK / 4).then(|| alloc::Small::new(LISTED));
 
@@ -895,7 +937,7 @@ fn read_footer(meta: &[u8], path: &str) -> Result<FileMeta> {
                 out.groups = alloc::sized(n, LISTED)?;
                 for _ in 0..n {
                     let mut group = RowGroupMeta::default();
-                    read_row_group(&mut t, &mut group, &mut room)?;
+                    read_row_group(&mut t, &mut group, &mut room, notes)?;
                     out.groups.push(group);
                 }
             }
@@ -1039,8 +1081,7 @@ impl Out {
         Ok(())
     }
 
-    /// An i64 offset field, moved by `base`. Zero and below mean "none" to
-    /// every writer that writes them, and stay as they are.
+    /// An i64 field that is a place in the file, [`moved`] by `base`.
     fn offset(&mut self, t: &mut Thrift, id: i16, last: &mut i16, ty: u8, base: u64) -> Result<()> {
         if ty != T_I64 {
             return self.copy(t, id, last, ty);
@@ -1048,12 +1089,90 @@ impl Out {
         let v = t.zigzag()?;
         self.room(0)?;
         self.field(id, last, T_I64);
-        self.zigzag(if v > 0 {
-            v.saturating_add(base as i64)
-        } else {
-            v
-        });
+        self.zigzag(moved(v, base));
         Ok(())
+    }
+
+    /// A column chunk of the footer `meta`, its places moved by `base` and the
+    /// rest copied as it is, with `mark` for one that is had in another way
+    /// than the first file has it.
+    fn chunk(
+        &mut self,
+        meta: &[u8],
+        chunk: &Chunk,
+        places: &[Offset],
+        base: u64,
+        mark: Option<Own>,
+    ) -> Result<()> {
+        // A place takes ten bytes at most, whatever it took.
+        self.room(chunk.at.len() + 10 * places.len())?;
+        let mut from = chunk.at.start;
+        for place in places {
+            self.b.extend_from_slice(&meta[from..place.at.start]);
+            self.zigzag(moved(place.value, base));
+            from = place.at.end;
+        }
+        // But for the byte that ends it.
+        self.b.extend_from_slice(&meta[from..chunk.at.end - 1]);
+        if let Some(own) = mark {
+            let mark = own.mark();
+            self.room(mark.len())?;
+            // Too far from any field before it for a header of one byte.
+            self.field(CHUNK_MARK, &mut 0, T_BINARY);
+            self.varint(mark.len() as u64);
+            self.b.extend_from_slice(&mark);
+        }
+        self.b.push(T_STOP);
+        Ok(())
+    }
+}
+
+/// A place in a file that is moved by `base`. Zero and below mean "none" to
+/// every writer that writes them, and stay as they are.
+fn moved(place: i64, base: u64) -> i64 {
+    if place > 0 {
+        place.saturating_add(base as i64)
+    } else {
+        place
+    }
+}
+
+/// Where a footer has its column chunks and the places in them, noted as it is
+/// read: the joined footer takes each chunk over as bytes. It was read again
+/// for that, field by field, and a table of many small files is mostly
+/// footers.
+#[derive(Default)]
+struct Moved {
+    chunks: Vec<Chunk>,
+    offsets: Vec<Offset>,
+}
+
+/// A column chunk: where it is in the footer, its closing byte with it, and
+/// which of [`Moved::offsets`] are its own.
+struct Chunk {
+    at: Range<usize>,
+    offsets: Range<usize>,
+    elsewhere: bool,
+}
+
+struct Offset {
+    at: Range<usize>,
+    value: i64,
+}
+
+impl Notes for Moved {
+    fn offset(&mut self, at: Range<usize>, value: i64) -> Result<()> {
+        alloc::push(&mut self.offsets, Offset { at, value }, LISTED)
+    }
+
+    fn chunk(&mut self, at: Range<usize>, elsewhere: bool) -> Result<()> {
+        let from = self.chunks.last().map_or(0, |c| c.offsets.end);
+        let chunk = Chunk {
+            at,
+            offsets: from..self.offsets.len(),
+            elsewhere,
+        };
+        alloc::push(&mut self.chunks, chunk, LISTED)
     }
 }
 
@@ -1109,41 +1228,30 @@ pub(crate) struct Partitions<'a> {
     pub values: &'a [Vec<String>],
 }
 
-/// [`merge_footers`] for parts that carry `partitions` in their paths: each
-/// partition column the files do not already have is added to the schema as
-/// text, and to every row group as a chunk of one dictionary value -- two
-/// pages of a few bytes, handed to `place` to write and say where. One the
-/// files have too is made the same text column in their place, its chunks
-/// the path's value: a Hive table's partition value is its directory's, as
-/// DuckDB and Polars read one, and as a CSV or JSON part is given it.
-pub(crate) fn merge_footers_with(
-    parts: &[(u64, &[u8])],
-    names: &[&str],
-    partitions: &Partitions,
-    place: &mut dyn FnMut(&[u8]) -> Result<u64>,
-) -> Result<Vec<u8>> {
-    merge(parts, names, Some(partitions), place)
+/// The files that are joined, and the one they are joined into.
+pub(crate) trait Parts {
+    /// Reads the metadata of file `part` into `meta`, and says where the file
+    /// starts in the whole: the bytes before the metadata's length and the
+    /// closing magic.
+    fn footer(&mut self, part: usize, meta: &mut Vec<u8>) -> Result<u64>;
+    /// Writes `bytes` to the whole, after what it has, and says where.
+    fn place(&mut self, bytes: &[u8]) -> Result<u64>;
 }
 
-/// The footer of the file made by writing several Parquet files one after
-/// another: the first file's schema and key-value metadata, every file's row
-/// groups in order with each offset moved by where its file starts, and the
-/// rows of all of them. `parts` holds, per file, where it starts in the whole
-/// and its metadata (the bytes before the metadata's length and the closing
-/// magic); `names` names each file for an error.
-///
-/// The files must have the same columns, and the error says which file and
-/// which columns differ. Their order is the first file's: the chunks of a file
-/// that has another are listed by it, as other readers of such a table match
-/// its columns by name. A column may be stored in another way
-/// in each: whole numbers in one file and floats in the next, which is how a
-/// column gets its first null from pandas, or timestamps of another unit, or
-/// required and nullable. The chunks of a file that has it other than the
-/// first are marked with how it does ([`CHUNK_MARK`]) and read by that.
-pub(crate) fn merge_footers(parts: &[(u64, &[u8])], names: &[&str]) -> Result<Vec<u8>> {
-    merge(parts, names, None, &mut |_| {
+/// Footers in memory, each with where its file starts.
+#[cfg(test)]
+pub(crate) struct Slices<'a>(pub Vec<(u64, &'a [u8])>);
+
+#[cfg(test)]
+impl Parts for Slices<'_> {
+    fn footer(&mut self, part: usize, meta: &mut Vec<u8>) -> Result<u64> {
+        meta.clear();
+        meta.extend_from_slice(self.0[part].1);
+        Ok(self.0[part].0)
+    }
+    fn place(&mut self, _: &[u8]) -> Result<u64> {
         unreachable!("nothing to place")
-    })
+    }
 }
 
 /// Whole files, each with its name, as the one they are joined into.
@@ -1157,25 +1265,54 @@ pub(crate) fn joined_file(files: &[(&str, &[u8])]) -> Vec<u8> {
         whole.extend_from_slice(data);
     }
     let names: Vec<&str> = files.iter().map(|f| f.0).collect();
-    let footer = merge_footers(&metas, &names).unwrap();
+    let footer = merge_footers(&mut Slices(metas), &names, 0, None).unwrap();
     whole.extend_from_slice(&footer);
     whole.extend_from_slice(&(footer.len() as u32).to_le_bytes());
     whole.extend_from_slice(b"PAR1");
     whole
 }
 
-fn merge(
-    parts: &[(u64, &[u8])],
+/// The footer of the file made by writing several Parquet files one after
+/// another: the first file's schema and key-value metadata, every file's row
+/// groups in order with each offset moved by where its file starts, and the
+/// rows of all of them. `names` names each file for an error, and `long` is
+/// how many bytes their footers have together.
+///
+/// The files must have the same columns, and the error says which file and
+/// which columns differ. Their order is the first file's: the chunks of a file
+/// that has another are listed by it, as other readers of such a table match
+/// its columns by name. A column may be stored in another way
+/// in each: whole numbers in one file and floats in the next, which is how a
+/// column gets its first null from pandas, or timestamps of another unit, or
+/// required and nullable. The chunks of a file that has it other than the
+/// first are marked with how it does ([`CHUNK_MARK`]) and read by that.
+///
+/// For parts that carry `partitions` in their paths each partition column the
+/// files do not already have is added to the schema as text, and to every row
+/// group as a chunk of one dictionary value -- two pages of a few bytes, which
+/// are placed in the whole. One the files have too is made the same text column
+/// in their place, its chunks the path's value: a Hive table's partition value
+/// is its directory's, as DuckDB and Polars read one, and as a CSV or JSON part
+/// is given it.
+///
+/// One footer is held at a time, and what is written of it is written once: the
+/// footers of thousands of files are most of what such a table holds.
+pub(crate) fn merge_footers(
+    parts: &mut dyn Parts,
     names: &[&str],
+    long: usize,
     partitions: Option<&Partitions>,
-    place: &mut dyn FnMut(&[u8]) -> Result<u64>,
 ) -> Result<Vec<u8>> {
-    let Some(&(_, first)) = parts.first() else {
+    if names.is_empty() {
         return fail("no parquet files to read", "");
-    };
-    let fm = read_footer(first, names[0])?;
-    let first = &first[fm.schema.clone()];
-    let columns0 = fm.names;
+    }
+    let mut meta = Vec::new();
+    let mut notes = Moved::default();
+    let mut base = parts.footer(0, &mut meta)?;
+    let mut fm = read_footer_noting(&meta, names[0], &mut notes)?;
+    let columns0 = std::mem::take(&mut fm.names);
+    let mut first: Vec<u8> = alloc::sized(fm.schema.len(), JOINED)?;
+    first.extend_from_slice(&meta[fm.schema.clone()]);
     // The partition columns the files do not have themselves, and those they
     // do, by their column's place.
     let extra: Vec<usize> = partitions.map_or(Vec::new(), |p| {
@@ -1191,33 +1328,68 @@ fn merge(
             })
             .collect()
     });
+    let kept = {
+        let pt = |i: usize| partitions.map_or("", |p| p.names[i].as_str());
+        let added: Vec<&str> = extra.iter().map(|&i| pt(i)).collect();
+        let replaced: Vec<usize> = own.iter().map(|&(column, _)| column).collect();
+        kept_fields(&meta, names[0], &added, &replaced)?
+    };
+    // The row groups go where they stay, after room for the fields before
+    // them: how many there are and their rows is known last.
+    let before = kept.iter().filter(|k| k.0 <= 4);
+    let head = before.map(|k| k.2.len() + 4).sum::<usize>() + 32;
+    let mut out = Out { b: Vec::new() };
+    alloc::grow(&mut out.b, head + long, JOINED)?;
+    out.b.resize(head, 0);
     let mut rows = 0i64;
-    let mut groups = Out { b: Vec::new() };
     let mut group_count = 0usize;
-    // The first file's fields other than the rows and row groups, as written.
-    let mut kept: Vec<(i16, u8, Vec<u8>)> = Vec::new();
     // The last schema met that is not the first to the byte, and what it has
     // in another way: a table has few, each in many of its files.
-    let mut other: (&[u8], Unlike) = (&[], Unlike::default());
+    let mut other: (Vec<u8>, Unlike) = (Vec::new(), Unlike::default());
     let alike = Unlike::default();
-    for (p, &(base, meta)) in parts.iter().enumerate() {
-        let name = names[p];
+    for (p, &name) in names.iter().enumerate() {
         let mut unlike = &alike;
         if p > 0 {
-            let fm = read_footer(meta, name)?;
+            base = parts.footer(p, &mut meta)?;
+            notes.chunks.clear();
+            notes.offsets.clear();
+            fm = read_footer_noting(&meta, name, &mut notes)?;
             let schema = &meta[fm.schema.clone()];
             if schema != first {
                 if schema != other.0 {
                     let Some(places) = places(&columns0, &fm.names)? else {
                         return Err(names_differ(&columns0, &fm.names, names[0], name));
                     };
-                    let marks = own_columns((first, names[0]), (schema, name), &places)?;
-                    other = (schema, Unlike { places, marks });
+                    let marks = own_columns((&first, names[0]), (schema, name), &places)?;
+                    let mut kept = alloc::sized(schema.len(), JOINED)?;
+                    kept.extend_from_slice(schema);
+                    other = (kept, Unlike { places, marks });
                 }
                 unlike = &other.1;
             }
         }
-        let mut t = Thrift::new(meta, name);
+        let value = |i: usize| {
+            let pt = partitions.expect("partition columns come from partitions");
+            (pt.names[i].as_str(), pt.values[p][i].as_str())
+        };
+        let added: Vec<(&str, &str)> = extra.iter().map(|&i| value(i)).collect();
+        let replaced: Vec<(usize, &str, &str)> = own
+            .iter()
+            .map(|&(column, i)| {
+                let (n, v) = value(i);
+                (column, n, v)
+            })
+            .collect();
+        let part = PartGroups {
+            meta: &meta,
+            notes: &notes,
+            base,
+            name,
+            added: &added,
+            replaced: &replaced,
+            unlike,
+        };
+        let mut t = Thrift::new(&meta, name);
         let (mut id, mut last) = (0i16, 0i16);
         loop {
             let ty = t.field(&mut id, &mut last)?;
@@ -1225,106 +1397,85 @@ fn merge(
                 break;
             }
             match id {
+                2 => t.at = fm.schema.end,
                 3 => rows = rows.saturating_add(t.zigzag()?),
                 4 => {
                     let (_, n) = t.list()?;
-                    for _ in 0..n {
-                        let pt = partitions;
-                        let value = |i: usize| {
-                            let pt = pt.expect("partition columns come from partitions");
-                            (pt.names[i].as_str(), pt.values[p][i].as_str())
-                        };
-                        let added: Vec<(&str, &str)> = extra.iter().map(|&i| value(i)).collect();
-                        let replaced: Vec<(usize, &str, &str)> = own
-                            .iter()
-                            .map(|&(column, i)| {
-                                let (n, v) = value(i);
-                                (column, n, v)
-                            })
-                            .collect();
-                        merge_row_group(
-                            &mut t,
-                            &mut groups,
-                            base,
-                            name,
-                            &added,
-                            &replaced,
-                            unlike,
-                            place,
-                        )?;
+                    let mut chunks = &notes.chunks[..];
+                    for group in &fm.groups {
+                        let (own, rest) = chunks.split_at(group.columns.len());
+                        merge_row_group(&mut t, &mut out, &part, own, group.rows, parts)?;
+                        chunks = rest;
                     }
                     group_count += n;
                 }
                 8 | 9 => return unsupported("encrypted parquet files are not read here", name),
-                // The schema, with the partition columns added after the
-                // file's own, and those it has made text.
-                2 if p == 0 && (!extra.is_empty() || !own.is_empty()) => {
-                    let pt = partitions.expect("partition columns come from partitions");
-                    let added: Vec<&str> = extra.iter().map(|&i| pt.names[i].as_str()).collect();
-                    let replaced: Vec<usize> = own.iter().map(|&(column, _)| column).collect();
-                    kept.push((id, ty, schema_with(&mut t, &added, &replaced)?));
-                }
-                // Column orders name every column; with columns added they
-                // would not, a replaced one's would be of its old type, and
-                // nothing here reads them.
-                7 if !extra.is_empty() || !own.is_empty() => t.skip(ty)?,
-                _ if p == 0 => {
-                    let from = t.at;
-                    t.skip(ty)?;
-                    let mut value = alloc::sized(t.at - from, JOINED)?;
-                    value.extend_from_slice(&t.d[from..t.at]);
-                    kept.push((id, ty, value));
-                }
                 _ => t.skip(ty)?,
             }
         }
     }
-    let fields: usize = kept.iter().map(|k| k.2.len() + 8).sum();
-    let mut out = Out { b: Vec::new() };
-    alloc::grow(&mut out.b, groups.b.len() + fields + 64, JOINED)?;
+    let mut top = Out { b: Vec::new() };
+    alloc::grow(&mut top.b, head, JOINED)?;
     let mut last = 0i16;
-    let mut wrote_groups = false;
-    let groups_now = |out: &mut Out, last: &mut i16| {
-        out.field(3, last, T_I64);
-        out.zigzag(rows);
-        out.field(4, last, T_LIST);
-        out.list(T_STRUCT, group_count);
-        out.b.extend_from_slice(&groups.b);
-    };
-    kept.sort_by_key(|k| k.0);
-    for (id, ty, value) in &kept {
-        if *id > 4 && !wrote_groups {
-            groups_now(&mut out, &mut last);
-            wrote_groups = true;
-        }
+    let (before, after) = kept.split_at(kept.partition_point(|k| k.0 <= 4));
+    for (id, ty, value) in before {
+        top.field(*id, &mut last, *ty);
+        top.b.extend_from_slice(value);
+    }
+    top.field(3, &mut last, T_I64);
+    top.zigzag(rows);
+    top.field(4, &mut last, T_LIST);
+    top.list(T_STRUCT, group_count);
+    let start = head - top.b.len();
+    out.b[start..head].copy_from_slice(&top.b);
+    for (id, ty, value) in after {
+        out.room(value.len())?;
         out.field(*id, &mut last, *ty);
         out.b.extend_from_slice(value);
     }
-    if !wrote_groups {
-        groups_now(&mut out, &mut last);
-    }
+    out.room(0)?;
     out.b.push(T_STOP);
+    out.b.drain(..start);
     Ok(out.b)
 }
 
-/// A row group's row count, read ahead of the columns that come before it.
-fn row_group_rows(t: &Thrift) -> Result<i64> {
-    let mut ahead = Thrift {
-        d: t.d,
-        at: t.at,
-        path: t.path,
-    };
+/// The first file's fields other than the rows and row groups, by their
+/// number, each with its type and its value as written. The schema has the
+/// partition columns `added` after the file's own, and those of its own that
+/// are `replaced` made text.
+fn kept_fields(
+    meta: &[u8],
+    name: &str,
+    added: &[&str],
+    replaced: &[usize],
+) -> Result<Vec<(i16, u8, Vec<u8>)>> {
+    let columns_changed = !added.is_empty() || !replaced.is_empty();
+    let mut kept = Vec::new();
+    let mut t = Thrift::new(meta, name);
     let (mut id, mut last) = (0i16, 0i16);
     loop {
-        let ty = ahead.field(&mut id, &mut last)?;
+        let ty = t.field(&mut id, &mut last)?;
         if ty == T_STOP {
-            return fail("a row group without a row count", t.path);
+            break;
         }
-        if id == 3 && ty == T_I64 {
-            return ahead.zigzag();
+        match id {
+            2 if columns_changed => kept.push((id, ty, schema_with(&mut t, added, replaced)?)),
+            3 | 4 => t.skip(ty)?,
+            // Column orders name every column; with columns added they would
+            // not, a replaced one's would be of its old type, and nothing here
+            // reads them.
+            7 if columns_changed => t.skip(ty)?,
+            _ => {
+                let from = t.at;
+                t.skip(ty)?;
+                let mut value = alloc::sized(t.at - from, JOINED)?;
+                value.extend_from_slice(&t.d[from..t.at]);
+                kept.push((id, ty, value));
+            }
         }
-        ahead.skip(ty)?;
     }
+    kept.sort_by_key(|k| k.0);
+    Ok(kept)
 }
 
 /// The schema list with `added` text columns after the file's own, the root's
@@ -1414,7 +1565,7 @@ fn constant_chunk(
     name: &str,
     value: &str,
     rows: i64,
-    place: &mut dyn FnMut(&[u8]) -> Result<u64>,
+    parts: &mut dyn Parts,
 ) -> Result<()> {
     let mut dict_body = Out { b: Vec::new() };
     dict_body
@@ -1462,7 +1613,7 @@ fn constant_chunk(
     });
     let mut both = dict.clone();
     both.extend_from_slice(&data);
-    let at = place(&both)? as i64;
+    let at = parts.place(&both)? as i64;
     let size = both.len() as i64;
     // ColumnChunk: file_offset, then the metadata: ten numbers, their headers
     // and the name.
@@ -1500,126 +1651,77 @@ fn constant_chunk(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The row groups of one file, for the joined footer.
+struct PartGroups<'a> {
+    meta: &'a [u8],
+    notes: &'a Moved,
+    /// Where the file starts in the whole.
+    base: u64,
+    name: &'a str,
+    /// The partition columns after the file's own, and those in the place of
+    /// one of its own: each with its value.
+    added: &'a [(&'a str, &'a str)],
+    replaced: &'a [(usize, &'a str, &'a str)],
+    unlike: &'a Unlike,
+}
+
+/// The row group of `rows` rows and `chunks` that `t` is at.
 fn merge_row_group(
     t: &mut Thrift,
     out: &mut Out,
-    base: u64,
-    name: &str,
-    added: &[(&str, &str)],
-    replaced: &[(usize, &str, &str)],
-    unlike: &Unlike,
-    place: &mut dyn FnMut(&[u8]) -> Result<u64>,
-) -> Result<()> {
-    let rows = if added.is_empty() && replaced.is_empty() {
-        0
-    } else {
-        row_group_rows(t)?
-    };
-    out.room(0)?;
-    let (mut id, mut last, mut olast) = (0i16, 0i16, 0i16);
-    loop {
-        let ty = t.field(&mut id, &mut last)?;
-        if ty == T_STOP {
-            out.b.push(T_STOP);
-            return Ok(());
-        }
-        match id {
-            1 if ty == T_LIST => {
-                let (elem, n) = t.list()?;
-                out.field(1, &mut olast, T_LIST);
-                out.list(elem, n + added.len());
-                // Where each chunk of the list begins, and the list ends, for
-                // one that is written in another order.
-                let mut begins = Vec::new();
-                if !unlike.places.is_empty() {
-                    if unlike.places.len() != n {
-                        return fail("a parquet row group has not a chunk for each column", name);
-                    }
-                    begins = alloc::sized(n + 1, LISTED)?;
-                    for _ in 0..n {
-                        begins.push(t.at);
-                        t.skip(T_STRUCT)?;
-                    }
-                    begins.push(t.at);
-                }
-                for c in 0..n {
-                    if let Some(&from) = unlike.places.get(c) {
-                        t.at = begins[from];
-                    }
-                    match replaced.iter().find(|r| r.0 == c) {
-                        Some(&(_, column, value)) => {
-                            t.skip(T_STRUCT)?;
-                            constant_chunk(out, column, value, rows, place)?;
-                        }
-                        None => {
-                            let mark = unlike.marks.get(c).copied().flatten();
-                            merge_chunk(t, out, base, name, mark)?;
-                        }
-                    }
-                }
-                if let Some(&end) = begins.last() {
-                    t.at = end;
-                }
-                for (column, value) in added {
-                    constant_chunk(out, column, value, rows, place)?;
-                }
-            }
-            5 => out.offset(t, id, &mut olast, ty, base)?,
-            // The ordinal numbers a row group within its file, for decryption;
-            // it would be wrong in the whole, and nothing here needs it.
-            7 => t.skip(ty)?,
-            _ => out.copy(t, id, &mut olast, ty)?,
-        }
-    }
-}
-
-fn merge_chunk(
-    t: &mut Thrift,
-    out: &mut Out,
-    base: u64,
-    name: &str,
-    mark: Option<Own>,
+    part: &PartGroups,
+    chunks: &[Chunk],
+    rows: i64,
+    parts: &mut dyn Parts,
 ) -> Result<()> {
     out.room(0)?;
     let (mut id, mut last, mut olast) = (0i16, 0i16, 0i16);
     loop {
         let ty = t.field(&mut id, &mut last)?;
         if ty == T_STOP {
-            if let Some(own) = mark {
-                let mark = own.mark();
-                out.room(mark.len())?;
-                out.field(CHUNK_MARK, &mut olast, T_BINARY);
-                out.varint(mark.len() as u64);
-                out.b.extend_from_slice(&mark);
-            }
             out.b.push(T_STOP);
             return Ok(());
         }
         match id {
             1 => {
-                return unsupported(
-                    "a parquet file whose column data lives in another file is not read here",
-                    name,
-                );
-            }
-            2 | 4 | 6 => out.offset(t, id, &mut olast, ty, base)?,
-            3 if ty == T_STRUCT => {
-                out.field(3, &mut olast, T_STRUCT);
-                let (mut mid, mut mlast, mut molast) = (0i16, 0i16, 0i16);
-                loop {
-                    let mty = t.field(&mut mid, &mut mlast)?;
-                    if mty == T_STOP {
-                        out.b.push(T_STOP);
-                        break;
+                let (elem, n) = t.list()?;
+                out.field(1, &mut olast, T_LIST);
+                out.list(elem, n + part.added.len());
+                let places = &part.unlike.places;
+                if !places.is_empty() && places.len() != n {
+                    return fail(
+                        "a parquet row group has not a chunk for each column",
+                        part.name,
+                    );
+                }
+                for c in 0..n {
+                    if let Some(&(_, column, value)) = part.replaced.iter().find(|r| r.0 == c) {
+                        constant_chunk(out, column, value, rows, parts)?;
+                        continue;
                     }
-                    match mid {
-                        9 | 10 | 11 | 14 => out.offset(t, mid, &mut molast, mty, base)?,
-                        _ => out.copy(t, mid, &mut molast, mty)?,
+                    let chunk = &chunks[places.get(c).copied().unwrap_or(c)];
+                    if chunk.elsewhere {
+                        return unsupported(
+                            "a parquet file whose column data lives in another file is not read \
+                             here",
+                            part.name,
+                        );
                     }
+                    let offsets = &part.notes.offsets[chunk.offsets.clone()];
+                    let mark = part.unlike.marks.get(c).copied().flatten();
+                    out.chunk(part.meta, chunk, offsets, part.base, mark)?;
+                }
+                if let Some(end) = chunks.last() {
+                    t.at = end.at.end;
+                }
+                for (column, value) in part.added {
+                    constant_chunk(out, column, value, rows, parts)?;
                 }
             }
-            8 | 9 => return unsupported("encrypted parquet files are not read here", name),
+            5 => out.offset(t, id, &mut olast, ty, part.base)?,
+            // The ordinal numbers a row group within its file, for decryption;
+            // it would be wrong in the whole, and nothing here needs it.
+            7 => t.skip(ty)?,
             _ => out.copy(t, id, &mut olast, ty)?,
         }
     }
@@ -3818,7 +3920,7 @@ pub(crate) fn nested_strings<const N: usize>(
                         }
                         for _ in 0..t.structs()? {
                             let mut c = ChunkMeta::default();
-                            read_chunk(&mut t, &mut c)?;
+                            read_chunk(&mut t, &mut c, &mut ())?;
                             let chunk = (
                                 c.codec,
                                 c.num_values,
@@ -4502,6 +4604,130 @@ mod tests {
                 assert!(range.end >= stop + DICTIONARY_HEADER_MOST, "{path}");
             }
         }
+    }
+
+    /// A footer of two columns and as many row groups as `bases`, with every
+    /// field that is a place in the file, each moved by its group's base; one
+    /// of them is 0, for none. `alone` numbers the row groups, as a file of its
+    /// own does; `path` is of another file, for the last chunk.
+    fn placed(bases: &[i64], alone: bool, path: Option<&str>) -> Vec<u8> {
+        let mut out = Out { b: Vec::new() };
+        let mut last = 0;
+        out.field(1, &mut last, T_I32);
+        out.zigzag(2);
+        out.field(2, &mut last, T_LIST);
+        out.list(T_STRUCT, 3);
+        for (name, children) in [("root", 2), ("id", 0), ("v", 0)] {
+            let mut last = 0;
+            if children == 0 {
+                out.field(1, &mut last, T_I32);
+                out.zigzag(2);
+            }
+            out.field(4, &mut last, T_BINARY);
+            out.varint(name.len() as u64);
+            out.b.extend_from_slice(name.as_bytes());
+            if children > 0 {
+                out.field(5, &mut last, T_I32);
+                out.zigzag(children);
+            }
+            out.b.push(T_STOP);
+        }
+        out.field(3, &mut last, T_I64);
+        out.zigzag(7 * bases.len() as i64);
+        out.field(4, &mut last, T_LIST);
+        out.list(T_STRUCT, bases.len());
+        for (g, base) in bases.iter().enumerate() {
+            let mut last = 0;
+            out.field(1, &mut last, T_LIST);
+            out.list(T_STRUCT, 2);
+            for c in 0..2 {
+                let at = 1000 * (c + 1);
+                let mut last = 0;
+                if let Some(path) = path.filter(|_| c == 1 && g + 1 == bases.len()) {
+                    out.field(1, &mut last, T_BINARY);
+                    out.varint(path.len() as u64);
+                    out.b.extend_from_slice(path.as_bytes());
+                }
+                out.field(2, &mut last, T_I64);
+                out.zigzag(at + 1 + base);
+                out.field(3, &mut last, T_STRUCT);
+                let mut meta = 0;
+                out.field(1, &mut meta, T_I32);
+                out.zigzag(2);
+                out.field(2, &mut meta, T_LIST);
+                out.list(T_I32, 1);
+                out.zigzag(0);
+                for (id, ty, value) in [
+                    (4, T_I32, 0),
+                    (5, T_I64, 7),
+                    (6, T_I64, 70),
+                    (7, T_I64, 60),
+                    (9, T_I64, at + 2 + base),
+                    (10, T_I64, at + 3 + base),
+                    // The second column has no dictionary, and says so by 0.
+                    (11, T_I64, if c == 0 { at + 4 + base } else { 0 }),
+                    (14, T_I64, at + 5 + base),
+                    (15, T_I32, 32),
+                ] {
+                    out.field(id, &mut meta, ty);
+                    out.zigzag(value);
+                }
+                out.b.push(T_STOP);
+                for (id, ty, value) in [
+                    (4, T_I64, at + 6 + base),
+                    (5, T_I32, 9),
+                    (6, T_I64, at + 7 + base),
+                    (7, T_I32, 9),
+                ] {
+                    out.field(id, &mut last, ty);
+                    out.zigzag(value);
+                }
+                out.b.push(T_STOP);
+            }
+            for (id, value) in [(2, 140), (3, 7), (5, 900 + base), (6, 120)] {
+                out.field(id, &mut last, T_I64);
+                out.zigzag(value);
+            }
+            if alone {
+                out.field(7, &mut last, T_I16);
+                out.zigzag(g as i64);
+            }
+            out.b.push(T_STOP);
+        }
+        out.field(6, &mut last, T_BINARY);
+        out.varint(2);
+        out.b.extend_from_slice(b"by");
+        out.b.push(T_STOP);
+        out.b
+    }
+
+    /// The joined footer has every place in a file moved by where the file
+    /// starts, and nothing else of it changed: those that no reader here uses
+    /// too, of a bloom filter, an index page and the page indexes.
+    #[test]
+    fn a_joined_footer_moves_every_place_and_copies_the_rest() {
+        let (one, two) = (placed(&[0], true, None), placed(&[0, 5000], true, None));
+        let of = |parts: &[(u64, &[u8])], long| {
+            let names = ["one", "two", "three"];
+            merge_footers(
+                &mut Slices(parts.to_vec()),
+                &names[..parts.len()],
+                long,
+                None,
+            )
+        };
+        // More room than it takes, and less.
+        for long in [0, 100_000] {
+            let whole = of(&[(0, &one), (1 << 33, &two), (300, &one)], long).unwrap();
+            let want = placed(&[0, 1 << 33, (1 << 33) + 5000, 300], false, None);
+            assert_eq!(whole, want, "{long}");
+        }
+        let away = placed(&[0, 5000], true, Some("elsewhere.parquet"));
+        let said = of(&[(0, &one), (9, &away)], 0).unwrap_err().to_string();
+        assert!(
+            said.contains("two") && said.contains("in another file"),
+            "{said}"
+        );
     }
 
     /// Fixtures that differ in page compression, as one file: their bytes one
