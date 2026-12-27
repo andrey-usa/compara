@@ -310,7 +310,9 @@ def main():
         page += [f"- qsv: `qsv diff -k {','.join(doc['key'])}`. It can't leave a column out, so that column was cut from "
                  "its files before, and the cutting isn't counted."]
     if "clickhouse" in names:
-        page += ["- ClickHouse: `clickhouse local` with a full outer join over `file`."]
+        page += ["- ClickHouse: `clickhouse local` with a full outer join over `file`"
+                 + (", and `max_bytes_ratio_before_external_join = 0`. Without that it moves the join to the disk at half "
+                    "the memory, which is slower." if doc.get("clickhouse_spill") == "off" else ".")]
     if repeated:
         page += ["- Where keys repeat, DuckDB and Polars counted the rows of the repeated keys and joined the rest. qsv got "
                  "files with the rows of each key numbered, which isn't counted. ClickHouse didn't run there."

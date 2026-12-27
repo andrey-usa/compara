@@ -68,7 +68,9 @@ same on both sides if the first equals the first, and so on.
 --clickhouse adds clickhouse-local (ClickHouse's official release binary) on
 the unique-key pairs, timed as a whole process: the `file` table function on
 both inputs where they are (CSV as String columns), a FULL OUTER JOIN with
-join_use_nulls.
+join_use_nulls. A version that moves a join to the disk above half the memory
+(26.8 does, 26.3 does not) is told not to: the 10M pairs come to about that
+much, and the same join in memory takes less than a third of the time.
 A tool the kernel kills for memory is recorded as out of memory, with what
 it held, and the run goes on; --memory-max gives each tool a cgroup with
 that ceiling, so it is the tool that is stopped and not the machine.
@@ -235,12 +237,25 @@ print(json.dumps({"row_groups": groups, "compression": codecs, "types": dict(typ
 """
 
 
-def clickhouse_query(a, b, fmt, columns):
+SPILL = "max_bytes_ratio_before_external_join"
+
+
+def clickhouse_spills(binary):
+    """Whether this version moves a join to the disk above a share of the memory."""
+    p = subprocess.run([binary, "local", "--query", f"SELECT count() FROM system.settings WHERE name = '{SPILL}'"],
+                       capture_output=True, text=True)
+    if p.returncode or p.stdout.strip() not in ("0", "1"):
+        sys.exit(f"clickhouse did not list its settings (exit {p.returncode}): {p.stdout[-200:]!r} {p.stderr[-500:]}")
+    return p.stdout.strip() == "1"
+
+
+def clickhouse_query(a, b, fmt, columns, spills=False):
     """clickhouse-local's query on a pair with unique keys: both files read where they
     are (the `file` table function) and joined as they are. CSV is read with every
     column a String, as compara compares CSV as text; Parquet with the file's types.
     join_use_nulls gives a row missing from one side NULLs there (ClickHouse otherwise
-    fills in each type's default), and a NULL equals only a NULL."""
+    fills in each type's default), and a NULL equals only a NULL. A version that
+    `spills` is told to keep the join in memory."""
     def src(p):
         if fmt == "csv":
             return f"file('{p}', 'CSVWithNames', '{', '.join(f'{c} String' for c in columns)}')"
@@ -252,7 +267,7 @@ def clickhouse_query(a, b, fmt, columns):
     return (f"SELECT countIf({both} AND ({eq})), countIf({both} AND NOT ({eq})), "
             f"countIf(ta.{KEY[0]} IS NULL), countIf(tb.{KEY[0]} IS NULL) "
             f"FROM {src(a)} AS ta FULL OUTER JOIN {src(b)} AS tb ON {on} "
-            "SETTINGS join_use_nulls = 1 FORMAT TSV")
+            f"SETTINGS join_use_nulls = 1{f', {SPILL} = 0' if spills else ''} FORMAT TSV")
 
 
 def tree(pid):
@@ -455,7 +470,7 @@ def contender(name, binary, pair, work, memory_max=None):
     elif name == "qsv":
         cmd = qsv_diff_cmd(binary, a, b, pair["keys"])
     elif name == "clickhouse":
-        cmd = [binary, "local", "--query", clickhouse_query(a, b, fmt, pair["columns"])]
+        cmd = [binary, "local", "--query", clickhouse_query(a, b, fmt, pair["columns"], clickhouse_spills(binary))]
     else:
         code = DUCKDB if name == "duckdb" else POLARS
         cmd = [sys.executable, "-c", code, a, b, fmt, ",".join(KEY), IGNORE, pair["keys"]]
@@ -753,6 +768,8 @@ def main():
            # How a key that a file has twice was compared: by all its rows. Runs before this
            # said so compared the first.
            "repeated_by": "rows", "env": env(), "versions": versions(args), "inputs": []}
+    if args.clickhouse and clickhouse_spills(args.clickhouse):
+        doc["clickhouse_spill"] = "off"
     formats = args.formats.split(",")
     for rows in args.rows.split(","):
         for keys in args.keys.split(","):
