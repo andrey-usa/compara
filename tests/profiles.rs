@@ -29,7 +29,7 @@ fn a_profile_becomes_the_base_layer_of_the_options() {
     assert_eq!(found.len(), 2);
 
     let mut opt = Options::default();
-    found["orders"].apply_to(&mut opt);
+    found["orders"].clone().apply_to(&mut opt);
     assert_eq!(opt.key, vec!["order_id", "line_no"]);
     assert_eq!(
         opt.compare,
@@ -237,7 +237,7 @@ fn a_profile_names_a_tab_delimiter() {
         ))
         .expect("parse");
         let mut opt = Options::default();
-        found["p"].apply_to(&mut opt);
+        found["p"].clone().apply_to(&mut opt);
         assert_eq!(opt.delimiter, Some(read), "{written}");
     }
     let refused = profiles::parse("[profiles.p]\nkey = [\"id\"]\ndelimiter = \"ab\"\n");
@@ -292,7 +292,7 @@ fn an_error_repeats_a_line_s_worth_of_the_file() {
     let found = profiles::parse(&names).expect("parse");
     let said = profiles::not_found("q", Some("c.toml".as_ref()), &found).to_string();
     assert!(
-        said.contains("p0, p1, ") && said.contains(" and 4980 more"),
+        said.contains("p0, p1, ") && said.contains(", … (5000 in all)"),
         "{said}"
     );
 }

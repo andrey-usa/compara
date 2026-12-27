@@ -21,8 +21,9 @@ use compara::error::{Error, Result};
 
 #[global_allocator]
 static ALLOCATOR: compara::hugepages::HugePages = compara::hugepages::HugePages;
+use compara::options::listed;
 use compara::source::{Source, Want};
-use compara::{Options, parse_list, profiles, tell};
+use compara::{Options, profiles, tell};
 
 /// The agent skill: what an agent reads to use compara (`compara skill`).
 const SKILL_MD: &str = include_str!("../skills/compara/SKILL.md");
@@ -432,16 +433,18 @@ impl Args {
 
     /// A list option's names, from every time it was given. The first was
     /// the whole answer, so `-k id -k region` compared on `id` alone.
-    fn list(&self, long: &str) -> Option<Vec<String>> {
+    fn list(&self, long: &str) -> Result<Option<Vec<String>>> {
+        use compara::alloc::{COLUMN_NAMES, name as copied, push};
         let mut names: Option<Vec<String>> = None;
         for (name, value) in &self.values {
             if name == long {
-                names
-                    .get_or_insert_with(Vec::new)
-                    .extend(parse_list(value.as_deref().unwrap_or_default()));
+                let names = names.get_or_insert_default();
+                for one in listed(value.as_deref().unwrap_or_default()) {
+                    push(names, copied(one)?, COLUMN_NAMES)?;
+                }
             }
         }
-        names
+        Ok(names)
     }
 
     fn flag(&self, long: &str) -> bool {
@@ -485,9 +488,9 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
 
     let mut opt = Options::default();
     if let Some(name) = args.get("profile", Some("p")) {
-        let (file, found) = profiles::find(args.get("config", None))?;
+        let (file, mut found) = profiles::find(args.get("config", None))?;
         let profile = found
-            .get(name)
+            .remove(name)
             .ok_or_else(|| profiles::not_found(name, file.as_deref(), &found))?;
         profile.apply_to(&mut opt);
     } else if args.get("config", None).is_some() {
@@ -499,13 +502,13 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
     }
 
     // Only options actually given override the profile, hence the `if let`s.
-    if let Some(names) = args.list("key") {
+    if let Some(names) = args.list("key")? {
         opt.key = names;
     }
-    if let Some(names) = args.list("compare") {
+    if let Some(names) = args.list("compare")? {
         opt.compare = Some(names);
     }
-    if let Some(names) = args.list("ignore") {
+    if let Some(names) = args.list("ignore")? {
         opt.ignore = names;
     }
     opt.trim |= args.flag("trim");
@@ -671,7 +674,7 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
         }
     }
 
-    let (a, b) = Source::open_both(a_spec, b_spec, &Want::for_options(&opt))?;
+    let (a, b) = Source::open_both(a_spec, b_spec, &Want::for_options(&opt)?)?;
     for source in [&a, &b] {
         delimiter_note(source, &opt);
     }
