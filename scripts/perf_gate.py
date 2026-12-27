@@ -4,7 +4,7 @@
     perf_gate.py --head BIN [--base BIN] --small A B --large A B
                  [--json A B [--json-spaced A B]]
                  [--parquet A B] [--parquet-plain A B]
-                 [--normalised-args ARGS]
+                 [--repeated A B]... [--normalised-args ARGS]
                  [--report A B]... [--export A B]... [--export-memory SIZE]
                  [--output-args ARGS]
                  [--parts DIR_A DIR_B]... [--parts-args ARGS]
@@ -55,6 +55,11 @@ bound. A plain page is decoded value by value where a dictionary page is
 decoded once per distinct value, so a cost a reader adds per value shows on
 the plain pair at several times its share of the dictionary pair, and the
 CSV and NDJSON rows, read by other code, need not show it at all.
+
+--repeated gives a pair in which many keys have more than one row (one in ten,
+from compara-gen-data's --repeat-keys), counted by auto; give it once per
+format. The rows of such a key are compared as a group, in code that the few
+repeated keys of the other pairs hardly reach.
 
 With --normalised-args, the --large pair is counted by sortmerge and by turbo,
 the --json pair by turbo and the --parquet pair by auto, each with these
@@ -185,6 +190,9 @@ SPREAD = {
     "export apart CSV turbo": 0.0006,
     "parts gzip CSV": 0.0015,
     "parts Parquet": 0.0067,
+    # 22 counts of one tree (2026-12-27), 10 of them ten at once on 4 cores.
+    "repeated CSV": 0.0004,
+    "repeated Parquet": 0.0004,
 }
 # A release's worth of small costs, as the base of a push to next is the
 # latest release: at 0.10.0 the report rows stood 0.95% over 0.9.1, while a
@@ -367,6 +375,8 @@ def main():
                     help="a Parquet pair with dictionary pages, counted by turbo and by auto")
     ap.add_argument("--parquet-plain", nargs=2, metavar=("A", "B"),
                     help="the --parquet rows written with plain pages")
+    ap.add_argument("--repeated", nargs=2, action="append", default=[], metavar=("A", "B"),
+                    help="a pair with many repeated keys, counted by auto; once per format")
     ap.add_argument("--normalised-args", metavar="ARGS",
                     help="options that normalise a value, as one string: count the pairs above under them too")
     ap.add_argument("--report", nargs=2, action="append", default=[], metavar=("A", "B"),
@@ -440,14 +450,22 @@ def main():
         for fmt, files, eng in ((fmt, files, eng) for fmt, files, by in pairs if files for eng in by):
             row = ask(f"normalised {fmt} {eng}", files, [*a.compare_args, *more, "--engine", eng])
             normalised.append(([fmt, eng], row))
+    formats = {".csv": "CSV", ".parquet": "Parquet", ".ndjson": "NDJSON"}
+
+    def format_of(path):
+        return formats.get(os.path.splitext(path)[1].lower(), os.path.basename(path))
+
+    repeated = []
+    for files in a.repeated:
+        fmt = format_of(files[0])
+        repeated.append(([fmt], ask(f"repeated {fmt}", files, [*a.compare_args, "--engine", "auto"])))
     out_args = shlex.split(a.output_args) if a.output_args is not None else a.compare_args
     cases = [(out, files, eng, []) for out, pairs in (("report", a.report), ("export", a.export))
              for files in pairs for eng in ("turbo", "auto")]
     if a.export_memory:
         cases.append(("export", a.export[0], "turbo", ["--memory", a.export_memory, "--threads", "4"]))
     for out, files, eng, more in cases:
-        fmt = {".csv": "CSV", ".parquet": "Parquet", ".ndjson": "NDJSON"}.get(
-            os.path.splitext(files[0])[1].lower(), os.path.basename(files[0]))
+        fmt = format_of(files[0])
         row = ask(f"{out}{' --memory' if more else ''} {fmt} {eng}", files, [*out_args, "--engine", eng, *more], out)
         outputs.append(([out + (f" --memory {a.export_memory}" if more else ""), fmt, eng], row))
     if a.export_apart:
@@ -493,7 +511,7 @@ def main():
                  *(growth.cells(row, *counts[row], counter) if a.base else [])] for first, row in table]
 
     parquet_rows, output_rows, parts_rows = lines(parquet), lines(outputs), lines(parts)
-    normalised_rows = lines(normalised)
+    normalised_rows, repeated_rows = lines(normalised), lines(repeated)
 
     cols = ["engine", "small", "large", "ratio"]
     if a.base:
@@ -527,6 +545,15 @@ def main():
         print("| " + " | ".join(cols) + " |")
         print("|" + "---|" * len(cols))
         for r in parquet_rows:
+            print("| " + " | ".join(r) + " |")
+        print()
+    if repeated_rows:
+        cols = ["Many repeated keys, auto", "head"]
+        if a.base:
+            cols += ["base", "change", "bound"]
+        print("| " + " | ".join(cols) + " |")
+        print("|" + "---|" * len(cols))
+        for r in repeated_rows:
             print("| " + " | ".join(r) + " |")
         print()
     if normalised_rows:

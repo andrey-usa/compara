@@ -19,7 +19,7 @@ These are order lines, and one order can have several. So the key takes two colu
 
 ```console
 $ compara compare examples/orders_2026-08.csv examples/orders_2026-09.csv -k order_id,line_no -i updated_at
-A 800 rows | B 799 rows | matched 787 (changed 102) | added 10 | removed 12 | duplicate keys A 1, B 1 | engine turbo, 0.003s
+A 800 rows | B 799 rows | matched 787 (changed 104, 2 of them repeated keys) | added 10 | removed 12 | duplicate keys A 1, B 1 | engine turbo, 0.003s
 note: column only in B, not compared: carrier
 ```
 
@@ -33,12 +33,38 @@ The line of counts ends with the check: `duplicate keys`. With `order_id` alone 
 
 ```console
 $ compara compare examples/orders_2026-08.csv examples/orders_2026-09.csv -k order_id -i updated_at
-A 800 rows | B 799 rows | matched 399 (changed 62) | added 10 | removed 1 | duplicate keys A 268, B 262 | engine turbo, 0.001s
+A 800 rows | B 799 rows | matched 399 (changed 100, 85 of them repeated keys) | added 10 | removed 1 | duplicate keys A 268, B 262 | engine turbo, 0.001s
 note: column only in B, not compared: carrier
 ```
 
-> [!WARNING]
-> When a key appears more than once in a file, only its first row is compared. A change in the other rows isn't found.
+## What a repeated key does
+
+The rows of a repeated key are compared as a group. In any order, each row of one file needs an equal row in the other. If one has none, the key counts as changed, once, and the counts say how many of the changed keys are repeated ones.
+
+```csv
+# before.csv
+id,part,qty
+7,wheel,4
+7,axle,2
+8,seat,1
+```
+
+```csv
+# after.csv
+id,part,qty
+7,axle,3
+7,wheel,4
+8,seat,1
+```
+
+```console
+$ compara compare before.csv after.csv -k id
+A 3 rows | B 3 rows | matched 2 (changed 1, 1 of them repeated keys) | added 0 | removed 0 | duplicate keys A 1, B 1 | engine turbo, 0.001s
+```
+
+A report shows the first row of each file that has no equal one: here the two axles. With many rows under one key, that may not be the pair you mean. So give compara every column of the key, as `-k id,part` here.
+
+With a [tolerance](small-differences.md#numbers), tens of thousands of almost equal rows under one key can be too many to pair. Then compara stops with an error that names the key.
 
 ## Stop when it isn't
 
@@ -46,7 +72,7 @@ In a script nobody reads the counts. `--fail-on-dups` turns duplicate keys into 
 
 ```console
 $ compara compare examples/orders_2026-08.csv examples/orders_2026-09.csv -k order_id,line_no -i updated_at --fail-on-dups
-A 800 rows | B 799 rows | matched 787 (changed 102) | added 10 | removed 12 | duplicate keys A 1, B 1 | engine turbo, 0.000s
+A 800 rows | B 799 rows | matched 787 (changed 104, 2 of them repeated keys) | added 10 | removed 12 | duplicate keys A 1, B 1 | engine turbo, 0.000s
 note: column only in B, not compared: carrier
 exit 3 (--fail-on-dups): duplicate keys, A 1, B 1
 ```

@@ -8,7 +8,7 @@ A Delta table remembers its earlier versions. `@v0` after its address names one:
 $ compara compare lake/orders@v0 lake/orders -k order_id,line_no -i updated_at
 A lake/orders@v0: 1 Parquet files read as one (11.9 KB), Delta version 0 in 0.0s
 B lake/orders: 1 Parquet files read as one (12.3 KB), Delta version 1 in 0.0s
-A 800 rows | B 799 rows | matched 787 (changed 102) | added 10 | removed 12 | duplicate keys A 1, B 1 | engine parquet, 0.001s
+A 800 rows | B 799 rows | matched 787 (changed 104, 2 of them repeated keys) | added 10 | removed 12 | duplicate keys A 1, B 1 | engine parquet, 0.001s
 note: column only in B, not compared: carrier
 ```
 

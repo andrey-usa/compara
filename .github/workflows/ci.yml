@@ -159,6 +159,13 @@ jobs:
         run: |
           pip install --only-binary :all: --require-hashes -r scripts/check_parquet.txt
           python3 scripts/check_parquet.py --compara target/release/compara
+      # Small random files in which most keys repeat, against a model that tries
+      # every pairing of a key's rows. The second time with hashes cut short, so
+      # that two keys often share one. About ten seconds.
+      - name: Random repeated keys against a model
+        run: |
+          python3 scripts/check_groups.py target/release/compara --seed 1 --cases 1500
+          COMPARA_NARROW_HASH=1 python3 scripts/check_groups.py target/release/compara --seed 5000 --cases 500
       - name: The report is self-contained
         run: |
           python3 - <<'PY'
@@ -255,6 +262,10 @@ jobs:
           # Every value a byte array of its own: no column chunk keeps a dictionary.
           ./target/release/compara-gen-data --rows 200k --format parquet --dict-limit 1 \
             --out-dir gate --prefix 200kpp
+          # One key in ten with two rows a side, half of them the other way round.
+          ./target/release/compara-gen-data --rows 200k --repeat-keys --out-dir gate --prefix often
+          ./target/release/compara-gen-data --rows 200k --repeat-keys --format parquet \
+            --out-dir gate --prefix often
           # The export writes every changed row and costs about three times
           # the report of the same pair, so it is counted on 50k rows.
           ./target/release/compara-gen-data --rows 50k --format parquet --out-dir gate --prefix 50kpq
@@ -278,6 +289,7 @@ jobs:
             --json gate/200k_a.ndjson gate/200k_b.ndjson --json-spaced gate/200ksp_a.ndjson gate/200ksp_b.ndjson
             --parquet gate/200kpq_a.parquet gate/200kpq_b.parquet
             --parquet-plain gate/200kpp_a.parquet gate/200kpp_b.parquet
+            --repeated gate/often_a.csv gate/often_b.csv --repeated gate/often_a.parquet gate/often_b.parquet
             "--normalised-args=--trim --ignore-case --tolerance 0.001"
             --report gate/200k_a.csv gate/200k_b.csv --report gate/200kpq_a.parquet gate/200kpq_b.parquet
             --export gate/50k_a.csv gate/50k_b.csv --export gate/50kpq_a.parquet gate/50kpq_b.parquet

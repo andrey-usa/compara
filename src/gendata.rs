@@ -19,6 +19,8 @@
 //! every other row is the same, so the pair differs from the default only by
 //! the repeated rows. A comparison of such a pair needs no rule for which of
 //! two rows with one key counts, which is the case most tools are built for.
+//! Or a key in ten has two rows in each file ([`Keys::Often`],
+//! `--repeat-keys`), so that what comparing such rows costs can be measured.
 //!
 //! The recipe and the hash are the same as the Python, TypeScript, Java and Go
 //! generators — the CSV files come out byte for byte identical — so a benchmark
@@ -114,6 +116,12 @@ const CHG_VALUE_DATE: u64 = 30;
 const REMOVED_MOD: i64 = 1000;
 const ADDED_RATIO: i64 = 1000;
 const DUP_MOD: i64 = 10_000;
+/// Of [`Keys::Often`]: how many keys there are to one that has two rows, and
+/// which of so many it is. None of them is a row that only A has.
+const OFTEN_MOD: i64 = 10;
+const OFTEN_AT: i64 = 4;
+/// How many columns, the first ones, are the key.
+const KEY: usize = 2;
 
 /// Whether a key may appear twice in one file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -125,6 +133,10 @@ pub enum Keys {
     Repeated,
     /// No key appears twice in either file; every other row is unchanged.
     Unique,
+    /// One key in ten has two rows in each file, one after the other: its own,
+    /// and the next key's values under it. Half of these keys have them the
+    /// other way round in B.
+    Often,
 }
 
 /// splitmix-style hash, matching the other implementations bit for bit.
@@ -213,6 +225,17 @@ impl Row {
 
     pub fn cells(&self) -> impl Iterator<Item = &str> {
         (0..self.ends.len()).map(|i| self.cell(i))
+    }
+
+    /// Gives this row the key of `other`.
+    fn rekey(&mut self, other: &Row) {
+        let (was, key) = (self.ends[KEY - 1], other.ends[KEY - 1]);
+        self.buf
+            .replace_range(..was as usize, &other.buf[..key as usize]);
+        self.ends[..KEY].copy_from_slice(&other.ends[..KEY]);
+        for end in &mut self.ends[KEY..] {
+            *end = *end - was + key;
+        }
     }
 
     fn write_delimited(&self, delimiter: u8, out: &mut Vec<u8>) {
@@ -469,7 +492,7 @@ pub fn generate_with(
     generate_keys(rows, a_path, b_path, seed, format, layout, Keys::Repeated)
 }
 
-/// [`generate_with`], with or without the repeated keys.
+/// [`generate_with`], with the repeated keys that `keys` names.
 pub fn generate_keys(
     rows: i64,
     a_path: &Path,
@@ -488,7 +511,22 @@ pub fn generate_keys(
     let added = (rows / ADDED_RATIO).max(1);
 
     let mut line = Row::new();
+    let mut next = Row::new();
     for i in 0..rows {
+        if keys == Keys::Often && i % OFTEN_MOD == OFTEN_AT {
+            for (b_side, file) in [(false, &mut fa), (true, &mut fb)] {
+                row(&mut line, i, b_side, seed, &days);
+                row(&mut next, i + 1, b_side, seed, &days);
+                next.rekey(&line);
+                let mut two = [&line, &next];
+                if b_side && i / OFTEN_MOD % 2 == 0 {
+                    two.reverse();
+                }
+                file.row(two[0])?;
+                file.row(two[1])?;
+            }
+            continue;
+        }
         row(&mut line, i, false, seed, &days);
         fa.row(&line)?;
 

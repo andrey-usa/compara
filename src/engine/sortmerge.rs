@@ -35,10 +35,11 @@ use crate::contract::{Cell, CellDiff, ColumnStat, Counts, EngineResult, Section,
 use crate::engine::key_order::KeyOrder;
 use crate::engine::room::{self, CELLS_ROWS_16, HELD_ROWS_16, ReportRoom, diff_bytes, row_bytes};
 use crate::error::{Error, Result};
+use crate::groups::{self, Rows as _, Settled};
 use crate::options::Options;
 use crate::phases::Phases;
 use crate::report::{Checked, PackedRow, PayloadHead, ReportSections, Rows};
-use crate::rowstore::{Joined, Packed, fit};
+use crate::rowstore::{CellRows, Joined, Packed, fit};
 use crate::sections::{ExportDir, assemble, changed_headers, finish_export, row_headers};
 use crate::source::WorkDir;
 
@@ -2141,6 +2142,8 @@ fn merge_join(
     br.bound_text(longest[1]);
     current(a, &mut ar)?;
     current(b, &mut br)?;
+    let mut repeats = Repeats::new(opt, width, room);
+    let mut changed_dup_keys = 0i64;
 
     loop {
         let order = match (ar.is_empty(), br.is_empty()) {
@@ -2166,6 +2169,19 @@ fn merge_join(
                 b_keys += 1;
                 matched += 1;
 
+                a.next()?;
+                b.next()?;
+                let mut differs = false;
+                if at_key(a, &ar, key_size) || at_key(b, &br, key_size) {
+                    differs = repeats.settle([a, b], [&mut ar, &mut br], [dup_a, dup_b])?;
+                    if !differs {
+                        current(a, &mut ar)?;
+                        current(b, &mut br)?;
+                        continue;
+                    }
+                    changed_dup_keys += 1;
+                }
+
                 // Counted from the cells in place: a changed row is copied
                 // only when the report's list holds it.
                 differing.clear();
@@ -2189,7 +2205,7 @@ fn merge_join(
                         differing.push(i as u32);
                     }
                 }
-                if !differing.is_empty() {
+                if differs || !differing.is_empty() {
                     if let Some(out) = changed_out.as_mut() {
                         let mut record: Vec<&str> =
                             crate::alloc::sized(key_size + 2 * nc, "an exported row")?;
@@ -2204,8 +2220,8 @@ fn merge_join(
                     }
                     changed.push_changed(&ar, &br, key_size, &differing)?;
                 }
-                skip_key(a, &mut ar, key_size, dup_a)?;
-                skip_key(b, &mut br, key_size, dup_b)?;
+                current(a, &mut ar)?;
+                current(b, &mut br)?;
             }
         }
     }
@@ -2229,6 +2245,7 @@ fn merge_join(
         a_dup_rows: dup_a.rows,
         b_dup_keys: dup_b.keys,
         b_dup_rows: dup_b.rows,
+        changed_dup_keys,
     };
 
     Ok(Merged {
@@ -2483,6 +2500,189 @@ fn current(c: &mut Box<dyn Cursor>, into: &mut Packed) -> Result<()> {
         Some((rows, row)) => into.push_row_of(rows, row),
         None => Ok(()),
     }
+}
+
+/// Whether the cursor is at a row of `row`'s key.
+fn at_key(c: &mut Box<dyn Cursor>, row: &Packed, key_size: usize) -> bool {
+    c.peek()
+        .is_some_and(|(rows, at)| rows.key_order(at, row, 0, key_size) == Ordering::Equal)
+}
+
+/// The rows of the matched key the merge is at, where a file has it more than
+/// once: compared as a group ([`groups`]), in any order.
+///
+/// They come one at a time, each file's in file order, and cannot be read
+/// again. So the ones not yet paired with an equal row are held, and equal
+/// ones let go of as they meet: what is held goes with how far the files'
+/// orders are apart, not with how often the key repeats. Under a tolerance no
+/// two rows are surely each other's partners before all are read, and the
+/// whole group is held.
+struct Repeats<'o> {
+    opt: &'o Options,
+    /// Each file's rows held, in file order.
+    held: [Packed; 2],
+    /// `0..`, as many as either file's rows held.
+    ids: Vec<u32>,
+    /// The bytes held at which equal rows are next looked for.
+    full: usize,
+    room: Option<&'o Arc<ReportRoom>>,
+    /// The most held so far, counted in `room`.
+    counted: u64,
+}
+
+/// The bytes of a key's rows held before equal ones are looked for.
+const REPEATS_FULL: usize = 1 << 20;
+
+impl<'o> Repeats<'o> {
+    fn new(opt: &'o Options, width: usize, room: Option<&'o Arc<ReportRoom>>) -> Self {
+        Repeats {
+            opt,
+            held: [Packed::new(width), Packed::new(width)],
+            ids: Vec::new(),
+            full: REPEATS_FULL,
+            room,
+            counted: 0,
+        }
+    }
+
+    /// Reads the cursors, both past the key's first row, to its end. `rows`
+    /// are the two first rows. Says whether the group differs: `rows` are
+    /// then the two that the report shows of it.
+    fn settle(
+        &mut self,
+        [a, b]: [&mut Box<dyn Cursor>; 2],
+        [ar, br]: [&mut Packed; 2],
+        [dup_a, dup_b]: [&mut Dups; 2],
+    ) -> Result<bool> {
+        let key_size = self.opt.key.len();
+        let drops = self.opt.tolerance <= 0.0;
+        self.held.iter_mut().for_each(Packed::clear);
+        self.full = REPEATS_FULL;
+        if !(drops && same_rows((ar, 0), (br, 0), self.opt)) {
+            self.hold(0, (ar, 0))?;
+            self.hold(1, (br, 0))?;
+        }
+        let (mut in_a, mut in_b) = (1i64, 1i64);
+        loop {
+            let (more_a, more_b) = (at_key(a, ar, key_size), at_key(b, br, key_size));
+            if !more_a && !more_b {
+                break;
+            }
+            in_a += i64::from(more_a);
+            in_b += i64::from(more_b);
+            let x = a.peek().filter(|_| more_a);
+            let y = b.peek().filter(|_| more_b);
+            let met = drops
+                && self.held.iter().all(Packed::is_empty)
+                && matches!((x, y), (Some(x), Some(y)) if same_rows(x, y, self.opt));
+            if !met {
+                for (side, row) in [x, y].into_iter().enumerate() {
+                    if let Some(row) = row {
+                        self.hold(side, row)?;
+                    }
+                }
+                if drops && self.held.iter().map(Packed::bytes).sum::<usize>() >= self.full {
+                    self.let_go()?;
+                }
+            }
+            if more_a {
+                a.next()?;
+            }
+            if more_b {
+                b.next()?;
+            }
+        }
+        for (dups, row, count) in [(dup_a, &*ar, in_a), (dup_b, &*br, in_b)] {
+            if count > 1 {
+                dups.record(row, count)?;
+            }
+        }
+        let (n, m) = self.ids()?;
+        let mut rows = held_rows(&self.held, self.opt);
+        let (ids_a, ids_b) = (&self.ids[..n], &self.ids[..m]);
+        match groups::settle(&mut rows, ids_a, ids_b)? {
+            Settled::Differs(x, y) => {
+                for (row, left, held) in [(ar, x, &self.held[0]), (br, y, &self.held[1])] {
+                    if let Some(left) = left {
+                        row.clear();
+                        row.push_row_of(held, left)?;
+                    }
+                }
+                Ok(true)
+            }
+            other => {
+                let key = || groups::named((0..key_size).map(|i| ar.cell(0, i)));
+                other.pair(ids_a, ids_b, key).map(|_| false)
+            }
+        }
+    }
+
+    fn hold(&mut self, side: usize, (rows, at): (&Packed, usize)) -> Result<()> {
+        let held = &mut self.held[side];
+        if !held.try_push_row_of(rows, at) {
+            return Err(refused_saying(
+                groups::ROWS,
+                held.room_for_row_of(rows, at),
+                "",
+                ", or a column more in `--key` tells them apart",
+            ));
+        }
+        if let Some(room) = self.room {
+            let held = self.held.iter().map(|rows| rows.held() as u64).sum::<u64>();
+            if held > self.counted {
+                room.hold(held - self.counted);
+                self.counted = held;
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes `ids` as long as the longer of the two sides held, and says how
+    /// long each is.
+    fn ids(&mut self) -> Result<(usize, usize)> {
+        let (n, m) = (self.held[0].len(), self.held[1].len());
+        if let Some(more) = n.max(m).checked_sub(self.ids.len()) {
+            crate::alloc::grow(&mut self.ids, more, groups::ROWS)?;
+            self.ids.extend(self.ids.len() as u32..n.max(m) as u32);
+        }
+        Ok((n, m))
+    }
+
+    /// Lets go of the rows held that have an equal one on the other side.
+    fn let_go(&mut self) -> Result<()> {
+        let (n, m) = self.ids()?;
+        let mut left = [Vec::new(), Vec::new()];
+        {
+            let ids = (&self.ids[..n], &self.ids[..m]);
+            let mut rows = held_rows(&self.held, self.opt);
+            groups::pair_off(groups::EACH, &mut rows, ids, 0, |of_a, at| {
+                crate::alloc::push(&mut left[usize::from(!of_a)], at, groups::ROWS)
+            })?;
+        }
+        for (held, mut left) in self.held.iter_mut().zip(left) {
+            left.sort_unstable();
+            held.keep_rows(left);
+        }
+        let bytes: usize = self.held.iter().map(Packed::bytes).sum();
+        self.full = REPEATS_FULL.max(2 * bytes);
+        Ok(())
+    }
+}
+
+/// The rows held of both files, by their number there.
+fn held_rows<'s>(held: &'s [Packed; 2], opt: &'s Options) -> impl groups::Rows + 's {
+    CellRows {
+        at: move |of_a, row| (&held[usize::from(!of_a)], row as usize),
+        key_size: opt.key.len(),
+        opt,
+    }
+}
+
+/// Whether two rows agree in every compared column.
+fn same_rows(x: (&Packed, usize), y: (&Packed, usize), opt: &Options) -> bool {
+    let at = |of_a, _| if of_a { x } else { y };
+    let key_size = opt.key.len();
+    CellRows { at, key_size, opt }.same(0, 0)
 }
 
 /// Advances past every row sharing the current key, counting the repeats as

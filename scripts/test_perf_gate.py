@@ -21,7 +21,8 @@ import perf_gate  # noqa: E402
 FILES = """--small s_a.csv s_b.csv --large l_a.csv l_b.csv --json j_a.ndjson j_b.ndjson
     --json-spaced p_a.ndjson p_b.ndjson --parquet d_a.parquet d_b.parquet --parquet-plain v_a.parquet v_b.parquet
     --report l_a.csv l_b.csv --report d_a.parquet d_b.parquet --export s_a.csv s_b.csv --export e_a.parquet e_b.parquet
-    --export-memory 24M --export-apart x_a.csv x_b.csv""".split() + ["--normalised-args=--trim --tolerance 0.001"]
+    --export-memory 24M --export-apart x_a.csv x_b.csv
+    --repeated r_a.csv r_b.csv --repeated r_a.parquet r_b.parquet""".split() + ["--normalised-args=--trim --tolerance 0.001"]
 
 
 class Gate(unittest.TestCase):
@@ -56,6 +57,8 @@ class Gate(unittest.TestCase):
             rows[eng, "s_a.csv", "export"] = f"export CSV {eng}"
             rows[eng, "e_a.parquet", "export"] = f"export Parquet {eng}"
         rows["turbo", "x_a.csv", "export"] = "export apart CSV turbo"
+        rows["auto", "r_a.csv", None] = "repeated CSV"
+        rows["auto", "r_a.parquet", None] = "repeated Parquet"
         rows["auto", self.parts[1], None] = "parts gzip CSV"
         rows["auto", self.parts[4], None] = "parts Parquet"
         self.assertLessEqual(set(grown), set(perf_gate.SPREAD))

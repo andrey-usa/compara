@@ -49,8 +49,13 @@ are read, the missing ones as empty: a note counts them, and the JSON has
 A column only one file has is not compared and does not change the exit
 code: a note on standard error names it, and the JSON lists such columns as
 `meta.only_in_a` and `meta.only_in_b`. Values compare as text in CSV and
-JSON; a Parquet column that holds numbers or dates compares by value. A key that appears twice in a file is counted
-under the duplicate keys, and its first row takes part in the join.
+JSON; a Parquet column that holds numbers or dates compares by value.
+
+The rows of a key that a file has more than once are compared as a group, in
+any order: the key counts once in `changed` where a row has no equal one in the
+other file, and in `changed_dup_keys` as well. A report shows the first such
+row of each file; if no cell differs there, one file has more rows with the key.
+Many duplicate keys mean that the key lacks a column: add it.
 
 ## Engines: leave it to auto
 

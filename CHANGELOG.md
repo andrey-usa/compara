@@ -6,6 +6,34 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Breaking
+
+- **Rows of a repeated key that differ make the run exit 1.** Of a key met more than
+  once in a file only the first row was compared, and a change in the others was
+  not found: `1,a,1` and `1,b,2` against `1,a,1` and `1,b,3` exited 0. Now the
+  rows of such a key are compared as a group, in any order: each needs an equal
+  row in the other file, or the key counts as changed, once. A run that passed can
+  fail now. If those rows may differ, take them out of the files first; if they are
+  not one thing, give `--key` the column that tells them apart.
+- The same rows of a key in another order no longer count as a change.
+- The line of counts says how many of the changed keys are repeated ones,
+  `(changed 104, 2 of them repeated keys)`, where there is one. The JSON summary
+  always has the number, `counts.changed_dup_keys`.
+- With `--tolerance`, rows of one key that are too many and too alike to be paired
+  off, thousands of them, are an error, exit code 2, that names the key.
+- For the library: `Counts` has the public field `changed_dup_keys`, so code that
+  writes it out field by field needs it.
+
+### Added
+
+- `compara-gen-data --repeat-keys` writes a pair in which one key in ten has two
+  rows in each file.
+
+### Changed
+
+- In the report, a key whose rows are the same but for their number says that one
+  file has more rows with it.
+
 ## [0.12.0] - 2026-12-27
 
 ### Changed

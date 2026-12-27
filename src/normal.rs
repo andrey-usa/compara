@@ -11,6 +11,7 @@
 //! files.
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
 use crate::columns::as_number;
@@ -97,6 +98,16 @@ fn lowercased(v: &[u8]) -> Vec<u8> {
 #[inline]
 pub fn same(x: &[u8], y: &[u8], opt: &Options) -> bool {
     x == y || (opt.ignore_case && x.eq_ignore_ascii_case(y))
+}
+
+/// An order of values, as [`of`] gave them, in which two are equal exactly
+/// where they are [`same`].
+pub fn order(x: &[u8], y: &[u8], opt: &Options) -> Ordering {
+    if opt.ignore_case {
+        let lower = u8::to_ascii_lowercase;
+        return x.iter().map(lower).cmp(y.iter().map(lower));
+    }
+    x.cmp(y)
 }
 
 /// Whether two cells, as [`of`] gave them, differ: by more than the tolerance
@@ -258,6 +269,7 @@ mod tests {
                     let what =
                         || format!("{:?} and {:?}, {trim} {ignore_case}", values[i], values[j]);
                     assert_eq!(same(&got[i], &got[j], &opt), equal, "{}", what());
+                    assert_eq!(order(&got[i], &got[j], &opt).is_eq(), equal, "{}", what());
                     assert_eq!(differ(&got[i], &got[j], &opt), !equal, "{}", what());
                     assert_eq!(hashes[i] == hashes[j], equal, "{}", what());
                 }

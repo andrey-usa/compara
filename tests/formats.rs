@@ -938,7 +938,7 @@ fn awkward_parquet(dir: &Path, plain: bool) -> (PathBuf, PathBuf) {
         vec!["3", "", "MiXeD", "ünïcödé"],
         vec!["4", "y", "1.0", ""],
         vec!["5", "y", "gone", "r\rr"],
-        vec!["2", "x", "a repeat", "is not compared"],
+        vec!["2", "x", "a repeat", "of B's row"],
     ];
     let b: Vec<Vec<&str>> = vec![
         vec!["", "", "an empty key", "sorts last"],
