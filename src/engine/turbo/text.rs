@@ -82,11 +82,14 @@ pub(super) fn json_framed(data: &[u8]) -> bool {
     }
 }
 
+/// The delimiters there are to detect; of those met as often, the earliest.
+pub(crate) const DELIMITERS: [u8; 4] = *b",;\t|";
+
 /// Guesses the delimiter from the header line, defaulting to a comma.
 pub(crate) fn detect_delimiter(header: &[u8]) -> u8 {
     let mut best = b',';
     let mut best_count = -1i64;
-    for c in *b",;\t|" {
+    for c in DELIMITERS {
         let n = header.iter().filter(|&&b| b == c).count() as i64;
         if n > best_count {
             best = c;

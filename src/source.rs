@@ -132,6 +132,9 @@ pub struct Want {
     ignore: Vec<String>,
     /// Only the footer: `columns` asks for nothing else.
     footer_only: bool,
+    /// The delimiter the comparison reads CSV with, where one is given: the
+    /// files of a directory are joined by it.
+    delimiter: Option<u8>,
 }
 
 impl Want {
@@ -163,7 +166,17 @@ impl Want {
             compare: opt.compare.as_ref().map(sorted),
             ignore: sorted(&opt.ignore),
             footer_only: false,
+            delimiter: None,
         }
+        .read_with(opt)
+    }
+
+    /// The same, of files read with these options: a delimiter they give is
+    /// the one the CSV files of a directory are joined by. One no reader takes
+    /// is left for [`Options::validate`] to refuse.
+    pub fn read_with(mut self, opt: &Options) -> Self {
+        self.delimiter = opt.delimiter_byte().ok().flatten();
+        self
     }
 
     /// Whether the column called `name` is read.
@@ -397,7 +410,7 @@ impl Source {
                 None => return Ok(None),
             }
         } else if let Some((files, note, bytes)) = many::local_files(spec)? {
-            Source::local_many(spec, files, &note, bytes)?
+            Source::local_many(spec, files, &note, bytes, want.delimiter)?
         } else {
             let path = PathBuf::from(spec);
             let meta = std::fs::metadata(&path)
@@ -531,9 +544,10 @@ impl Source {
         files: Vec<(String, PathBuf)>,
         note: &str,
         bytes: u64,
+        delimiter: Option<u8>,
     ) -> Result<Source> {
         let started = Instant::now();
-        let (mut combined, temp) = many::Combined::new()?;
+        let (mut combined, temp) = many::Combined::new(delimiter)?;
         let partitions = many::table_partitions(files.iter().map(|f| f.0.as_str()))?;
         if let Some((names, _)) = &partitions {
             combined.set_partitions(names.clone());
