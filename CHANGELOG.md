@@ -68,6 +68,11 @@ All notable changes to this project are documented here. The format follows
 - All CSV files of a folder are read by the delimiter of the first.
 - A file that is a header with no line ending was refused in a folder of files whose
   lines end in a carriage return alone.
+- A control character in a column name, a value or a file name is shown as its escape,
+  `\u{1b}`, in the table of `compara head`, in notes and errors, and in what `compara
+  columns` prints on a terminal. It was written as it is, so a file could clear the
+  screen of whoever looked at it. Output for programs, `--csv`, `--json` and a pipe,
+  has it unchanged.
 
 ## [0.12.0] - 2026-12-27
 

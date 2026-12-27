@@ -576,6 +576,36 @@ fn the_time_is_written_to_the_millisecond() {
     );
 }
 
+/// A file's text is text: a control character in a name or a value is shown as
+/// its escape, where a terminal would clear the screen or change its colours.
+/// What a program reads has it as it is.
+#[test]
+fn a_file_s_control_characters_do_not_reach_the_terminal() {
+    let f = Fixture::new(1);
+    let (a, b) = (f.path("esc_a.ndjson"), f.path("esc_b.ndjson"));
+    let row = |name: &str| format!("{{\"id\":1,\"{name}\":\"x\\u001b[31m\\u009b\\n\"}}\n");
+    std::fs::write(&a, row("\\u001b[2Jv")).unwrap();
+    std::fs::write(&b, row("\\u001b[2Jw")).unwrap();
+    let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+
+    let (code, stdout, stderr) = cli(&["head", a]);
+    assert_eq!((code, stderr.as_str()), (0, ""));
+    assert_eq!(
+        stdout,
+        "id  \\u{1b}[2Jv\n--  -------------------\n1   x\\u{1b}[31m\\u{9b}\\n\n"
+    );
+    let (_, _, stderr) = cli(&["compare", a, b, "-k", "id"]);
+    assert_eq!(
+        stderr,
+        "note: column only in A, not compared: \\u{1b}[2Jv\n\
+         note: column only in B, not compared: \\u{1b}[2Jw\n"
+    );
+    let (_, stdout, _) = cli(&["head", a, "--csv"]);
+    assert_eq!(stdout, "id,\u{1b}[2Jv\n1,\"x\u{1b}[31m\u{9b}\n\"\n");
+    let (_, stdout, _) = cli(&["columns", a]);
+    assert_eq!(stdout, "id\n\u{1b}[2Jv\n");
+}
+
 /// A column only one file has is not compared, and the counts cannot show
 /// it: a note says so, after them. A target that had lost a column compared
 /// as identical to its source, exit 0, with nothing on the terminal.
