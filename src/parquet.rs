@@ -4730,6 +4730,28 @@ mod tests {
         );
     }
 
+    /// A footer that names a cipher, or the key it is signed with, is of an
+    /// encrypted file, and no folder with one is read.
+    #[test]
+    fn a_folder_with_an_encrypted_file_is_refused() {
+        let plain = placed(&[0], true, None);
+        for id in [8, 9] {
+            let mut out = Out { b: plain.clone() };
+            assert_eq!(out.b.pop(), Some(T_STOP));
+            // A field's head in the long form: its type, then its number.
+            out.b.push(T_BINARY);
+            out.zigzag(id);
+            out.b.extend_from_slice(&[1, b'k', T_STOP]);
+            for files in [[&plain, &out.b], [&out.b, &plain]] {
+                let parts = vec![(0, &files[0][..]), (5000, &files[1][..])];
+                let said = merge_footers(&mut Slices(parts), &["one", "two"], 0, None)
+                    .unwrap_err()
+                    .to_string();
+                assert!(said.contains("encrypted parquet files"), "{id}: {said}");
+            }
+        }
+    }
+
     /// A file with its columns in another order than the first has a chunk for
     /// each in every row group, or is refused: the chunks are found by place.
     #[test]
