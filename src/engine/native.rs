@@ -6,7 +6,7 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::columns::{detect_delimiter, resolve};
 use crate::contract::{EngineResult, Uneven};
@@ -15,6 +15,7 @@ use crate::options::Options;
 use crate::phases::Phases;
 use crate::rowstore::{RowStore, join};
 use crate::sections::{ExportDir, packed_result};
+use crate::strays::{Walk, lone_return, open_quote};
 
 /// Compares two CSV files. With `want_packed`, the report's rows come back
 /// still packed ([`EngineResult::packed`]), for the report to be written
@@ -203,6 +204,12 @@ pub(crate) struct Capped<R> {
     /// record until the record is read.
     reader: u64,
     watching: bool,
+    /// What the records are held to ([`Capped::of`]), and what tells that a
+    /// record is to be looked at: it ends at `until` or past it, or the block
+    /// read last holds a carriage return that no line feed follows.
+    held_to: Option<Box<HeldTo>>,
+    until: u64,
+    alone: bool,
     /// Each room asked for, and the record it was for.
     #[cfg(test)]
     asked: Vec<(u64, u64)>,
@@ -289,11 +296,37 @@ impl<R: Read + Seek> Capped<R> {
             header_copies: 2,
             reader: 0,
             watching: false,
+            held_to: None,
+            until: u64::MAX,
+            alone: false,
             #[cfg(test)]
             asked: Vec::new(),
             #[cfg(test)]
             looked: Vec::new(),
         }
+    }
+
+    /// Holds the records to the quotes and line ends of a CSV
+    /// ([`crate::strays`]), those of the file `path`. The header is to be read
+    /// by [`headers`], before any record.
+    pub(crate) fn of(mut self, path: &Path) -> Result<Self> {
+        let len = crate::source::input_metadata(path)
+            .map_err(|e| Error::new(format!("cannot read {}: {e}", path.display())))?
+            .len();
+        let parts = crate::source::part_starts(path);
+        self.until = parts.first().map_or(len, |&at| at.min(len));
+        self.held_to = Some(Box::new(HeldTo {
+            path: path.to_path_buf(),
+            len,
+            parts,
+            part: 0,
+            ends: Ends::Unread,
+            returned: false,
+            blank: 0,
+            block: Vec::new(),
+            at: 0,
+        }));
+        Ok(self)
     }
 
     /// The record the reader reads next starts at `at`: in the block read
@@ -781,12 +814,212 @@ impl Capped<File> {
     }
 }
 
+/// What a file's records are held to: every quote closed by the end of its
+/// part, and, where the header ends in a line feed, no carriage return outside
+/// quotes that none follows ([`crate::strays`]). The reader ends a record at
+/// such a one, so it is known by where the records end and start.
+struct HeldTo {
+    path: PathBuf,
+    len: u64,
+    /// Where the parts joined into the file start, and which is next.
+    parts: std::sync::Arc<Vec<u64>>,
+    part: usize,
+    ends: Ends,
+    /// Whether the bytes read so far end in a carriage return, and in how
+    /// many of line ends.
+    returned: bool,
+    blank: u64,
+    /// The block read last, where [`Capped::alone`], and its offset.
+    block: Vec<u8>,
+    at: u64,
+}
+
+/// What the file's lines end in, by its header.
+#[derive(Clone, Copy, PartialEq)]
+enum Ends {
+    /// The header is not read yet.
+    Unread,
+    /// It ends in a carriage return, the last byte read: the next tells.
+    Undecided,
+    Feed,
+    /// In a carriage return alone, which ends every line then.
+    Return,
+}
+
+impl HeldTo {
+    /// The first carriage return that no line feed follows among the line
+    /// ends at `from` of the block, which are before a record's first byte.
+    fn alone_before_record(&self, mut from: usize) -> Option<u64> {
+        loop {
+            match (self.block.get(from), self.block.get(from + 1)) {
+                (Some(b'\n'), _) => from += 1,
+                (Some(b'\r'), Some(b'\n')) => from += 2,
+                (Some(b'\r'), Some(_)) => return Some(self.at + from as u64),
+                _ => return None,
+            }
+        }
+    }
+}
+
+/// Whether `block` holds a carriage return before another byte than a line feed.
+fn any_alone(block: &[u8]) -> bool {
+    let pairs = block.iter().zip(block.iter().skip(1));
+    pairs.fold(0u8, |any, (&b, &next)| {
+        any | (u8::from(b == b'\r') & u8::from(next != b'\n'))
+    }) != 0
+}
+
+impl<R: Read + Seek> Capped<R> {
+    /// Looks through `block`, the bytes given to the reader last, for a
+    /// carriage return that ends a record or stands before one, and keeps it
+    /// for [`Capped::ended`] if there may be one.
+    fn look(&mut self, block: &[u8]) -> std::io::Result<()> {
+        let Some(held) = &mut self.held_to else {
+            return Ok(());
+        };
+        let Some(&first) = block.first().filter(|_| held.ends != Ends::Return) else {
+            return Ok(());
+        };
+        if held.ends == Ends::Undecided {
+            held.ends = match first {
+                b'\n' => Ends::Feed,
+                _ => Ends::Return,
+            };
+            if held.ends == Ends::Return {
+                self.alone = false;
+                return Ok(());
+            }
+        }
+        let at = self.given - block.len() as u64;
+        // Whether nothing but line ends was read of the record being read.
+        let fresh = held.ends == Ends::Feed && at - self.start <= held.blank;
+        if fresh && held.returned && first != b'\n' {
+            return Err(std::io::Error::other(said(lone_return, &held.path, at - 1)));
+        }
+        self.alone = any_alone(block);
+        if self.alone {
+            held.at = at;
+            held.block.clear();
+            crate::alloc::grow(&mut held.block, block.len(), "a block of a CSV file")
+                .map_err(std::io::Error::other)?;
+            held.block.extend_from_slice(block);
+            if let Some(at) = held.alone_before_record(0).filter(|_| fresh) {
+                return Err(std::io::Error::other(said(lone_return, &held.path, at)));
+            }
+        }
+        held.returned = block.ends_with(b"\r");
+        let blank = block
+            .iter()
+            .rev()
+            .take_while(|b| matches!(b, b'\r' | b'\n'));
+        let blank = blank.count();
+        held.blank = blank as u64 + if blank == block.len() { held.blank } else { 0 };
+        Ok(())
+    }
+
+    /// Holds the record just read, which ends at `end`, to its quotes and its
+    /// line's end.
+    #[cold]
+    #[inline(never)]
+    fn ended(&mut self, end: u64, header: bool) -> csv::Result<()> {
+        let Some(mut held) = self.held_to.take() else {
+            return Ok(());
+        };
+        let looked = self.ended_as(&mut held, end, header);
+        self.held_to = Some(held);
+        looked.map_err(csv::Error::from)
+    }
+
+    fn ended_as(&mut self, held: &mut HeldTo, end: u64, header: bool) -> std::io::Result<()> {
+        while end >= self.until {
+            if self.until > self.start
+                && let Some(at) = self.open_at(self.until)?
+            {
+                return Err(std::io::Error::other(said(open_quote, &held.path, at)));
+            }
+            held.part += usize::from(self.until < held.len);
+            self.until = match held.parts.get(held.part) {
+                Some(&at) if self.until < held.len => at.min(held.len),
+                _ if self.until < held.len => held.len,
+                _ => u64::MAX,
+            };
+        }
+        let mut alone = None;
+        if self.alone && end < self.given {
+            let next = (end - held.at) as usize;
+            if held.block[..next].ends_with(b"\r") && held.block[next] != b'\n' {
+                alone = Some(end - 1);
+            }
+        }
+        if header {
+            held.ends = if alone.is_some() {
+                self.alone = false;
+                Ends::Return
+            } else if end == self.given && held.returned {
+                Ends::Undecided
+            } else {
+                Ends::Feed
+            };
+        }
+        if held.ends != Ends::Return && self.alone && end < self.given {
+            alone = alone.or_else(|| held.alone_before_record((end - held.at) as usize));
+            if let Some(at) = alone {
+                return Err(std::io::Error::other(said(lone_return, &held.path, at)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Where the quote opened that is open at `to`, by what was read of the
+    /// record from its start, read again.
+    fn open_at(&mut self, to: u64) -> std::io::Result<Option<u64>> {
+        let mut walk = Walk::new(self.scan.delimiter, self.start);
+        self.inner.seek(SeekFrom::Start(self.start))?;
+        let mut left = to - self.start;
+        let mut buf = [0u8; 8192];
+        while left > 0 {
+            let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+            match self.inner.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    walk.feed(&buf[..n]);
+                    left -= n as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.inner.seek(SeekFrom::Start(self.given))?;
+        Ok(walk.open())
+    }
+}
+
+/// `what` of the line that byte `at` of `path` is on: the file was read up to
+/// there, so it is read again.
+fn said(what: fn(&Path, usize) -> Error, path: &Path, at: u64) -> Error {
+    match crate::source::line_at(path, at) {
+        Ok(line) => what(path, line),
+        Err(e) => Error::new(format!("cannot read {}: {e}", path.display())),
+    }
+}
+
 impl<R: Read + Seek> Read for Capped<R> {
     // Once a block, so a call costs nothing; inlined, it made the reader's
     // `fill_buf`, which is called once a record, too large to inline in turn:
     // +0.35% of the instructions of a native comparison of 200,000 rows.
     #[inline(never)]
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.take_block(buf)?;
+        self.look(&buf[..n])?;
+        Ok(n)
+    }
+}
+
+impl<R: Read + Seek> Capped<R> {
+    /// The next block for the reader, cut short where a buffer of the
+    /// reader's doubles.
+    #[inline]
+    fn take_block(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.given += n as u64;
         let mut many = false;
@@ -810,6 +1043,7 @@ impl<R: Read + Seek> Read for Capped<R> {
         Ok(n)
     }
 }
+
 /// `rdr.read_record(record)`, with the record's start told to [`Capped`],
 /// and the room it promised given back once the record is read: its buffers
 /// have grown by then, and the header's copies are made.
@@ -825,6 +1059,11 @@ pub(crate) fn read_record<R: Read + Seek>(
     rdr.get_mut().starts(at);
     let read = rdr.read_record(record);
     rdr.get_mut().done();
+    let end = rdr.position().byte();
+    let capped = rdr.get_mut();
+    if (end >= capped.until || capped.alone) && matches!(read, Ok(true)) {
+        capped.ended(end, false)?;
+    }
     read
 }
 
@@ -860,9 +1099,14 @@ pub(crate) fn headers<R: Read + Seek>(
     rdr.get_mut().header_copies = 1;
     let read = rdr.headers().map(|_| ());
     rdr.get_mut().done();
-    // Read into a record of the reader's own, not the one records are.
-    rdr.get_mut().scan.seen = 0;
+    // Read into a record of the reader's own, not the one records are, whose
+    // buffers have not grown: taken for as large as the header's, a first
+    // field of 6 MB after a name of 6 MB grew them unpromised, and aborted.
+    let scan = &mut rdr.get_mut().scan;
+    (scan.seen, scan.cells_full, scan.ends_full) = (0, Scan::FIRST, Scan::FIRST);
     read?;
+    let end = rdr.position().byte();
+    rdr.get_mut().ended(end, true)?;
     rdr.headers()
 }
 
@@ -889,7 +1133,7 @@ fn reader(path: &Path, opt: &Options) -> Result<csv::Reader<Capped<File>>> {
         // Ragged rows are padded rather than rejected: a short row means absent
         // values, which is a difference to report, not a file to refuse.
         .flexible(true)
-        .from_reader(Capped::new(file, delimiter)))
+        .from_reader(Capped::new(file, delimiter).of(path)?))
 }
 
 /// The most of a header line the delimiter is sniffed from.
@@ -957,6 +1201,7 @@ fn read_store(
 
     let mut store = RowStore::new(opt, names, what)?;
     let mut rdr = reader(path, opt)?;
+    headers(&mut rdr).map_err(|e| read_error(path, e, "native"))?;
     let size = crate::source::input_metadata(path)
         .map(|m| m.len())
         .unwrap_or(0);
@@ -992,6 +1237,7 @@ pub fn header(path: &Path, opt: &Options) -> Result<Vec<String>> {
 pub fn head(path: &Path, want: usize, opt: &Options) -> Result<(Vec<String>, Vec<Vec<String>>)> {
     let header = read_header(path, opt)?;
     let mut rdr = reader(path, opt)?;
+    headers(&mut rdr).map_err(|e| read_error(path, e, "native"))?;
     let mut record = csv::StringRecord::new();
     let mut rows = Vec::new();
     while rows.len() < want

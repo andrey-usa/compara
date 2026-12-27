@@ -52,6 +52,7 @@ pub mod rowstore;
 pub mod sections;
 pub mod source;
 pub mod stderr;
+pub(crate) mod strays;
 
 pub use contract::{CellDiff, ColumnStat, CompareResult, Counts, Section, Val};
 pub use engine::compare;

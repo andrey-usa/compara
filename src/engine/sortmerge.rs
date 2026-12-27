@@ -717,7 +717,7 @@ fn reader(path: &Path, opt: &Options) -> Result<csv::Reader<crate::engine::nativ
         .delimiter(delimiter)
         .has_headers(true)
         .flexible(true)
-        .from_reader(crate::engine::native::Capped::new(file, delimiter)))
+        .from_reader(crate::engine::native::Capped::new(file, delimiter).of(path)?))
 }
 
 fn read_header(path: &Path, opt: &Options) -> Result<Vec<String>> {
@@ -882,6 +882,8 @@ fn stream_into(
                     Ok(true)
                 };
             let mut rdr = reader(path, opt)?;
+            crate::engine::native::headers(&mut rdr)
+                .map_err(|e| crate::engine::native::read_error(path, e, "sortmerge"))?;
             let mut record = csv::StringRecord::new();
             while crate::engine::native::read_record(&mut rdr, &mut record)
                 .map_err(|e| crate::engine::native::read_error(path, e, "sortmerge"))?
