@@ -159,6 +159,13 @@ jobs:
         run: |
           pip install --only-binary :all: --require-hashes -r scripts/check_parquet.txt
           python3 scripts/check_parquet.py --compara target/release/compara
+      # Small random files in which most keys repeat, against a model that tries
+      # every pairing of a key's rows. The second time with hashes cut short, so
+      # that two keys often share one. About ten seconds.
+      - name: Random repeated keys against a model
+        run: |
+          python3 scripts/check_groups.py target/release/compara --seed 1 --cases 1500
+          COMPARA_NARROW_HASH=1 python3 scripts/check_groups.py target/release/compara --seed 5000 --cases 500
       - name: The report is self-contained
         run: |
           python3 - <<'PY'
