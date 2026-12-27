@@ -250,6 +250,13 @@ impl Options {
         }
         if let Some(note) = encoding_note(&self.encoding)? {
             crate::tell!("note: {note}");
+            if self.ignore_case {
+                crate::tell!(
+                    "note: under --encoding {}, --ignore-case takes A to Z alone for letters: \
+                     an É and an é in these files are two values",
+                    shown_name(&self.encoding, false)
+                );
+            }
         }
         if self.engine.is_empty() {
             self.engine = Engine::Auto.label().to_string();
