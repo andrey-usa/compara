@@ -3147,10 +3147,10 @@ mod tests {
             Physical::Int64 => v.to_le_bytes().to_vec(),
             _ => i128::from(v).to_be_bytes().to_vec(),
         };
-        let mut told = 0;
+        let (rounds, mut told) = (if cfg!(miri) { 8 } else { 4_000 }, 0);
         for physical in [Physical::Int32, Physical::Int64, Physical::FixedLen] {
             let bits = if physical == Physical::Int32 { 31 } else { 63 };
-            for _ in 0..4_000 {
+            for _ in 0..rounds {
                 let mut end = || {
                     let v = random() << 1 >> (64 - bits + random() as u32 % bits);
                     if random() % 2 == 0 { v } else { !v }
@@ -3190,7 +3190,7 @@ mod tests {
                 );
             }
         }
-        assert!(told > 60_000, "{told}");
+        assert!(told > rounds * 15, "{told}");
         // Told the wrong way round, not at all or of another type: nothing.
         let four = 7i32.to_le_bytes();
         for (physical, least, greatest) in [
