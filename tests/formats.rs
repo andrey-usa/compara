@@ -683,6 +683,84 @@ fn a_parquet_pair_of_word_columns_is_compared_without_making_rows() {
     }
 }
 
+/// Decimals of more bytes than a word has, and bytes of a fixed length, are
+/// compared as they are stored too, where both files have a decimal at one
+/// length and scale: before, one such column sent the whole pair to the
+/// row-by-row reader. The answer has to be that reader's, whichever of them the
+/// rows are matched by, and in an export.
+#[test]
+fn a_parquet_pair_of_long_values_is_compared_without_making_rows() {
+    type Tweak = fn(&mut Options);
+    let tweaks: [(&str, Tweak); 7] = [
+        ("defaults", |_| {}),
+        ("--trim", |o| o.trim = true),
+        ("--ignore-case", |o| o.ignore_case = true),
+        ("--trim --ignore-case", |o| {
+            (o.trim, o.ignore_case) = (true, true);
+        }),
+        ("--empty-is-null", |o| o.empty_is_null = true),
+        ("--tolerance 0.3", |o| o.tolerance = 0.3),
+        ("--max-rows 3", |o| o.max_rows = 3),
+    ];
+    let dir = std::env::temp_dir().join(format!("compara-long-{}", std::process::id()));
+    let exported = |engine: &str| {
+        let read = |name| fs::read_to_string(dir.join(engine).join(name)).expect("the export");
+        ["added.csv", "removed.csv", "changed.csv"].map(read)
+    };
+    let mut changed = Vec::new();
+    for (a, b) in [
+        ("long_a.parquet", "long_b.parquet"),
+        ("long_a_plain.parquet", "long_b_plain.parquet"),
+        // One file has the bytes at a fixed length and the other at any.
+        ("long_a.parquet", "long_b_plain.parquet"),
+        ("long_a_plain.parquet", "long_b.parquet"),
+    ] {
+        for key in ["id", "code", "key", "nine", "wide", "hash"] {
+            for (label, tweak) in tweaks {
+                let of = |engine: &str| {
+                    let mut opt = options(&[key]);
+                    opt.engine = engine.to_string();
+                    opt.export_dir = Some(dir.join(engine).to_string_lossy().into_owned());
+                    tweak(&mut opt);
+                    run(&fixture(a), &fixture(b), &mut opt)
+                };
+                let (got, want) = (of("auto"), of("turbo"));
+                let what = format!("{a} against {b} by {key}, {label}");
+                assert_eq!(got.meta.engine, "parquet", "{what}");
+                assert_eq!(whole(&got), whole(&want), "{what}");
+                assert_eq!(exported("auto"), exported("turbo"), "{what}");
+                if key == "id" {
+                    changed.push((label, got.columns));
+                }
+            }
+        }
+    }
+    // The drift, so the agreement above is about something: a decimal is a
+    // number to `--tolerance` and to no other option, and the bytes are text.
+    let of = |at: usize, name: &str| {
+        let (label, columns) = &changed[at];
+        let column = columns.iter().find(|c| c.name == name).expect("a column");
+        (*label, column.changed)
+    };
+    assert_eq!(of(0, "nine"), ("defaults", 29));
+    assert_eq!(of(5, "nine"), ("--tolerance 0.3", 18));
+    assert_eq!(of(1, "wide"), ("--trim", 29));
+    assert_eq!(of(0, "wide"), ("defaults", 29));
+    assert_eq!(of(0, "hash"), ("defaults", 30));
+    assert_eq!(of(3, "hash"), ("--trim --ignore-case", 13));
+
+    // At another scale the same bytes are another number.
+    let mut opt = options(&["id"]);
+    opt.engine = "auto".to_string();
+    let scales = run(
+        &fixture("long_a.parquet"),
+        &fixture("long_b_scale.parquet"),
+        &mut opt,
+    );
+    assert_eq!(scales.meta.engine, "turbo");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// `--memory` on two Parquet files decides how many columns are read at once,
 /// and a budget too small for the key columns, their index and one column of
 /// each file is refused before anything is read. The columnar path used to

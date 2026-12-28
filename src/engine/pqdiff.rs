@@ -73,8 +73,9 @@ pub fn is_parquet(path: &Path) -> bool {
 
 /// One cell. Parquet values carry no escaping -- a byte array is its own bytes
 /// -- so where the CSV path has to read a field through its escape decoder,
-/// here a cell is already a span. A word-sized value is its eight bytes and a
-/// UUID its sixteen, with `kind` saying how they read as text.
+/// here a cell is already a span. A word-sized value is its eight bytes, a
+/// UUID its sixteen and a longer decimal its own, with `kind` saying how they
+/// read as text.
 #[derive(Clone, Copy)]
 struct Look<'a> {
     bytes: &'a [u8],
@@ -335,13 +336,14 @@ fn fold_id(h: u64, id: i32, mul: u64) -> u64 {
 struct Col<'m> {
     c: parquet::Column,
     map: &'m [u8],
-    /// Set for a column whose values are not text: held as words, or UUIDs.
+    /// Set for a column whose values are not text: held as words, or as the
+    /// bytes of UUIDs or long decimals.
     kind: Option<ValueKind>,
 }
 
 impl<'m> Col<'m> {
     fn new(c: parquet::Column, map: &'m [u8], kind: Option<ValueKind>) -> Self {
-        let kind = kind.filter(|kind| c.words.is_some() || kind.is_uuid());
+        let kind = kind.filter(|kind| !kind.is_text());
         Col { c, map, kind }
     }
     #[inline]
@@ -2803,7 +2805,7 @@ fn tell(
     // `--ignore-case` leave, and a word has nothing for them.
     let asks = match way {
         Way::Coded { .. } | Way::Words => opt.tolerance > 0.0,
-        Way::Bytes => normal::rewrites(opt) || opt.tolerance > 0.0,
+        Way::Bytes => a_col.rewritten(opt) || opt.tolerance > 0.0,
         Way::Unlike => true,
     } && !a_col.kind.is_some_and(ValueKind::is_uuid);
 
@@ -3022,9 +3024,10 @@ pub(crate) fn compare_staged(
     let exporting = opt.export_dir.is_some();
 
     // What each column holds. Two columns are compared here only when both
-    // files store them the same way -- as text, as UUIDs, or as words of one
-    // kind -- since a word's eight bytes and another file's text, or a FLOAT
-    // and a DOUBLE, are not comparable by their bytes. Anything else, a column
+    // files store them the same way -- as text, or as UUIDs, long decimals or
+    // words of one kind -- since a word's eight bytes and another file's text,
+    // a FLOAT and a DOUBLE, or decimals of two scales are not comparable by
+    // their bytes. Anything else, a column
     // that the files of one side do not agree on too, goes to `turbo`, which
     // compares every value as the text it reads as.
     let kinds = |data: &[u8], names: &[String]| -> Result<Vec<Option<ValueKind>>> {
@@ -3044,11 +3047,13 @@ pub(crate) fn compare_staged(
     let (a_slots, b_slots) = (slots(a_meta.names, named())?, slots(b_meta.names, named())?);
     for ((name, &at_a), &at_b) in named().zip(&a_slots).zip(&b_slots) {
         let alike = a_kinds[at_a].zip(b_kinds[at_b]).is_some_and(|(ka, kb)| {
-            ka.is_text() && kb.is_text() || ka == kb && (ka.is_word() || ka.is_uuid())
+            let stored = ka.is_word() || ka.is_uuid() || ka.is_long_decimal();
+            ka.is_text() && kb.is_text() || ka == kb && stored
         });
         if !alike {
             return Err(Error::unsupported(format!(
-                "{name} is not stored as text, as UUIDs or as one word-sized type in both files"
+                "{name} is not stored as text, as UUIDs, as decimals of one scale or as one \
+                 word-sized type in both files"
             )));
         }
     }

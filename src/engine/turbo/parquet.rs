@@ -363,9 +363,15 @@ impl ColumnInfo {
 }
 
 impl ValueKind {
-    /// A byte array read as text: the value is its bytes.
+    /// A byte array read as text, or a fixed-length value that is and is longer
+    /// than a word: the value is its bytes.
     pub(crate) fn is_text(self) -> bool {
-        self.physical == Physical::ByteArray && self.render == Render::Text
+        let sliced = match self.physical {
+            Physical::ByteArray => true,
+            Physical::FixedLen => self.type_length > size_of::<u64>(),
+            _ => false,
+        };
+        sliced && self.render == Render::Text
     }
 
     /// Whether the value fits a word: a boolean, an integer, a float, or a
@@ -392,14 +398,31 @@ impl ValueKind {
         self.render == Render::Uuid
     }
 
+    /// A decimal of more bytes than a word has, all of one length, no more of
+    /// them than are read ([`write_wide_decimal`]). The columnar path keeps the
+    /// bytes: two of one scale are the same number exactly when they are the
+    /// same bytes.
+    pub(crate) fn is_long_decimal(self) -> bool {
+        self.physical == Physical::FixedLen
+            && matches!(self.render, Render::Decimal { .. })
+            && (size_of::<u64>() + 1..=DECIMAL_BYTES).contains(&self.type_length)
+    }
+
     /// Writes a value that is no text out as text, as [`plain`] would have.
-    /// `stored` is what the columnar reader keeps: of a UUID its bytes, of any
-    /// other the eight of a word: an INT32 sign-extended, an INT64 as it is, a
-    /// float as its bits, a boolean as 0 or 1, a fixed-length decimal as its
-    /// unscaled value sign-extended.
+    /// `stored` is what the columnar reader keeps: of a UUID and of a long
+    /// decimal the bytes, of any other the eight of a word: an INT32
+    /// sign-extended, an INT64 as it is, a float as its bits, a boolean as 0 or
+    /// 1, a fixed-length decimal as its unscaled value sign-extended.
     pub(crate) fn write(self, stored: &[u8], out: &mut Vec<u8>) {
-        if self.is_uuid() {
-            return write_uuid(out, stored.try_into().expect("a UUID's 16 bytes"));
+        match self.render {
+            Render::Uuid => {
+                return write_uuid(out, stored.try_into().expect("a UUID's 16 bytes"));
+            }
+            Render::Decimal { scale } if self.is_long_decimal() => {
+                return write_long_decimal(out, stored, scale)
+                    .expect("no more bytes than are read");
+            }
+            _ => {}
         }
         let raw = u64::from_le_bytes(stored.try_into().expect("a word"));
         match self.physical {
@@ -418,9 +441,13 @@ impl ValueKind {
         }
     }
 
-    /// What a time or a UUID is written in, a year of four digits taken: no
-    /// other value's text is longer than the columnar path takes a word's or
-    /// its bytes' to be. 0 for those.
+    /// What a time or a UUID is written in, a year of four digits taken, a long
+    /// decimal of all its digits, and bytes of a fixed length, which a hash is
+    /// as a rule: of random ones half are no ASCII, and each of those is written
+    /// as a character of three bytes at the most. No other value's text is
+    /// longer than the columnar path takes a word's or its bytes' to be, but
+    /// that of byte arrays that are no text, which the footer does not tell. 0
+    /// for those.
     pub(crate) fn written_mostly(self) -> usize {
         let fraction = |unit| match unit {
             Unit::Millis => 4,
@@ -431,6 +458,8 @@ impl ValueKind {
             Render::Uuid => UUID_TEXT,
             Render::Time { unit } => 8 + fraction(unit),
             Render::Timestamp { unit, utc } => 19 + fraction(unit) + usize::from(utc),
+            Render::Decimal { .. } if self.is_long_decimal() => self.written_most(),
+            Render::Text if self.physical == Physical::FixedLen => self.type_length * 2,
             _ => 0,
         }
     }
@@ -440,6 +469,9 @@ impl ValueKind {
         match (self.physical, self.render) {
             (Physical::Boolean, _) => 5,
             (Physical::Float | Physical::Double, _) => 26,
+            (_, Render::Decimal { scale }) if self.is_long_decimal() => {
+                decimal_digits(self.type_length) + 3 + scale.unsigned_abs() as usize
+            }
             // Nineteen digits, a sign and a point, or the zeros a scale adds.
             (_, Render::Decimal { scale }) => 22 + scale.unsigned_abs() as usize,
             (_, Render::Timestamp { .. }) => 40,
@@ -2280,19 +2312,7 @@ fn push_rendered(
     match info.render {
         Render::Decimal { scale } => {
             scratch.clear();
-            if bytes.len() > 16 {
-                write_wide_decimal(scratch, bytes, scale)?;
-                return push_bytes(arena, scratch);
-            }
-            let mut unscaled: i128 = if bytes.first().is_some_and(|&b| b & 0x80 != 0) {
-                -1
-            } else {
-                0
-            };
-            for &b in bytes {
-                unscaled = (unscaled << 8) | b as i128;
-            }
-            write_decimal(scratch, unscaled, scale);
+            write_long_decimal(scratch, bytes, scale)?;
             push_bytes(arena, scratch)
         }
         Render::Uuid => {
@@ -2639,6 +2659,35 @@ fn write_uuid(out: &mut Vec<u8>, bytes: &[u8; 16]) {
 fn write_decimal(out: &mut Vec<u8>, unscaled: i128, scale: i32) {
     let digits = Digits::of_wide(unscaled.unsigned_abs());
     write_scaled(out, unscaled < 0, digits.bytes(), scale);
+}
+
+/// [`write_decimal`] of a value stored as bytes: two's complement, its highest
+/// byte first. Inlined, as the call took `turbo` twenty instructions a value.
+#[inline(always)]
+fn write_long_decimal(out: &mut Vec<u8>, bytes: &[u8], scale: i32) -> Result<()> {
+    if bytes.len() > size_of::<i128>() {
+        return write_wide_decimal(out, bytes, scale);
+    }
+    // Eight bytes at a time from the end, the first of them with the sign
+    // before them.
+    let word = |bytes: &[u8]| {
+        let sign = bytes.first().map_or(0, |&b| i64::from(b as i8) >> 63);
+        bytes.iter().fold(sign, |word, &b| word << 8 | i64::from(b))
+    };
+    let unscaled = match bytes.split_last_chunk() {
+        Some((above, low)) if !above.is_empty() => {
+            i128::from(word(above)) << 64 | i128::from(u64::from_be_bytes(*low))
+        }
+        _ => i128::from(word(bytes)),
+    };
+    write_decimal(out, unscaled, scale);
+    Ok(())
+}
+
+/// The most digits a decimal of `length` bytes has.
+fn decimal_digits(length: usize) -> usize {
+    // The digits of 2 to the power of its bits but the sign's.
+    (length * 8 - 1) * 30_103 / 100_000 + 1
 }
 
 /// The most digits a decimal is read with, before its point or after it, and
@@ -3012,6 +3061,48 @@ mod tests {
         }
     }
 
+    /// The columnar path writes a long decimal from its bytes, in no more than
+    /// it takes one to need, and leaves those that are not read to this reader.
+    #[test]
+    fn a_long_decimal_is_written_in_no_more_than_its_kind_needs() {
+        for length in 9..=DECIMAL_BYTES {
+            for scale in [0, 2, 38, 76, 90, -3] {
+                let kind = ValueKind {
+                    physical: Physical::FixedLen,
+                    render: Render::Decimal { scale },
+                    type_length: length,
+                };
+                assert!(kind.is_long_decimal() && !kind.is_text() && !kind.is_word());
+                let mut longest = 0;
+                for (first, rest) in [(0x80, 0), (0x7F, 0xFF), (0xFF, 0xFF), (0, 0), (0, 1)] {
+                    let mut bytes = vec![rest; length];
+                    bytes[0] = first;
+                    let got = text(|o| kind.write(&bytes, o));
+                    let want = text(|o| write_long_decimal(o, &bytes, scale).expect("read"));
+                    assert_eq!(got, want);
+                    longest = longest.max(got.len());
+                }
+                let most = kind.written_most();
+                assert!(longest <= most, "{length} {scale}: {longest} of {most}");
+                assert_eq!(kind.written_mostly(), most);
+            }
+        }
+        let kind = |physical, render, type_length| ValueKind {
+            physical,
+            render,
+            type_length,
+        };
+        let decimal = Render::Decimal { scale: 2 };
+        assert!(!kind(Physical::FixedLen, decimal, DECIMAL_BYTES + 1).is_long_decimal());
+        assert!(!kind(Physical::FixedLen, decimal, 8).is_long_decimal());
+        assert!(!kind(Physical::ByteArray, decimal, 0).is_long_decimal());
+        // Bytes of a fixed length are text, but those that would be read as a
+        // word.
+        assert!(kind(Physical::FixedLen, Render::Text, 9).is_text());
+        assert!(!kind(Physical::FixedLen, Render::Text, 8).is_text());
+        assert!(kind(Physical::ByteArray, Render::Text, 0).is_text());
+    }
+
     /// Times and UUIDs are written as long as a budget takes them to be.
     #[test]
     fn a_time_or_a_uuid_is_written_as_long_as_its_kind_mostly_is() {
@@ -3035,6 +3126,11 @@ mod tests {
         let uuid = kind(Physical::FixedLen, Render::Uuid);
         assert_eq!(long(uuid, &[0xA5; 16]), uuid.written_mostly());
         assert_eq!(kind(Physical::Int64, Render::Date).written_mostly(), 0);
+        // Sixteen bytes of which half are no ASCII, each a character of three.
+        let hash = kind(Physical::FixedLen, Render::Text);
+        let half = b"\xFFa\xFEb\xFDc\xFCd\xFBe\xFAf\xF9g\xF8h";
+        let shown = String::from_utf8_lossy(half).len();
+        assert_eq!(shown, hash.written_mostly());
     }
 
     #[test]

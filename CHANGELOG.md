@@ -58,6 +58,10 @@ All notable changes to this project are documented here. The format follows
   so does an export of them: each value was made a string of its own before it was
   written.
 - `turbo` takes less time on Parquet files of thousands of columns.
+- `auto` compares two Parquet files a column at a time where one has decimals of more
+  than eighteen digits, or bytes of one fixed length above eight, such as a hash. One
+  such column sent the whole pair to `turbo`, which reads every row. The decimals have
+  to be of one size and scale in both files.
 - In a container with a memory limit, or under `ulimit -d`, `--export-dir` gathers the
   changed values of two Parquet files on every thread where the limit has ample room.
   Under any limit it used one.

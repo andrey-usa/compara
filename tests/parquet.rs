@@ -1165,8 +1165,8 @@ fn a_long_value_the_columnar_path_declines_is_refused_by_turbo_alone() {
         assert_eq!(r.counts.changed, 0, "{what}, v ignored");
         // And the same pair with short values is read, by turbo where the
         // columnar path declines it, and differs.
-        // Nine bytes, so a fixed-length column is not one the columnar path
-        // reads as a word.
+        // Nine bytes, so a fixed-length column is one the columnar path reads
+        // as text.
         let sa = dir.join(format!("{what}-short-a.parquet"));
         let sb = dir.join(format!("{what}-short-b.parquet"));
         let short = |v: &'static str| {
@@ -1182,7 +1182,7 @@ fn a_long_value_the_columnar_path_declines_is_refused_by_turbo_alone() {
         assert_eq!(
             (r.meta.engine.as_str(), r.counts.changed),
             (
-                if what == "page v2" {
+                if ["page v2", "fixed length"].contains(&what) {
                     "parquet"
                 } else {
                     "turbo"
