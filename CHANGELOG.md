@@ -110,6 +110,10 @@ All notable changes to this project are documented here. The format follows
   removed rows, or repeated keys, and where an export is written beside it. The keys in
   the report's lists count now, as do its sections of repeated keys, which hold the
   keys shown and no longer every one that repeats, and the threads that compress it.
+- For two Parquet files with columns of bytes that are no text, such as digests, the
+  `--memory` that `auto` names was refused in its turn where most rows differ, since
+  each such byte is written as three. `--export-dir` could also pass the budget there: a
+  block of rows was counted without the quotes it is written with.
 - `auto` and `turbo` counted one row too many in a CSV whose last line is a carriage
   return and nothing else.
 - The delimiter compara finds by itself is no longer one that stands inside a quoted

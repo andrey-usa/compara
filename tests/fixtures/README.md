@@ -81,7 +81,9 @@ quietly.
 `budget/long_text_a.parquet` and `budget/long_text_b.parquet` hold 20 MB of nullable text each, one
 page of it, in 5.5 KB: what a run holds of such a file against the budget it was given is all theirs
 to show. `tests/turbo_budget.rs` writes the same rows as CSV. Written by
-`scripts/make_long_text_fixtures.py`.
+`scripts/make_long_text_fixtures.py`, as are `budget/long_bytes_a.parquet` and
+`budget/long_bytes_b.parquet`: 2 MB of digests each in a column of bytes that says nothing of text,
+which take twice as much in a report, where a byte that is no UTF-8 is a character of three.
 
 # Fold
 
