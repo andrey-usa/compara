@@ -248,19 +248,37 @@ fn ask_options(a: &Col<'_>, xs: &[i32], b: &Col<'_>, ys: &[i32], opt: &Options, 
 
 /// Marks in `neq` the pairs of rows whose cells differ as they are stored.
 ///
+/// Out of its caller, where among the loops of the other ways each cell took up
+/// to 5 more instructions, and a loop for each form the two sides can have, so
+/// that no cell asks for it.
+fn bytes_differ(a: &Col<'_>, xs: &[i32], b: &Col<'_>, ys: &[i32], neq: &mut [u8]) {
+    match (a.c.dictionary, b.c.dictionary) {
+        (false, false) => bytes_differ_in::<false, false>(a, xs, b, ys, neq),
+        (false, true) => bytes_differ_in::<false, true>(a, xs, b, ys, neq),
+        (true, false) => bytes_differ_in::<true, false>(a, xs, b, ys, neq),
+        (true, true) => bytes_differ_in::<true, true>(a, xs, b, ys, neq),
+    }
+}
+
+/// [`bytes_differ`] where `A` and `B` say which side is a dictionary's.
+///
 /// The two buffers are found once rather than per cell: which one a slice
 /// belongs to is a property of the column, and asking per access costs a branch
-/// and a bounds check on every one of ten million rows. A function of its own
-/// because inside its caller, among the loops of the other ways, each cell took
-/// up to 5 more instructions.
+/// and a bounds check on every one of ten million rows.
 #[inline(never)]
-fn bytes_differ(a: &Col<'_>, xs: &[i32], b: &Col<'_>, ys: &[i32], neq: &mut [u8]) {
+fn bytes_differ_in<const A: bool, const B: bool>(
+    a: &Col<'_>,
+    xs: &[i32],
+    b: &Col<'_>,
+    ys: &[i32],
+    neq: &mut [u8],
+) {
     let (ab, bb) = (a.base(), b.base());
     // B's rows come in no order, and each costs two misses: its handle, then
     // its bytes. Both are fetched ahead, the bytes a stage behind the handle,
     // by when the handle is in cache.
     let handle = |row: usize| -> *const u8 {
-        if b.c.dictionary {
+        if B {
             b.c.index.as_ptr().wrapping_add(row).cast()
         } else {
             b.c.values.as_ptr().wrapping_add(row).cast()
@@ -271,22 +289,20 @@ fn bytes_differ(a: &Col<'_>, xs: &[i32], b: &Col<'_>, ys: &[i32], neq: &mut [u8]
             prefetch_at(handle(soon as usize));
         }
         if let Some(&near) = ys.get(i + PREFETCH_AHEAD / 2) {
-            let y = b.slice_at(near as usize);
-            if !y.is_null() {
-                prefetch_at(bb.as_ptr().wrapping_add(y.offset()));
-            }
+            // Of a null, the buffer's start: no more than a prefetch wasted.
+            prefetch_at(
+                bb.as_ptr()
+                    .wrapping_add(b.slice_in::<B>(near as usize).offset()),
+            );
         }
-        let x = a.slice_at(x as usize);
-        let y = b.slice_at(y as usize);
-        let (xa, ya) = (
-            x.is_null() || x.length() == 0,
-            y.is_null() || y.length() == 0,
+        let x = a.slice_in::<A>(x as usize);
+        let y = b.slice_in::<B>(y as usize);
+        // An absent cell has no bytes, and one of no bytes counts as absent.
+        let (x, y) = (
+            &ab[x.offset()..x.offset() + x.length()],
+            &bb[y.offset()..y.offset() + y.length()],
         );
-        *ne = ((xa != ya)
-            || (!xa
-                && !ya
-                && ab[x.offset()..x.offset() + x.length()]
-                    != bb[y.offset()..y.offset() + y.length()])) as u8;
+        *ne = !bytes_eq(x, y) as u8;
     }
 }
 
@@ -397,6 +413,15 @@ impl<'m> Col<'m> {
     #[inline]
     fn slice_at(&self, row: usize) -> parquet::Slice {
         if self.c.dictionary {
+            self.slice_in::<true>(row)
+        } else {
+            self.slice_in::<false>(row)
+        }
+    }
+    /// [`Col::slice_at`] of a column known to be a dictionary's, or not.
+    #[inline(always)]
+    fn slice_in<const DICTIONARY: bool>(&self, row: usize) -> parquet::Slice {
+        if DICTIONARY {
             let k = self.c.index[row];
             if k < 0 {
                 return parquet::Slice::null();
@@ -4746,6 +4771,62 @@ mod tests {
             let mut padded = [0u8; 8];
             padded[..rem].copy_from_slice(&v[n - rem..]);
             assert_eq!(tail_word(v, rem), u64::from_le_bytes(padded), "length {n}");
+        }
+    }
+
+    /// Cells differ as their values do, whichever form each side has them in and
+    /// however long they are; an absent one and an empty one do not.
+    #[test]
+    fn cells_differ_in_any_form_as_their_values_do() {
+        let long = "x".repeat(40);
+        let mut values: Vec<Option<String>> = vec![None, Some(String::new())];
+        for n in [1, 3, 7, 8, 9, 15, 16, 17, 40] {
+            values.push(Some(long[..n].to_string()));
+            for at in [0, n / 2, n - 1] {
+                let mut other = long[..n].to_string();
+                other.replace_range(at..at + 1, "y");
+                values.push(Some(other));
+            }
+        }
+        let text: String = values.iter().flatten().map(String::as_str).collect();
+        let mut at = 0;
+        let slices: Vec<_> = (values.iter())
+            .map(|v| match v {
+                None => parquet::Slice::null(),
+                Some(v) => {
+                    at += v.len();
+                    parquet::Slice::at((at - v.len()) as u64, v.len() as u32)
+                }
+            })
+            .collect();
+        // A dictionary has no entry for a null, whose index is negative.
+        let forms = [false, true].map(|dictionary| {
+            let mut c = parquet::Column {
+                dictionary,
+                ..Default::default()
+            };
+            if dictionary {
+                c.dict = slices.clone();
+                c.index = (0..values.len() as i32).collect();
+                c.index[0] = -1;
+            } else {
+                c.values = slices.clone();
+            }
+            Col::new(c, text.as_bytes(), None)
+        });
+        // Every value beside every other, and rows enough to fetch ahead.
+        let n = values.len() as i32;
+        let (xs, ys): (Vec<i32>, Vec<i32>) = (0..n * n).map(|i| (i / n, i % n)).unzip();
+        let of = |row: i32| values[row as usize].as_deref().unwrap_or_default();
+        let want: Vec<u8> = (xs.iter().zip(&ys))
+            .map(|(&x, &y)| (of(x) != of(y)) as u8)
+            .collect();
+        for a in &forms {
+            for b in &forms {
+                let mut neq = vec![7; xs.len()];
+                bytes_differ(a, &xs, b, &ys, &mut neq);
+                assert_eq!(neq, want, "{} {}", a.c.dictionary, b.c.dictionary);
+            }
         }
     }
 

@@ -62,6 +62,8 @@ All notable changes to this project are documented here. The format follows
   than eighteen digits, or bytes of one fixed length above eight, such as a hash. One
   such column sent the whole pair to `turbo`, which reads every row. The decimals have
   to be of one size and scale in both files.
+- `auto` takes less time to compare the text columns of two Parquet files where a file
+  has no dictionary for them.
 - In a container with a memory limit, or under `ulimit -d`, `--export-dir` gathers the
   changed values of two Parquet files on every thread where the limit has ample room.
   Under any limit it used one.
