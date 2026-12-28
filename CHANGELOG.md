@@ -137,6 +137,8 @@ All notable changes to this project are documented here. The format follows
   run starts its threads goes by an estimate of the memory it needs, and that counted
   neither columns nor the rows of a JSON array written on one line. It counts both now,
   and more of what `--engine turbo` holds of Parquet files and `--engine native` of CSV.
+- `--engine turbo`, and `auto` on a Parquet file beside a text one, name the file when a
+  Parquet page in it will not decode. They said what was wrong and not in which file.
 - `auto` and `turbo` counted one row too many in a CSV whose last line is a carriage
   return and nothing else.
 - The delimiter compara finds by itself is no longer one that stands inside a quoted

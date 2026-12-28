@@ -861,6 +861,27 @@ impl Reader {
         limit: usize,
         room: Option<&super::Room>,
     ) -> Result<(Vec<Field>, Vec<u8>)> {
+        self.projected(wanted, threads, limit, room)
+            .map_err(|e| self.named(e))
+    }
+
+    /// `e` with this file's name before it, where it says nothing of which of
+    /// the two files is wrong. Memory that could not be had is neither's fault.
+    fn named(&self, e: Error) -> Error {
+        if e.is_out_of_memory() || e.mentions(&self.path) {
+            e
+        } else {
+            e.context(format!("{}: ", self.path))
+        }
+    }
+
+    fn projected(
+        &self,
+        wanted: &[Option<&str>],
+        threads: usize,
+        limit: usize,
+        room: Option<&super::Room>,
+    ) -> Result<(Vec<Field>, Vec<u8>)> {
         let width = wanted.len();
         let rows = self.rows.min(limit);
         let mut jobs: Vec<(usize, usize)> = alloc::sized(width, alloc::COLUMN_LOOKUP)?;
