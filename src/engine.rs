@@ -1,5 +1,6 @@
 //! The engine registry and the [`compare`] entry point.
 
+pub(crate) mod in_order;
 pub(crate) mod key_order;
 pub mod native;
 pub mod pqdiff;

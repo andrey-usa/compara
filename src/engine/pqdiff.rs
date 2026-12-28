@@ -34,6 +34,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Write;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -47,6 +48,7 @@ use crate::alloc;
 use crate::columns::{places, resolve};
 use crate::contract::{Cell, ColumnStat, Counts, EngineResult, Section, Val};
 use crate::engine::Stage;
+use crate::engine::in_order::{Most, Run, made_in_order};
 use crate::engine::room;
 use crate::engine::sortmerge::{ADDED, Capped as ReportList, PackedReport, REMOVED};
 use crate::error::{Error, Result};
@@ -2408,42 +2410,13 @@ fn section_bytes(s: &KeySide<'_>, key_size: usize, rows: &[u32]) -> u64 {
 /// hundred thousand changed rows of five million that second pass took twice
 /// as long as the first; reordering a column's few megabytes of written-out
 /// text while they are still in cache costs a fraction of it.
-/// The most rows an export block holds.
+/// The most rows of an export file encoded and not yet written, for each of
+/// the threads that encode them.
 const EXPORT_ROWS: usize = 8192;
 
-/// The most export blocks encoded and not yet written at once, however many
-/// threads: past this many lanes the file's write, not its encoding, is what
-/// they wait on.
-const EXPORT_WINDOW: usize = 16;
-
-/// The blocks of an export file in flight ([`Listed::write`]): which are
-/// taken and written, and those encoded, a slot each in the window.
-struct Turns {
-    /// The first row of the next block to take, and how many are taken.
-    next: usize,
-    taken: usize,
-    /// How many are written.
-    written: usize,
-    /// The encoded blocks not yet written, block `b` in slot `b % window`.
-    done: Vec<Option<Result<Vec<u8>>>>,
-    /// The write ended or failed: no more blocks are taken.
-    stop: bool,
-}
-
-struct Window {
-    at: Mutex<Turns>,
-    moved: std::sync::Condvar,
-}
-
-impl Window {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Turns> {
-        self.at.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn wait<'a>(&self, at: std::sync::MutexGuard<'a, Turns>) -> std::sync::MutexGuard<'a, Turns> {
-        self.moved.wait(at).unwrap_or_else(|e| e.into_inner())
-    }
-}
+/// The most threads that encode an export file, however many there are: past
+/// this many the file's write, not its encoding, is what they wait on.
+const EXPORT_LANES: usize = 16;
 
 /// The most text, as sized before it is encoded, of an export file's blocks
 /// encoded and not yet written ([`Listed::write`]), and what the write is
@@ -2566,16 +2539,10 @@ impl Listed {
     ///
     /// Quoting a field means scanning it, and at sixty thousand rows of
     /// thirty-eight fields that was a serial eighty milliseconds, as long as
-    /// the second column pass. So rows are encoded in blocks on every lane, by
+    /// the second column pass. So rows are encoded in runs on every lane, by
     /// the same writer with the same settings the header went through, and
-    /// the blocks are written in order as they are done, at most
-    /// [`EXPORT_WINDOW`] in flight and [`EXPORT_IN_FLIGHT`] of text as they
-    /// are sized: a block is cut at [`EXPORT_ROWS`] rows or at its share of
-    /// that, whichever comes first, and at one row at least. Written a wave
-    /// of 8,192-row blocks a lane at a time, 32 lanes held the whole of the
-    /// 200,000-row pair's changed file at once, 65 MB that no budget counted;
-    /// in flight, the file is written while the lanes encode the blocks after
-    /// it, at 4 threads in about four fifths of the time.
+    /// the runs are written in order as they are done ([`made_in_order`]), at
+    /// most [`EXPORT_IN_FLIGHT`] of text in flight as they are sized.
     fn write(
         &self,
         dir: &ExportDir,
@@ -2600,12 +2567,12 @@ impl Listed {
             let fields = self.keys.iter().chain(cols.iter().copied());
             fields.map(|c| c.span(lo, hi)).sum::<usize>() + (hi - lo) * header.width()
         };
-        let encode = |(lo, hi): (usize, usize)| -> Result<Vec<u8>> {
-            let mut text: Vec<u8> = alloc::sized(sized(lo, hi), EXPORT_BLOCK)?;
+        let encode = |run: Range<usize>| -> Result<Vec<u8>> {
+            let mut text: Vec<u8> = alloc::sized(sized(run.start, run.end), EXPORT_BLOCK)?;
             let mut sink = Checked::new(&mut text, EXPORT_BLOCK);
             let mut enc = csv::Writer::from_writer(&mut sink);
             let mut wrote = Ok(());
-            for i in lo..hi {
+            for i in run {
                 let fields = self.keys.iter().chain(cols.iter().copied());
                 wrote = enc.write_record(fields.map(|c| c.field(i)));
                 if wrote.is_err() {
@@ -2620,109 +2587,36 @@ impl Listed {
             flushed.map_err(|e| Error::new(format!("cannot write {}: {e}", path.display())))?;
             Ok(text)
         };
-        let rows = self.order.len();
-        let window = threads.clamp(1, EXPORT_WINDOW);
-        let share = (EXPORT_IN_FLIGHT / window).max(1);
-        // The rows of the block from `lo`: up to `EXPORT_ROWS`, fewer where
-        // they size past a block's share of the window, which the sizes found
-        // by halving say, as they only grow with the rows.
-        let block_end = |lo: usize| -> usize {
-            let mut hi = (lo + EXPORT_ROWS).min(rows);
-            if sized(lo, hi) > share {
-                let (mut fits, mut over) = (lo + 1, hi);
+        // The sizes only grow with the rows, so where they take too much the end
+        // is found by halving. A row asked by itself cost an export 2% more
+        // instructions.
+        let cut = |rows: Range<usize>, most: usize| -> Run {
+            let (from, mut to) = (rows.start, rows.end);
+            if sized(from, to) > most {
+                let (mut fits, mut over) = (from + 1, to);
                 while over - fits > 1 {
-                    let mid = fits + (over - fits) / 2;
-                    if sized(lo, mid) <= share {
-                        fits = mid;
-                    } else {
-                        over = mid;
+                    let middle = fits + (over - fits) / 2;
+                    match sized(from, middle) <= most {
+                        true => fits = middle,
+                        false => over = middle,
                     }
                 }
-                hi = fits;
+                to = fits;
             }
-            hi
-        };
-        // The blocks are taken in order, by the lanes and by this thread when
-        // the next block to write is not yet taken; none is taken more than
-        // `window` past the last one written, so what is held is that many
-        // blocks, encoded or being encoded, and this thread writes each as
-        // soon as it is there while the lanes encode those after it.
-        let line = Window {
-            at: Mutex::new(Turns {
-                next: 0,
-                taken: 0,
-                written: 0,
-                done: (0..window).map(|_| None).collect(),
-                stop: false,
-            }),
-            moved: std::sync::Condvar::new(),
-        };
-        // The next block, if the window has room for it: its number and rows.
-        let take = |at: &mut Turns| -> Option<(usize, usize, usize)> {
-            if at.stop || at.next >= rows || at.taken >= at.written + window {
-                return None;
+            Run {
+                rows: to - from,
+                text: sized(from, to),
+                longest: 0,
             }
-            let (lo, hi) = (at.next, block_end(at.next));
-            at.next = hi;
-            at.taken += 1;
-            Some((at.taken - 1, lo, hi))
         };
-        let encoded = |lo: usize, hi: usize| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode((lo, hi))))
-                .unwrap_or_else(|_| Err(panicked()))
+        let threads = threads.clamp(1, EXPORT_LANES);
+        let most = Most {
+            rows: EXPORT_ROWS * threads,
+            text: Some(EXPORT_IN_FLIGHT),
         };
-        let lane = || loop {
-            let mut at = line.lock();
-            let (b, lo, hi) = loop {
-                if at.stop || at.next >= rows {
-                    return;
-                }
-                if let Some(next) = take(&mut at) {
-                    break next;
-                }
-                at = line.wait(at);
-            };
-            drop(at);
-            let text = encoded(lo, hi);
-            let mut at = line.lock();
-            at.done[b % window] = Some(text);
-            drop(at);
-            line.moved.notify_all();
-        };
-        std::thread::scope(|scope| -> Result<()> {
-            let lanes = if rows > 0 { window.min(threads) - 1 } else { 0 };
-            let _lanes: Vec<_> = (0..lanes)
-                .filter_map(|_| parallel::spawn_scoped(scope, lane).ok())
-                .collect();
-            let wrote = (|| -> Result<()> {
-                for b in 0.. {
-                    let mut at = line.lock();
-                    let text = loop {
-                        if let Some(text) = at.done[b % window].take() {
-                            drop(at);
-                            break text;
-                        }
-                        if b == at.taken {
-                            let Some((_, lo, hi)) = take(&mut at) else {
-                                return Ok(());
-                            };
-                            drop(at);
-                            break encoded(lo, hi);
-                        }
-                        at = line.wait(at);
-                    };
-                    file.write_all(&text?)
-                        .map_err(|e| crate::output::write_failed(path, &e))?;
-                    line.lock().written = b + 1;
-                    line.moved.notify_all();
-                }
-                Ok(())
-            })();
-            // The lanes stop at the next block they would take, the write
-            // having ended or failed.
-            line.lock().stop = true;
-            line.moved.notify_all();
-            wrote
+        made_in_order(self.order.len(), most, threads, cut, encode, |text| {
+            file.write_all(&text)
+                .map_err(|e| crate::output::write_failed(path, &e))
         })?;
         file.commit()
     }

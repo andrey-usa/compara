@@ -30,16 +30,39 @@ const RUN_TEXT: usize = 64 << 10;
 /// thread that takes it: made by any, each thread's arena kept the room of a
 /// few such rows, 90 MB more at 16 threads for rows of 8 MB.
 #[derive(Clone, Copy)]
-pub(super) struct Most {
+pub(crate) struct Most {
     pub rows: usize,
     pub text: Option<usize>,
 }
 
-/// A run of rows: how many, and their text where it is bounded.
+/// A run of rows: how many, and where their text is bounded what they take of
+/// it and the longest of them, if anyone asks.
 #[derive(Clone, Copy, Default)]
-struct Run {
-    rows: usize,
-    text: usize,
+pub(crate) struct Run {
+    pub rows: usize,
+    pub text: usize,
+    pub longest: usize,
+}
+
+/// Cuts a run from the rows given: as many as take no more than the text
+/// given, and one at least, `text` saying what a row takes.
+pub(crate) fn by_row(text: impl Fn(usize) -> usize) -> impl Fn(Range<usize>, usize) -> Run {
+    move |rows, most| {
+        let mut run = Run::default();
+        for row in rows {
+            let one = text(row);
+            let with = run.text.saturating_add(one);
+            if run.rows > 0 && with > most {
+                break;
+            }
+            run = Run {
+                rows: run.rows + 1,
+                text: with,
+                longest: run.longest.max(one),
+            };
+        }
+        run
+    }
 }
 
 struct Turns<T> {
@@ -127,13 +150,14 @@ impl<T> Drop for Stop<'_, T> {
 /// Makes the rows `0..rows` on up to `threads` threads, this one among them:
 /// `make` makes a run of them, and `take` is given the runs in the rows'
 /// order, on this thread. The first refusal in that order is the one
-/// returned. No more than `most` is held at once, `text` saying what a row
-/// takes; the longest row's text is returned, 0 where it is not bounded.
-pub(super) fn made_in_order<T: Send>(
+/// returned. No more than `most` is held at once, where its text is bounded
+/// by runs as `cut` cuts them ([`by_row`]); the longest row's text is returned,
+/// 0 where it is not bounded.
+pub(crate) fn made_in_order<T: Send>(
     rows: usize,
     most: Most,
     threads: usize,
-    text: impl Fn(usize) -> usize + Sync,
+    cut: impl Fn(Range<usize>, usize) -> Run + Sync,
     make: impl Fn(Range<usize>) -> Result<T> + Sync,
     mut take: impl FnMut(T) -> Result<()>,
 ) -> Result<usize> {
@@ -153,33 +177,17 @@ pub(super) fn made_in_order<T: Send>(
     };
     let run_rows = (most.rows / window).max(1);
     let run_text = most.text.map(|t| t / window);
-    let measure = |from: usize| -> (Run, usize) {
+    let measure = |from: usize| -> Run {
         let count = run_rows.min(rows - from);
-        let Some(run_text) = run_text else {
-            return (
-                Run {
-                    rows: count,
-                    text: 0,
-                },
-                0,
-            );
-        };
-        let (mut run, mut longest) = (Run::default(), 0);
-        for row in from..from + count {
-            let one = text(row);
-            let with = run.text.saturating_add(one);
-            if run.rows > 0 && with > run_text {
-                break;
-            }
-            run = Run {
-                rows: run.rows + 1,
-                text: with,
-            };
-            longest = longest.max(one);
+        match run_text {
+            Some(text) => cut(from..from + count, text),
+            None => Run {
+                rows: count,
+                ..Run::default()
+            },
         }
-        (run, longest)
     };
-    let (first, longest) = measure(0);
+    let first = measure(0);
     let mut runs = alloc::sized(window, "the runs of an export file's rows")?;
     runs.resize_with(window, || (Run::default(), None));
     let line = Line {
@@ -190,7 +198,7 @@ pub(super) fn made_in_order<T: Send>(
             taken: 0,
             held: Run::default(),
             runs,
-            longest,
+            longest: first.longest,
             stop: false,
         }),
         made: Condvar::new(),
@@ -205,14 +213,15 @@ pub(super) fn made_in_order<T: Send>(
         let run = match at.ahead {
             Some(run) => run,
             None => {
-                let (run, longest) = measure(at.next);
-                at.longest = at.longest.max(longest);
+                let run = measure(at.next);
+                at.longest = at.longest.max(run.longest);
                 *at.ahead.insert(run)
             }
         };
         let held = Run {
             rows: at.held.rows + run.rows,
             text: at.held.text.saturating_add(run.text),
+            ..at.held
         };
         let over = held.rows > most.rows || most.text.is_some_and(|t| held.text > t);
         if over && (at.started > at.taken || !takes) {
@@ -323,7 +332,7 @@ mod tests {
                         Ok(run)
                     };
                     let mut next = 0;
-                    let longest = made_in_order(rows, most, threads, length, make, |run| {
+                    let longest = made_in_order(rows, most, threads, by_row(length), make, |run| {
                         assert_eq!(run.start, next);
                         assert!(!run.is_empty());
                         next = run.end;
@@ -373,17 +382,10 @@ mod tests {
                     assert_eq!(run.len(), 1);
                     Ok(run)
                 };
-                let made = made_in_order(
-                    8,
-                    most,
-                    threads,
-                    |_| 1_500_000,
-                    make,
-                    |_| {
-                        std::thread::sleep(std::time::Duration::from_micros(50));
-                        Ok(())
-                    },
-                );
+                let made = made_in_order(8, most, threads, by_row(|_| 1_500_000), make, |_| {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                    Ok(())
+                });
                 assert_eq!(made.expect("made"), 1_500_000);
             }
         }
@@ -401,14 +403,14 @@ mod tests {
                 None => Ok(run),
             };
             let mut taken = 0;
-            let refused = made_in_order(20_000, most, threads, length, make, |run| {
+            let refused = made_in_order(20_000, most, threads, by_row(length), make, |run| {
                 taken = run.end;
                 Ok(())
             });
             assert_eq!(refused.expect_err("refused").to_string(), "row 9000");
             assert!(taken <= 9_000 && taken + 4_096 >= 9_000, "{taken}");
             // A refusal of what takes the rows ends the threads too.
-            let refused = made_in_order(20_000, most, threads, length, Ok, |run| {
+            let refused = made_in_order(20_000, most, threads, by_row(length), Ok, |run| {
                 if run.end > 5_000 {
                     Err(Error::new("full"))
                 } else {
@@ -430,7 +432,7 @@ mod tests {
                 assert!(!run.contains(&9_000), "a panic this test makes");
                 Ok(run)
             };
-            let ended = made_in_order(20_000, most, threads, length, make, |_| Ok(()));
+            let ended = made_in_order(20_000, most, threads, by_row(length), make, |_| Ok(()));
             assert_eq!(
                 ended.expect_err("panicked").to_string(),
                 "a comparison worker panicked"

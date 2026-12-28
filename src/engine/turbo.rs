@@ -35,7 +35,6 @@
 pub(crate) mod codec;
 mod encoding;
 mod field;
-mod in_order;
 pub(crate) mod parquet;
 mod repeats;
 mod slab;
@@ -53,7 +52,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use field::{ABSENT, Field, MAX_FIELD_LEN, TOO_LONG, Widest, count_byte, count_lines, next_of1};
 pub(crate) use field::{Scan, Wide};
-use in_order::{Most, made_in_order};
 use repeats::{Groups, Repeats};
 use slab::{
     Dialect, Slab, push_checked, same_as_written, same_bytes, text_into_checked, text_of_checked,
@@ -71,6 +69,7 @@ use crate::alloc;
 use crate::columns::{Resolved, Typed, resolve};
 use crate::contract::{Cell, Counts, EngineResult, Section, Uneven, Val};
 use crate::engine::Stage;
+use crate::engine::in_order::{Most, by_row, made_in_order};
 use crate::engine::key_order::KeyOrder;
 use crate::engine::room::{self, Lists, ReportRoom};
 use crate::engine::sortmerge::{
@@ -5661,7 +5660,7 @@ fn export_changed(
         picks.len(),
         most,
         threads,
-        |r| weigh(&picks[r]),
+        by_row(|r| weigh(&picks[r])),
         keys_of,
         |keys| {
             for v in keys.cells(0, keys.cells.len()) {
@@ -5740,7 +5739,7 @@ fn export_changed(
         listed,
         most,
         threads,
-        |r| weigh(&pick_of(r)),
+        by_row(|r| weigh(&pick_of(r))),
         part,
         |(rows, part_shown)| {
             out.write(&rows)?;
@@ -5806,7 +5805,7 @@ fn export_list(
             text: Some(EXPORT_TEXT),
         },
         threads,
-        text,
+        by_row(text),
         part,
         |rows| out.write(&rows),
     )?;
