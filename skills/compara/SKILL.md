@@ -15,7 +15,8 @@ says what differs, in about a second for ten million rows.
 2. Count: `compara compare a.csv b.csv -k id` prints one line of counts and
    writes nothing. Exit code `0`: identical; `1`: they differ; `2`: an
    error (its message says what to change); `3`: duplicate keys, with
-   `--fail-on-dups`.
+   `--fail-on-dups`; `4`: a column in one file only, with
+   `--fail-on-columns`.
 3. See which columns changed: `--json -` prints the summary as JSON on
    standard output (counts on standard error). `columns[].changed` counts the
    rows each column changed in; `counts` has `unchanged`, `changed`,
@@ -48,7 +49,8 @@ are read, the missing ones as empty: a note counts them, and the JSON has
 
 A column only one file has is not compared and does not change the exit
 code: a note on standard error names it, and the JSON lists such columns as
-`meta.only_in_a` and `meta.only_in_b`. Values compare as text in CSV and
+`meta.only_in_a` and `meta.only_in_b`. With `--fail-on-columns` the exit code
+is `4` then, whether rows differ or not. Values compare as text in CSV and
 JSON; a Parquet column that holds numbers or dates compares by value.
 
 The rows of a key that a file has more than once are compared as a group, in

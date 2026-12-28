@@ -672,6 +672,11 @@ fn a_full_standard_error_changes_no_answer_and_no_exit_code() {
             "exit 3",
             3,
         ),
+        (
+            &format!("compare a.csv wider.csv {key} --fail-on-columns"),
+            "exit 4",
+            4,
+        ),
     ] {
         // `COMPARA_PHASES` for the engines' own lines too.
         let command = |phases: bool| {

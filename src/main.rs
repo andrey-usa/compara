@@ -6,7 +6,8 @@
 //! ```
 //!
 //! Exit codes: 0 identical, 1 differences found, 2 error, 3 duplicate keys (only
-//! with `--fail-on-dups`). That makes it a drop-in CI or pipeline gate.
+//! with `--fail-on-dups`), 4 a column in one file only (with `--fail-on-columns`).
+//! That makes it a drop-in CI or pipeline gate.
 
 // They panic where the output takes no more, a full disk: `say!` fails the
 // command instead, and `tell!` drops the line.
@@ -108,12 +109,14 @@ compare options:
                           that would (the default without -o, --json or
                           --export-dir)
       --fail-on-dups      Exit 3 when either file has duplicate keys
+      --fail-on-columns   Exit 4 when a column is in one file only, unless -i
+                          names it or -c names the columns to compare
       --exit-zero         Exit 0 when the tables differ: for a scheduled job
                           whose output is the report, where a difference is
                           not a failure (a Kubernetes Job, an Airflow task)
 
 Exit codes: 0 identical, 1 differences found, 2 error, 3 duplicate keys (with
---fail-on-dups).
+--fail-on-dups), 4 a column in one file only (with --fail-on-columns).
 ";
 
 /// Replaces the panic hook with one that cannot hang.
@@ -306,13 +309,14 @@ struct Args {
 
 /// The options that take no value. Anything else consumes the token after it,
 /// which is how a file path can appear before, between or after the options.
-const FLAGS: [&str; 11] = [
+const FLAGS: [&str; 12] = [
     "trim",
     "ignore-case",
     "allow-extra-fields",
     "empty-is-null",
     "no-compress",
     "fail-on-dups",
+    "fail-on-columns",
     "exit-zero",
     "summary",
     // `head --csv`. A value-taking flag left out of this list does not fail
@@ -819,6 +823,7 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
     // so: a target that lost a column compared as identical to its source,
     // exit 0. Said last, where it is read. Not for a column the options
     // leave out themselves: `-i` names it, or `-c` names the others.
+    let mut one_sided = false;
     if opt.compare.is_none() {
         // In order, to be looked up in: a wide table can differ from the
         // other in every column, and `-i` name them all.
@@ -834,6 +839,7 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
                 1 => "column",
                 _ => "columns",
             };
+            one_sided = true;
             let list = compara::columns::first_names(left());
             tell!("note: {what} only in {side}, not compared: {list}");
         }
@@ -847,6 +853,10 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
             comma(c.b_dup_keys)
         );
         return Ok(3);
+    }
+    if args.flag("fail-on-columns") && one_sided {
+        tell!("exit 4 (--fail-on-columns): the files don't have the same columns");
+        return Ok(4);
     }
     let code = if result.identical() || args.flag("exit-zero") {
         0

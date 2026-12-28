@@ -57,6 +57,7 @@ Without one of these, compara only prints the counts.
 | Option | What it does |
 |---|---|
 | `--fail-on-dups` | Exit with `3` when a file has duplicate keys |
+| `--fail-on-columns` | Exit with `4` when a file has a column that the other doesn't. A column named after `-i` doesn't count, and with `-c` none does |
 | `--exit-zero` | Exit with `0` also when the tables differ |
 
 ## Speed and memory
