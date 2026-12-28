@@ -90,6 +90,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Two Parquet files whose keys are long could take `auto` past `--memory`, with a report
+  where more rows differ than it shows: each column holds the keys of the rows it
+  chooses among, on every thread at once, and those were not counted.
 - `auto` and `turbo` counted one row too many in a CSV whose last line is a carriage
   return and nothing else.
 - The delimiter compara finds by itself is no longer one that stands inside a quoted

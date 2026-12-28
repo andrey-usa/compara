@@ -1658,3 +1658,70 @@ fn a_parquet_file_against_a_text_one_is_held_to_a_stated_budget_or_refused() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Where more rows differ than a report shows, each column chooses those with
+/// the least keys, and holds their keys while it does: the budget counts one
+/// such list, and as many choose at once as it holds. It counted none, so with
+/// long keys the run held more than `--memory` allows.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_keys_a_report_s_rows_are_chosen_by_are_counted_in_a_stated_budget() {
+    const ROWS: usize = 40_000;
+    let dir = std::env::temp_dir().join(format!(
+        "compara-pq-keys-budget-{}-{}",
+        std::process::id(),
+        fixture_id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let keys: Vec<String> = (0..ROWS)
+        .map(|i| format!("{:0600}", (i * 40_503) % ROWS))
+        .collect();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let (a, b) = (dir.join("a.parquet"), dir.join("b.parquet"));
+    for (file, value) in [(&a, "x"), (&b, "y")] {
+        let values = vec![value; ROWS];
+        raw_parquet(file, [(Stored::Plain, &keys), (Stored::Plain, &values)], 0);
+    }
+    // What `compare` ends with and says under `memory`, in megabytes, and under
+    // a heap limit of `limit`.
+    let run = |threads: &str, memory: u64, limit: Option<u64>| {
+        let limit = limit.map_or("unlimited".to_string(), |mb| (mb * 1024).to_string());
+        let ran = Command::new("sh")
+            .arg("-c")
+            .arg("ulimit -d \"$0\"; exec \"$@\"")
+            .arg(limit)
+            .arg(env!("CARGO_BIN_EXE_compara"))
+            .arg("compare")
+            .args([&a, &b])
+            .args(["-k", "id", "--engine", "auto", "--max-rows", "9999"])
+            .args(["--threads", threads, "--memory", &format!("{memory}M")])
+            .arg("-o")
+            .arg(dir.join("report.html"))
+            .env("COMPARA_CONTAIN", "0")
+            .env_remove("COMPARA_MEMORY")
+            .output()
+            .expect("compara runs");
+        let said = String::from_utf8_lossy(&ran.stderr).into_owned();
+        (ran.status.code(), said)
+    };
+    for threads in ["1", "4", "16"] {
+        // The least budget named each time, until it answers there.
+        let (mut memory, mut tries) = (1, 0);
+        loop {
+            let (code, said) = run(threads, memory, None);
+            if code == Some(1) {
+                break;
+            }
+            let named = said.rsplit("--memory ").find_map(|rest| {
+                let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+                digits.parse::<u64>().ok()
+            });
+            tries += 1;
+            assert!(code == Some(2) && tries < 4, "{threads} threads: {said}");
+            memory = named.unwrap_or_else(|| panic!("no budget named: {said}"));
+        }
+        let (code, said) = run(threads, memory, Some(memory));
+        assert_eq!(code, Some(1), "{threads} threads at {memory}M: {said}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

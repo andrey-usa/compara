@@ -169,6 +169,25 @@ pub fn held_most(want: usize) -> usize {
     want.saturating_mul(2).max(2)
 }
 
+/// About the most that a list which chooses the `want` least of `n` items holds
+/// while it does, their keys of `key` bytes each: the items and their keys, the
+/// room those grew into, and what choosing takes ([`choosing`]).
+pub fn most_choosing(want: usize, n: u64, key: u64) -> u64 {
+    if n <= want as u64 {
+        return 0;
+    }
+    let each = (key.saturating_mul(81) / 64)
+        .saturating_add(2 * size_of::<usize>() as u64)
+        .saturating_add((size_of::<u64>() + size_of::<u32>() + size_of::<bool>()) as u64)
+        .saturating_add(size_of::<usize>() as u64);
+    (n.min(held_most(want) as u64))
+        .saturating_mul(each)
+        .saturating_add(key)
+}
+
+/// The bytes of keys from which they grow by a quarter.
+const BY_A_QUARTER: usize = 16 << 10;
+
 /// Encoded keys end to end, one an item of a list.
 #[derive(Default)]
 pub struct Keys {
@@ -198,8 +217,22 @@ impl Keys {
         what: &str,
         encode: impl FnOnce(&mut Vec<u8>) -> Result<()>,
     ) -> Result<()> {
+        // By a quarter, not to twice as much: long keys are most of what a
+        // list holds. Asked for while a key or more still has room, so that
+        // the encoding, which would double it, seldom does.
+        let len = self.bytes.len();
+        if len >= BY_A_QUARTER && self.bytes.capacity() - len < len / 64 {
+            alloc::grow(&mut self.bytes, len / 4, what)?;
+        }
         encode(&mut self.bytes)?;
         alloc::push(&mut self.ends, self.bytes.len(), what)
+    }
+
+    /// Room for `more` keys, about as long as those there are.
+    fn expect(&mut self, more: usize, what: &str) -> Result<()> {
+        let each = self.bytes.len().div_ceil(self.ends.len().max(1));
+        alloc::grow(&mut self.bytes, more.saturating_mul(each + each / 32), what)?;
+        alloc::grow(&mut self.ends, more, what)
     }
 
     pub fn push(&mut self, key: &[u8], what: &str) -> Result<()> {
@@ -416,7 +449,11 @@ impl<'g, T: Copy> Least<'g, T> {
         // started again.
         if self.keys.len() != self.items.len() {
             self.keys = Keys::default();
-            for item in &self.items {
+            let n = self.items.len();
+            for (i, item) in self.items.iter().enumerate() {
+                if i > 0 && i == n / 8 {
+                    self.keys.expect(n - i, self.what)?;
+                }
                 self.keys.push_with(self.what, |out| key(item, out))?;
             }
         }
@@ -440,6 +477,11 @@ impl<'g, T: Copy> Least<'g, T> {
         self.finish_counted(key).map(|(items, _)| items)
     }
 
+    /// The bytes of the list itself, beside its keys.
+    pub fn listed(&self) -> u64 {
+        (self.items.capacity() * size_of::<T>()) as u64
+    }
+
     /// [`Least::finish`], and the most its keys took ([`Least::most`]).
     pub fn finish_counted(
         mut self,
@@ -461,6 +503,40 @@ mod tests {
             encode_cell(&mut out, c.map(str::as_bytes), "test").unwrap();
         }
         out
+    }
+
+    /// What a list is reckoned to hold while it chooses is no less than it
+    /// does, and not much more where its keys are long.
+    #[test]
+    fn a_list_holds_no_more_than_reckoned() {
+        for (len, near) in [(1, 3.0), (9, 2.0), (40, 1.5), (200, 1.3), (3_000, 1.3)] {
+            for (want, n) in [(300, 301), (300, 5_000), (3_000, 6_000), (3_000, 4_000)] {
+                let text = "k".repeat(len);
+                // In falling order, so that every item is taken in.
+                let mut key = |&i: &usize, out: &mut Vec<u8>| {
+                    encode_cell(out, Some(format!("{:07}{text}", n - i).as_bytes()), "test")
+                };
+                let mut least = Least::new(want, "test");
+                for i in 0..n {
+                    least.offer(i, &mut key).unwrap();
+                }
+                let listed = least.listed();
+                let (items, keys) = least.finish_counted(&mut key).unwrap();
+                assert_eq!(items.len(), want);
+                let (held, most) = (
+                    (listed + keys) as f64,
+                    most_choosing(want, n as u64, (7 + len + 8) as u64) as f64,
+                );
+                // Lists of a few KB still double.
+                let small = 2.0 * BY_A_QUARTER as f64;
+                assert!(held <= most + small, "{len} {want} {n}: {held} of {most}");
+                assert!(
+                    most <= held * near + small,
+                    "{len} {want} {n}: {held} of {most}"
+                );
+            }
+        }
+        assert_eq!(most_choosing(300, 300, 1_000), 0);
     }
 
     #[test]

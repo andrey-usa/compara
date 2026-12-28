@@ -739,6 +739,17 @@ struct Need {
     /// About what the cells of a row of each file take: the key's text and
     /// every compared column's, with the end of each.
     row: [u64; 2],
+    /// The key's text of it, of the file that has it longer.
+    key: u64,
+}
+
+/// About the most that a list holds to choose the report's rows among `rows`
+/// that differ, and none where it shows them all ([`least::most_choosing`]).
+fn choosing_room(need: &Need, rows: u64, opt: &Options) -> u64 {
+    match opt.row_lists {
+        true => least::most_choosing(opt.max_rows.saturating_add(1), rows, need.key),
+        false => 0,
+    }
 }
 
 impl Need {
@@ -812,7 +823,10 @@ fn budget_hint(bytes: u64, opt: &Options) -> String {
 /// [`KEPT_16`], as its added and removed rows' do from the first moment.
 ///
 /// More columns go at once where the budget holds each beside the cells
-/// already kept ([`ReportRoom::turn`]).
+/// already kept ([`ReportRoom::turn`]). A column that differs in more rows than
+/// the report shows chooses those with the least keys, and with long keys holds
+/// more for that than for its cells: one such list counts in the first moment,
+/// and more choose at once where the budget holds them ([`ReportRoom::choose`]).
 ///
 /// The columns the export keeps from the first pass are only to save reading
 /// them again: they are let go where the cells need their room, so no run is
@@ -846,9 +860,9 @@ struct ReportRoom {
     /// The costliest compared column in flight. With an export one at least is
     /// read again beside the cells already gathered.
     column: u64,
-    /// What the columns in flight take together ([`ReportRoom::turn`]), and
-    /// where the next waits for one of them to end.
-    flying: Mutex<u64>,
+    /// What is in flight ([`ReportRoom::turn`], [`ReportRoom::choose`]), and
+    /// where the next waits for some of it to end.
+    flying: Mutex<Flying>,
     landed: std::sync::Condvar,
     /// The cells the columns keep for the report, and those the export writes.
     cells: std::sync::atomic::AtomicU64,
@@ -860,8 +874,21 @@ struct ReportRoom {
     /// taken off once they are gone: what was turned away beside them must be
     /// refused at the end.
     copied: std::sync::atomic::AtomicU64,
+    /// About what a list holds while it chooses the rows with the least keys
+    /// for the report, and none where no more differ than it shows.
+    choosing: u64,
+    /// The most that one of those lists held.
+    chose: std::sync::atomic::AtomicU64,
     /// What they are, in a refusal.
     what: &'static str,
+}
+
+/// What is held for the columns in flight, and beside them for the lists that
+/// choose the report's rows ([`ReportRoom`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Flying {
+    columns: u64,
+    choosing: u64,
 }
 
 /// What a byte of the cells a column keeps for the report counts, in
@@ -900,12 +927,14 @@ impl ReportRoom {
                 0
             },
             column: need.costs.first().copied().unwrap_or(0),
-            flying: Mutex::new(0),
+            flying: Mutex::default(),
             landed: std::sync::Condvar::new(),
             cells: none(),
             changed: none(),
             copy: none(),
             copied: none(),
+            choosing: 0,
+            chose: none(),
             what: match (opt.row_lists, exporting) {
                 (true, true) => "the report's and the export's rows",
                 (false, _) => "the export's rows",
@@ -931,7 +960,8 @@ impl ReportRoom {
             .saturating_add(kept.max(in_flight).max(again))
             .saturating_add(memory_sixteenths(cells, REPORT_HELD_16))
             .saturating_add(kept_cells(changed, copy));
-        let last = kept.saturating_add(self.column);
+        let last = (kept.saturating_add(self.column))
+            .saturating_add(self.chose.load(AtomicOrdering::Relaxed));
         self.base
             .saturating_add(self.copied.load(AtomicOrdering::Relaxed))
             .saturating_add(threads)
@@ -944,16 +974,63 @@ impl ReportRoom {
     /// dropped.
     fn turn(&self, cost: u64) -> Turn<'_> {
         let mut flying = self.flying.lock().unwrap_or_else(|e| e.into_inner());
-        while *flying > 0 && !self.holds(flying.saturating_add(cost)) {
+        while flying.columns > 0
+            && !self.holds(
+                (flying.columns)
+                    .saturating_add(cost)
+                    .saturating_add(flying.choosing.max(self.choosing)),
+            )
+        {
             flying = (self.landed.wait(flying)).unwrap_or_else(|e| e.into_inner());
         }
-        let cost = cost.max(1).min(u64::MAX - *flying);
-        *flying += cost;
-        Turn { room: self, cost }
+        let columns = cost.max(1).min(u64::MAX - flying.columns);
+        flying.columns += columns;
+        Turn {
+            room: self,
+            took: Flying {
+                columns,
+                choosing: 0,
+            },
+        }
     }
 
-    /// Whether a stated budget holds columns that take `flying` together,
-    /// beside the cells kept so far.
+    /// Waits until the budget holds one more list that chooses among the rows
+    /// that differ, beside the others and the columns in flight, or until it is
+    /// the only one. It has the room until what this answers is dropped, and
+    /// waits for nothing meanwhile.
+    fn choose(&self) -> Turn<'_> {
+        let mut flying = self.flying.lock().unwrap_or_else(|e| e.into_inner());
+        let more = |f: &Flying| f.choosing.saturating_add(self.choosing);
+        while flying.choosing > 0 && !self.holds(flying.columns.saturating_add(more(&flying))) {
+            flying = (self.landed.wait(flying)).unwrap_or_else(|e| e.into_inner());
+        }
+        let choosing = self.choosing.max(1).min(u64::MAX - flying.choosing);
+        flying.choosing += choosing;
+        Turn {
+            room: self,
+            took: Flying {
+                columns: 0,
+                choosing,
+            },
+        }
+    }
+
+    /// The items `least` was offered with the least keys, and counts what
+    /// choosing them took.
+    fn chosen<T: Copy>(
+        &self,
+        least: Least<'_, T>,
+        key: &mut impl FnMut(&T, &mut Vec<u8>) -> Result<()>,
+    ) -> Result<Vec<T>> {
+        let listed = least.listed();
+        let (items, keys) = least.finish_counted(key)?;
+        self.chose
+            .fetch_max(listed.saturating_add(keys), AtomicOrdering::Relaxed);
+        Ok(items)
+    }
+
+    /// Whether a stated budget holds columns and lists that take `flying`
+    /// together, beside the cells kept so far.
     fn holds(&self, flying: u64) -> bool {
         let Some(budget) = self.budget else {
             return true;
@@ -1099,6 +1176,8 @@ impl ReportRoom {
                 _ => 0,
             };
             self.copy.store(copy, AtomicOrdering::Relaxed);
+            let chose = choosing_room(need, a.min(b), opt);
+            self.chose.store(chose, AtomicOrdering::Relaxed);
             (self.least(shown, written) >> 20).max(least)
         };
         let few = with(a_rows.max(b_rows).div_ceil(room::FEW));
@@ -1133,16 +1212,18 @@ impl ReportRoom {
     }
 }
 
-/// A column in flight ([`ReportRoom::turn`]).
+/// A column in flight ([`ReportRoom::turn`]), or a list that chooses
+/// ([`ReportRoom::choose`]).
 struct Turn<'a> {
     room: &'a ReportRoom,
-    cost: u64,
+    took: Flying,
 }
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         let mut flying = self.room.flying.lock().unwrap_or_else(|e| e.into_inner());
-        *flying -= self.cost;
+        flying.columns -= self.took.columns;
+        flying.choosing -= self.took.choosing;
         drop(flying);
         self.room.landed.notify_all();
     }
@@ -1277,6 +1358,7 @@ fn need_of(
         costs,
         each,
         row,
+        key: key_text[0].max(key_text[1]),
     };
     let each = match stated {
         Some(budget) => memory::thread_need_planned(budget, plan),
@@ -2815,6 +2897,7 @@ fn tell(
     pairs: &Pairs<'_>,
     opt: &Options,
     key: impl Fn(&usize, &mut Vec<u8>) -> Result<()>,
+    room: &ReportRoom,
     out: &mut ColOut,
 ) -> Result<Vec<u64>> {
     let &Pairs {
@@ -2955,10 +3038,11 @@ fn tell(
         0
     };
     let shown = if changed > most && most > 0 {
+        let _turn = room.choose();
         let mut least = Least::new(most, "the changed cells the report shows");
         let mut key = |p: &usize, out: &mut Vec<u8>| key(&(from + p), out);
         each_set(&bits, |p| least.offer(p, &mut key))?;
-        least.finish(&mut key)?
+        room.chosen(least, &mut key)?
     } else {
         Vec::new()
     };
@@ -3706,6 +3790,12 @@ pub(crate) fn compare_staged(
     let mut report_room = ReportRoom::new(&need, threads, plan, opt);
     report_room.budget = stated.filter(|_| opt.row_lists || exporting);
     report_room.base = report_room.base.saturating_add(lists);
+    // The rows of a repeated key are told apart later, beside the pairs.
+    let rows = match &repeats {
+        Some(_) => a_rows.min(b_rows),
+        None => npairs as u64,
+    };
+    report_room.choosing = choosing_room(&need, rows, opt);
     if stash {
         *report_room.kept.get_mut() = stash_bytes;
     }
@@ -3761,7 +3851,15 @@ pub(crate) fn compare_staged(
                 from: 0,
                 ways: per,
             };
-            let bits = tell((&a_col, &b_col), &way, &pairs, opt, pair_key, &mut out)?;
+            let bits = tell(
+                (&a_col, &b_col),
+                &way,
+                &pairs,
+                opt,
+                pair_key,
+                &report_room,
+                &mut out,
+            )?;
             if out.changed > 0 {
                 let mut any = any.lock().unwrap_or_else(|e| e.into_inner());
                 for (w, v) in any.iter_mut().zip(&bits) {
@@ -3910,6 +4008,7 @@ pub(crate) fn compare_staged(
                     &pairs,
                     opt,
                     pair_key,
+                    &report_room,
                     &mut out,
                 )
                 .map(|_| ())
@@ -3939,12 +4038,6 @@ pub(crate) fn compare_staged(
     let (pa, pb) = (pair_a.as_slice(), pair_b.as_slice());
     let pair_key =
         |p: &usize, out: &mut Vec<u8>| encode_key(&a_keys, key_size, pa[*p] as usize, opt, out);
-    // An export's changed cells are still to be counted: refused now, the run
-    // would name a budget that they are refused under.
-    if !exporting {
-        report_room.check(opt)?;
-    }
-
     *stage = Stage::Comparing;
     if phases.on() {
         phases.detail(&format!("{lanes} at once, {per} thread(s) each"));
@@ -3986,7 +4079,7 @@ pub(crate) fn compare_staged(
         for p in held {
             least.offer(p, &mut key)?;
         }
-        keep = least.finish(&mut key)?;
+        keep = report_room.chosen(least, &mut key)?;
     } else {
         for (w, &word) in any.iter().enumerate() {
             let mut bits = word;
@@ -3996,6 +4089,11 @@ pub(crate) fn compare_staged(
                 bits &= bits - 1;
             }
         }
+    }
+    // Every list that chose is counted. An export's changed cells are still to
+    // be: refused now, the run would name a budget that they are refused under.
+    if !exporting {
+        report_room.check(opt)?;
     }
 
     // --- the export -------------------------------------------------------
@@ -4317,6 +4415,7 @@ mod tests {
             costs: vec![40, 20, 10, 5],
             each: Vec::new(),
             row: [0; 2],
+            key: 0,
         };
         assert_eq!(need.at(1), 140);
         assert_eq!(need.at(2), 160);
@@ -4332,6 +4431,7 @@ mod tests {
             costs: vec![40, 20],
             each: Vec::new(),
             row: [0; 2],
+            key: 0,
         };
         assert_eq!(report.at(1), 170);
         assert_eq!(report.at(2), 170);
@@ -4378,12 +4478,14 @@ mod tests {
             kept: none(),
             in_flight: 0,
             column: 0,
-            flying: Mutex::new(0),
+            flying: Mutex::default(),
             landed: Default::default(),
             cells: none(),
             changed: none(),
             copy: none(),
             copied: none(),
+            choosing: 0,
+            chose: none(),
             what: "the report's rows",
         }
     }
@@ -4496,12 +4598,69 @@ mod tests {
             drop(one);
         });
         assert!(went.load(AtomicOrdering::Relaxed));
-        assert_eq!(*tight.flying.lock().unwrap(), 0);
+        assert_eq!(*tight.flying.lock().unwrap(), Flying::default());
         // Alone it goes, however little room there is; and none waits without
         // a budget.
         drop(room(Some(1)).turn(u64::MAX));
         let free = room(None);
         let _turns = [free.turn(1 << 40), free.turn(u64::MAX), free.turn(1 << 40)];
+    }
+
+    /// A list that chooses the report's rows waits for the room it takes beside
+    /// the columns in flight, unless it is the only one; a column goes only
+    /// where one list still has room beside it; and the largest of them counts
+    /// while the last column is compared, not once the report is made.
+    #[test]
+    fn a_list_chooses_beside_others_where_the_budget_holds_them() {
+        let tight = ReportRoom {
+            budget: Some(60 << 20),
+            base: 10 << 20,
+            report: 2 << 20,
+            plan: 1 << 30,
+            column: 16 << 20,
+            choosing: 10 << 20,
+            ..bare()
+        };
+        let waits = |other: &(dyn Fn() + Sync), then: &mut dyn FnMut()| {
+            let went = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    other();
+                    went.store(true, AtomicOrdering::Relaxed);
+                });
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                assert!(!went.load(AtomicOrdering::Relaxed), "it did not wait");
+                then();
+            });
+        };
+        let mut one = Some(tight.turn(16 << 20));
+        let _two = tight.turn(16 << 20);
+        // 42 MB, and 10 for a list: no room for a third column of 9.
+        waits(&|| drop(tight.turn(9 << 20)), &mut || one = None);
+        let _again = tight.turn(16 << 20);
+        let mut first = Some(tight.choose());
+        waits(&|| drop(tight.choose()), &mut || first = None);
+        assert_eq!(tight.flying.lock().unwrap().choosing, 0);
+
+        let before = tight.need_at(0, 0, 0, 0);
+        tight.chose.store(7 << 20, AtomicOrdering::Relaxed);
+        assert_eq!(tight.need_at(0, 0, 0, 0), before + (7 << 20));
+        let told = 16 << 20;
+        assert_eq!(tight.need_at(0, told, 0, 0), 54 << 20);
+
+        // Alone it goes, however little room there is, and without a budget
+        // none waits.
+        let small = ReportRoom {
+            budget: Some(1),
+            choosing: u64::MAX,
+            ..bare()
+        };
+        drop(small.choose());
+        let free = ReportRoom {
+            choosing: u64::MAX,
+            ..bare()
+        };
+        let _all = [free.choose(), free.choose(), free.choose()];
     }
 
     /// A cell of any bytes is written as [`text_of`] reads it, normalised, and
