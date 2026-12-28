@@ -908,6 +908,9 @@ struct ReportRoom {
     /// What is held whatever the rows once the columns are gone, and the
     /// threads of `--threads`: what is there while the report is written.
     fixed: u64,
+    /// The most threads a step of the comparison starts, whose stacks are
+    /// there too.
+    ended: usize,
     asked: Option<usize>,
     /// What they are, in a refusal.
     what: &'static str,
@@ -970,6 +973,7 @@ impl ReportRoom {
             most_keys: none(),
             repeated: 0,
             fixed: need::FIXED,
+            ended: threads.saturating_sub(1),
             asked: opt.threads,
             what: match (opt.row_lists, exporting) {
                 (true, true) => "the report's and the export's rows",
@@ -1021,7 +1025,7 @@ impl ReportRoom {
             0 => 0,
             _ => (self.fixed.saturating_add(rows))
                 .saturating_add(kept_cells(cells, 0))
-                .saturating_add(crate::report::lanes_held(budget, self.asked)),
+                .saturating_add(crate::report::lanes_held(budget, self.asked, self.ended)),
         };
         let last = (kept.saturating_add(self.column))
             .saturating_add(self.chose.load(AtomicOrdering::Relaxed));
@@ -1954,10 +1958,15 @@ fn prefetch_at(p: *const u8) {
     }
 }
 
+/// The rows from which a side is hashed on more than one thread, and the keys
+/// from which its rows are matched on more.
+const SPLIT_ROWS: usize = 1 << 15;
+const SPLIT_KEYS: usize = 1 << 14;
+
 fn build_index(as_id: &[bool], s: &KeySide<'_>, opt: &Options, threads: usize) -> Result<Index> {
     let n = s.rows;
     let mut hs = alloc::filled(0u64, n, "one hash per row")?;
-    let ways = if n < (1 << 15) { 1 } else { threads.max(1) };
+    let ways = if n < SPLIT_ROWS { 1 } else { threads.max(1) };
     if ways == 1 {
         hash_rows(as_id, s, 0, &mut hs, opt);
     } else {
@@ -3453,7 +3462,7 @@ pub(crate) fn compare_staged(
         all: Vec<i32>,
     }
     let split = |keys_here: usize| {
-        if keys_here < (1 << 14) {
+        if keys_here < SPLIT_KEYS {
             1
         } else {
             threads.max(1)
@@ -3846,6 +3855,13 @@ pub(crate) fn compare_staged(
     report_room.base = report_room.base.saturating_add(lists);
     report_room.lists = lists;
     report_room.fixed = need::FIXED.saturating_add(columns);
+    // Of few rows a step makes no more tasks than they have blocks, or reads
+    // a column on each lane beside its other side.
+    let rows = a_keys.rows.max(b_keys.rows);
+    if rows < SPLIT_ROWS && ai.firsts.len().max(bi.firsts.len()) < SPLIT_KEYS {
+        let tasks = rows.div_ceil(BLOCK).max(fit + 1);
+        report_room.ended = tasks.min(threads).saturating_sub(1);
+    }
     // The rows of a repeated key are told apart later, beside the pairs.
     let rows = match &repeats {
         Some(_) => a_rows.min(b_rows),
@@ -4556,6 +4572,7 @@ mod tests {
             most_keys: Default::default(),
             repeated: 0,
             fixed: 0,
+            ended: 0,
             asked: Some(1),
             what: "the report's rows",
         }

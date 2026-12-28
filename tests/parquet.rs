@@ -1775,7 +1775,7 @@ fn holds_at_the_budget_named(dir: &Path, more: &[&str]) {
         let said = String::from_utf8_lossy(&ran.stderr).into_owned();
         (ran.status.code(), said)
     };
-    for threads in ["1", "4", "16"] {
+    for threads in ["1", "4", "8", "16"] {
         // The least budget named each time, until it answers there.
         let (mut memory, mut tries) = (1, 0);
         loop {
