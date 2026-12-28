@@ -57,6 +57,9 @@ All notable changes to this project are documented here. The format follows
   so does an export of them: each value was made a string of its own before it was
   written.
 - `turbo` takes less time on Parquet files of thousands of columns.
+- In a container with a memory limit, or under `ulimit -d`, `--export-dir` gathers the
+  changed values of two Parquet files on every thread where the limit has ample room.
+  Under any limit it used one.
 - A column's name is held fewer times, and an export's header is written from the names
   where they are. Files of thousands of columns or of long names take less memory, and
   a smaller budget (`--memory`) answers for them.

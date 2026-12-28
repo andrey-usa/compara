@@ -1281,6 +1281,21 @@ fn lanes_in_room(room: u64, costs: &[u64]) -> usize {
     fit.count().max(1)
 }
 
+/// How many of an export's kept columns may be gathered at once where a heap
+/// limit leaves `room`, each column's cells at the `most` they can be.
+///
+/// All the cells are held in the end, and a lane holds its column's twice
+/// while it orders them: near the limit, whether they fit would turn on which
+/// lanes did so at once. So half the room is to hold all of it, and one column
+/// goes where it does not.
+fn gather_in_room(room: u64, most: impl Iterator<Item = u64>) -> usize {
+    let (all, one) = most.fold((0u64, 1u64), |(all, one), c| {
+        (all.saturating_add(c), one.max(c))
+    });
+    let more = (room / 2).saturating_sub(kept_cells(all, 0)) / one.saturating_mul(2);
+    usize::try_from(more).unwrap_or(usize::MAX).max(1)
+}
+
 // ---------------------------------------------------------------------------
 // Keys
 // ---------------------------------------------------------------------------
@@ -3998,11 +4013,12 @@ pub(crate) fn compare_staged(
                 let text = c.longest.saturating_mul(2 * pairs).min(c.written);
                 text.saturating_add(16 * pairs)
             };
-            // Under a heap limit the kept columns go one at a time: each lane
-            // holds cells twice while it orders them, and whether they fit
-            // would turn on which lanes did at once.
+            // Under a heap limit, as many of the kept columns at once as it has
+            // ample room for.
             let lanes = match memory::headroom() {
-                Some(_) if report_room.keeps() => 1,
+                Some(room) if report_room.keeps() => {
+                    lanes.min(gather_in_room(room, cols.iter().map(most)))
+                }
                 _ => lanes,
             };
             let lanes = report_room.gather_lanes(lanes, cols.iter().map(most), let_go);
@@ -4548,6 +4564,28 @@ mod tests {
         assert!(kept.keeps());
         assert_eq!(kept.gather_lanes(4, [16 << 20; 4].into_iter(), let_go), 1);
         assert!(!kept.keeps() && gone.get() == 2);
+    }
+
+    /// Under a heap limit too: one lane near it, and all of them where there
+    /// is ample room, which a container's limit mostly leaves.
+    #[test]
+    fn an_export_s_cells_are_gathered_on_the_lanes_a_heap_limit_has_room_for() {
+        // Four columns of 4 MB of cells: 20 MB kept, and 8 MB for a lane, in
+        // half the room.
+        for (room, held) in [
+            (0u64, 1),
+            (40, 1),
+            (71, 1),
+            (72, 2),
+            (88, 3),
+            (104, 4),
+            (14 << 10, 893),
+        ] {
+            let lanes = gather_in_room(room << 20, [4 << 20; 4].into_iter());
+            assert_eq!(lanes, held, "{room} MB");
+        }
+        assert_eq!(gather_in_room(u64::MAX, [u64::MAX; 2].into_iter()), 1);
+        assert_eq!(gather_in_room(0, std::iter::empty()), 1);
     }
 
     /// The cells of an export's changed rows are gathered from columns read
