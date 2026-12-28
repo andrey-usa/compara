@@ -1577,6 +1577,9 @@ struct RowIndex {
     /// key's position ([`repeats::word`]): compared with the key's other rows
     /// as a group ([`Repeats`]), which takes them out of here.
     later: Vec<u64>,
+    /// The most bytes its lists had room for at once, where rows repeat a key:
+    /// 0 where none does ([`RowIndex::fit_keys`]).
+    most: u64,
     /// Whether the fused join's sweep joined the rows as it found them.
     swept: bool,
     /// Each repeated key's values, decoded when the insertion found the
@@ -1593,28 +1596,36 @@ impl RowIndex {
     /// The bytes this index holds, from its lists' capacities: a count, the
     /// same wherever the same file is indexed on the same threads.
     fn held(&self) -> u64 {
-        let offsets = match &self.row_at {
-            Offsets::Narrow(v) => v.capacity() * 4,
-            Offsets::Mid(v) => v.capacity(),
-            Offsets::Wide(v) => v.capacity() * 8,
-        };
         // A row that repeats a key takes a word in `later` and leaves its
         // places in the two lists of keys, as much together, untouched: the
         // larger of what they have and what the three of them use.
         let keys = (self.first_row.capacity() + self.occurrences.capacity()) * 4;
         let used = (self.first_row.len() + self.occurrences.len()) * 4 + self.later.capacity() * 8;
-        let lists = offsets
+        (self.of_rows() + keys.max(used)) as u64
+    }
+
+    /// The bytes of its lists of rows, and of its table.
+    fn of_rows(&self) -> usize {
+        let offsets = match &self.row_at {
+            Offsets::Narrow(v) => v.capacity() * 4,
+            Offsets::Mid(v) => v.capacity(),
+            Offsets::Wide(v) => v.capacity() * 8,
+        };
+        offsets
             + self.row_hash.capacity() * 4
             + self.row_check.capacity()
             + self.table.capacity() * 4
-            + keys.max(used);
-        lists as u64
     }
 
     /// Gives back the room of the lists of keys, a place a row, that the rows
     /// that repeat a key left unused: the groups' own lists are made next.
+    /// `later` was made beside all of it, which is the most the index holds.
     fn fit_keys(&mut self) {
         if !self.later.is_empty() {
+            let keys = (self.first_row.capacity() + self.occurrences.capacity()) * 4;
+            // The parallel insertion has left what its lists of them took.
+            let later = self.most.max((self.later.capacity() * 8) as u64);
+            self.most = (self.of_rows() + keys) as u64 + later;
             crate::rowstore::fit(&mut self.first_row);
             crate::rowstore::fit(&mut self.occurrences);
         }
@@ -1787,6 +1798,7 @@ impl RowIndex {
             dup_keys: 0,
             dup_rows: 0,
             later: Vec::new(),
+            most: 0,
             swept: sink.is_some(),
             dups: DupKeys::new(key_size),
             keep_dup_keys: opt.row_lists,
@@ -2107,6 +2119,7 @@ impl RowIndex {
             dup_keys: 0,
             dup_rows: 0,
             later: Vec::new(),
+            most: 0,
             swept,
             dups: DupKeys::new(key_size),
             keep_dup_keys,
@@ -2382,7 +2395,12 @@ impl RowIndex {
             }
         }
 
-        let mut later: Vec<u64> = Vec::new();
+        // Made once, beside the regions' own, which doubled as they filled.
+        // Counted by the rows alone: how these are spread over the regions,
+        // and which region comes first, is another matter on every run.
+        let rows: usize = regions_out.iter().map(|r| r.later.len()).sum();
+        let mut later: Vec<u64> = alloc::sized(rows, groups::ROWS)?;
+        let most = 3 * rows;
         for region in regions_out {
             for (row, n) in region.counts {
                 occurrences[position(row as usize)] = n;
@@ -2394,7 +2412,6 @@ impl RowIndex {
             }
             self.dup_keys += region.dup_keys;
             self.dup_rows += region.dup_rows;
-            alloc::grow(&mut later, region.later.len(), groups::ROWS)?;
             later.extend(region.later.into_iter().map(|later| {
                 let (first, row) = repeats::parts(later);
                 repeats::word(position(first), row)
@@ -2406,6 +2423,7 @@ impl RowIndex {
         self.first_row = first_row;
         self.occurrences = occurrences;
         self.later = later;
+        self.most = (most * 8) as u64;
         self.rows = total as i64;
         Ok(true)
     }
@@ -5038,11 +5056,31 @@ struct Beside {
     /// sweep made its picks.
     making: u64,
     indexing: u64,
+    /// The most the run held while the files were indexed, all of it, where
+    /// rows repeat a key ([`Beside::indexed`]).
+    indexed: u64,
     kept: bool,
     again: bool,
 }
 
 impl Beside {
+    /// The most a run held while both files were indexed at once, `beside` with
+    /// it, where rows of either repeat a key, else 0: each file's list of those
+    /// rows was there before the places they left unused in the lists of keys
+    /// were given back ([`RowIndex::fit_keys`]).
+    fn indexed(sides: [(&Side, &RowIndex); 2], opt: &Options, beside: u64) -> u64 {
+        if sides.iter().all(|(_, index)| index.most == 0) {
+            return 0;
+        }
+        let of = |(side, index): (&Side, &RowIndex)| {
+            side.held().saturating_add(index.most.max(index.held()))
+        };
+        let [a, b] = sides.map(of);
+        let sweep = SWEEP_THREAD.saturating_mul(opt.thread_budget() as u64);
+        let held = beside.saturating_add(a).saturating_add(b);
+        room::Base::of(0, held.saturating_add(sweep.min(held / 4))).held
+    }
+
     /// What the ordinary join of two text files held at the most until its
     /// rows are joined, as [`plan_text`] counts it, of their rows as read: the
     /// lists of keys with a place for every row, and none given back.
@@ -5312,13 +5350,16 @@ fn join_tail(
     // A join the same lists are made again after counts them twice.
     let times = if beside.again { 2 } else { 1 };
     let held = beside.held.saturating_add(own * times);
+    let base = report_base([(a, ai), (b, bi)], opt, exporting, held);
+    let indexed = beside.indexed.saturating_sub(base.held);
     let room = ReportRoom::of(
         opt,
-        report_base([(a, ai), (b, bi)], opt, exporting, held).joined(
+        base.joined(
             joined
                 .saturating_sub(picks as u64)
                 .saturating_add(beside.indexing)
-                .max(beside.making),
+                .max(beside.making)
+                .max(indexed),
         ),
         if beside.kept { 16 / KEPT_SHARE } else { 0 },
         Lists::InParts(times),
@@ -6797,6 +6838,8 @@ fn compare_fused(
         indexing: dups.indexing,
         kept: fused.kept.is_some(),
         again: false,
+        // What was given back counts beside the lists there ([`report_base`]).
+        indexed: 0,
     };
     let joined = if exporting {
         // Only forced (`fused_active`): the ordinary join supplies the export,
@@ -8683,6 +8726,8 @@ pub(crate) fn compare_staged(
     // tallies the summary prints come off the index, not from here, and this
     // walks every duplicated key to decode one row for each of them.
     let keys = [&mut ai, &mut bi].map(|index| std::mem::take(&mut index.dups));
+    let packed: u64 = keys.iter().map(|keys| keys.count.held()).sum();
+    let indexed = Beside::indexed([(&a, &ai), (&b, &bi)], opt, names.saturating_add(packed));
     let dups = duplicate_sections([(&a, &ai), (&b, &bi)], keys, opt, names, 0)?;
     phases.mark("duplicate sections");
     // `occurrences` is read only by the duplicate sections above: the join
@@ -8706,6 +8751,7 @@ pub(crate) fn compare_staged(
         Beside {
             held: names.saturating_add(dups.held),
             making: dups.making,
+            indexed,
             ..Beside::default()
         },
         repeats,

@@ -685,14 +685,22 @@ impl ReportRoom {
             (true, false, true) => "the report's and the repeated keys' rows",
             (false, false, _) => "the repeated keys' rows",
         };
-        Err(Error::input(format!(
-            "{what} need {} here beside the {} the run needs without them, more than the {} \
-             budget",
-            human(need.saturating_sub(self.without(self.budget))),
-            human(self.without(self.budget)),
-            human(self.budget),
-        ))
-        .with_hint(hint))
+        let without = self.without(self.budget);
+        let budget = human(self.budget);
+        let said = match need.saturating_sub(without) {
+            // What was held before there were any is over the budget alone.
+            0 => format!(
+                "comparing these files needs {} here before {what}, more than the {budget} budget",
+                human(without)
+            ),
+            more => format!(
+                "{what} need {} here beside the {} the run needs without them, more than the \
+                 {budget} budget",
+                human(more),
+                human(without)
+            ),
+        };
+        Err(Error::input(said).with_hint(hint))
     }
 }
 

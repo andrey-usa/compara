@@ -240,6 +240,11 @@ fn a_report_of_repeated_keys_holds_the_budget_it_answers_under() {
 /// and the next names a budget that holds them all, with a report too; where a
 /// few rows repeat a key, the first budget named answers. `sortmerge` holds no
 /// more than its budget where it refuses it, too.
+///
+/// With a report, what the files' lists of repeated rows had taken while they
+/// were indexed was in no count: every key on fifty rows was answered at up to
+/// 14.6 MB under a budget of 14, in half of the runs, as the two files' lists
+/// were or were not there at once.
 #[test]
 fn a_key_on_very_many_rows_holds_the_budget_it_answers_under() {
     let scratch = Scratch::new("group");
@@ -275,7 +280,8 @@ fn a_key_on_very_many_rows_holds_the_budget_it_answers_under() {
         ("one", "sortmerge", "4", None, &near, 2, 41),
         ("fifties", "auto", "1", None, &[], 2, 16),
         ("fifties", "auto", "4", None, &[], 2, 18),
-        ("fifties", "auto", "1", None, &["-o", &report], 1, 24),
+        ("fifties", "auto", "1", None, &["-o", &report], 2, 16),
+        ("fifties", "auto", "4", None, &["-o", &report], 2, 18),
         ("few", "auto", "1", None, &[], 1, 13),
         ("few", "auto", "4", None, &[], 1, 14),
         ("few", "sortmerge", "4", None, &[], 1, 14),
