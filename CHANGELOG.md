@@ -87,6 +87,9 @@ All notable changes to this project are documented here. The format follows
   holds every row, and a smaller one that holds them where at most 1 row in 100
   differs. It named one, and the run could be refused again at it once the rows were
   read.
+- The rows that a report or an export of `turbo` lists count near what they take in
+  `--memory`. They counted 1.75 times their size however long they were, so budgets
+  were refused that would have held the run, and those named were larger than needed.
 
 ### Fixed
 

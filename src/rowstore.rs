@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use crate::columns::{as_number, differs_text};
 use crate::contract::{Cell, ColumnStat, Counts, Section, Val};
-use crate::engine::room::{self, HELD_ROWS_16, ReportRoom};
+use crate::engine::room::{self, HELD_ROWS_16, Lists, ReportRoom};
 use crate::engine::sortmerge::{ADDED, CHANGED, Capped, PackedReport, REMOVED};
 use crate::error::{Error, Result};
 use crate::groups::{self, Rows};
@@ -1310,7 +1310,7 @@ impl Join<'_> {
             opt,
             stores_base([a, b], lists as u64, opt),
             0,
-            HELD_ROWS_16,
+            Lists::Doubling(HELD_ROWS_16),
             [false; 3],
         );
         let room = room.as_ref();

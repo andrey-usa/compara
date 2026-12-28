@@ -15,9 +15,8 @@ use crate::options::Options;
 /// Each row a list holds is counted at the bytes the list keeps of it
 /// ([`row_bytes`]), whatever the allocator makes of them. The run needs a
 /// [`Base`] besides the lists, which its engine counts from what it holds;
-/// a counted byte takes `rows_16` sixteenths of a byte, the most measured
-/// for that engine (the lists, the room they doubled into, and the copies
-/// made of them); a report adds [`REPORT_WRITER`]. The lists are made in
+/// what the lists take is counted as that engine fills them ([`Lists`]); a
+/// report adds [`REPORT_WRITER`]. The lists are made in
 /// the room the allocator kept of the reading ([`Base::retained`]) before
 /// they need more. Once that passes the budget the lists hold no more rows
 /// but go on counting them, so the run stays within the budget, and the
@@ -46,15 +45,13 @@ pub(crate) struct ReportRoom {
     /// The share of the budget the engine sizes its own buffers by, in
     /// sixteenths: counted beside `base`.
     keep_16: u64,
-    rows_16: u64,
+    lists: Lists,
     /// The rows a report shows per section (`--max-rows`); `None` without
     /// a report.
     shown: Option<u64>,
     /// Whether each list, changed, added and removed, holds an export's
     /// every row, which `--max-rows` does not shorten.
     every: [bool; 3],
-    /// Every list's counted bytes.
-    total: AtomicU64,
     /// Bytes counted at their own size: an export's changed keys.
     fixed: AtomicU64,
     /// Per list, its counted bytes, rows, and the most bytes one row took.
@@ -63,20 +60,36 @@ pub(crate) struct ReportRoom {
     most: [AtomicU64; 3],
 }
 
-/// What a byte the report's lists hold counts in a budget, in sixteenths,
-/// for the engine that fills them: the lists, the room a list doubled into,
-/// and, for `turbo`, whose lists do not double
-/// ([`crate::engine::sortmerge::Filling`]), the 1.4 times they take at the
-/// most as they are filled or, filled, the order they are read in, eight bytes
-/// a row beside the 12 the shortest holds. Measured past the run's [`Base`],
-/// its threads and [`REPORT_WRITER`]. Under `turbo`, with 65,000 to 530,000
-/// rows a list in no order: up to 1.28 times in two lists of one short number
-/// a row, 1.21 of that and a cell of three bytes, 1.03 with rows of 250 bytes
-/// and more, and 1.00 with every row in one list.
-/// On its 50,000-, 200,000- and 1M-row pairs, mostly the same and every cell
-/// changed, 1.50 under `native` and 1.41 under `sortmerge`.
-pub(crate) const TURBO_ROWS_16: u64 = 28;
+/// How the engine holds the rows its lists count, past the run's [`Base`],
+/// its threads and [`REPORT_WRITER`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Lists {
+    /// Each in one list that doubles as it fills: a counted byte takes so many
+    /// sixteenths, the most measured for the engine: the list, the room it
+    /// doubled into, and the copies made of it.
+    Doubling(u64),
+    /// Each in parts one after another ([`crate::engine::sortmerge::Filling`]),
+    /// made so many times. As they are filled they take [`FILLING_16`]; filled,
+    /// a 32nd more than they hold at the most, and the order they are read in,
+    /// [`ORDER_ROW`] a row.
+    InParts(u64),
+}
+
+/// What a counted byte takes in sixteenths, on the 50,000-, 200,000- and
+/// 1M-row pairs, mostly the same and every cell changed: 1.50 times under
+/// `native` and 1.41 under `sortmerge`.
 pub(crate) const HELD_ROWS_16: u64 = 28;
+
+/// What a counted byte takes in sixteenths while lists are filled in parts
+/// ([`Lists::InParts`]). A part is an eighth of those before it and a
+/// sixteenth more; at the worst the rows turn from long texts to bare cells
+/// once it is sized, and one of its buffers doubles: 1.21 times what is held,
+/// 1.24 with the 32nd that a full part may leave unused.
+const FILLING_16: u64 = 20;
+
+/// The bytes of a row's place in the order a list is read in
+/// ([`crate::engine::key_order::KeyOrder`]).
+const ORDER_ROW: u64 = 8;
 
 /// The fewest rows of a list that `turbo` decodes on a thread more.
 pub(crate) const PART_ROWS: u64 = 1 << 12;
@@ -263,7 +276,7 @@ pub(crate) fn budgets_hint(least: u64, smaller: Option<(u64, String)>, flag: boo
 impl ReportRoom {
     /// The room for a run whose engine needs `base` besides its lists, its
     /// threads and `keep_16` sixteenths of the budget for buffers it sizes
-    /// by it, a counted byte of the lists taking `rows_16` sixteenths,
+    /// by it, and holds its lists as `lists` says,
     /// `every` saying which of them (changed, added, removed) hold an
     /// export's every row; `None` without a stated budget or with no list
     /// held.
@@ -271,7 +284,7 @@ impl ReportRoom {
         opt: &Options,
         base: Base,
         keep_16: u64,
-        rows_16: u64,
+        lists: Lists,
         every: [bool; 3],
     ) -> Option<Arc<ReportRoom>> {
         let budget = crate::memory::stated(opt.memory)?;
@@ -288,10 +301,9 @@ impl ReportRoom {
             plan: base.plan,
             threads: opt.thread_budget() as u64,
             keep_16: keep_16.min(8),
-            rows_16,
+            lists,
             shown: opt.row_lists.then_some(opt.max_rows as u64),
             every,
-            total: AtomicU64::new(0),
             fixed: AtomicU64::new(0),
             bytes: Default::default(),
             rows: Default::default(),
@@ -315,11 +327,27 @@ impl ReportRoom {
             .saturating_add(budget / 16 * self.keep_16)
     }
 
-    /// What the run needs under `budget` with lists of `lists` counted bytes
-    /// and `fixed` more, besides the share of the budget its engine keeps.
-    fn rest(&self, budget: u64, lists: u64, fixed: u64) -> u64 {
-        let counted =
-            u64::try_from(u128::from(lists) * u128::from(self.rows_16) / 16).unwrap_or(u64::MAX);
+    /// What lists of `bytes` counted bytes and `rows` rows take, the most of as
+    /// they are filled and as they are read.
+    fn taken(&self, bytes: u64, rows: u64) -> u64 {
+        let times = |n: u64, sixteenths: u64| {
+            let all = u128::from(n) * u128::from(sixteenths) / 16;
+            u64::try_from(all).unwrap_or(u64::MAX)
+        };
+        match self.lists {
+            Lists::Doubling(sixteenths) => times(bytes, sixteenths)
+                .saturating_add(self.doubled(32u64.saturating_sub(sixteenths))),
+            Lists::InParts(made) => times(bytes, FILLING_16)
+                .saturating_add(self.doubled(32 - FILLING_16))
+                .max((bytes + bytes / 32).saturating_add(rows.saturating_mul(ORDER_ROW)))
+                .saturating_mul(made),
+        }
+    }
+
+    /// What the run needs under `budget` with lists of `lists`, counted bytes
+    /// and rows, and `fixed` more, besides the share of the budget its engine
+    /// keeps.
+    fn rest(&self, budget: u64, lists: [u64; 2], fixed: u64) -> u64 {
         let writer = if self.shown.is_some() {
             REPORT_WRITER
         } else {
@@ -329,8 +357,7 @@ impl ReportRoom {
         // beside the room the allocator kept, not in it: within 1% of the
         // peak of a Parquet export when they were counted in it.
         let lists = writer
-            .saturating_add(counted)
-            .saturating_add(self.doubled())
+            .saturating_add(self.taken(lists[0], lists[1]))
             .saturating_add(self.decoded());
         self.fixed_at(budget)
             .saturating_add(lists.max(self.retained).max(self.join))
@@ -338,11 +365,10 @@ impl ReportRoom {
     }
 
     /// What lists of a few long rows take past the sixteenths a counted byte
-    /// is given ([`ReportRoom::rows_16`]): a list doubles as it fills, so a
+    /// is given, `short` of twice its own: a list doubles as it fills, so a
     /// short row after a long one takes the long one's room again, and a list
     /// that is mostly [`LONG_ROWS`] rows or fewer may hold twice its bytes.
-    fn doubled(&self) -> u64 {
-        let short = 32u64.saturating_sub(self.rows_16);
+    fn doubled(&self, short: u64) -> u64 {
         let load = |n: &AtomicU64| n.load(AtomicOrdering::Relaxed);
         self.bytes
             .iter()
@@ -367,25 +393,25 @@ impl ReportRoom {
         lists.max().unwrap_or(0)
     }
 
-    /// What the run needs under `budget` with lists of `lists` counted bytes
-    /// and `fixed` more.
-    fn need_under(&self, budget: u64, lists: u64, fixed: u64) -> u64 {
+    /// What the run needs under `budget` with lists of `lists`, counted bytes
+    /// and rows, and `fixed` more.
+    fn need_under(&self, budget: u64, lists: [u64; 2], fixed: u64) -> u64 {
         self.rest(budget, lists, fixed)
             .saturating_add(budget / 16 * self.keep_16)
     }
 
     /// [`ReportRoom::need_under`] the run's budget.
-    fn need(&self, lists: u64, fixed: u64) -> u64 {
+    fn need(&self, lists: [u64; 2], fixed: u64) -> u64 {
         self.need_under(self.budget, lists, fixed)
     }
 
-    /// The least budget, in megabytes, that holds lists of `lists` counted
-    /// bytes and `fixed` more. Weighed first as under one arena shared by
+    /// The least budget, in megabytes, that holds lists of `lists`, counted
+    /// bytes and rows, and `fixed` more. Weighed first as under one arena shared by
     /// every thread; a budget that large may give each thread its own, which
     /// counts more a thread, and is then weighed as that. So is one at or
     /// under the budget refused: that budget gave each thread its own, where
     /// a smaller one, which would answer, gives them one to share.
-    pub(crate) fn least(&self, lists: u64, fixed: u64) -> u64 {
+    pub(crate) fn least(&self, lists: [u64; 2], fixed: u64) -> u64 {
         let at = |budget: u64| {
             let named =
                 u128::from(self.rest(budget, lists, fixed)) * 16 / u128::from(16 - self.keep_16);
@@ -424,10 +450,9 @@ impl ReportRoom {
             plan: base.plan,
             threads,
             keep_16: keep_16.min(8),
-            rows_16: 0,
+            lists: Lists::Doubling(0),
             shown: opt.row_lists.then_some(opt.max_rows as u64),
             every: [false; 3],
-            total: AtomicU64::new(0),
             fixed: AtomicU64::new(0),
             bytes: Default::default(),
             rows: Default::default(),
@@ -438,7 +463,7 @@ impl ReportRoom {
     /// What [`ReportRoom::floor`] weighs a run to need under the stated
     /// budget, 0 without one.
     pub(crate) fn floor_need(opt: &Options, base: Base, threads: u64, keep_16: u64) -> u64 {
-        ReportRoom::before(opt, base, threads, keep_16).map_or(0, |room| room.need(0, 0))
+        ReportRoom::before(opt, base, threads, keep_16).map_or(0, |room| room.need([0; 2], 0))
     }
 
     /// Refuses, before its inputs are read, a run whose `base` alone needs
@@ -467,7 +492,7 @@ impl ReportRoom {
         let Some(room) = ReportRoom::before(opt, base, threads, keep_16) else {
             return Ok(0);
         };
-        let need = room.need(0, 0);
+        let need = room.need([0; 2], 0);
         if std::env::var_os("COMPARA_PHASES").is_some() {
             crate::tell!(
                 "budget floor: held {} retained {} plan {} need {need} budget {}",
@@ -481,7 +506,7 @@ impl ReportRoom {
             return Ok(need);
         }
         let budget = room.budget;
-        let floor = room.least(0, 0);
+        let floor = room.least([0; 2], 0);
         let (least, smaller) = room.named(opt, unread, floor);
         Err(Error::input(format!(
             "comparing these files with the {engine} engine needs about {least} MB here ({what}), \
@@ -509,7 +534,7 @@ impl ReportRoom {
         let mut room = ReportRoom {
             threads,
             decoding: threads,
-            rows_16: TURBO_ROWS_16,
+            lists: Lists::InParts(1),
             ..self
         };
         let mut least = |beside: u64, lists: [List; 3]| {
@@ -517,7 +542,7 @@ impl ReportRoom {
             room.bytes = bytes.map(AtomicU64::new);
             room.rows = lists.map(|l| l.rows.into());
             room.most = lists.map(|l| l.longest.into());
-            let all = bytes.iter().fold(0u64, |sum, &n| sum.saturating_add(n));
+            let all = room.counted();
             // Held by the budget refused, these did not refuse it: `floor` did.
             if room.need(all, beside) <= room.budget {
                 floor
@@ -545,11 +570,7 @@ impl ReportRoom {
         self.bytes[slot].fetch_add(bytes, AtomicOrdering::Relaxed);
         self.rows[slot].fetch_add(1, AtomicOrdering::Relaxed);
         self.most[slot].fetch_max(bytes, AtomicOrdering::Relaxed);
-        let total = self
-            .total
-            .fetch_add(bytes, AtomicOrdering::Relaxed)
-            .saturating_add(bytes);
-        self.need(total, self.fixed.load(AtomicOrdering::Relaxed)) <= self.budget
+        !self.over()
     }
 
     /// Counts `bytes` held at their own size beside the lists.
@@ -557,17 +578,19 @@ impl ReportRoom {
         self.fixed.fetch_add(bytes, AtomicOrdering::Relaxed);
     }
 
-    /// The bytes counted for the lists so far.
-    #[cfg(test)]
-    pub(crate) fn counted(&self) -> u64 {
-        self.total.load(AtomicOrdering::Relaxed)
+    /// The bytes and the rows counted for the lists so far.
+    pub(crate) fn counted(&self) -> [u64; 2] {
+        [&self.bytes, &self.rows].map(|all| {
+            let each = all.iter().map(|n| n.load(AtomicOrdering::Relaxed));
+            each.fold(0, u64::saturating_add)
+        })
     }
 
     /// Whether what was counted so far already takes the run past the budget,
     /// so that [`ReportRoom::check`] refuses it whatever is counted next.
     pub(crate) fn over(&self) -> bool {
-        let [lists, fixed] = [&self.total, &self.fixed].map(|n| n.load(AtomicOrdering::Relaxed));
-        self.need(lists, fixed) > self.budget
+        let fixed = self.fixed.load(AtomicOrdering::Relaxed);
+        self.need(self.counted(), fixed) > self.budget
     }
 
     /// Refuses the run if what its lists counted takes it past the budget:
@@ -575,16 +598,16 @@ impl ReportRoom {
     /// figure in the refusal is a count, so it reads the same on every run.
     pub(crate) fn check(&self) -> Result<()> {
         let load = |a: &[AtomicU64; 3]| a.each_ref().map(|n| n.load(AtomicOrdering::Relaxed));
-        let (bytes, most) = (load(&self.bytes), load(&self.most));
+        let (bytes, rows, most) = (load(&self.bytes), load(&self.rows), load(&self.most));
         let fixed = self.fixed.load(AtomicOrdering::Relaxed);
-        let lists = bytes.iter().sum::<u64>();
+        let lists = self.counted();
         let need = self.need(lists, fixed);
         if std::env::var_os("COMPARA_PHASES").is_some() {
             crate::tell!(
-                "report room: without {} join {} counted {lists} fixed {fixed} rows {:?} need {need} budget {}",
+                "report room: without {} join {} counted {} fixed {fixed} rows {rows:?} need {need} budget {}",
                 self.without(self.budget),
                 self.join,
-                load(&self.rows),
+                lists[0],
                 self.budget
             );
         }
@@ -597,13 +620,16 @@ impl ReportRoom {
         // The most rows a section may show that fit: each list holds one
         // past them, each row at most the most one took.
         let fits = |shown: u64| {
-            let lists = (0..3).fold(0u64, |sum, s| {
-                let held = if self.every[s] {
-                    bytes[s]
+            let lists = (0..3).fold([0u64; 2], |sum, s| {
+                let shown = if self.every[s] {
+                    u64::MAX
                 } else {
-                    bytes[s].min(shown.saturating_add(1).saturating_mul(most[s]))
+                    shown.saturating_add(1)
                 };
-                sum.saturating_add(held)
+                [
+                    sum[0].saturating_add(bytes[s].min(shown.saturating_mul(most[s]))),
+                    sum[1].saturating_add(rows[s].min(shown)),
+                ]
             });
             self.need(lists, fixed) <= self.budget
         };
@@ -651,16 +677,27 @@ mod tests {
             row_lists: true,
             ..Options::with_key(["id"])
         };
-        let need = |rows: usize, bytes: usize| {
-            let room = ReportRoom::of(&opt, Base::default(), 0, HELD_ROWS_16, [false; 3]);
+        let need = |lists: Lists, rows: usize, bytes: usize| {
+            let room = ReportRoom::of(&opt, Base::default(), 0, lists, [false; 3]);
             let room = room.expect("a stated budget");
-            let empty = room.need(0, 0);
+            let empty = room.need([0; 2], 0);
             (0..rows).for_each(|_| assert!(room.count(0, bytes)));
-            room.need((rows * bytes) as u64, 0) - empty
+            room.need([(rows * bytes) as u64, rows as u64], 0) - empty
         };
-        assert_eq!(need(1, 32 << 20), 64 << 20);
-        assert_eq!(need(8, 4 << 20), 64 << 20);
-        assert_eq!(need(32 << 10, 1 << 10), (56 << 20) + 8 * 256);
+        let doubling = Lists::Doubling(HELD_ROWS_16);
+        assert_eq!(need(doubling, 1, 32 << 20), 64 << 20);
+        assert_eq!(need(doubling, 8, 4 << 20), 64 << 20);
+        assert_eq!(need(doubling, 32 << 10, 1 << 10), (56 << 20) + 8 * 256);
+        // In parts, many rows take a quarter more as they are filled, and the
+        // shortest the more when their order is made; made twice, twice that.
+        for (made, times) in [(1, 1), (2, 2)] {
+            let parts = Lists::InParts(made);
+            assert_eq!(need(parts, 1, 32 << 20), times * (64 << 20));
+            let many = (40 << 20) + 8 * 768;
+            assert_eq!(need(parts, 32 << 10, 1 << 10), times * many);
+            let short = ((33 * 16) << 15) + (8 << 20);
+            assert_eq!(need(parts, 1 << 20, 16), times * short);
+        }
     }
 
     /// The buffers a list's rows are decoded into count for as many threads as
@@ -678,13 +715,14 @@ mod tests {
                 decoding,
                 ..Base::default()
             };
-            let room = ReportRoom::of(&opt, base, 0, 32, [false; 3]).expect("a stated budget");
-            let empty = room.need(0, 0);
+            let room = ReportRoom::of(&opt, base, 0, Lists::Doubling(32), [false; 3])
+                .expect("a stated budget");
+            let empty = room.need([0; 2], 0);
             room.count(0, MB as usize);
             for _ in 0..rows {
                 room.count(slot, 2 * MB as usize);
             }
-            room.need(0, 0) - empty
+            room.need([0; 2], 0) - empty
         };
         assert_eq!(need(0, 1, 5), 0);
         assert_eq!(need(4, 1, 5), 2 * MB);
@@ -715,10 +753,10 @@ mod tests {
                         plan: plan * MB,
                         ..Base::of(1000, 100 * MB)
                     };
-                    let room = ReportRoom::of(&opt, base, keep_16, TURBO_ROWS_16, [false; 3])
+                    let room = ReportRoom::of(&opt, base, keep_16, Lists::InParts(1), [false; 3])
                         .expect("a stated budget");
-                    let lists = 3 * MB;
-                    room.count(0, lists as usize);
+                    let lists = [3 * MB, 1];
+                    room.count(0, lists[0] as usize);
                     if room.check().is_ok() {
                         answered = true;
                         continue;

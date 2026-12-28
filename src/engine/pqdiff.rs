@@ -2185,20 +2185,6 @@ fn encode_key(
     Ok(())
 }
 
-/// The bytes of text from which it grows by a quarter ([`text_room`]).
-const BY_A_QUARTER: usize = 16 << 10;
-
-/// Room for `extra` more bytes of cells' text. Once there is some it grows by a
-/// quarter, not to twice as much, so that what a column's cells take past their
-/// text while they are written out is no more than they count ([`KEPT_16`]).
-#[inline]
-fn text_room(out: &mut Vec<u8>, extra: usize, what: &str) -> Result<()> {
-    if out.len() < BY_A_QUARTER || out.capacity() - out.len() >= extra {
-        return alloc::room(out, extra, what);
-    }
-    alloc::grow(out, extra.max(out.len() / 4), what)
-}
-
 /// Appends a cell as the text its [`value_of`] reads as, without the string,
 /// and says whether it is present.
 fn render(c: Look<'_>, opt: &Options, out: &mut Vec<u8>, what: &str) -> Result<bool> {
@@ -2209,27 +2195,27 @@ fn render(c: Look<'_>, opt: &Options, out: &mut Vec<u8>, what: &str) -> Result<b
         let Some(v) = value_of(c, opt) else {
             return Ok(false);
         };
-        text_room(out, v.len(), what)?;
+        alloc::text_room(out, v.len(), what)?;
         out.extend_from_slice(v.as_bytes());
         return Ok(true);
     }
     match c.kind {
         Some(kind) => {
-            text_room(out, kind.written_most(), what)?;
+            alloc::text_room(out, kind.written_most(), what)?;
             kind.write(c.bytes, out);
         }
         // As `text_of` reads it: the bytes, unless they are not UTF-8. A string
         // of its own for those had several threads wait for each other.
         None => match std::str::from_utf8(c.bytes) {
             Ok(text) => {
-                text_room(out, text.len(), what)?;
+                alloc::text_room(out, text.len(), what)?;
                 out.extend_from_slice(text.as_bytes());
             }
             Err(_) => {
                 for part in c.bytes.utf8_chunks() {
                     let (valid, wrong) = (part.valid(), part.invalid());
                     let instead = if wrong.is_empty() { "" } else { "\u{FFFD}" };
-                    text_room(out, valid.len() + instead.len(), what)?;
+                    alloc::text_room(out, valid.len() + instead.len(), what)?;
                     out.extend_from_slice(valid.as_bytes());
                     out.extend_from_slice(instead.as_bytes());
                 }
@@ -4388,7 +4374,10 @@ mod tests {
                 past = past.max((cells.text.capacity() as u64).saturating_sub(counted));
             }
             // A few of them, or a few KB, are not in it.
-            assert!(past <= (BY_A_QUARTER + long) as u64, "{long}: {past}");
+            assert!(
+                past <= (alloc::BY_A_QUARTER + long) as u64,
+                "{long}: {past}"
+            );
         }
     }
 

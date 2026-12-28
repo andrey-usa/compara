@@ -72,7 +72,7 @@ use crate::columns::{Resolved, Typed, resolve};
 use crate::contract::{Cell, Counts, EngineResult, Section, Uneven, Val};
 use crate::engine::Stage;
 use crate::engine::key_order::KeyOrder;
-use crate::engine::room::{self, ReportRoom, TURBO_ROWS_16};
+use crate::engine::room::{self, Lists, ReportRoom};
 use crate::engine::sortmerge::{
     ADDED, Capped as ReportList, Filling, PackedReport, REMOVED, RowList,
 };
@@ -5284,7 +5284,7 @@ fn join_tail(
                 .max(beside.making),
         ),
         if beside.kept { 16 / KEPT_SHARE } else { 0 },
-        TURBO_ROWS_16 * times,
+        Lists::InParts(times),
         [false, exporting, exporting],
     );
     let room = room.as_ref();
@@ -5606,16 +5606,15 @@ fn pair_text(sides: &ExportSides, p: &Pick, key_size: usize, nc: usize) -> usize
 /// What the changed-row export holds of `rows` rows' keys of `cells` cells
 /// each, `bytes` of key text between them, while it orders them and writes
 /// the file ([`export_changed`]): eight bytes a cell (where each ends) and
-/// eight a row (the order's words), with the text. Counted at sixteen a cell
-/// and four a row, which covers that at any number of key columns and is the
-/// count the budget's refusals were measured against. Weighed before the
+/// eight a row (the order's words), with the text and the quarter it grows by
+/// ([`alloc::text_room`]). Weighed before the
 /// files are read too, for as many rows as the smaller file has
 /// ([`plan_text`]).
 fn changed_keys_held(rows: u64, cells: u64, bytes: u64) -> u64 {
-    rows.saturating_mul(cells)
-        .saturating_mul(16)
+    rows.saturating_mul(cells.saturating_add(1))
+        .saturating_mul(8)
         .saturating_add(bytes)
-        .saturating_add(rows.saturating_mul(4))
+        .saturating_add(bytes / 4)
 }
 
 /// Writes `changed.csv` from the picks without holding the rows.
@@ -5669,7 +5668,7 @@ fn export_changed(
                 match v {
                     None => ends.push(bytes.len() as u64 | ABSENT_KEY),
                     Some(s) => {
-                        alloc::room(&mut bytes, s.len(), "the changed keys")?;
+                        alloc::text_room(&mut bytes, s.len(), "the changed keys")?;
                         bytes.extend_from_slice(s.as_bytes());
                         ends.push(bytes.len() as u64);
                     }
