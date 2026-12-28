@@ -5,6 +5,7 @@
                  [--json A B [--json-spaced A B]]
                  [--parquet A B] [--parquet-plain A B]
                  [--repeated A B]... [--normalised-args ARGS]
+                 [--wide FEW_A FEW_B MANY_A MANY_B]...
                  [--report A B]... [--export A B]... [--export-memory SIZE]
                  [--output-args ARGS]
                  [--parts DIR_A DIR_B]... [--parts-args ARGS]
@@ -60,6 +61,16 @@ CSV and NDJSON rows, read by other code, need not show it at all.
 from compara-gen-data's --repeat-keys), counted by auto; give it once per
 format. The rows of such a key are compared as a group, in code that the few
 repeated keys of the other pairs hardly reach.
+
+--wide gives two pairs of few rows, the second with four times the columns of
+the first (compara-gen-data's --columns); give it once per format. A Parquet
+one is counted by turbo and by auto, an NDJSON one by turbo, all at one
+thread, as the rows are for what a column costs. Each is held to its growth
+bound, and large / small to --max-ratio as above. The other pairs have 20
+columns, in which a search through every name for each name is lost: 0.10.0
+made one, and takes 8 to 14 times the instructions for four times the columns.
+Write the pairs with --unique-keys: a repeated key has every column read once
+more, which in few rows is most of the count, and --repeated is there for it.
 
 With --normalised-args, the --large pair is counted by sortmerge and by turbo,
 the --json pair by turbo and the --parquet pair by auto, each with these
@@ -193,6 +204,15 @@ SPREAD = {
     # 22 counts of one tree (2026-12-27), 10 of them ten at once on 4 cores.
     "repeated CSV": 0.0004,
     "repeated Parquet": 0.0004,
+    # 72 counts of two trees (2026-12-28), 48 of them ten at once on 4 cores.
+    # turbo reads the two files side by side, at one thread too, and which of
+    # their lists grow where they lie turns on the order.
+    "wide Parquet turbo small": 0.0013,
+    "wide Parquet turbo large": 0.0001,
+    "wide Parquet auto small": 0.0001,
+    "wide Parquet auto large": 0.0001,
+    "wide NDJSON turbo small": 0.0050,
+    "wide NDJSON turbo large": 0.0057,
 }
 # A release's worth of small costs, as the base of a push to next is the
 # latest release: at 0.10.0 the report rows stood 0.95% over 0.9.1, while a
@@ -203,9 +223,11 @@ ROOM = 0.015
 # count. The counts of one binary range over 0.007% of it at most (6 of each,
 # 2026-12-26, compara 0.11.1 on 4 cores); those of the tables of small files,
 # most of whose work is done once a file, over 0.12% and 0.29% (30 of each, 12
-# of them at a load of 12).
+# of them at a load of 12), and those of NDJSON of many columns, whose lists
+# are made once a column, over 0.26%.
 ARENA_BOUND = 0.001
-ARENA_BOUNDS = {"parts gzip CSV": 0.003, "parts Parquet": 0.005}
+ARENA_BOUNDS = {"parts gzip CSV": 0.003, "parts Parquet": 0.005,
+                "wide NDJSON turbo small": 0.004, "wide NDJSON turbo large": 0.004}
 
 
 def arena(row):
@@ -377,6 +399,8 @@ def main():
                     help="the --parquet rows written with plain pages")
     ap.add_argument("--repeated", nargs=2, action="append", default=[], metavar=("A", "B"),
                     help="a pair with many repeated keys, counted by auto; once per format")
+    ap.add_argument("--wide", nargs=4, action="append", default=[], metavar=("FEW_A", "FEW_B", "MANY_A", "MANY_B"),
+                    help="two pairs of many columns, the second of four times as many; once per format")
     ap.add_argument("--normalised-args", metavar="ARGS",
                     help="options that normalise a value, as one string: count the pairs above under them too")
     ap.add_argument("--report", nargs=2, action="append", default=[], metavar=("A", "B"),
@@ -459,6 +483,14 @@ def main():
     for files in a.repeated:
         fmt = format_of(files[0])
         repeated.append(([fmt], ask(f"repeated {fmt}", files, [*a.compare_args, "--engine", "auto"])))
+    wide = []
+    for files in a.wide:
+        fmt = format_of(files[0])
+        for eng in ("turbo", "auto") if fmt == "Parquet" else ("turbo",):
+            name = f"wide {fmt} {eng}"
+            for size, pair in (("small", files[:2]), ("large", files[2:])):
+                ask(f"{name} {size}", pair, [*a.compare_args, "--engine", eng, "--threads", "1"])
+            wide.append(([fmt, eng], name))
     out_args = shlex.split(a.output_args) if a.output_args is not None else a.compare_args
     cases = [(out, files, eng, []) for out, pairs in (("report", a.report), ("export", a.export))
              for files in pairs for eng in ("turbo", "auto")]
@@ -480,17 +512,22 @@ def main():
     counts = {row: [n for n, _ in both] for row, both in counted.items()}
     arenas = {row: [n for _, n in both] for row, both in counted.items()}
 
-    rows, bad = [], growth.bad
-    for eng in engines:
-        small, large = counts[f"{eng} small"], counts[f"{eng} large"]
+    bad = growth.bad
+
+    def scaled(first, name, what):
+        """A table's line of a small and a large pair, the ratio between them held to its bound."""
+        small, large = counts[f"{name} small"], counts[f"{name} large"]
         ratio = large[0] / small[0]
-        line = [eng, f"{small[0]:,}", f"{large[0]:,}", f"{ratio:.2f}x"]
+        line = [*first, f"{small[0]:,}", f"{large[0]:,}", f"{ratio:.2f}x"]
         if ratio > a.max_ratio:
-            bad.append(f"{eng}: four times the rows cost {ratio:.2f}x the instructions (bound {a.max_ratio}x)")
+            bad.append(f"{name}: four times the {what} cost {ratio:.2f}x the instructions (bound {a.max_ratio}x)")
         if a.base:
-            held = [growth.cells(f"{eng} small", *small, counter), growth.cells(f"{eng} large", *large, counter)]
+            held = [growth.cells(f"{name} small", *small, counter), growth.cells(f"{name} large", *large, counter)]
             line += [f"{small[1]:,}", f"{large[1]:,}", held[0][0], held[1][0], held[0][1], held[1][1]]
-        rows.append(line)
+        return line
+
+    rows = [scaled([eng], eng, "rows") for eng in engines]
+    wide_rows = [scaled(first, name, "columns") for first, name in wide]
 
     json_rows = []
     for p, _ in spacings:
@@ -513,9 +550,9 @@ def main():
     parquet_rows, output_rows, parts_rows = lines(parquet), lines(outputs), lines(parts)
     normalised_rows, repeated_rows = lines(normalised), lines(repeated)
 
-    cols = ["engine", "small", "large", "ratio"]
+    sizes = ["small", "large", "ratio"]
     if a.base:
-        cols += ["base small", "base large", "change small", "change large", "bound small", "bound large"]
+        sizes += ["base small", "base large", "change small", "change large", "bound small", "bound large"]
     built = {"head": rustc_of(a.head) or "unknown"}
     if a.base:
         built["base"] = rustc_of(a.base) or "unknown"
@@ -524,11 +561,13 @@ def main():
         print("NOTE: the head and the base were built by different compilers; "
               "the change columns measure the compiler as well as the code.\n")
     print(f"Instructions of `compare` ({counter}):\n")
-    print("| " + " | ".join(cols) + " |")
-    print("|" + "---|" * len(cols))
-    for r in rows:
-        print("| " + " | ".join(r) + " |")
-    print()
+    for cols, table in ((["engine"], rows), (["Four times the columns", "engine"], wide_rows)):
+        if table:
+            print("| " + " | ".join(cols + sizes) + " |")
+            print("|" + "---|" * len(cols + sizes))
+            for r in table:
+                print("| " + " | ".join(r) + " |")
+            print()
     if json_rows:
         cols = ["NDJSON, turbo", "head", "/ compact"]
         if a.base:

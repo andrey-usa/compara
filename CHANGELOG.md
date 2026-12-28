@@ -39,6 +39,7 @@ All notable changes to this project are documented here. The format follows
 
 - `compara-gen-data --repeat-keys` writes a pair in which one key in ten has two
   rows in each file.
+- `compara-gen-data --columns N` writes a pair of 20 or more columns.
 
 ### Changed
 
