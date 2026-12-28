@@ -90,6 +90,10 @@ All notable changes to this project are documented here. The format follows
 - The rows that a report or an export of `turbo` lists count near what they take in
   `--memory`. They counted 1.75 times their size however long they were, so budgets
   were refused that would have held the run, and those named were larger than needed.
+- A Parquet file's whole numbers, decimals, dates and times count in the budget that
+  `turbo` names, and `auto` for a Parquet file against a CSV or JSON one, at the
+  length the least and the greatest that the footer tells have. They counted at the
+  longest their type allows.
 
 ### Fixed
 

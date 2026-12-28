@@ -1041,7 +1041,7 @@ fn raw_parquet(path: &Path, columns: [(Stored, &[&str]); 2], codec: i32) {
     m.list(4, 12, 1);
     m.element();
     m.list(1, 12, 2);
-    for ((stored, encoding, at, size), name) in chunks.iter().zip(["id", "v"]) {
+    for (i, ((stored, encoding, at, size), name)) in chunks.iter().zip(["id", "v"]).enumerate() {
         m.element();
         m.i64(2, *at);
         m.begin(3);
@@ -1057,6 +1057,14 @@ fn raw_parquet(path: &Path, columns: [(Stored, &[&str]); 2], codec: i32) {
         m.i64(6, *size);
         m.i64(7, *size);
         m.i64(9, *at);
+        // Numbers come with the greatest and the least of them.
+        if physical(*stored) == 2 {
+            let ints = || columns[i].1.iter().map(|v| v.parse::<i64>().unwrap());
+            m.begin(12);
+            m.bin(5, &ints().max().unwrap().to_le_bytes());
+            m.bin(6, &ints().min().unwrap().to_le_bytes());
+            m.end();
+        }
         m.end();
         m.end();
     }
@@ -1723,5 +1731,48 @@ fn the_keys_a_report_s_rows_are_chosen_by_are_counted_in_a_stated_budget() {
         let (code, said) = run(threads, memory, Some(memory));
         assert_eq!(code, Some(1), "{threads} threads at {memory}M: {said}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The numbers of a Parquet file are held as text beside another file's, and
+/// the budget named counts them no longer than the least and the greatest that
+/// the footer tells: 20 bytes each before, whatever they were.
+#[test]
+fn a_parquet_file_s_numbers_count_no_longer_than_its_footer_tells() {
+    const ROWS: usize = 200_000;
+    let dir = std::env::temp_dir().join(format!(
+        "compara-pq-numbers-budget-{}-{}",
+        std::process::id(),
+        fixture_id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ids: Vec<String> = (0..ROWS).map(|i| (100_000 + i).to_string()).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let values: Vec<&str> = (0..ROWS).map(|i| ["-7", "12", "305"][i % 3]).collect();
+    let (a, b) = (dir.join("a.parquet"), dir.join("b.csv"));
+    raw_parquet(&a, [(Stored::Int, &ids), (Stored::Int, &values)], 0);
+    let rows = ids.iter().zip(&values);
+    let text: String = rows.map(|(id, v)| format!("{id},{v}\n")).collect();
+    std::fs::write(&b, format!("id,v\n{text}")).unwrap();
+    let run = |megabytes: u64| {
+        let mut opt = Options::with_key(["id"]);
+        opt.threads = Some(1);
+        opt.row_lists = false;
+        opt.memory = Some(megabytes << 20);
+        compare(&a, &b, &mut opt)
+    };
+    let said = run(1).expect_err("1 MB holds neither file").to_string();
+    let named = said.split("--memory ").nth(1).and_then(|rest| {
+        let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+        digits.parse::<u64>().ok()
+    });
+    let named = named.unwrap_or_else(|| panic!("no budget named: {said}"));
+    // The run's own, both indexes at 24 B a row, two fields a row and the text:
+    // 6 bytes and 4, where it was 40.
+    let most = (6 << 20) + ROWS as u64 * (2 * 24 + 2 * 8 + 8 + 10);
+    assert!(named << 20 <= most + (1 << 20), "{named} MB named: {said}");
+    let answered = run(named).unwrap_or_else(|e| panic!("at {named} MB: {e}"));
+    let counts = &answered.counts;
+    assert_eq!((counts.changed, counts.matched), (0, ROWS as i64));
     let _ = std::fs::remove_dir_all(&dir);
 }
