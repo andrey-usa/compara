@@ -152,6 +152,44 @@ def uuid_sides():
     return a, b
 
 
+def long_sides():
+    """A pair of decimals of more bytes than a word has, both signs of them,
+    and of fixed-length bytes, each with nulls, and one of each to key by.
+
+    The bytes are text that --trim and --ignore-case change, and the decimals
+    drift by what a small --tolerance lets pass and by more. B drops a row, adds
+    one and repeats a key.
+    """
+    dec = decimal.Decimal
+    as_text = [b"abcdefghij0123456789", b"ABCDEFGHIJ0123456789", b"  abcdefghij01234567",
+               b"abcdefghij01234567  ", b" " * 20, b"\xff\x00" * 10]
+    rows = range(120)
+    sign = lambda i: -1 if i % 2 else 1
+    a = {
+        "id": list(rows),
+        "nine": [None if i % 13 == 0 else sign(i) * dec(10**17 + i * 7919).scaleb(-2) for i in rows],
+        "sixteen": [None if i % 11 == 0 else sign(i) * dec(i % 9 * 10**(i % 38)).scaleb(-6)
+                    for i in rows],
+        "whole": [sign(i) * dec(10**37 + i % 5) for i in rows],
+        "wide": [None if i % 17 == 0 else sign(i) * dec(10**(i % 76) + i).scaleb(-10) for i in rows],
+        "hash": [None if i % 7 == 0 else as_text[i % 6] for i in rows],
+        "code": [bytes([i]) + b"-of-twenty-bytes-abc"[1:] for i in rows],
+        "key": [sign(i) * dec(i * 10**20 + i).scaleb(-6) for i in rows],
+    }
+    b = {k: list(v) for k, v in a.items()}
+    for i in range(0, 120, 4):
+        for name, by in (("nine", "0.25"), ("sixteen", "0.000001"), ("whole", "1"), ("wide", "0.5")):
+            by = dec(by) * (1 if i % 8 else 3)
+            b[name][i] = None if i % 20 == 0 else by if b[name][i] is None else b[name][i] + by
+        b["hash"][i] = as_text[(i + 1) % 6]
+    for column in b:
+        b[column].append({"id": 999, "code": b"added in B only.1234",
+                          "key": dec("-0.000001")}.get(column, b[column][7]))
+        b[column].append(b[column][3])
+        del b[column][5]
+    return a, b
+
+
 def shortest(value, text=None):
     """A float as the ports render it: the shortest digits that read back the
     same, laid out the way JavaScript's number-to-string does it.
@@ -387,6 +425,28 @@ def main(argv):
             write("uuid_a_delta.parquet", table, compression="none", use_dictionary=False,
                   column_encoding={"id": "DELTA_BYTE_ARRAY", "ref": "DELTA_BYTE_ARRAY",
                                    "n": "DELTA_BINARY_PACKED"})
+
+    # Decimals longer than a word and bytes of a fixed length, on dictionary and
+    # on plain pages; the second holds the bytes at the length each has.
+    with decimal.localcontext() as whole:
+        whole.prec = 76
+        for side, columns in zip("ab", long_sides()):
+            for name, plain in ((f"long_{side}.parquet", False),
+                                (f"long_{side}_plain.parquet", True)):
+                bytes_of = pa.binary() if plain else pa.binary(20)
+                schema = pa.schema([
+                    ("id", pa.int64()), ("nine", pa.decimal128(20, 2)),
+                    ("sixteen", pa.decimal128(38, 6)), ("whole", pa.decimal128(38, 0)),
+                    ("wide", pa.decimal256(76, 10)), ("hash", bytes_of),
+                    ("code", bytes_of), ("key", pa.decimal128(38, 6))])
+                write(name, pa.table(columns, schema=schema), row_group_size=40,
+                      compression="none" if plain else "snappy", use_dictionary=not plain,
+                      data_page_version="2.0" if plain else "1.0")
+            if side == "b":
+                # The same numbers at another scale, in as many bytes.
+                write("long_b_scale.parquet", pa.table(
+                    {name: columns[name] for name in ("id", "nine")},
+                    schema=pa.schema([("id", pa.int64()), ("nine", pa.decimal128(20, 3))])))
 
     # Half-precision floats beside the 32-bit floats of the same values, as
     # which they are written: the least and the largest, both zeros, no number.

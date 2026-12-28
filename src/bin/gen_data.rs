@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use compara::gendata::{
-    COLUMNS, Compression, Format, Keys, ParquetLayout, generate_keys, parse_rows,
+    COLUMNS, Compression, Format, Keys, ParquetLayout, Shape, generate_shaped, parse_rows,
 };
 
 fn main() -> ExitCode {
@@ -38,6 +38,9 @@ usage: compara-gen-data [options]
                         repeated rows, every other row the same
       --repeat-keys     one key in ten twice in each file, and half of these
                         with their two rows the other way round in B
+      --columns N       columns a file, 20 or more: past the recipe's 20 come
+                        copies of them but for the key and updated_at, in
+                        turn: posting_date_2, value_date_2 (default 20)
   -h, --help            this
 
 Writes <prefix>_a.<ext> and <prefix>_b.<ext>. Fifty million rows of CSV is
@@ -60,7 +63,7 @@ fn run() -> compara::Result<()> {
     let mut seed: i64 = 7;
     let mut format = Format::Csv;
     let mut layout = ParquetLayout::default();
-    let mut keys = Keys::Repeated;
+    let mut shape = Shape::default();
 
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -81,7 +84,7 @@ fn run() -> compara::Result<()> {
                     "{flag} takes no value, got: {arg}\n\n{USAGE}"
                 )));
             }
-            keys = match flag.as_str() {
+            shape.keys = match flag.as_str() {
                 "--unique-keys" => Keys::Unique,
                 _ => Keys::Often,
             };
@@ -135,6 +138,15 @@ fn run() -> compara::Result<()> {
                     layout.dictionary_limit = n;
                 }
             }
+            "--columns" => {
+                let v = take()?;
+                let least = COLUMNS.len();
+                shape.columns = v.parse().ok().filter(|&n| n >= least).ok_or_else(|| {
+                    compara::Error::new(format!(
+                        "--columns must be a number, {least} or more, got: {v}"
+                    ))
+                })?;
+            }
             "--compression" => {
                 let v = take()?;
                 layout.compression = match v.trim().to_ascii_lowercase().as_str() {
@@ -164,10 +176,10 @@ fn run() -> compara::Result<()> {
     let b = dir.join(format!("{label}_b.{}", format.extension()));
 
     let start = Instant::now();
-    generate_keys(rows, &a, &b, seed, format, layout, keys)?;
+    generate_shaped(rows, &a, &b, seed, format, layout, shape)?;
     println!(
         "rust: {rows} rows x {} columns in {:.1}s",
-        COLUMNS.len(),
+        shape.columns,
         start.elapsed().as_secs_f64()
     );
     for path in [&a, &b] {

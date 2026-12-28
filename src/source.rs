@@ -1884,6 +1884,11 @@ pub fn human(bytes: u64) -> String {
     Human(bytes).to_string()
 }
 
+/// So many of a thing, as a message says it: `1 file`, `2 files`.
+pub(crate) fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
 /// [`human`] as a `Display`, for a message that is written where nothing
 /// may be allocated ([`crate::alloc::refuse`]).
 pub struct Human(pub u64);

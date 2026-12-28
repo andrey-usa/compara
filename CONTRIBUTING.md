@@ -58,7 +58,7 @@ The first command also updates `llms.txt` and the README's list. It tells you wh
 
 ## Performance
 
-CI counts the processor instructions of a comparison before and after your change. It fails when a count grows by more than about 2%, or when the work grows faster than the number of rows.
+CI counts the processor instructions of a comparison before and after your change. It fails when a count grows by more than about 2%, or when the work grows faster than the number of rows or columns.
 
 A line with `FAIL` names the case and its growth. To see which function grew, run that case under `valgrind --tool=cachegrind` with both programs, and compare them with `cg_diff`.
 

@@ -214,3 +214,63 @@ fn repeat_keys_gives_a_key_in_ten_two_rows_in_each_file() {
     assert_eq!(turned, [0, 1_000]);
     let _ = fs::remove_dir_all(dir);
 }
+
+/// `--columns`: past the recipe's twenty come copies of the columns between
+/// the key and `updated_at`, in turn, with the values of the row they are in,
+/// and in every format the same.
+#[test]
+fn columns_past_the_recipes_are_copies_of_it() {
+    let dir = std::env::temp_dir().join(format!("compara-gen-wide-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let make = |more: &[&str], file: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_compara-gen-data"))
+            .args(["--rows", "300", "--prefix", "p", "--out-dir"])
+            .arg(&dir)
+            .args(more)
+            .output()
+            .expect("run compara-gen-data");
+        let said = String::from_utf8_lossy(&out.stderr);
+        (
+            out.status.code(),
+            said.into_owned(),
+            fs::read_to_string(dir.join(file)).unwrap_or_default(),
+        )
+    };
+    let (_, _, plain) = make(&[], "p_b.csv");
+    let (code, said, wide) = make(&["--columns", "50"], "p_b.csv");
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(wide.lines().count(), plain.lines().count());
+    for (n, (wide, plain)) in wide.lines().zip(plain.lines()).enumerate() {
+        let (wide, plain): (Vec<&str>, Vec<&str>) =
+            (wide.split(',').collect(), plain.split(',').collect());
+        assert_eq!((wide.len(), &wide[..20]), (50, &plain[..]));
+        for (i, cell) in wide.iter().enumerate().skip(20) {
+            let (of, copy) = (plain[2 + (i - 20) % 17], 2 + (i - 20) / 17);
+            match n {
+                0 => assert_eq!(*cell, format!("{of}_{copy}")),
+                _ => assert_eq!(*cell, of),
+            }
+        }
+    }
+    let (_, _, json) = make(&["--columns=50", "--format", "ndjson"], "p_b.ndjson");
+    let mut rows = wide.lines().map(|l| l.split(','));
+    let names: Vec<&str> = rows.next().expect("the header").collect();
+    for (line, cells) in json.lines().zip(rows) {
+        let members = names
+            .iter()
+            .zip(cells)
+            .map(|(name, cell)| format!("\"{name}\":\"{cell}\""));
+        assert_eq!(
+            line,
+            format!("{{{}}}", members.collect::<Vec<_>>().join(","))
+        );
+    }
+    assert_eq!(json.lines().count() + 1, wide.lines().count());
+    let (code, said, _) = make(&["--columns", "19"], "p_b.csv");
+    assert_eq!(code, Some(2));
+    assert!(
+        said.contains("--columns must be a number, 20 or more, got: 19"),
+        "{said}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}

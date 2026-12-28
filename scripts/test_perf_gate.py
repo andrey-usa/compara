@@ -22,7 +22,9 @@ FILES = """--small s_a.csv s_b.csv --large l_a.csv l_b.csv --json j_a.ndjson j_b
     --json-spaced p_a.ndjson p_b.ndjson --parquet d_a.parquet d_b.parquet --parquet-plain v_a.parquet v_b.parquet
     --report l_a.csv l_b.csv --report d_a.parquet d_b.parquet --export s_a.csv s_b.csv --export e_a.parquet e_b.parquet
     --export-memory 24M --export-apart x_a.csv x_b.csv
-    --repeated r_a.csv r_b.csv --repeated r_a.parquet r_b.parquet""".split() + ["--normalised-args=--trim --tolerance 0.001"]
+    --repeated r_a.csv r_b.csv --repeated r_a.parquet r_b.parquet
+    --wide f_a.parquet f_b.parquet m_a.parquet m_b.parquet
+    --wide f_a.ndjson f_b.ndjson m_a.ndjson m_b.ndjson""".split() + ["--normalised-args=--trim --tolerance 0.001"]
 
 
 class Gate(unittest.TestCase):
@@ -43,9 +45,10 @@ class Gate(unittest.TestCase):
             f.write("# a comment\n\n" + "".join(line + "\n" for line in lines))
         return path
 
-    def gate(self, grown, *options, counter="cachegrind", arena=None):
+    def gate(self, grown, *options, counter="cachegrind", arena=None, dear=None):
         """The gate's exit code and output when each row costs its base's
-        count times 1 + grown[row], and the arenas arena[row] of it more."""
+        count times 1 + grown[row], and the arenas arena[row] of it more; a
+        row of `dear` costs that many times as much on both."""
         rows = {("sortmerge", "s_a.csv", None): "sortmerge small", ("sortmerge", "l_a.csv", None): "sortmerge large",
                 ("turbo", "s_a.csv", None): "turbo small", ("turbo", "l_a.csv", None): "turbo large",
                 ("turbo", "j_a.ndjson", None): "NDJSON compact", ("turbo", "p_a.ndjson", None): "NDJSON spaced"}
@@ -56,6 +59,9 @@ class Gate(unittest.TestCase):
             rows[eng, "d_a.parquet", "report"] = f"report Parquet {eng}"
             rows[eng, "s_a.csv", "export"] = f"export CSV {eng}"
             rows[eng, "e_a.parquet", "export"] = f"export Parquet {eng}"
+        for eng, f in (("turbo", "parquet"), ("auto", "parquet"), ("turbo", "ndjson")):
+            name = f"wide {'Parquet' if f == 'parquet' else 'NDJSON'} {eng}"
+            rows[eng, f"f_a.{f}", None], rows[eng, f"m_a.{f}", None] = f"{name} small", f"{name} large"
         rows["turbo", "x_a.csv", "export"] = "export apart CSV turbo"
         rows["auto", "r_a.csv", None] = "repeated CSV"
         rows["auto", "r_a.parquet", None] = "repeated Parquet"
@@ -74,7 +80,7 @@ class Gate(unittest.TestCase):
                 row = {"l_a.csv": f"normalised CSV {args[args.index('--engine') + 1]}",
                        "j_a.ndjson": "normalised NDJSON turbo", "d_a.parquet": "normalised Parquet auto"}[files[0]]
             counted.add(row)
-            n = 4_000_000_000 if files[0] == "l_a.csv" else 1_000_000_000
+            n = (4_000_000_000 if files[0][:2] in ("l_", "m_") else 1_000_000_000) * (dear or {}).get(row, 1)
             head = binary == "head"
             return round(n * (1 + (grown.get(row, 0) if head else 0))), \
                 None if counter == "perf" else 100_000 + round(n * (arena or {}).get(row, 0) * head)
@@ -100,6 +106,16 @@ class Gate(unittest.TestCase):
                 self.assertEqual([line for line in out.splitlines() if line.startswith("FAIL")],
                                  [f"FAIL: {row}: {bound + 0.0001:+.2%} instructions against the base "
                                   f"(bound +{bound:.1%})"])
+
+    def test_a_cost_that_grows_faster_than_the_file_fails(self):
+        for name, what in (("sortmerge", "rows"), ("turbo", "rows"), ("wide Parquet turbo", "columns"),
+                           ("wide Parquet auto", "columns"), ("wide NDJSON turbo", "columns")):
+            with self.subTest(name):
+                self.assertEqual(self.gate({}, dear={f"{name} large": 1.37})[0], 0)
+                code, out = self.gate({}, dear={f"{name} large": 1.4})
+                self.assertEqual(code, 1)
+                self.assertEqual([line for line in out.splitlines() if line.startswith("FAIL")],
+                                 [f"FAIL: {name}: four times the {what} cost 5.60x the instructions (bound 5.5x)"])
 
     def test_a_cut_section_as_dear_as_it_was_fails(self):
         self.assertEqual(self.gate({"report CSV turbo": 0.038})[0], 1)

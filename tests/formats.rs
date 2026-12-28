@@ -683,66 +683,138 @@ fn a_parquet_pair_of_word_columns_is_compared_without_making_rows() {
     }
 }
 
+/// Decimals of more bytes than a word has, and bytes of a fixed length, are
+/// compared as they are stored too, where both files have a decimal at one
+/// length and scale: before, one such column sent the whole pair to the
+/// row-by-row reader. The answer has to be that reader's, whichever of them the
+/// rows are matched by, and in an export.
+#[test]
+fn a_parquet_pair_of_long_values_is_compared_without_making_rows() {
+    type Tweak = fn(&mut Options);
+    let tweaks: [(&str, Tweak); 7] = [
+        ("defaults", |_| {}),
+        ("--trim", |o| o.trim = true),
+        ("--ignore-case", |o| o.ignore_case = true),
+        ("--trim --ignore-case", |o| {
+            (o.trim, o.ignore_case) = (true, true);
+        }),
+        ("--empty-is-null", |o| o.empty_is_null = true),
+        ("--tolerance 0.3", |o| o.tolerance = 0.3),
+        ("--max-rows 3", |o| o.max_rows = 3),
+    ];
+    let dir = std::env::temp_dir().join(format!("compara-long-{}", std::process::id()));
+    let exported = |engine: &str| {
+        let read = |name| fs::read_to_string(dir.join(engine).join(name)).expect("the export");
+        ["added.csv", "removed.csv", "changed.csv"].map(read)
+    };
+    let mut changed = Vec::new();
+    for (a, b) in [
+        ("long_a.parquet", "long_b.parquet"),
+        ("long_a_plain.parquet", "long_b_plain.parquet"),
+        // One file has the bytes at a fixed length and the other at any.
+        ("long_a.parquet", "long_b_plain.parquet"),
+        ("long_a_plain.parquet", "long_b.parquet"),
+    ] {
+        for key in ["id", "code", "key", "nine", "wide", "hash"] {
+            for (label, tweak) in tweaks {
+                let of = |engine: &str| {
+                    let mut opt = options(&[key]);
+                    opt.engine = engine.to_string();
+                    opt.export_dir = Some(dir.join(engine).to_string_lossy().into_owned());
+                    tweak(&mut opt);
+                    run(&fixture(a), &fixture(b), &mut opt)
+                };
+                let (got, want) = (of("auto"), of("turbo"));
+                let what = format!("{a} against {b} by {key}, {label}");
+                assert_eq!(got.meta.engine, "parquet", "{what}");
+                assert_eq!(whole(&got), whole(&want), "{what}");
+                assert_eq!(exported("auto"), exported("turbo"), "{what}");
+                if key == "id" {
+                    changed.push((label, got.columns));
+                }
+            }
+        }
+    }
+    // The drift, so the agreement above is about something: a decimal is a
+    // number to `--tolerance` and to no other option, and the bytes are text.
+    let of = |at: usize, name: &str| {
+        let (label, columns) = &changed[at];
+        let column = columns.iter().find(|c| c.name == name).expect("a column");
+        (*label, column.changed)
+    };
+    assert_eq!(of(0, "nine"), ("defaults", 29));
+    assert_eq!(of(5, "nine"), ("--tolerance 0.3", 18));
+    assert_eq!(of(1, "wide"), ("--trim", 29));
+    assert_eq!(of(0, "wide"), ("defaults", 29));
+    assert_eq!(of(0, "hash"), ("defaults", 30));
+    assert_eq!(of(3, "hash"), ("--trim --ignore-case", 13));
+
+    // At another scale the same bytes are another number.
+    let mut opt = options(&["id"]);
+    opt.engine = "auto".to_string();
+    let scales = run(
+        &fixture("long_a.parquet"),
+        &fixture("long_b_scale.parquet"),
+        &mut opt,
+    );
+    assert_eq!(scales.meta.engine, "turbo");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// `--memory` on two Parquet files decides how many columns are read at once,
 /// and a budget too small for the key columns, their index and one column of
 /// each file is refused before anything is read. The columnar path used to
 /// take any budget and ignore it.
+///
+/// Each thread counts, so the budgets are others at each number of them.
 #[test]
 fn a_parquet_pair_keeps_to_a_stated_memory_budget() {
     let (a, b) = (fixture("words_a.parquet"), fixture("words_b.parquet"));
     let mut opt = options(&["id"]);
     opt.engine = "auto".to_string();
     let want = whole(&run(&a, &b, &mut opt.clone()));
+    let under = |threads: usize, memory: u64| {
+        let mut opt = opt.clone();
+        (opt.threads, opt.memory) = (Some(threads), Some(memory));
+        compare(&a, &b, &mut opt)
+    };
+    for threads in 1..=5 {
+        let err = under(threads, 4 << 10).expect_err("a 4 KB budget is refused");
+        let said = err.to_string();
+        assert!(said.contains("more than the 4.0 KB budget"), "{said}");
 
-    let mut tight = opt.clone();
-    tight.memory = Some(4 << 10);
-    let err = compare(&a, &b, &mut tight).expect_err("a 4 KB budget is refused");
-    let said = err.to_string();
-    assert!(said.contains("more than the 4.0 KB budget"), "{said}");
-
-    // The refusal names a budget, and that budget is enough.
-    let least: u64 = said
-        .split("`--memory ")
-        .nth(1)
-        .and_then(|rest| rest.split("M`").next())
-        .and_then(|n| n.parse().ok())
-        .unwrap_or_else(|| panic!("no budget named: {said}"));
-    let mut named = opt.clone();
-    named.memory = Some(least << 20);
-    let got = run(&a, &b, &mut named);
-    assert_eq!(got.meta.engine, "parquet");
-    assert_eq!(whole(&got), want);
-    let mut under = opt.clone();
-    under.memory = Some((least << 20) - (1 << 20));
-    if under.memory != Some(0) {
+        // Every budget the refusal names is enough here, and the last is the
+        // least.
+        let named = named_budgets(&said);
+        for budget in named.iter().copied().chain([64]) {
+            let got = under(threads, budget << 20).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(got.meta.engine, "parquet");
+            assert_eq!(whole(&got), want);
+        }
+        let least = named[named.len() - 1];
         assert!(
-            compare(&a, &b, &mut under).is_err(),
-            "{least} MB was not the least"
+            under(threads, (least - 1) << 20).is_err(),
+            "{least} MB was not the least at {threads} threads"
         );
     }
-
-    let mut enough = opt.clone();
-    enough.memory = Some(64 << 20);
-    let got = run(&a, &b, &mut enough);
-    assert_eq!(got.meta.engine, "parquet");
-    assert_eq!(whole(&got), want);
 }
 
-/// The budget a refusal names, from its hint.
-fn named_budget(said: &str) -> u64 {
-    said.split("`--memory ")
-        .nth(1)
-        .and_then(|rest| rest.split("M`").next())
-        .and_then(|n| n.parse().ok())
-        .unwrap_or_else(|| panic!("no budget named: {said}"))
+/// The budgets a refusal names, from its hint, in megabytes.
+fn named_budgets(said: &str) -> Vec<u64> {
+    let named: Vec<u64> = (said.split("`--memory ").skip(1))
+        .filter_map(|rest| rest.split("M`").next()?.parse().ok())
+        .collect();
+    assert!(!named.is_empty(), "no budget named: {said}");
+    named
 }
 
 /// What a report keeps of the rows two Parquet files change is weighed
 /// against a stated budget as the columns are compared, since the footers
-/// cannot say it: a budget the footers pass but the report's rows do not is
-/// refused once that is known, naming a budget that holds them, and that
-/// budget answers as no budget does. Without the report's rows the first
-/// budget answers. The columnar path used to answer whatever the report held.
+/// cannot say how many there are. The first budget a refusal names holds every
+/// row, and answers as no budget does; it was named up to a megabyte short at
+/// some numbers of threads. The other holds few: here it is refused once the
+/// rows are known, naming one that holds them, and answers without the
+/// report's rows. The columnar path used to answer whatever the report held.
 #[test]
 fn a_parquet_report_is_kept_to_a_stated_memory_budget() {
     let dir = std::env::temp_dir().join(format!("compara-pq-report-{}", std::process::id()));
@@ -775,28 +847,38 @@ fn a_parquet_report_is_kept_to_a_stated_memory_budget() {
     opt.engine = "auto".to_string();
     let want = whole(&run(&pa, &pb, &mut opt.clone()));
 
-    let mut tight = opt.clone();
-    tight.memory = Some(4 << 10);
-    let footers = named_budget(&compare(&pa, &pb, &mut tight).expect_err("4 KB").to_string());
-    let mut at = opt.clone();
-    at.memory = Some(footers << 20);
-    let said = compare(&pa, &pb, &mut at)
-        .expect_err("the report's rows are past the footers' figure")
-        .to_string();
-    assert!(said.contains("the report's rows"), "{said}");
-    let holds = named_budget(&said);
-    assert!(holds > footers, "{said}");
-    at.memory = Some(holds << 20);
-    let got = run(&pa, &pb, &mut at);
-    assert_eq!(got.meta.engine, "parquet");
-    assert_eq!(whole(&got), want);
+    let counted = answer(&run(&pa, &pb, &mut opt.clone()));
+    for threads in 1..=5 {
+        let mut opt = opt.clone();
+        opt.threads = Some(threads);
+        let under = |budget: u64| {
+            let mut opt = opt.clone();
+            opt.memory = Some(budget);
+            compare(&pa, &pb, &mut opt)
+        };
+        let named = named_budgets(&under(4 << 10).expect_err("4 KB").to_string());
+        let [every, few] = named[..] else {
+            panic!("{named:?} at {threads} threads");
+        };
+        let said = under(few << 20)
+            .expect_err("every row differs, not 1 in 100")
+            .to_string();
+        assert!(said.contains("the report's rows"), "{said}");
+        let holds = named_budgets(&said)[0];
+        assert!(few < holds && holds <= every, "{every} {few}: {said}");
+        for budget in [every, holds] {
+            let got = under(budget << 20).unwrap_or_else(|e| panic!("{threads} threads: {e}"));
+            assert_eq!(got.meta.engine, "parquet");
+            assert_eq!(whole(&got), want);
+        }
 
-    let mut counts = opt.clone();
-    counts.memory = Some(footers << 20);
-    counts.row_lists = false;
-    let got = run(&pa, &pb, &mut counts);
-    assert_eq!(got.meta.engine, "parquet");
-    assert_eq!(answer(&got), answer(&run(&pa, &pb, &mut opt.clone())));
+        let mut counts = opt.clone();
+        counts.memory = Some(few << 20);
+        counts.row_lists = false;
+        let got = run(&pa, &pb, &mut counts);
+        assert_eq!(got.meta.engine, "parquet");
+        assert_eq!(answer(&got), counted);
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

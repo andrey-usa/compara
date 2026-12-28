@@ -28,7 +28,7 @@
 //! that way.
 
 use std::borrow::Cow;
-use std::fmt::LowerExp;
+use std::fmt::{LowerExp, Write as _};
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::Path;
@@ -363,9 +363,15 @@ impl ColumnInfo {
 }
 
 impl ValueKind {
-    /// A byte array read as text: the value is its bytes.
+    /// A byte array read as text, or a fixed-length value that is and is longer
+    /// than a word: the value is its bytes.
     pub(crate) fn is_text(self) -> bool {
-        self.physical == Physical::ByteArray && self.render == Render::Text
+        let sliced = match self.physical {
+            Physical::ByteArray => true,
+            Physical::FixedLen => self.type_length > size_of::<u64>(),
+            _ => false,
+        };
+        sliced && self.render == Render::Text
     }
 
     /// Whether the value fits a word: a boolean, an integer, a float, or a
@@ -392,14 +398,31 @@ impl ValueKind {
         self.render == Render::Uuid
     }
 
+    /// A decimal of more bytes than a word has, all of one length, no more of
+    /// them than are read ([`write_wide_decimal`]). The columnar path keeps the
+    /// bytes: two of one scale are the same number exactly when they are the
+    /// same bytes.
+    pub(crate) fn is_long_decimal(self) -> bool {
+        self.physical == Physical::FixedLen
+            && matches!(self.render, Render::Decimal { .. })
+            && (size_of::<u64>() + 1..=DECIMAL_BYTES).contains(&self.type_length)
+    }
+
     /// Writes a value that is no text out as text, as [`plain`] would have.
-    /// `stored` is what the columnar reader keeps: of a UUID its bytes, of any
-    /// other the eight of a word: an INT32 sign-extended, an INT64 as it is, a
-    /// float as its bits, a boolean as 0 or 1, a fixed-length decimal as its
-    /// unscaled value sign-extended.
+    /// `stored` is what the columnar reader keeps: of a UUID and of a long
+    /// decimal the bytes, of any other the eight of a word: an INT32
+    /// sign-extended, an INT64 as it is, a float as its bits, a boolean as 0 or
+    /// 1, a fixed-length decimal as its unscaled value sign-extended.
     pub(crate) fn write(self, stored: &[u8], out: &mut Vec<u8>) {
-        if self.is_uuid() {
-            return write_uuid(out, stored.try_into().expect("a UUID's 16 bytes"));
+        match self.render {
+            Render::Uuid => {
+                return write_uuid(out, stored.try_into().expect("a UUID's 16 bytes"));
+            }
+            Render::Decimal { scale } if self.is_long_decimal() => {
+                return write_long_decimal(out, stored, scale)
+                    .expect("no more bytes than are read");
+            }
+            _ => {}
         }
         let raw = u64::from_le_bytes(stored.try_into().expect("a word"));
         match self.physical {
@@ -418,11 +441,37 @@ impl ValueKind {
         }
     }
 
+    /// What a time or a UUID is written in, a year of four digits taken, a long
+    /// decimal of all its digits, and bytes of a fixed length, which a hash is
+    /// as a rule: of random ones half are no ASCII, and each of those is written
+    /// as a character of three bytes at the most. No other value's text is
+    /// longer than the columnar path takes a word's or its bytes' to be, but
+    /// that of byte arrays that are no text, which the footer does not tell. 0
+    /// for those.
+    pub(crate) fn written_mostly(self) -> usize {
+        let fraction = |unit| match unit {
+            Unit::Millis => 4,
+            Unit::Micros => 7,
+            Unit::Nanos => 10,
+        };
+        match self.render {
+            Render::Uuid => UUID_TEXT,
+            Render::Time { unit } => 8 + fraction(unit),
+            Render::Timestamp { unit, utc } => 19 + fraction(unit) + usize::from(utc),
+            Render::Decimal { .. } if self.is_long_decimal() => self.written_most(),
+            Render::Text if self.physical == Physical::FixedLen => self.type_length * 2,
+            _ => 0,
+        }
+    }
+
     /// The most bytes [`ValueKind::write`] writes a value in.
     pub(crate) fn written_most(self) -> usize {
         match (self.physical, self.render) {
             (Physical::Boolean, _) => 5,
             (Physical::Float | Physical::Double, _) => 26,
+            (_, Render::Decimal { scale }) if self.is_long_decimal() => {
+                decimal_digits(self.type_length) + 3 + scale.unsigned_abs() as usize
+            }
             // Nineteen digits, a sign and a point, or the zeros a scale adds.
             (_, Render::Decimal { scale }) => 22 + scale.unsigned_abs() as usize,
             (_, Render::Timestamp { .. }) => 40,
@@ -791,11 +840,19 @@ impl Reader {
             // Under a budget the first column's hold the file's before them.
             // Grown a column at a time the arena doubled, so its last growth
             // could ask for as much again as it held, and could not refuse.
+            // With waves to come it takes an eighth more, where there is room:
+            // in one of thousands of columns every step may move all of it.
             let moved = arena.is_empty() && !columns.is_empty();
             if moved {
                 arena = std::mem::take(&mut columns[0].arena);
             }
             let more = columns.iter().map(|c| c.arena.len()).sum();
+            let ahead = arena.len() / 8;
+            if !rest.is_empty() && more < ahead && arena.capacity() - arena.len() < more {
+                let len = arena.len();
+                let had = || arena.try_reserve_exact(ahead).is_ok();
+                crate::memory::beside_promises(len + ahead, had);
+            }
             alloc::grow(&mut arena, more, "the decoded values of a Parquet file")?;
 
             // The offset is the low bits of the word, so moving a column's bytes
@@ -830,9 +887,7 @@ impl Reader {
             }
         }
         // What the last column's text left of the room taken for it goes back.
-        if room.is_some() {
-            arena.shrink_to_fit();
-        }
+        arena.shrink_to_fit();
         Ok((fields, arena))
     }
 }
@@ -2104,6 +2159,16 @@ fn plain(
     let mut out = alloc::sized(count, "the values of a Parquet page")?;
     let mut at = 0usize;
     let short = || Error::new("a plain-encoded Parquet page ends mid-value");
+    // Under a budget room is taken for the whole column ([`Arena::ahead`]).
+    // Without one a page's text, all of it but the length before each value,
+    // is taken at once: grown value by value it was moved, or not, some six
+    // times in a page of 50.
+    if arena.limit.is_none()
+        && matches!(info.physical, Physical::ByteArray)
+        && matches!(info.render, Render::Text)
+    {
+        arena.room(data.len().saturating_sub(count.saturating_mul(4)))?;
+    }
     for i in 0..count {
         match info.physical {
             Physical::Boolean => {
@@ -2247,19 +2312,7 @@ fn push_rendered(
     match info.render {
         Render::Decimal { scale } => {
             scratch.clear();
-            if bytes.len() > 16 {
-                write_wide_decimal(scratch, bytes, scale)?;
-                return push_bytes(arena, scratch);
-            }
-            let mut unscaled: i128 = if bytes.first().is_some_and(|&b| b & 0x80 != 0) {
-                -1
-            } else {
-                0
-            };
-            for &b in bytes {
-                unscaled = (unscaled << 8) | b as i128;
-            }
-            write_decimal(scratch, unscaled, scale);
+            write_long_decimal(scratch, bytes, scale)?;
             push_bytes(arena, scratch)
         }
         Render::Uuid => {
@@ -2333,11 +2386,13 @@ fn write_number(out: &mut Vec<u8>, value: i64, render: Render) {
         Render::Timestamp { unit, utc } => write_timestamp(out, value, unit, utc),
         // Past 2^63 an unsigned value has the bits of a negative one.
         Render::Int { signed: false } => {
-            out.extend_from_slice((value as u64).to_string().as_bytes());
+            out.extend_from_slice(Digits::of(value as u64).bytes());
         }
         _ => {
-            let mut buffer = itoa(value);
-            out.append(&mut buffer);
+            if value < 0 {
+                out.push(b'-');
+            }
+            out.extend_from_slice(Digits::of(value.unsigned_abs()).bytes());
         }
     }
 }
@@ -2348,8 +2403,79 @@ fn push_date(arena: &mut Arena, scratch: &mut Vec<u8>, days: i64) -> Result<Fiel
     push_bytes(arena, scratch)
 }
 
-fn itoa(value: i64) -> Vec<u8> {
-    value.to_string().into_bytes()
+/// The digits of a number, on the stack: a string for each was an allocation
+/// a cell, and lanes that share an arena wait for each other at its lock.
+struct Digits {
+    /// They are written from the last to the first, and end where this does.
+    text: [u8; Digits::MOST],
+    from: usize,
+}
+
+/// `00` to `99`.
+static PAIRS: [[u8; 2]; 100] = {
+    let mut pairs = [[0; 2]; 100];
+    let mut n = 0;
+    while n < 100 {
+        pairs[n] = [b'0' + n as u8 / 10, b'0' + n as u8 % 10];
+        n += 1;
+    }
+    pairs
+};
+
+impl Digits {
+    /// As many as a `u128` has.
+    const MOST: usize = 39;
+
+    #[inline]
+    fn of(value: u64) -> Digits {
+        let mut digits = Digits {
+            text: [b'0'; Digits::MOST],
+            from: Digits::MOST,
+        };
+        digits.before(value);
+        digits
+    }
+
+    fn of_wide(mut value: u128) -> Digits {
+        /// The most digits that every `u64` of so many holds.
+        const AT_ONCE: usize = 19;
+        const PART: u128 = 10u128.pow(AT_ONCE as u32);
+        let mut digits = Digits {
+            text: [b'0'; Digits::MOST],
+            from: Digits::MOST,
+        };
+        while value > u128::from(u64::MAX) {
+            let to = digits.from - AT_ONCE;
+            digits.before((value % PART) as u64);
+            // The noughts before it are there.
+            digits.from = to;
+            value /= PART;
+        }
+        digits.before(value as u64);
+        digits
+    }
+
+    /// Writes `value` before what there is.
+    #[inline]
+    fn before(&mut self, mut value: u64) {
+        while value >= 100 {
+            self.from -= 2;
+            self.text[self.from..][..2].copy_from_slice(&PAIRS[(value % 100) as usize]);
+            value /= 100;
+        }
+        if value >= 10 {
+            self.from -= 2;
+            self.text[self.from..][..2].copy_from_slice(&PAIRS[value as usize]);
+        } else {
+            self.from -= 1;
+            self.text[self.from] = b'0' + value as u8;
+        }
+    }
+
+    #[inline]
+    fn bytes(&self) -> &[u8] {
+        &self.text[self.from..]
+    }
 }
 
 /// A float as the shortest digits that read back as the same value, laid out the
@@ -2379,46 +2505,96 @@ fn write_float<F: Copy + Into<f64> + LowerExp + FromStr + PartialEq>(out: &mut V
     }
     // `{:e}` gives the shortest digits as `d.ddde±X`, so the value is those
     // digits with the point after position `n`.
-    let sci = format!("{v:e}");
-    let (mantissa, exponent) = sci.split_once('e').unwrap_or((&sci, "0"));
-    let mut digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    let k = digits.len() as i32;
-    let n = exponent.parse::<i32>().unwrap_or(0) + 1;
+    let mut sci = Short::default();
+    let _ = write!(sci, "{v:e}");
+    let mut parts = sci.bytes().split(|&b| b == b'e');
+    let mut digits = Short::default();
+    for &b in parts.next().unwrap_or_default() {
+        if b.is_ascii_digit() {
+            digits.push(b);
+        }
+    }
+    let k = digits.len as i32;
+    let n = exponent_of(parts.next().unwrap_or_default()) + 1;
     // Halfway between two last digits it gives the upper one, and every other
     // writer the even one, unless that does not read back: under a power of two
     // the floats are closer.
-    if is_halfway(x, n - k) {
-        let last = digits.pop().unwrap_or('0');
-        let sign = if x < 0.0 { "-" } else { "" };
-        let even = char::from(last as u8 & !1);
-        let reads_back = format!("{sign}{digits}{even}e{}", n - k)
-            .parse()
-            .is_ok_and(|e: F| e == v);
-        digits.push(if reads_back { even } else { last });
+    if is_halfway(x, n - k)
+        && let Some((last, digits)) = digits.text[..digits.len].split_last_mut()
+    {
+        let even = *last & !1;
+        let mut text = Short::default();
+        if x < 0.0 {
+            text.push(b'-');
+        }
+        digits.iter().chain([&even]).for_each(|&b| text.push(b));
+        let _ = write!(text, "e{}", n - k);
+        let read = std::str::from_utf8(text.bytes()).map(str::parse);
+        if read.is_ok_and(|read| read.is_ok_and(|e: F| e == v)) {
+            *last = even;
+        }
     }
+    let digits = digits.bytes();
     if x < 0.0 {
         out.push(b'-');
     }
     if k <= n && n <= 21 {
-        out.extend_from_slice(digits.as_bytes());
+        out.extend_from_slice(digits);
         out.extend(std::iter::repeat_n(b'0', (n - k) as usize));
     } else if n > 0 && n <= 21 {
-        out.extend_from_slice(&digits.as_bytes()[..n as usize]);
+        out.extend_from_slice(&digits[..n as usize]);
         out.push(b'.');
-        out.extend_from_slice(&digits.as_bytes()[n as usize..]);
+        out.extend_from_slice(&digits[n as usize..]);
     } else if n > -6 && n <= 0 {
         out.extend_from_slice(b"0.");
         out.extend(std::iter::repeat_n(b'0', (-n) as usize));
-        out.extend_from_slice(digits.as_bytes());
+        out.extend_from_slice(digits);
     } else {
-        out.push(digits.as_bytes()[0]);
+        out.push(digits[0]);
         if k > 1 {
             out.push(b'.');
-            out.extend_from_slice(&digits.as_bytes()[1..]);
+            out.extend_from_slice(&digits[1..]);
         }
         out.push(b'e');
         out.push(if n > 0 { b'+' } else { b'-' });
-        out.extend_from_slice((n - 1).abs().to_string().as_bytes());
+        out.extend_from_slice(Digits::of((n - 1).unsigned_abs().into()).bytes());
+    }
+}
+
+/// The number after the `e` of what `{:e}` writes.
+fn exponent_of(text: &[u8]) -> i32 {
+    let (sign, digits) = match text {
+        [b'-', digits @ ..] => (-1, digits),
+        digits => (1, digits),
+    };
+    let more = |n: i32, &b: &u8| n * 10 + i32::from(b - b'0');
+    sign * digits.iter().fold(0, more)
+}
+
+/// A few bytes of text on the stack: a float as `{:e}` writes it takes 24.
+#[derive(Default)]
+struct Short {
+    text: [u8; 32],
+    len: usize,
+}
+
+impl Short {
+    fn push(&mut self, b: u8) {
+        self.text[self.len] = b;
+        self.len += 1;
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.text[..self.len]
+    }
+}
+
+impl std::fmt::Write for Short {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let to = self.text.get_mut(self.len..self.len + s.len());
+        to.ok_or(std::fmt::Error)?.copy_from_slice(s.as_bytes());
+        self.len += s.len();
+        Ok(())
     }
 }
 
@@ -2481,8 +2657,37 @@ fn write_uuid(out: &mut Vec<u8>, bytes: &[u8; 16]) {
 /// An unscaled integer and a scale, written out in full: `12345` at scale 2 is
 /// `123.45`, which is what a CSV of the same column holds.
 fn write_decimal(out: &mut Vec<u8>, unscaled: i128, scale: i32) {
-    let digits = unscaled.unsigned_abs().to_string();
-    write_scaled(out, unscaled < 0, &digits, scale);
+    let digits = Digits::of_wide(unscaled.unsigned_abs());
+    write_scaled(out, unscaled < 0, digits.bytes(), scale);
+}
+
+/// [`write_decimal`] of a value stored as bytes: two's complement, its highest
+/// byte first. Inlined, as the call took `turbo` twenty instructions a value.
+#[inline(always)]
+fn write_long_decimal(out: &mut Vec<u8>, bytes: &[u8], scale: i32) -> Result<()> {
+    if bytes.len() > size_of::<i128>() {
+        return write_wide_decimal(out, bytes, scale);
+    }
+    // Eight bytes at a time from the end, the first of them with the sign
+    // before them.
+    let word = |bytes: &[u8]| {
+        let sign = bytes.first().map_or(0, |&b| i64::from(b as i8) >> 63);
+        bytes.iter().fold(sign, |word, &b| word << 8 | i64::from(b))
+    };
+    let unscaled = match bytes.split_last_chunk() {
+        Some((above, low)) if !above.is_empty() => {
+            i128::from(word(above)) << 64 | i128::from(u64::from_be_bytes(*low))
+        }
+        _ => i128::from(word(bytes)),
+    };
+    write_decimal(out, unscaled, scale);
+    Ok(())
+}
+
+/// The most digits a decimal of `length` bytes has.
+fn decimal_digits(length: usize) -> usize {
+    // The digits of 2 to the power of its bits but the sign's.
+    (length * 8 - 1) * 30_103 / 100_000 + 1
 }
 
 /// The most digits a decimal is read with, before its point or after it, and
@@ -2536,17 +2741,17 @@ fn write_wide_decimal(out: &mut Vec<u8>, bytes: &[u8], scale: i32) -> Result<()>
     for nine in nines.iter().rev() {
         digits.push_str(&format!("{nine:09}"));
     }
-    write_scaled(out, negative, &digits, scale);
+    write_scaled(out, negative, digits.as_bytes(), scale);
     Ok(())
 }
 
 /// `digits` with the decimal point `scale` places from their end.
-fn write_scaled(out: &mut Vec<u8>, negative: bool, digits: &str, scale: i32) {
+fn write_scaled(out: &mut Vec<u8>, negative: bool, digits: &[u8], scale: i32) {
     if negative {
         out.push(b'-');
     }
     if scale <= 0 {
-        out.extend_from_slice(digits.as_bytes());
+        out.extend_from_slice(digits);
         for _ in 0..-scale {
             out.push(b'0');
         }
@@ -2554,15 +2759,15 @@ fn write_scaled(out: &mut Vec<u8>, negative: bool, digits: &str, scale: i32) {
     }
     let scale = scale as usize;
     if digits.len() > scale {
-        out.extend_from_slice(&digits.as_bytes()[..digits.len() - scale]);
+        out.extend_from_slice(&digits[..digits.len() - scale]);
         out.push(b'.');
-        out.extend_from_slice(&digits.as_bytes()[digits.len() - scale..]);
+        out.extend_from_slice(&digits[digits.len() - scale..]);
     } else {
         out.extend_from_slice(b"0.");
         for _ in 0..scale - digits.len() {
             out.push(b'0');
         }
-        out.extend_from_slice(digits.as_bytes());
+        out.extend_from_slice(digits);
     }
 }
 
@@ -2588,7 +2793,13 @@ fn two(out: &mut Vec<u8>, value: u32) {
 
 fn write_date(out: &mut Vec<u8>, days: i64) {
     let (year, month, day) = civil_from_days(days);
-    out.extend_from_slice(format!("{year:04}").as_bytes());
+    match year {
+        0..=9999 => {
+            two(out, year as u32 / 100);
+            two(out, year as u32 % 100);
+        }
+        _ => out.extend_from_slice(format!("{year:04}").as_bytes()),
+    }
     out.push(b'-');
     two(out, month);
     out.push(b'-');
@@ -2611,17 +2822,21 @@ fn write_fraction(out: &mut Vec<u8>, fraction: i64, unit: Unit) {
     if fraction == 0 {
         return;
     }
-    let digits = match unit {
+    let mut fraction = fraction as u64;
+    let mut places = match unit {
         Unit::Millis => 3,
         Unit::Micros => 6,
         Unit::Nanos => 9,
     };
-    let mut text = format!("{fraction:0digits$}", digits = digits);
-    while text.ends_with('0') {
-        text.pop();
+    while fraction % 10 == 0 {
+        fraction /= 10;
+        places -= 1;
     }
+    let mut digits = Digits::of(fraction);
+    // With the noughts before it, which are there.
+    digits.from = Digits::MOST - places;
     out.push(b'.');
-    out.extend_from_slice(text.as_bytes());
+    out.extend_from_slice(digits.bytes());
 }
 
 fn write_time(out: &mut Vec<u8>, value: i64, unit: Unit) {
@@ -2685,6 +2900,62 @@ mod tests {
             let shown = schema_name(&name).expect("a short name");
             assert_eq!(read, shown.as_bytes(), "{name:?}");
             assert_eq!(shown, String::from_utf8_lossy(&name));
+        }
+    }
+
+    /// Numbers, decimals, dates and times as the standard library's formatting
+    /// has them, at every length and beside each power of ten, and floats that
+    /// read back as themselves.
+    #[test]
+    fn typed_cells_are_written_as_the_standard_library_has_them() {
+        let int = |signed| Render::Int { signed };
+        let mut state = 5u64;
+        let mut random = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(0x9E37_79B9_7F4A_7C15);
+            state ^ state >> 29
+        };
+        let mut values = vec![0, 1, u128::MAX, 1 << 127, u128::from(u64::MAX) + 1];
+        for power in (0..39).map(|n| 10u128.pow(n)) {
+            values.extend([power - 1, power, power + 1, power * 3]);
+        }
+        for i in 0..if cfg!(miri) { 40 } else { 20_000 } {
+            values.push((u128::from(random()) << 64 | u128::from(random())) >> (i % 128));
+        }
+        for value in values {
+            assert_eq!(Digits::of_wide(value).bytes(), value.to_string().as_bytes());
+            let (word, wide) = (value as i64, value as i128);
+            for word in [word, word.wrapping_neg()] {
+                let signed = text(|o| write_number(o, word, int(true)));
+                assert_eq!(signed, word.to_string());
+                let unsigned = text(|o| write_number(o, word, int(false)));
+                assert_eq!(unsigned, (word as u64).to_string());
+            }
+            for scale in [1usize, 4, 38, 45] {
+                let sign = if wide < 0 { "-" } else { "" };
+                let digits = format!("{:0>1$}", wide.unsigned_abs(), scale + 1);
+                let (whole, rest) = digits.split_at(digits.len() - scale);
+                let got = text(|o| write_decimal(o, wide, scale as i32));
+                assert_eq!(got, format!("{sign}{whole}.{rest}"));
+            }
+            let days = word % 5_000_000;
+            let (year, month, day) = civil_from_days(days);
+            let date = format!("{year:04}-{month:02}-{day:02}");
+            assert_eq!(text(|o| write_date(o, days)), date);
+            for (unit, places) in [(Unit::Millis, 3), (Unit::Micros, 6), (Unit::Nanos, 9)] {
+                let fraction = (word % per_second(unit)).abs();
+                let want = format!(".{fraction:0places$}");
+                let want = want.trim_end_matches('0').trim_end_matches('.');
+                assert_eq!(text(|o| write_fraction(o, fraction, unit)), want);
+            }
+            let (double, single) = (f64::from_bits(word as u64), f32::from_bits(word as u32));
+            if double.is_finite() && double != 0.0 {
+                assert_eq!(text(|o| write_float(o, double)).parse(), Ok(double));
+            }
+            if single.is_finite() && single != 0.0 {
+                assert_eq!(text(|o| write_float(o, single)).parse(), Ok(single));
+            }
         }
     }
 
@@ -2788,6 +3059,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The columnar path writes a long decimal from its bytes, in no more than
+    /// it takes one to need, and leaves those that are not read to this reader.
+    #[test]
+    fn a_long_decimal_is_written_in_no_more_than_its_kind_needs() {
+        for length in 9..=DECIMAL_BYTES {
+            for scale in [0, 2, 38, 76, 90, -3] {
+                let kind = ValueKind {
+                    physical: Physical::FixedLen,
+                    render: Render::Decimal { scale },
+                    type_length: length,
+                };
+                assert!(kind.is_long_decimal() && !kind.is_text() && !kind.is_word());
+                let mut longest = 0;
+                for (first, rest) in [(0x80, 0), (0x7F, 0xFF), (0xFF, 0xFF), (0, 0), (0, 1)] {
+                    let mut bytes = vec![rest; length];
+                    bytes[0] = first;
+                    let got = text(|o| kind.write(&bytes, o));
+                    let want = text(|o| write_long_decimal(o, &bytes, scale).expect("read"));
+                    assert_eq!(got, want);
+                    longest = longest.max(got.len());
+                }
+                let most = kind.written_most();
+                assert!(longest <= most, "{length} {scale}: {longest} of {most}");
+                assert_eq!(kind.written_mostly(), most);
+            }
+        }
+        let kind = |physical, render, type_length| ValueKind {
+            physical,
+            render,
+            type_length,
+        };
+        let decimal = Render::Decimal { scale: 2 };
+        assert!(!kind(Physical::FixedLen, decimal, DECIMAL_BYTES + 1).is_long_decimal());
+        assert!(!kind(Physical::FixedLen, decimal, 8).is_long_decimal());
+        assert!(!kind(Physical::ByteArray, decimal, 0).is_long_decimal());
+        // Bytes of a fixed length are text, but those that would be read as a
+        // word.
+        assert!(kind(Physical::FixedLen, Render::Text, 9).is_text());
+        assert!(!kind(Physical::FixedLen, Render::Text, 8).is_text());
+        assert!(kind(Physical::ByteArray, Render::Text, 0).is_text());
+    }
+
+    /// Times and UUIDs are written as long as a budget takes them to be.
+    #[test]
+    fn a_time_or_a_uuid_is_written_as_long_as_its_kind_mostly_is() {
+        let kind = |physical, render| ValueKind {
+            physical,
+            render,
+            type_length: 16,
+        };
+        let long = |kind: ValueKind, stored: &[u8]| text(|o| kind.write(stored, o)).len();
+        for unit in [Unit::Millis, Unit::Micros, Unit::Nanos] {
+            // A second of 2026 and all of its fraction but one.
+            let stamp = 1_798_416_000 * per_second(unit) - 1;
+            for utc in [true, false] {
+                let kind = kind(Physical::Int64, Render::Timestamp { unit, utc });
+                assert_eq!(long(kind, &stamp.to_le_bytes()), kind.written_mostly());
+            }
+            let kind = kind(Physical::Int64, Render::Time { unit });
+            let time = (stamp % (86_400 * per_second(unit))).to_le_bytes();
+            assert_eq!(long(kind, &time), kind.written_mostly());
+        }
+        let uuid = kind(Physical::FixedLen, Render::Uuid);
+        assert_eq!(long(uuid, &[0xA5; 16]), uuid.written_mostly());
+        assert_eq!(kind(Physical::Int64, Render::Date).written_mostly(), 0);
+        // Sixteen bytes of which half are no ASCII, each a character of three.
+        let hash = kind(Physical::FixedLen, Render::Text);
+        let half = b"\xFFa\xFEb\xFDc\xFCd\xFBe\xFAf\xF9g\xF8h";
+        let shown = String::from_utf8_lossy(half).len();
+        assert_eq!(shown, hash.written_mostly());
     }
 
     #[test]

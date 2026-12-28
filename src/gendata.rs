@@ -21,6 +21,8 @@
 //! two rows with one key counts, which is the case most tools are built for.
 //! Or a key in ten has two rows in each file ([`Keys::Often`],
 //! `--repeat-keys`), so that what comparing such rows costs can be measured.
+//! And the files can have any number of columns more ([`Shape::columns`],
+//! `--columns`), for what a column costs.
 //!
 //! The recipe and the hash are the same as the Python, TypeScript, Java and Go
 //! generators — the CSV files come out byte for byte identical — so a benchmark
@@ -139,6 +141,44 @@ pub enum Keys {
     Often,
 }
 
+/// How a pair departs from the recipe as the other generators write it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+    pub keys: Keys,
+    /// How many columns the files have, [`COLUMNS`] at the least. Past those
+    /// come copies of the ones between the key and `updated_at`, in turn:
+    /// `posting_date_2` to `note_2`, then `posting_date_3`.
+    pub columns: usize,
+}
+
+impl Default for Shape {
+    fn default() -> Self {
+        Shape {
+            keys: Keys::default(),
+            columns: COLUMNS.len(),
+        }
+    }
+}
+
+/// Which of [`COLUMNS`] the column at `i` has the values of, and which copy of
+/// it this is, the first being its own.
+fn copied(i: usize) -> (usize, usize) {
+    let between = COLUMNS.len() - 1 - KEY;
+    match i.checked_sub(COLUMNS.len()) {
+        None => (i, 1),
+        Some(past) => (KEY + past % between, 2 + past / between),
+    }
+}
+
+/// The names of a file of `n` columns.
+fn names(n: usize) -> Vec<String> {
+    let name = |i| match copied(i) {
+        (of, 1) => COLUMNS[of].to_string(),
+        (of, copy) => format!("{}_{copy}", COLUMNS[of]),
+    };
+    (0..n).map(name).collect()
+}
+
 /// splitmix-style hash, matching the other implementations bit for bit.
 fn hash(i: i64, salt: i64, seed: i64) -> u64 {
     let mut x = (i.wrapping_mul(31).wrapping_add(salt).wrapping_add(seed)) as u64;
@@ -169,7 +209,7 @@ fn days() -> Vec<String> {
     out
 }
 
-/// One row's twenty values, laid end to end in one buffer with where each stops.
+/// One row's values, laid end to end in one buffer with where each stops.
 ///
 /// The values are built once and written out in whichever format was asked for,
 /// so the three payloads cannot drift apart: a format that held different bytes
@@ -227,6 +267,17 @@ impl Row {
         (0..self.ends.len()).map(|i| self.cell(i))
     }
 
+    /// Adds the copies that a file of `columns` columns has past the recipe's.
+    fn widen(&mut self, columns: usize) {
+        for i in self.ends.len()..columns {
+            let of = copied(i).0;
+            let from = self.ends[of - 1] as usize;
+            let cell = self.buf[from..self.ends[of] as usize].to_string();
+            self.push(&cell);
+            self.end();
+        }
+    }
+
     /// Gives this row the key of `other`.
     fn rekey(&mut self, other: &Row) {
         let (was, key) = (self.ends[KEY - 1], other.ends[KEY - 1]);
@@ -248,10 +299,10 @@ impl Row {
         out.push(b'\n');
     }
 
-    /// One JSON object per line, keys in schema order.
-    fn write_json(&self, out: &mut Vec<u8>) {
+    /// One JSON object per line, keys in the order of `names`.
+    fn write_json(&self, names: &[String], out: &mut Vec<u8>) {
         out.push(b'{');
-        for (i, name) in COLUMNS.iter().enumerate().take(self.ends.len()) {
+        for (i, name) in names.iter().enumerate().take(self.ends.len()) {
             if i > 0 {
                 out.push(b',');
             }
@@ -380,6 +431,8 @@ enum Sink {
         buf: Vec<u8>,
         /// The field separator, or `None` for JSON.
         delimiter: Option<u8>,
+        /// The columns', which JSON has on every row.
+        names: Vec<String>,
     },
     Parquet(parquet::Writer),
 }
@@ -408,12 +461,15 @@ impl Default for ParquetLayout {
 }
 
 impl Sink {
-    fn create(path: &Path, format: Format, layout: ParquetLayout) -> Result<Sink> {
+    fn create(path: &Path, format: Format, layout: ParquetLayout, columns: usize) -> Result<Sink> {
+        let names = names(columns);
         Ok(match format {
-            Format::Parquet => Sink::Parquet(
-                parquet::Writer::create(path, &COLUMNS, layout.compression, layout.row_group_rows)?
-                    .with_dictionary_limit(layout.dictionary_limit),
-            ),
+            Format::Parquet => {
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                let (codec, rows) = (layout.compression, layout.row_group_rows);
+                let writer = parquet::Writer::create(path, &names, codec, rows)?;
+                Sink::Parquet(writer.with_dictionary_limit(layout.dictionary_limit))
+            }
             Format::Csv | Format::Tsv | Format::Ndjson => {
                 let mut file = BufWriter::with_capacity(1 << 20, File::create(path)?);
                 let delimiter = match format {
@@ -423,12 +479,13 @@ impl Sink {
                 };
                 // JSON carries its names on every record, so it has no header.
                 if let Some(d) = delimiter {
-                    writeln!(file, "{}", COLUMNS.join(&(d as char).to_string()))?;
+                    writeln!(file, "{}", names.join(&(d as char).to_string()))?;
                 }
                 Sink::Text {
                     file,
                     buf: Vec::with_capacity(1 << 20),
                     delimiter,
+                    names,
                 }
             }
         })
@@ -440,11 +497,12 @@ impl Sink {
                 file,
                 buf,
                 delimiter,
+                names,
             } => {
                 buf.clear();
                 match delimiter {
                     Some(d) => row.write_delimited(*d, buf),
-                    None => row.write_json(buf),
+                    None => row.write_json(names, buf),
                 }
                 file.write_all(buf)?;
                 Ok(())
@@ -502,10 +560,37 @@ pub fn generate_keys(
     layout: ParquetLayout,
     keys: Keys,
 ) -> Result<()> {
+    let shape = Shape {
+        keys,
+        ..Shape::default()
+    };
+    generate_shaped(rows, a_path, b_path, seed, format, layout, shape)
+}
+
+/// [`generate_with`], in the `shape` given.
+pub fn generate_shaped(
+    rows: i64,
+    a_path: &Path,
+    b_path: &Path,
+    seed: i64,
+    format: Format,
+    layout: ParquetLayout,
+    Shape { keys, columns }: Shape,
+) -> Result<()> {
+    if columns < COLUMNS.len() {
+        let least = COLUMNS.len();
+        return Err(Error::new(format!(
+            "a file has {least} columns or more, not {columns}"
+        )));
+    }
     let days = days();
     let repeat = keys == Keys::Repeated;
-    let mut fa = Sink::create(a_path, format, layout)?;
-    let mut fb = Sink::create(b_path, format, layout)?;
+    let mut fa = Sink::create(a_path, format, layout, columns)?;
+    let mut fb = Sink::create(b_path, format, layout, columns)?;
+    let row = |out: &mut Row, i, b_side, seed, days: &[String]| {
+        row(out, i, b_side, seed, days);
+        out.widen(columns);
+    };
 
     let dup_extra = if repeat { (rows / DUP_MOD).max(1) } else { 0 };
     let added = (rows / ADDED_RATIO).max(1);

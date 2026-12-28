@@ -73,8 +73,9 @@ pub fn is_parquet(path: &Path) -> bool {
 
 /// One cell. Parquet values carry no escaping -- a byte array is its own bytes
 /// -- so where the CSV path has to read a field through its escape decoder,
-/// here a cell is already a span. A word-sized value is its eight bytes and a
-/// UUID its sixteen, with `kind` saying how they read as text.
+/// here a cell is already a span. A word-sized value is its eight bytes, a
+/// UUID its sixteen and a longer decimal its own, with `kind` saying how they
+/// read as text.
 #[derive(Clone, Copy)]
 struct Look<'a> {
     bytes: &'a [u8],
@@ -247,19 +248,37 @@ fn ask_options(a: &Col<'_>, xs: &[i32], b: &Col<'_>, ys: &[i32], opt: &Options, 
 
 /// Marks in `neq` the pairs of rows whose cells differ as they are stored.
 ///
+/// Out of its caller, where among the loops of the other ways each cell took up
+/// to 5 more instructions, and a loop for each form the two sides can have, so
+/// that no cell asks for it.
+fn bytes_differ(a: &Col<'_>, xs: &[i32], b: &Col<'_>, ys: &[i32], neq: &mut [u8]) {
+    match (a.c.dictionary, b.c.dictionary) {
+        (false, false) => bytes_differ_in::<false, false>(a, xs, b, ys, neq),
+        (false, true) => bytes_differ_in::<false, true>(a, xs, b, ys, neq),
+        (true, false) => bytes_differ_in::<true, false>(a, xs, b, ys, neq),
+        (true, true) => bytes_differ_in::<true, true>(a, xs, b, ys, neq),
+    }
+}
+
+/// [`bytes_differ`] where `A` and `B` say which side is a dictionary's.
+///
 /// The two buffers are found once rather than per cell: which one a slice
 /// belongs to is a property of the column, and asking per access costs a branch
-/// and a bounds check on every one of ten million rows. A function of its own
-/// because inside its caller, among the loops of the other ways, each cell took
-/// up to 5 more instructions.
+/// and a bounds check on every one of ten million rows.
 #[inline(never)]
-fn bytes_differ(a: &Col<'_>, xs: &[i32], b: &Col<'_>, ys: &[i32], neq: &mut [u8]) {
+fn bytes_differ_in<const A: bool, const B: bool>(
+    a: &Col<'_>,
+    xs: &[i32],
+    b: &Col<'_>,
+    ys: &[i32],
+    neq: &mut [u8],
+) {
     let (ab, bb) = (a.base(), b.base());
     // B's rows come in no order, and each costs two misses: its handle, then
     // its bytes. Both are fetched ahead, the bytes a stage behind the handle,
     // by when the handle is in cache.
     let handle = |row: usize| -> *const u8 {
-        if b.c.dictionary {
+        if B {
             b.c.index.as_ptr().wrapping_add(row).cast()
         } else {
             b.c.values.as_ptr().wrapping_add(row).cast()
@@ -270,22 +289,20 @@ fn bytes_differ(a: &Col<'_>, xs: &[i32], b: &Col<'_>, ys: &[i32], neq: &mut [u8]
             prefetch_at(handle(soon as usize));
         }
         if let Some(&near) = ys.get(i + PREFETCH_AHEAD / 2) {
-            let y = b.slice_at(near as usize);
-            if !y.is_null() {
-                prefetch_at(bb.as_ptr().wrapping_add(y.offset()));
-            }
+            // Of a null, the buffer's start: no more than a prefetch wasted.
+            prefetch_at(
+                bb.as_ptr()
+                    .wrapping_add(b.slice_in::<B>(near as usize).offset()),
+            );
         }
-        let x = a.slice_at(x as usize);
-        let y = b.slice_at(y as usize);
-        let (xa, ya) = (
-            x.is_null() || x.length() == 0,
-            y.is_null() || y.length() == 0,
+        let x = a.slice_in::<A>(x as usize);
+        let y = b.slice_in::<B>(y as usize);
+        // An absent cell has no bytes, and one of no bytes counts as absent.
+        let (x, y) = (
+            &ab[x.offset()..x.offset() + x.length()],
+            &bb[y.offset()..y.offset() + y.length()],
         );
-        *ne = ((xa != ya)
-            || (!xa
-                && !ya
-                && ab[x.offset()..x.offset() + x.length()]
-                    != bb[y.offset()..y.offset() + y.length()])) as u8;
+        *ne = !bytes_eq(x, y) as u8;
     }
 }
 
@@ -335,13 +352,14 @@ fn fold_id(h: u64, id: i32, mul: u64) -> u64 {
 struct Col<'m> {
     c: parquet::Column,
     map: &'m [u8],
-    /// Set for a column whose values are not text: held as words, or UUIDs.
+    /// Set for a column whose values are not text: held as words, or as the
+    /// bytes of UUIDs or long decimals.
     kind: Option<ValueKind>,
 }
 
 impl<'m> Col<'m> {
     fn new(c: parquet::Column, map: &'m [u8], kind: Option<ValueKind>) -> Self {
-        let kind = kind.filter(|kind| c.words.is_some() || kind.is_uuid());
+        let kind = kind.filter(|kind| !kind.is_text());
         Col { c, map, kind }
     }
     #[inline]
@@ -395,6 +413,15 @@ impl<'m> Col<'m> {
     #[inline]
     fn slice_at(&self, row: usize) -> parquet::Slice {
         if self.c.dictionary {
+            self.slice_in::<true>(row)
+        } else {
+            self.slice_in::<false>(row)
+        }
+    }
+    /// [`Col::slice_at`] of a column known to be a dictionary's, or not.
+    #[inline(always)]
+    fn slice_in<const DICTIONARY: bool>(&self, row: usize) -> parquet::Slice {
+        if DICTIONARY {
             let k = self.c.index[row];
             if k < 0 {
                 return parquet::Slice::null();
@@ -597,14 +624,15 @@ impl Hasher for FoldHasher {
 // What a compared column costs while it is in flight
 // ---------------------------------------------------------------------------
 
-/// One file's mapping, footer, column table and name, and where the key and
-/// then the compared columns are in it ([`slots`]).
+/// One file's mapping, footer, column table and name, where the key and then
+/// the compared columns are in it ([`slots`]), and its columns' kinds.
 type FileParts<'f> = (
     &'f [u8],
     &'f parquet::FileMeta,
     &'f parquet::Meta<'f>,
     &'f str,
     &'f [usize],
+    &'f [Option<ValueKind>],
 );
 
 /// Where each of `names`, which [`resolve`] found in the file, is among the
@@ -630,9 +658,13 @@ struct ColumnSizes<'f> {
     ways: usize,
 }
 
-/// What the column at `at` holds, read by as many as `ways` threads.
-fn held_at((data, fm, _, path, _): FileParts<'_>, at: usize, ways: usize) -> ColumnHeld {
-    parquet::column_held(data, fm, at, path, ways)
+/// What the column at `at` holds, read by as many as `ways` threads, and what
+/// a value of it takes as text: of some kinds, more than their bytes tell.
+fn held_at((data, fm, _, path, _, kinds): FileParts<'_>, at: usize, ways: usize) -> ColumnHeld {
+    let mut held = parquet::column_held(data, fm, at, path, ways);
+    let written = kinds[at].map_or(0, ValueKind::written_mostly);
+    held.text = held.text.max(written as u64);
+    held
 }
 
 /// What the ids that two dictionaries of a column share take while they are
@@ -707,6 +739,17 @@ struct Need {
     /// About what the cells of a row of each file take: the key's text and
     /// every compared column's, with the end of each.
     row: [u64; 2],
+    /// The key's text of it, of the file that has it longer.
+    key: u64,
+}
+
+/// About the most that a list holds to choose the report's rows among `rows`
+/// that differ, and none where it shows them all ([`least::most_choosing`]).
+fn choosing_room(need: &Need, rows: u64, opt: &Options) -> u64 {
+    match opt.row_lists {
+        true => least::most_choosing(opt.max_rows.saturating_add(1), rows, need.key),
+        false => 0,
+    }
 }
 
 impl Need {
@@ -780,7 +823,10 @@ fn budget_hint(bytes: u64, opt: &Options) -> String {
 /// [`KEPT_16`], as its added and removed rows' do from the first moment.
 ///
 /// More columns go at once where the budget holds each beside the cells
-/// already kept ([`ReportRoom::turn`]).
+/// already kept ([`ReportRoom::turn`]). A column that differs in more rows than
+/// the report shows chooses those with the least keys, and with long keys holds
+/// more for that than for its cells: one such list counts in the first moment,
+/// and more choose at once where the budget holds them ([`ReportRoom::choose`]).
 ///
 /// The columns the export keeps from the first pass are only to save reading
 /// them again: they are let go where the cells need their room, so no run is
@@ -814,9 +860,9 @@ struct ReportRoom {
     /// The costliest compared column in flight. With an export one at least is
     /// read again beside the cells already gathered.
     column: u64,
-    /// What the columns in flight take together ([`ReportRoom::turn`]), and
-    /// where the next waits for one of them to end.
-    flying: Mutex<u64>,
+    /// What is in flight ([`ReportRoom::turn`], [`ReportRoom::choose`]), and
+    /// where the next waits for some of it to end.
+    flying: Mutex<Flying>,
     landed: std::sync::Condvar,
     /// The cells the columns keep for the report, and those the export writes.
     cells: std::sync::atomic::AtomicU64,
@@ -828,8 +874,21 @@ struct ReportRoom {
     /// taken off once they are gone: what was turned away beside them must be
     /// refused at the end.
     copied: std::sync::atomic::AtomicU64,
+    /// About what a list holds while it chooses the rows with the least keys
+    /// for the report, and none where no more differ than it shows.
+    choosing: u64,
+    /// The most that one of those lists held.
+    chose: std::sync::atomic::AtomicU64,
     /// What they are, in a refusal.
     what: &'static str,
+}
+
+/// What is held for the columns in flight, and beside them for the lists that
+/// choose the report's rows ([`ReportRoom`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Flying {
+    columns: u64,
+    choosing: u64,
 }
 
 /// What a byte of the cells a column keeps for the report counts, in
@@ -868,12 +927,14 @@ impl ReportRoom {
                 0
             },
             column: need.costs.first().copied().unwrap_or(0),
-            flying: Mutex::new(0),
+            flying: Mutex::default(),
             landed: std::sync::Condvar::new(),
             cells: none(),
             changed: none(),
             copy: none(),
             copied: none(),
+            choosing: 0,
+            chose: none(),
             what: match (opt.row_lists, exporting) {
                 (true, true) => "the report's and the export's rows",
                 (false, _) => "the export's rows",
@@ -899,7 +960,8 @@ impl ReportRoom {
             .saturating_add(kept.max(in_flight).max(again))
             .saturating_add(memory_sixteenths(cells, REPORT_HELD_16))
             .saturating_add(kept_cells(changed, copy));
-        let last = kept.saturating_add(self.column);
+        let last = (kept.saturating_add(self.column))
+            .saturating_add(self.chose.load(AtomicOrdering::Relaxed));
         self.base
             .saturating_add(self.copied.load(AtomicOrdering::Relaxed))
             .saturating_add(threads)
@@ -912,16 +974,63 @@ impl ReportRoom {
     /// dropped.
     fn turn(&self, cost: u64) -> Turn<'_> {
         let mut flying = self.flying.lock().unwrap_or_else(|e| e.into_inner());
-        while *flying > 0 && !self.holds(flying.saturating_add(cost)) {
+        while flying.columns > 0
+            && !self.holds(
+                (flying.columns)
+                    .saturating_add(cost)
+                    .saturating_add(flying.choosing.max(self.choosing)),
+            )
+        {
             flying = (self.landed.wait(flying)).unwrap_or_else(|e| e.into_inner());
         }
-        let cost = cost.max(1).min(u64::MAX - *flying);
-        *flying += cost;
-        Turn { room: self, cost }
+        let columns = cost.max(1).min(u64::MAX - flying.columns);
+        flying.columns += columns;
+        Turn {
+            room: self,
+            took: Flying {
+                columns,
+                choosing: 0,
+            },
+        }
     }
 
-    /// Whether a stated budget holds columns that take `flying` together,
-    /// beside the cells kept so far.
+    /// Waits until the budget holds one more list that chooses among the rows
+    /// that differ, beside the others and the columns in flight, or until it is
+    /// the only one. It has the room until what this answers is dropped, and
+    /// waits for nothing meanwhile.
+    fn choose(&self) -> Turn<'_> {
+        let mut flying = self.flying.lock().unwrap_or_else(|e| e.into_inner());
+        let more = |f: &Flying| f.choosing.saturating_add(self.choosing);
+        while flying.choosing > 0 && !self.holds(flying.columns.saturating_add(more(&flying))) {
+            flying = (self.landed.wait(flying)).unwrap_or_else(|e| e.into_inner());
+        }
+        let choosing = self.choosing.max(1).min(u64::MAX - flying.choosing);
+        flying.choosing += choosing;
+        Turn {
+            room: self,
+            took: Flying {
+                columns: 0,
+                choosing,
+            },
+        }
+    }
+
+    /// The items `least` was offered with the least keys, and counts what
+    /// choosing them took.
+    fn chosen<T: Copy>(
+        &self,
+        least: Least<'_, T>,
+        key: &mut impl FnMut(&T, &mut Vec<u8>) -> Result<()>,
+    ) -> Result<Vec<T>> {
+        let listed = least.listed();
+        let (items, keys) = least.finish_counted(key)?;
+        self.chose
+            .fetch_max(listed.saturating_add(keys), AtomicOrdering::Relaxed);
+        Ok(items)
+    }
+
+    /// Whether a stated budget holds columns and lists that take `flying`
+    /// together, beside the cells kept so far.
     fn holds(&self, flying: u64) -> bool {
         let Some(budget) = self.budget else {
             return true;
@@ -1043,9 +1152,14 @@ impl ReportRoom {
         // With `rows` of each file different, changed or removed and added.
         let with = |rows: u64| {
             let (a, b) = (a_rows.min(rows), b_rows.min(rows));
-            // A file's rows are in two of the report's three lists.
+            // A file's rows are in two of the report's three lists. A changed
+            // cell's place is held once for both files, and a column's cells
+            // of a file, their ends and the places are an allocation each.
+            let columns = need.each.len() as u64;
             let shown = |rows: u64, row: u64| match opt.row_lists {
-                true => rows.min(2 * (opt.max_rows as u64 + 1)).saturating_mul(row),
+                true => (rows.min(2 * (opt.max_rows as u64 + 1)))
+                    .saturating_mul(row.saturating_add(4 * columns))
+                    .saturating_add(columns * 5 * alloc::block(1) as u64),
                 false => 0,
             };
             let shown = shown(a, need.row[0]).saturating_add(shown(b, need.row[1]));
@@ -1062,6 +1176,8 @@ impl ReportRoom {
                 _ => 0,
             };
             self.copy.store(copy, AtomicOrdering::Relaxed);
+            let chose = choosing_room(need, a.min(b), opt);
+            self.chose.store(chose, AtomicOrdering::Relaxed);
             (self.least(shown, written) >> 20).max(least)
         };
         let few = with(a_rows.max(b_rows).div_ceil(room::FEW));
@@ -1096,16 +1212,18 @@ impl ReportRoom {
     }
 }
 
-/// A column in flight ([`ReportRoom::turn`]).
+/// A column in flight ([`ReportRoom::turn`]), or a list that chooses
+/// ([`ReportRoom::choose`]).
 struct Turn<'a> {
     room: &'a ReportRoom,
-    cost: u64,
+    took: Flying,
 }
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         let mut flying = self.room.flying.lock().unwrap_or_else(|e| e.into_inner());
-        *flying -= self.cost;
+        flying.columns -= self.took.columns;
+        flying.choosing -= self.took.choosing;
         drop(flying);
         self.room.landed.notify_all();
     }
@@ -1240,6 +1358,7 @@ fn need_of(
         costs,
         each,
         row,
+        key: key_text[0].max(key_text[1]),
     };
     let each = match stated {
         Some(budget) => memory::thread_need_planned(budget, plan),
@@ -1269,6 +1388,21 @@ fn lanes_in_room(room: u64, costs: &[u64]) -> usize {
         taken <= room / 2
     });
     fit.count().max(1)
+}
+
+/// How many of an export's kept columns may be gathered at once where a heap
+/// limit leaves `room`, each column's cells at the `most` they can be.
+///
+/// All the cells are held in the end, and a lane holds its column's twice
+/// while it orders them: near the limit, whether they fit would turn on which
+/// lanes did so at once. So half the room is to hold all of it, and one column
+/// goes where it does not.
+fn gather_in_room(room: u64, most: impl Iterator<Item = u64>) -> usize {
+    let (all, one) = most.fold((0u64, 1u64), |(all, one), c| {
+        (all.saturating_add(c), one.max(c))
+    });
+    let more = (room / 2).saturating_sub(kept_cells(all, 0)) / one.saturating_mul(2);
+    usize::try_from(more).unwrap_or(usize::MAX).max(1)
 }
 
 // ---------------------------------------------------------------------------
@@ -2051,6 +2185,20 @@ fn encode_key(
     Ok(())
 }
 
+/// The bytes of text from which it grows by a quarter ([`text_room`]).
+const BY_A_QUARTER: usize = 16 << 10;
+
+/// Room for `extra` more bytes of cells' text. Once there is some it grows by a
+/// quarter, not to twice as much, so that what a column's cells take past their
+/// text while they are written out is no more than they count ([`KEPT_16`]).
+#[inline]
+fn text_room(out: &mut Vec<u8>, extra: usize, what: &str) -> Result<()> {
+    if out.len() < BY_A_QUARTER || out.capacity() - out.len() >= extra {
+        return alloc::room(out, extra, what);
+    }
+    alloc::grow(out, extra.max(out.len() / 4), what)
+}
+
 /// Appends a cell as the text its [`value_of`] reads as, without the string,
 /// and says whether it is present.
 fn render(c: Look<'_>, opt: &Options, out: &mut Vec<u8>, what: &str) -> Result<bool> {
@@ -2061,27 +2209,27 @@ fn render(c: Look<'_>, opt: &Options, out: &mut Vec<u8>, what: &str) -> Result<b
         let Some(v) = value_of(c, opt) else {
             return Ok(false);
         };
-        alloc::room(out, v.len(), what)?;
+        text_room(out, v.len(), what)?;
         out.extend_from_slice(v.as_bytes());
         return Ok(true);
     }
     match c.kind {
         Some(kind) => {
-            alloc::room(out, kind.written_most(), what)?;
+            text_room(out, kind.written_most(), what)?;
             kind.write(c.bytes, out);
         }
         // As `text_of` reads it: the bytes, unless they are not UTF-8. A string
         // of its own for those had several threads wait for each other.
         None => match std::str::from_utf8(c.bytes) {
             Ok(text) => {
-                alloc::room(out, text.len(), what)?;
+                text_room(out, text.len(), what)?;
                 out.extend_from_slice(text.as_bytes());
             }
             Err(_) => {
                 for part in c.bytes.utf8_chunks() {
                     let (valid, wrong) = (part.valid(), part.invalid());
                     let instead = if wrong.is_empty() { "" } else { "\u{FFFD}" };
-                    alloc::room(out, valid.len() + instead.len(), what)?;
+                    text_room(out, valid.len() + instead.len(), what)?;
                     out.extend_from_slice(valid.as_bytes());
                     out.extend_from_slice(instead.as_bytes());
                 }
@@ -2485,6 +2633,20 @@ struct ColOut {
 }
 
 impl ColOut {
+    /// Gives back the room its lists grew past what they hold: they are held
+    /// until the last column is compared.
+    fn fit(&mut self) {
+        self.held.shrink_to_fit();
+        for cells in [
+            &mut self.held_a,
+            &mut self.held_b,
+            &mut self.added_vals,
+            &mut self.removed_vals,
+        ] {
+            cells.text.shrink_to_fit();
+        }
+    }
+
     /// What the cells kept for the report hold.
     fn cells_held(&self) -> u64 {
         let cells = [
@@ -2735,6 +2897,7 @@ fn tell(
     pairs: &Pairs<'_>,
     opt: &Options,
     key: impl Fn(&usize, &mut Vec<u8>) -> Result<()>,
+    room: &ReportRoom,
     out: &mut ColOut,
 ) -> Result<Vec<u64>> {
     let &Pairs {
@@ -2750,7 +2913,7 @@ fn tell(
     // `--ignore-case` leave, and a word has nothing for them.
     let asks = match way {
         Way::Coded { .. } | Way::Words => opt.tolerance > 0.0,
-        Way::Bytes => normal::rewrites(opt) || opt.tolerance > 0.0,
+        Way::Bytes => a_col.rewritten(opt) || opt.tolerance > 0.0,
         Way::Unlike => true,
     } && !a_col.kind.is_some_and(ValueKind::is_uuid);
 
@@ -2875,10 +3038,11 @@ fn tell(
         0
     };
     let shown = if changed > most && most > 0 {
+        let _turn = room.choose();
         let mut least = Least::new(most, "the changed cells the report shows");
         let mut key = |p: &usize, out: &mut Vec<u8>| key(&(from + p), out);
         each_set(&bits, |p| least.offer(p, &mut key))?;
-        least.finish(&mut key)?
+        room.chosen(least, &mut key)?
     } else {
         Vec::new()
     };
@@ -2969,9 +3133,10 @@ pub(crate) fn compare_staged(
     let exporting = opt.export_dir.is_some();
 
     // What each column holds. Two columns are compared here only when both
-    // files store them the same way -- as text, as UUIDs, or as words of one
-    // kind -- since a word's eight bytes and another file's text, or a FLOAT
-    // and a DOUBLE, are not comparable by their bytes. Anything else, a column
+    // files store them the same way -- as text, or as UUIDs, long decimals or
+    // words of one kind -- since a word's eight bytes and another file's text,
+    // a FLOAT and a DOUBLE, or decimals of two scales are not comparable by
+    // their bytes. Anything else, a column
     // that the files of one side do not agree on too, goes to `turbo`, which
     // compares every value as the text it reads as.
     let kinds = |data: &[u8], names: &[String]| -> Result<Vec<Option<ValueKind>>> {
@@ -2991,11 +3156,13 @@ pub(crate) fn compare_staged(
     let (a_slots, b_slots) = (slots(a_meta.names, named())?, slots(b_meta.names, named())?);
     for ((name, &at_a), &at_b) in named().zip(&a_slots).zip(&b_slots) {
         let alike = a_kinds[at_a].zip(b_kinds[at_b]).is_some_and(|(ka, kb)| {
-            ka.is_text() && kb.is_text() || ka == kb && (ka.is_word() || ka.is_uuid())
+            let stored = ka.is_word() || ka.is_uuid() || ka.is_long_decimal();
+            ka.is_text() && kb.is_text() || ka == kb && stored
         });
         if !alike {
             return Err(Error::unsupported(format!(
-                "{name} is not stored as text, as UUIDs or as one word-sized type in both files"
+                "{name} is not stored as text, as UUIDs, as decimals of one scale or as one \
+                 word-sized type in both files"
             )));
         }
     }
@@ -3031,8 +3198,8 @@ pub(crate) fn compare_staged(
     let need = need_of(
         &ColumnSizes {
             keys: key_size,
-            a: (&a_map, &a_fm, &a_meta, &a_name, &a_slots),
-            b: (&b_map, &b_fm, &b_meta, &b_name, &b_slots),
+            a: (&a_map, &a_fm, &a_meta, &a_name, &a_slots, &a_kinds),
+            b: (&b_map, &b_fm, &b_meta, &b_name, &b_slots, &b_kinds),
             shown: shown_rows,
             ways: threads.div_ceil(2),
         },
@@ -3623,6 +3790,12 @@ pub(crate) fn compare_staged(
     let mut report_room = ReportRoom::new(&need, threads, plan, opt);
     report_room.budget = stated.filter(|_| opt.row_lists || exporting);
     report_room.base = report_room.base.saturating_add(lists);
+    // The rows of a repeated key are told apart later, beside the pairs.
+    let rows = match &repeats {
+        Some(_) => a_rows.min(b_rows),
+        None => npairs as u64,
+    };
+    report_room.choosing = choosing_room(&need, rows, opt);
     if stash {
         *report_room.kept.get_mut() = stash_bytes;
     }
@@ -3678,7 +3851,15 @@ pub(crate) fn compare_staged(
                 from: 0,
                 ways: per,
             };
-            let bits = tell((&a_col, &b_col), &way, &pairs, opt, pair_key, &mut out)?;
+            let bits = tell(
+                (&a_col, &b_col),
+                &way,
+                &pairs,
+                opt,
+                pair_key,
+                &report_room,
+                &mut out,
+            )?;
             if out.changed > 0 {
                 let mut any = any.lock().unwrap_or_else(|e| e.into_inner());
                 for (w, v) in any.iter_mut().zip(&bits) {
@@ -3726,6 +3907,7 @@ pub(crate) fn compare_staged(
                 report_room.copied_once(once.max(twice));
             }
             let exported = cells_bytes(&out.export_added) + cells_bytes(&out.export_removed);
+            out.fit();
             let fits = report_room.add(out.cells_held(), exported, let_go);
             if gathering {
                 let ((a, long_a), (b, long_b)) = (a_col.written_most(opt), b_col.written_most(opt));
@@ -3826,6 +4008,7 @@ pub(crate) fn compare_staged(
                     &pairs,
                     opt,
                     pair_key,
+                    &report_room,
                     &mut out,
                 )
                 .map(|_| ())
@@ -3842,6 +4025,7 @@ pub(crate) fn compare_staged(
                 compare(&a, &b, xs, ys)?;
             }
             drop(slot);
+            out.fit();
             if !report_room.add(out.cells_held().saturating_sub(before), 0, let_go) {
                 out.let_go();
             }
@@ -3854,12 +4038,6 @@ pub(crate) fn compare_staged(
     let (pa, pb) = (pair_a.as_slice(), pair_b.as_slice());
     let pair_key =
         |p: &usize, out: &mut Vec<u8>| encode_key(&a_keys, key_size, pa[*p] as usize, opt, out);
-    // An export's changed cells are still to be counted: refused now, the run
-    // would name a budget that they are refused under.
-    if !exporting {
-        report_room.check(opt)?;
-    }
-
     *stage = Stage::Comparing;
     if phases.on() {
         phases.detail(&format!("{lanes} at once, {per} thread(s) each"));
@@ -3901,7 +4079,7 @@ pub(crate) fn compare_staged(
         for p in held {
             least.offer(p, &mut key)?;
         }
-        keep = least.finish(&mut key)?;
+        keep = report_room.chosen(least, &mut key)?;
     } else {
         for (w, &word) in any.iter().enumerate() {
             let mut bits = word;
@@ -3911,6 +4089,11 @@ pub(crate) fn compare_staged(
                 bits &= bits - 1;
             }
         }
+    }
+    // Every list that chose is counted. An export's changed cells are still to
+    // be: refused now, the run would name a budget that they are refused under.
+    if !exporting {
+        report_room.check(opt)?;
     }
 
     // --- the export -------------------------------------------------------
@@ -3958,11 +4141,12 @@ pub(crate) fn compare_staged(
                 let text = c.longest.saturating_mul(2 * pairs).min(c.written);
                 text.saturating_add(16 * pairs)
             };
-            // Under a heap limit the kept columns go one at a time: each lane
-            // holds cells twice while it orders them, and whether they fit
-            // would turn on which lanes did at once.
+            // Under a heap limit, as many of the kept columns at once as it has
+            // ample room for.
             let lanes = match memory::headroom() {
-                Some(_) if report_room.keeps() => 1,
+                Some(room) if report_room.keeps() => {
+                    lanes.min(gather_in_room(room, cols.iter().map(most)))
+                }
                 _ => lanes,
             };
             let lanes = report_room.gather_lanes(lanes, cols.iter().map(most), let_go);
@@ -4184,6 +4368,30 @@ pub(crate) fn compare_staged(
 mod tests {
     use super::*;
 
+    /// While a column's cells are written out they take no more past their text
+    /// than they are counted at: past that, a run held more than its budget.
+    #[test]
+    fn cells_grow_by_no_more_than_they_count() {
+        let opt = Options::with_key(["k"]);
+        for long in [1, 30, 5_000, 100_000] {
+            let text = vec![b'x'; long];
+            let cell = Look {
+                bytes: &text,
+                null: false,
+                kind: None,
+            };
+            let mut cells = Cells::with_room(0, REPORT_CELL).unwrap();
+            let mut past = 0;
+            while cells.text.len() < 3 << 20 {
+                cells.push(cell, &opt).unwrap();
+                let counted = memory_sixteenths(cells.text.len() as u64, KEPT_16);
+                past = past.max((cells.text.capacity() as u64).saturating_sub(counted));
+            }
+            // A few of them, or a few KB, are not in it.
+            assert!(past <= (BY_A_QUARTER + long) as u64, "{long}: {past}");
+        }
+    }
+
     #[test]
     fn the_costliest_columns_go_at_once_while_half_the_room_holds_them() {
         // Taken costliest first, whatever order they are listed in.
@@ -4207,6 +4415,7 @@ mod tests {
             costs: vec![40, 20, 10, 5],
             each: Vec::new(),
             row: [0; 2],
+            key: 0,
         };
         assert_eq!(need.at(1), 140);
         assert_eq!(need.at(2), 160);
@@ -4222,6 +4431,7 @@ mod tests {
             costs: vec![40, 20],
             each: Vec::new(),
             row: [0; 2],
+            key: 0,
         };
         assert_eq!(report.at(1), 170);
         assert_eq!(report.at(2), 170);
@@ -4268,12 +4478,14 @@ mod tests {
             kept: none(),
             in_flight: 0,
             column: 0,
-            flying: Mutex::new(0),
+            flying: Mutex::default(),
             landed: Default::default(),
             cells: none(),
             changed: none(),
             copy: none(),
             copied: none(),
+            choosing: 0,
+            chose: none(),
             what: "the report's rows",
         }
     }
@@ -4386,12 +4598,69 @@ mod tests {
             drop(one);
         });
         assert!(went.load(AtomicOrdering::Relaxed));
-        assert_eq!(*tight.flying.lock().unwrap(), 0);
+        assert_eq!(*tight.flying.lock().unwrap(), Flying::default());
         // Alone it goes, however little room there is; and none waits without
         // a budget.
         drop(room(Some(1)).turn(u64::MAX));
         let free = room(None);
         let _turns = [free.turn(1 << 40), free.turn(u64::MAX), free.turn(1 << 40)];
+    }
+
+    /// A list that chooses the report's rows waits for the room it takes beside
+    /// the columns in flight, unless it is the only one; a column goes only
+    /// where one list still has room beside it; and the largest of them counts
+    /// while the last column is compared, not once the report is made.
+    #[test]
+    fn a_list_chooses_beside_others_where_the_budget_holds_them() {
+        let tight = ReportRoom {
+            budget: Some(60 << 20),
+            base: 10 << 20,
+            report: 2 << 20,
+            plan: 1 << 30,
+            column: 16 << 20,
+            choosing: 10 << 20,
+            ..bare()
+        };
+        let waits = |other: &(dyn Fn() + Sync), then: &mut dyn FnMut()| {
+            let went = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    other();
+                    went.store(true, AtomicOrdering::Relaxed);
+                });
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                assert!(!went.load(AtomicOrdering::Relaxed), "it did not wait");
+                then();
+            });
+        };
+        let mut one = Some(tight.turn(16 << 20));
+        let _two = tight.turn(16 << 20);
+        // 42 MB, and 10 for a list: no room for a third column of 9.
+        waits(&|| drop(tight.turn(9 << 20)), &mut || one = None);
+        let _again = tight.turn(16 << 20);
+        let mut first = Some(tight.choose());
+        waits(&|| drop(tight.choose()), &mut || first = None);
+        assert_eq!(tight.flying.lock().unwrap().choosing, 0);
+
+        let before = tight.need_at(0, 0, 0, 0);
+        tight.chose.store(7 << 20, AtomicOrdering::Relaxed);
+        assert_eq!(tight.need_at(0, 0, 0, 0), before + (7 << 20));
+        let told = 16 << 20;
+        assert_eq!(tight.need_at(0, told, 0, 0), 54 << 20);
+
+        // Alone it goes, however little room there is, and without a budget
+        // none waits.
+        let small = ReportRoom {
+            budget: Some(1),
+            choosing: u64::MAX,
+            ..bare()
+        };
+        drop(small.choose());
+        let free = ReportRoom {
+            choosing: u64::MAX,
+            ..bare()
+        };
+        let _all = [free.choose(), free.choose(), free.choose()];
     }
 
     /// A cell of any bytes is written as [`text_of`] reads it, normalised, and
@@ -4484,6 +4753,28 @@ mod tests {
         assert!(kept.keeps());
         assert_eq!(kept.gather_lanes(4, [16 << 20; 4].into_iter(), let_go), 1);
         assert!(!kept.keeps() && gone.get() == 2);
+    }
+
+    /// Under a heap limit too: one lane near it, and all of them where there
+    /// is ample room, which a container's limit mostly leaves.
+    #[test]
+    fn an_export_s_cells_are_gathered_on_the_lanes_a_heap_limit_has_room_for() {
+        // Four columns of 4 MB of cells: 20 MB kept, and 8 MB for a lane, in
+        // half the room.
+        for (room, held) in [
+            (0u64, 1),
+            (40, 1),
+            (71, 1),
+            (72, 2),
+            (88, 3),
+            (104, 4),
+            (14 << 10, 893),
+        ] {
+            let lanes = gather_in_room(room << 20, [4 << 20; 4].into_iter());
+            assert_eq!(lanes, held, "{room} MB");
+        }
+        assert_eq!(gather_in_room(u64::MAX, [u64::MAX; 2].into_iter()), 1);
+        assert_eq!(gather_in_room(0, std::iter::empty()), 1);
     }
 
     /// The cells of an export's changed rows are gathered from columns read
@@ -4639,6 +4930,62 @@ mod tests {
             let mut padded = [0u8; 8];
             padded[..rem].copy_from_slice(&v[n - rem..]);
             assert_eq!(tail_word(v, rem), u64::from_le_bytes(padded), "length {n}");
+        }
+    }
+
+    /// Cells differ as their values do, whichever form each side has them in and
+    /// however long they are; an absent one and an empty one do not.
+    #[test]
+    fn cells_differ_in_any_form_as_their_values_do() {
+        let long = "x".repeat(40);
+        let mut values: Vec<Option<String>> = vec![None, Some(String::new())];
+        for n in [1, 3, 7, 8, 9, 15, 16, 17, 40] {
+            values.push(Some(long[..n].to_string()));
+            for at in [0, n / 2, n - 1] {
+                let mut other = long[..n].to_string();
+                other.replace_range(at..at + 1, "y");
+                values.push(Some(other));
+            }
+        }
+        let text: String = values.iter().flatten().map(String::as_str).collect();
+        let mut at = 0;
+        let slices: Vec<_> = (values.iter())
+            .map(|v| match v {
+                None => parquet::Slice::null(),
+                Some(v) => {
+                    at += v.len();
+                    parquet::Slice::at((at - v.len()) as u64, v.len() as u32)
+                }
+            })
+            .collect();
+        // A dictionary has no entry for a null, whose index is negative.
+        let forms = [false, true].map(|dictionary| {
+            let mut c = parquet::Column {
+                dictionary,
+                ..Default::default()
+            };
+            if dictionary {
+                c.dict = slices.clone();
+                c.index = (0..values.len() as i32).collect();
+                c.index[0] = -1;
+            } else {
+                c.values = slices.clone();
+            }
+            Col::new(c, text.as_bytes(), None)
+        });
+        // Every value beside every other, and rows enough to fetch ahead.
+        let n = values.len() as i32;
+        let (xs, ys): (Vec<i32>, Vec<i32>) = (0..n * n).map(|i| (i / n, i % n)).unzip();
+        let of = |row: i32| values[row as usize].as_deref().unwrap_or_default();
+        let want: Vec<u8> = (xs.iter().zip(&ys))
+            .map(|(&x, &y)| (of(x) != of(y)) as u8)
+            .collect();
+        for a in &forms {
+            for b in &forms {
+                let mut neq = vec![7; xs.len()];
+                bytes_differ(a, &xs, b, &ys, &mut neq);
+                assert_eq!(neq, want, "{} {}", a.c.dictionary, b.c.dictionary);
+            }
         }
     }
 

@@ -59,7 +59,7 @@ id,part,qty
 
 ```console
 $ compara compare before.csv after.csv -k id
-A 3 rows | B 3 rows | matched 2 (changed 1, 1 of them repeated keys) | added 0 | removed 0 | duplicate keys A 1, B 1 | engine turbo, 0.001s
+A 3 rows | B 3 rows | matched 2 (changed 1, 1 of them a repeated key) | added 0 | removed 0 | duplicate keys A 1, B 1 | engine turbo, 0.001s
 ```
 
 A report shows the first row of each file that has no equal one: here the two axles. With many rows under one key, that may not be the pair you mean. So give compara every column of the key, as `-k id,part` here.

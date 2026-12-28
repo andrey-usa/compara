@@ -39,6 +39,7 @@ All notable changes to this project are documented here. The format follows
 
 - `compara-gen-data --repeat-keys` writes a pair in which one key in ten has two
   rows in each file.
+- `compara-gen-data --columns N` writes a pair of 20 or more columns.
 
 ### Changed
 
@@ -53,6 +54,21 @@ All notable changes to this project are documented here. The format follows
   prefix it has no room for is refused before most of them are fetched.
 - `turbo`, which also compares a Parquet file with a CSV one, writes a Parquet file's
   columns into its rows a block of rows at a time.
+- `turbo` takes less time on Parquet columns of numbers, decimals, dates and times, and
+  so does an export of them: each value was made a string of its own before it was
+  written.
+- `turbo` takes less time on Parquet files of thousands of columns.
+- `auto` compares two Parquet files a column at a time where one has decimals of more
+  than eighteen digits, or bytes of one fixed length above eight, such as a hash. One
+  such column sent the whole pair to `turbo`, which reads every row. The decimals have
+  to be of one size and scale in both files.
+- `auto` takes less time to compare the text columns of two Parquet files where a file
+  has no dictionary for them.
+- In a container with a memory limit, or under `ulimit -d`, `--export-dir` gathers the
+  changed values of two Parquet files on every thread where the limit has ample room.
+  Under any limit it used one.
+- Messages that count one file, column or key say so in the singular:
+  `1 Parquet file read`, not `1 Parquet files read as one`.
 - A column's name is held fewer times, and an export's header is written from the names
   where they are. Files of thousands of columns or of long names take less memory, and
   a smaller budget (`--memory`) answers for them.
@@ -74,6 +90,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Two Parquet files whose keys are long could take `auto` past `--memory`, with a report
+  where more rows differ than it shows: each column holds the keys of the rows it
+  chooses among, on every thread at once, and those were not counted.
 - `auto` and `turbo` counted one row too many in a CSV whose last line is a carriage
   return and nothing else.
 - The delimiter compara finds by itself is no longer one that stands inside a quoted

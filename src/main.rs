@@ -745,6 +745,7 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
     let c = &result.counts;
     let repeated = match c.changed_dup_keys {
         0 => String::new(),
+        1 => ", 1 of them a repeated key".to_owned(),
         n => format!(", {} of them repeated keys", comma(n)),
     };
     let line = format!(
@@ -1159,7 +1160,6 @@ fn print_env() -> Result<()> {
     )
 }
 
-/// Groups a count with thousands separators, matching the other implementations.
 /// `e` with each input's temporary copy named as the user gave it:
 /// `standard input` for `-`, else the file or URL (`eg.gz`), so a message
 /// about an empty or binary input points at something they can find.
@@ -1169,9 +1169,14 @@ fn as_given(e: Error, sources: &[&Source]) -> Error {
 
 /// `n rows`, or `1 row`.
 fn rows(n: i64) -> String {
-    format!("{} {}", comma(n), if n == 1 { "row" } else { "rows" })
+    count(n, "row")
 }
 
+fn count(n: i64, what: &str) -> String {
+    format!("{} {what}{}", comma(n), if n == 1 { "" } else { "s" })
+}
+
+/// `1234567` as `1,234,567`.
 fn comma(n: i64) -> String {
     let digits = n.unsigned_abs().to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
@@ -1239,18 +1244,10 @@ fn cmd_columns(argv: &[String]) -> Result<u8> {
         }
     }
     // To stderr so the names on stdout stay pipeable on their own.
+    let columns = count(shape.columns.len() as i64, "column");
     match shape.rows {
-        Some(rows) => tell!(
-            "{}: {} columns, {} rows",
-            shape.format,
-            shape.columns.len(),
-            thousands(rows)
-        ),
-        None => tell!(
-            "{}: {} columns (row count needs a full read)",
-            shape.format,
-            shape.columns.len()
-        ),
+        Some(n) => tell!("{}: {columns}, {}", shape.format, rows(n)),
+        None => tell!("{}: {columns} (row count needs a full read)", shape.format),
     }
     Ok(0)
 }
@@ -1477,19 +1474,6 @@ fn print_lines(write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>) -> Res
     write(&mut out)
         .and_then(|()| out.flush())
         .map_err(|e| stdout_failed("", &e))
-}
-
-/// `1234567` as `1,234,567`, the way the compare summary already writes counts.
-fn thousands(n: i64) -> String {
-    let digits = n.abs().to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    if n < 0 { format!("-{out}") } else { out }
 }
 
 #[cfg(all(test, unix))]

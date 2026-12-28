@@ -192,12 +192,13 @@ jobs:
   # and Parquet pairs with every row changed (its sections cut at
   # --max-rows), and an --export-dir of 50k-row CSV and Parquet pairs, the
   # CSV once more under a small stated --memory; and two tables of 400 files
-  # of 28 rows, gzip CSV and Parquet, by auto. Fails on a row past
+  # of 28 rows, gzip CSV and Parquet, by auto; and 50 rows of 2,000 and of
+  # 8,000 columns, NDJSON and Parquet. Fails on a row past
   # its bound over the base (2 to 2.5%: SPREAD in scripts/perf_gate.py, which
   # also says how to read a failure), on 0.1% of a row's instructions more in
   # the C library's arenas, whose lock threads wait at in a small container,
   # on a cost that grows faster than the
-  # rows, or on spaced NDJSON costing over 1.1 times the compact. A cost taken
+  # rows or the columns, or on spaced NDJSON costing over 1.1 times the compact. A cost taken
   # on purpose is let through by its line in scripts/perf_costs.txt, until the
   # base has that line too. The base is
   # the pull request's; on a push to next the latest release, so a slowdown
@@ -269,6 +270,13 @@ jobs:
           ./target/release/compara-gen-data --rows 200k --repeat-keys --out-dir gate --prefix often
           ./target/release/compara-gen-data --rows 200k --repeat-keys --format parquet \
             --out-dir gate --prefix often
+          # Many columns, and four times as many: what a column costs.
+          for n in 2000 8000; do
+            for f in parquet ndjson; do
+              ./target/release/compara-gen-data --rows 50 --columns $n --unique-keys --format $f \
+                --out-dir gate --prefix wide$n
+            done
+          done
           # The export writes every changed row and costs about three times
           # the report of the same pair, so it is counted on 50k rows.
           ./target/release/compara-gen-data --rows 50k --format parquet --out-dir gate --prefix 50kpq
@@ -293,6 +301,8 @@ jobs:
             --parquet gate/200kpq_a.parquet gate/200kpq_b.parquet
             --parquet-plain gate/200kpp_a.parquet gate/200kpp_b.parquet
             --repeated gate/often_a.csv gate/often_b.csv --repeated gate/often_a.parquet gate/often_b.parquet
+            --wide gate/wide2000_a.parquet gate/wide2000_b.parquet gate/wide8000_a.parquet gate/wide8000_b.parquet
+            --wide gate/wide2000_a.ndjson gate/wide2000_b.ndjson gate/wide8000_a.ndjson gate/wide8000_b.ndjson
             "--normalised-args=--trim --ignore-case --tolerance 0.001"
             --report gate/200k_a.csv gate/200k_b.csv --report gate/200kpq_a.parquet gate/200kpq_b.parquet
             --export gate/50k_a.csv gate/50k_b.csv --export gate/50kpq_a.parquet gate/50kpq_b.parquet
