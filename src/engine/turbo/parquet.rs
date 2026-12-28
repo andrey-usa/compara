@@ -418,6 +418,23 @@ impl ValueKind {
         }
     }
 
+    /// What a time or a UUID is written in, a year of four digits taken: no
+    /// other value's text is longer than the columnar path takes a word's or
+    /// its bytes' to be. 0 for those.
+    pub(crate) fn written_mostly(self) -> usize {
+        let fraction = |unit| match unit {
+            Unit::Millis => 4,
+            Unit::Micros => 7,
+            Unit::Nanos => 10,
+        };
+        match self.render {
+            Render::Uuid => UUID_TEXT,
+            Render::Time { unit } => 8 + fraction(unit),
+            Render::Timestamp { unit, utc } => 19 + fraction(unit) + usize::from(utc),
+            _ => 0,
+        }
+    }
+
     /// The most bytes [`ValueKind::write`] writes a value in.
     pub(crate) fn written_most(self) -> usize {
         match (self.physical, self.render) {
@@ -2788,6 +2805,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Times and UUIDs are written as long as a budget takes them to be.
+    #[test]
+    fn a_time_or_a_uuid_is_written_as_long_as_its_kind_mostly_is() {
+        let kind = |physical, render| ValueKind {
+            physical,
+            render,
+            type_length: 16,
+        };
+        let long = |kind: ValueKind, stored: &[u8]| text(|o| kind.write(stored, o)).len();
+        for unit in [Unit::Millis, Unit::Micros, Unit::Nanos] {
+            // A second of 2026 and all of its fraction but one.
+            let stamp = 1_798_416_000 * per_second(unit) - 1;
+            for utc in [true, false] {
+                let kind = kind(Physical::Int64, Render::Timestamp { unit, utc });
+                assert_eq!(long(kind, &stamp.to_le_bytes()), kind.written_mostly());
+            }
+            let kind = kind(Physical::Int64, Render::Time { unit });
+            let time = (stamp % (86_400 * per_second(unit))).to_le_bytes();
+            assert_eq!(long(kind, &time), kind.written_mostly());
+        }
+        let uuid = kind(Physical::FixedLen, Render::Uuid);
+        assert_eq!(long(uuid, &[0xA5; 16]), uuid.written_mostly());
+        assert_eq!(kind(Physical::Int64, Render::Date).written_mostly(), 0);
     }
 
     #[test]

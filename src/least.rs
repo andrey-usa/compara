@@ -148,6 +148,22 @@ pub fn encode_plains<'a>(
     Ok(())
 }
 
+/// How many lists may choose their least keys at once under a stated budget,
+/// each holding every item's key while it does: that many lists' most is
+/// counted ([`most_at_once`]). On the 1M-row pair, every row changed, at 16
+/// threads and `--max-rows` 20,000 (each list 62,500 rows, its keys 3.2 MB
+/// while it chose): one at a time 59.8-60.1 MB at the peak, four 64.3-67.9,
+/// sixteen (no gate) 76-92, turning on which lists chose together.
+pub const CHOOSING_AT_ONCE: usize = 4;
+
+/// The most `at_once` of `each` take together: what that many lists hold
+/// at the same moment, whichever lists they are.
+pub fn most_at_once(each: impl Iterator<Item = u64>, at_once: usize) -> u64 {
+    let mut each: Vec<u64> = each.collect();
+    each.sort_unstable_by(|x, y| y.cmp(x));
+    each.iter().take(at_once.max(1)).sum()
+}
+
 /// The most a list holds before it is trimmed.
 pub fn held_most(want: usize) -> usize {
     want.saturating_mul(2).max(2)

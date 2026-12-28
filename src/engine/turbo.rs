@@ -79,7 +79,7 @@ use crate::engine::sortmerge::{
 use crate::error::{Error, Result};
 use crate::groups;
 use crate::keyhash;
-use crate::least::{self, Gate, Least};
+use crate::least::{self, CHOOSING_AT_ONCE, Gate, Least, most_at_once};
 use crate::normal;
 use crate::options::{Engine, Options};
 use crate::parallel;
@@ -3533,23 +3533,6 @@ impl Capped {
         }
         Ok(out)
     }
-}
-
-/// How many of the join's parts and chunks may choose their least keys at
-/// once under a stated budget ([`JoinCtx::gate`]), each holding every pick's
-/// key while it does. The budget counts that many parts' most
-/// ([`room::Base::join`]). On the 1M-row pair, every row changed, at 16
-/// threads and `--max-rows` 20,000 (each part 62,500 rows, its keys 3.2 MB
-/// while it chose): one at a time 59.8-60.1 MB at the peak, four 64.3-67.9,
-/// sixteen (no gate) 76-92, turning on which parts chose together.
-const CHOOSING_AT_ONCE: usize = 4;
-
-/// The most `at_once` of `each` take together: what that many parts hold
-/// at the same moment, whichever parts they are.
-fn most_at_once(each: impl Iterator<Item = u64>, at_once: usize) -> u64 {
-    let mut each: Vec<u64> = each.collect();
-    each.sort_unstable_by(|x, y| y.cmp(x));
-    each.iter().take(at_once.max(1)).sum()
 }
 
 /// The most picks a list holds: one past the cap, or every one.

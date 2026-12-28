@@ -61,6 +61,16 @@ All notable changes to this project are documented here. The format follows
   column of both files, which for a table of thousands of columns was most of the run.
 - The footers of a folder's Parquet files are read one at a time, each parsed once. All
   were held, and parsed twice, before the first row was read.
+- `auto` takes less memory for two Parquet files, and a smaller `--memory` answers for
+  them. The indexes of the keys go once the rows are matched, a page in gzip, zstd or
+  LZ4 is expanded where it stays, not in a second place first, and of the dictionaries
+  of a column only the smaller file's goes into a table.
+- Where `--memory` is too small for two Parquet files, the budget that `auto` names is
+  near what the run takes. It was often half as much again or more, since the pages of
+  a column counted twice. For a report and for `--export-dir` it names two: one that
+  holds every row, and a smaller one that holds them where at most 1 row in 100
+  differs. It named one, and the run could be refused again at it once the rows were
+  read.
 
 ### Fixed
 
