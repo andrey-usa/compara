@@ -702,13 +702,14 @@ fn all_mapped(maps: impl std::io::Read, blocks: &[(usize, usize)], size: usize) 
 /// same mapping as the block.
 const CHUNK_HEADER: usize = 16;
 
-/// Set once [`arenas_for`] has chosen one arena with no other thread running
+/// Set once one arena was chosen with no other thread running
 /// ([`main_arena_only`]).
 static MAIN_ARENA_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether every block glibc hands out comes from the program break's heap
 /// or a mapping of its own: one arena, set before any other thread could
-/// have made another ([`arenas_for`]), with glibc.
+/// have made another ([`arenas_for`], [`hold_budgets_as_the_command_line`]),
+/// with glibc.
 pub fn main_arena_only() -> bool {
     cfg!(all(target_os = "linux", target_env = "gnu"))
         && MAIN_ARENA_ONLY.load(std::sync::atomic::Ordering::Acquire)
@@ -1342,6 +1343,38 @@ pub fn arenas_for(need: std::result::Result<u64, &'static str>, stated: Option<u
     }
     let _ = ARENAS.set(chosen);
     chosen
+}
+
+/// Sets this process's C allocator as the command line sets its own for a run
+/// near its budget, for a Rust program that calls
+/// [`compare`](crate::engine::compare) with
+/// [`Options::memory`](crate::Options::memory): glibc gives each thread a
+/// heap, which keeps what it once grew to, and that can take a comparison past
+/// its budget.
+///
+/// It changes the allocator of the whole process, for good, so the library
+/// never calls it by itself. Every thread then takes its memory from one heap,
+/// a block of 128 KB or more is a mapping of its own, and free memory goes
+/// back to the system. It costs time where many threads allocate at once: they
+/// wait for one lock.
+///
+/// Call it first thing in `main`, before any thread is started: glibc fixes
+/// how many heaps there may be when a second thread first asks for memory.
+/// Returns whether that was so. `false` says that other threads were running,
+/// whose heaps stay, or that the C library is not glibc, for which nothing is
+/// set.
+///
+/// What is refused, and the budget a refusal names, are the same without it.
+/// The rows a result lists ([`Options::row_lists`](crate::Options::row_lists))
+/// are no part of what this holds down: the caller gets them as strings, which
+/// the command line never makes and no budget counts.
+pub fn hold_budgets_as_the_command_line() -> bool {
+    let alone = threads_running() == Some(1);
+    one_arena(true);
+    if alone {
+        MAIN_ARENA_ONLY.store(true, std::sync::atomic::Ordering::Release);
+    }
+    main_arena_only()
 }
 
 /// What [`arenas_for`] chose, if it was called.

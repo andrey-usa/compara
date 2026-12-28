@@ -1456,7 +1456,10 @@ fn a_budget_decides_a_parquet_pair_the_same_from_the_command_line_and_a_library_
 /// line's smaller stack, as decided from the budget, where nothing in a
 /// library process chooses the C library's arenas. With the runtime's 2 MB
 /// stacks the 20,000-row pair here held 45 MB at the 28 MB turbo's refusal
-/// names; it holds 22 MB. The call runs in a process of its own, this test
+/// names; it holds 22 MB. What is left is glibc's heap a thread: `auto` on
+/// 200,000 rows at 32 threads held 44 to 47 MB at the 44 MB named, and holds
+/// 36 MB in a process that first calls `hold_budgets_as_the_command_line`, as
+/// the last one here does. The call runs in a process of its own, this test
 /// run again alone, whose data size (what `ulimit -d` bounds) is read while
 /// it runs; Linux only, where that size is in /proc.
 #[cfg(target_os = "linux")]
@@ -1477,9 +1480,13 @@ fn a_library_compare_holds_the_budget_the_command_line_names() {
     if let Ok(call) = std::env::var(CALL) {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-        let [a, b, engine, memory] = call.split('\t').collect::<Vec<_>>()[..] else {
+        let [a, b, engine, threads, memory, process] = call.split('\t').collect::<Vec<_>>()[..]
+        else {
             panic!("{CALL}: {call}");
         };
+        if process == "as the command line" {
+            compara::memory::hold_budgets_as_the_command_line();
+        }
         let (peak, done) = (
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicBool::new(false)),
@@ -1498,7 +1505,7 @@ fn a_library_compare_holds_the_budget_the_command_line_names() {
         };
         let mut opt = Options::with_key(["account_id", "txn_id"]);
         opt.engine = engine.to_string();
-        opt.threads = Some(16);
+        opt.threads = threads.parse().ok();
         opt.memory = compara::memory::parse_size(memory);
         opt.row_lists = false;
         let answered = compare(Path::new(a), Path::new(b), &mut opt).map(|_| ());
@@ -1520,22 +1527,28 @@ fn a_library_compare_holds_the_budget_the_command_line_names() {
     ));
     std::fs::create_dir_all(&dir).expect("a temp directory");
     let (a, b) = (dir.join("a.parquet"), dir.join("b.parquet"));
-    generate_as(20_000, &a, &b, 7, Format::Parquet, Compression::None).expect("the pair");
-    for engine in ["turbo", "auto"] {
+    for (rows, engine, threads, process) in [
+        (20_000, "turbo", "16", "as it started"),
+        (20_000, "auto", "16", "as it started"),
+        (200_000, "auto", "32", "as the command line"),
+    ] {
+        let case = format!("{engine} on {rows} rows at {threads} threads, a process {process}");
+        generate_as(rows, &a, &b, 7, Format::Parquet, Compression::None).expect("the pair");
         let out = Command::new(env!("CARGO_BIN_EXE_compara"))
             .arg("compare")
             .arg(&a)
             .arg(&b)
-            .args(["-k", "account_id,txn_id", "--threads", "16"])
+            .args(["-k", "account_id,txn_id", "--threads", threads])
             .args(["--engine", engine, "--memory", "1M"])
             .env("COMPARA_CONTAIN", "0")
             .env_remove("COMPARA_MEMORY")
             .output()
             .expect("compara runs");
         let said = String::from_utf8_lossy(&out.stderr);
-        let memory = named_memory(&said).unwrap_or_else(|| panic!("{engine}: {said}"));
+        let memory = named_memory(&said).unwrap_or_else(|| panic!("{case}: {said}"));
         let budget = compara::memory::parse_size(memory).expect("a named size");
-        let call = [a.to_str().unwrap(), b.to_str().unwrap(), engine, memory].join("\t");
+        let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+        let call = [a, b, engine, threads, memory, process].join("\t");
         // The C library's and the runtime's own settings left as a host
         // process has them, unset.
         let out = Command::new(std::env::current_exe().expect("this test"))
@@ -1552,19 +1565,19 @@ fn a_library_compare_holds_the_budget_the_command_line_names() {
         let line = printed
             .lines()
             .find_map(|l| Some(l.split_once("library call: ")?.1))
-            .unwrap_or_else(|| panic!("{engine}: {printed}"));
+            .unwrap_or_else(|| panic!("{case}: {printed}"));
         assert!(
             line.contains("answered=true"),
-            "{engine} at {memory}: {line}"
+            "{case}, at {memory}: {line}"
         );
         let peak_kb: u64 = line
             .rsplit("vmdata_peak_kb=")
             .next()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or_else(|| panic!("{engine}: {line}"));
+            .unwrap_or_else(|| panic!("{case}: {line}"));
         assert!(
             peak_kb << 10 <= budget,
-            "{engine}: a library call at the named --memory {memory} held {peak_kb} KB"
+            "{case}: a library call at the named --memory {memory} held {peak_kb} KB"
         );
     }
     let _ = std::fs::remove_dir_all(&dir);

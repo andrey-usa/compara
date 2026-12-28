@@ -40,6 +40,9 @@ All notable changes to this project are documented here. The format follows
 - `compara-gen-data --repeat-keys` writes a pair in which one key in ten has two
   rows in each file.
 - `compara-gen-data --columns N` writes a pair of 20 or more columns.
+- For the library: `memory::hold_budgets_as_the_command_line()`, called before any
+  thread is started, sets the process's allocator up as the command line does, so that
+  a comparison with `Options::memory` set does not pass its budget by a heap a thread.
 
 ### Changed
 
