@@ -93,6 +93,20 @@ fn mb(bytes: u64) -> u64 {
     bytes.div_ceil(1 << 20)
 }
 
+/// The two figures in the line `said`, the limit and the need, in bytes: each
+/// rounded to the unit it is printed in, one for both.
+fn figures(said: &str) -> (u64, u64) {
+    let words: Vec<&str> = said.split([' ', ',', ')']).collect();
+    let of = |unit: &str| ["bytes", "KB", "MB"].iter().position(|u| *u == unit);
+    let named: Vec<u64> = (words.windows(2))
+        .filter_map(|w| Some(w[0].parse::<u64>().ok()? << (10 * of(w[1])?)))
+        .collect();
+    let [limit, need] = named[..] else {
+        panic!("not two figures: {said}");
+    };
+    (limit, need)
+}
+
 /// `compare A B` under `ulimit -d KB`, with `COMPARA_PHASES` and `envs`
 /// set: its exit code and the line saying which arenas it chose. The specs
 /// reach the binary as they are, so a glob is the binary's to expand.
@@ -134,18 +148,16 @@ fn at_and_under_the_line(a: &str, b: &str, need: u64) {
     // At the line: an arena a thread, chosen while it was the only thread.
     let (code, said) = run(line.div_ceil(1024), a, b, None, &[]);
     assert_eq!(code, 1, "{said}");
+    // The figures say so themselves, and are those of the run.
+    let near = |(shown_limit, shown_need): (u64, u64), limit: u64| {
+        shown_limit.abs_diff(limit) < 1 << 20 && shown_need.abs_diff(need) < 1 << 20
+    };
+    assert!(said.contains("one a thread (heap limit "), "{said}");
+    assert!(said.contains(" this run is estimated to need"), "{said}");
+    let shown = figures(&said);
+    assert!(near(shown, line), "{said}");
     assert!(
-        said.contains(&format!(
-            "one a thread (heap limit {} MB, ",
-            (line.div_ceil(1024) * 1024) >> 20
-        )),
-        "{said}"
-    );
-    assert!(
-        said.contains(&format!(
-            "the {} MB this run is estimated to need",
-            mb(need)
-        )),
+        shown.0 >= compara::memory::ROOM_FOR_ARENAS * shown.1,
         "{said}"
     );
     assert!(
@@ -160,8 +172,11 @@ fn at_and_under_the_line(a: &str, b: &str, need: u64) {
         said.contains("one shared by every thread (heap limit"),
         "{said}"
     );
+    assert!(said.contains(", under 2x the "), "{said}");
+    let shown = figures(&said);
+    assert!(near(shown, line), "{said}");
     assert!(
-        said.contains(&format!("under 2x the {} MB", mb(need))),
+        shown.0 < compara::memory::ROOM_FOR_ARENAS * shown.1,
         "{said}"
     );
     assert!(!said.contains("threads start"), "{said}");
@@ -412,24 +427,27 @@ fn a_stated_budget_chooses_the_arenas_as_a_heap_limit_does() {
         assert_eq!(code, 1, "{all}");
         said.unwrap_or_else(|| panic!("no arenas line in: {all}"))
     };
-    let named = |budget: u64| format!("stated budget {} MB", mb(budget));
+    // The line names the budget and the need, on their sides of the line.
+    let named = |said: &str, budget: u64| {
+        let (shown, of) = figures(said);
+        said.contains("(stated budget ")
+            && shown.abs_diff(budget) < 1 << 20
+            && of.abs_diff(need) < 1 << 20
+            && (shown >= compara::memory::ROOM_FOR_ARENAS * of) == (budget >= line)
+    };
 
     // At the line, by the budget alone: an arena a thread.
     let said = with(None, line);
     assert!(said.contains("one a thread ("), "{said}");
-    assert!(said.contains(&named(line)), "{said}");
-    assert!(
-        said.contains(&format!("the {} MB this run", mb(need))),
-        "{said}"
-    );
+    assert!(named(&said, line), "{said}");
     // A byte under it: one, as under a heap limit that size.
     let said = with(None, line - 1);
     assert!(said.contains("one shared by every thread ("), "{said}");
-    assert!(said.contains(&named(line - 1)), "{said}");
+    assert!(named(&said, line - 1), "{said}");
     // A budget under a heap limit far from the need chooses.
     let said = with(Some(line.div_ceil(1024) * 4), line - 1);
     assert!(said.contains("one shared by every thread ("), "{said}");
-    assert!(said.contains(&named(line - 1)), "{said}");
+    assert!(named(&said, line - 1), "{said}");
     // A heap limit under the budget chooses.
     let said = with(Some(line / 1024 - 1), line * 4);
     assert!(

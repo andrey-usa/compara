@@ -1199,14 +1199,28 @@ pub enum Arenas {
 impl Arenas {
     /// One line saying which was chosen and why, for `COMPARA_PHASES`.
     pub fn describe(&self) -> String {
-        let mb = |b: u64| (b + (1 << 20) - 1) >> 20;
         // The limit that chose: the heap's, or a budget stated under it.
-        let bound = |limit: u64, heap: Option<u64>| {
+        let bound = |limit: u64, heap: Option<u64>, unit: u64| {
             if heap == Some(limit) {
-                format!("heap limit {} MB", limit >> 20)
+                ("heap limit", limit / unit)
             } else {
-                format!("stated budget {} MB", mb(limit))
+                ("stated budget", limit.div_ceil(unit))
             }
+        };
+        // The limit and the need in megabytes, or in the largest unit in which
+        // the limit is on the side of the line that it is on.
+        let figures = |limit: u64, heap: Option<u64>, need: u64| {
+            let shown = |unit: u64| (bound(limit, heap, unit), need.div_ceil(unit));
+            let far = |limit: u64, need: u64| need.saturating_mul(ROOM_FOR_ARENAS) <= limit;
+            let (unit, name) = [(1 << 20, "MB"), (1 << 10, "KB")]
+                .into_iter()
+                .find(|&(unit, _)| {
+                    let ((_, l), n) = shown(unit);
+                    far(l, n) == far(limit, need)
+                })
+                .unwrap_or((1, "bytes"));
+            let ((what, limit), need) = shown(unit);
+            (format!("{what} {limit} {name}"), format!("{need} {name}"))
         };
         match *self {
             Arenas::Unlimited => {
@@ -1218,31 +1232,34 @@ impl Arenas {
                 } else {
                     ""
                 };
+                let (limit, need) = figures(limit, heap, need);
                 format!(
-                    "malloc arenas: one a thread ({}, at least {ROOM_FOR_ARENAS}x the {} MB this \
-                     run is estimated to need){starts}",
-                    bound(limit, heap),
-                    mb(need)
+                    "malloc arenas: one a thread ({limit}, at least {ROOM_FOR_ARENAS}x the {need} \
+                     this run is estimated to need){starts}"
                 )
             }
             Arenas::One {
                 limit,
                 heap,
                 need: Ok(need),
-            } => format!(
-                "malloc arenas: one shared by every thread ({}, under {ROOM_FOR_ARENAS}x the {} MB \
-                 this run is estimated to need)",
-                bound(limit, heap),
-                mb(need)
-            ),
+            } => {
+                let (limit, need) = figures(limit, heap, need);
+                format!(
+                    "malloc arenas: one shared by every thread ({limit}, under {ROOM_FOR_ARENAS}x \
+                     the {need} this run is estimated to need)"
+                )
+            }
             Arenas::One {
                 limit,
                 heap,
                 need: Err(why),
-            } => format!(
-                "malloc arenas: one shared by every thread ({}; no estimate: {why})",
-                bound(limit, heap)
-            ),
+            } => {
+                let (what, limit) = bound(limit, heap, 1 << 20);
+                format!(
+                    "malloc arenas: one shared by every thread ({what} {limit} MB; no estimate: \
+                     {why})"
+                )
+            }
         }
     }
 
@@ -3236,6 +3253,28 @@ mod tests {
         let said = arenas_within(Some(need), Some(12 << 30), Ok(need)).describe();
         assert!(said.contains("heap limit 300 MB"));
         assert!(Arenas::Unlimited.describe().contains("no stated budget"));
+        // And two figures that are on their sides of the line as it says.
+        let odd = 26_258 * 1024 + 300;
+        for (limit, need, says) in [
+            (2 * need, need, "600 MB, at least 2x the 300 MB"),
+            (2 * need - 1, need, "599 MB, under 2x the 300 MB"),
+            (52_520 << 10, odd, "52520 KB, at least 2x the 26259 KB"),
+            (52_516 << 10, odd, "51 MB, under 2x the 26 MB"),
+            (
+                2 * odd,
+                odd,
+                "53776984 bytes, at least 2x the 26888492 bytes",
+            ),
+            (2 * odd - 1, odd, "51 MB, under 2x the 26 MB"),
+        ] {
+            let said = arenas(Some(limit), Ok(need)).describe();
+            assert!(said.contains(&format!("(heap limit {says} ")), "{said}");
+        }
+        let said = arenas_within(None, Some(2 * need - 1), Ok(need)).describe();
+        assert!(
+            said.contains("(stated budget 629145599 bytes, under 2x the 314572800 bytes "),
+            "{said}"
+        );
         // A thread's figure follows the arenas.
         assert_eq!(one(need, None).thread_need(), need::THREAD_SHARED);
         assert_eq!(Arenas::Unlimited.thread_need(), need::THREAD);
