@@ -185,9 +185,6 @@ pub fn most_choosing(want: usize, n: u64, key: u64) -> u64 {
         .saturating_add(key)
 }
 
-/// The bytes of keys from which they grow by a quarter.
-const BY_A_QUARTER: usize = 16 << 10;
-
 /// Encoded keys end to end, one an item of a list.
 #[derive(Default)]
 pub struct Keys {
@@ -221,7 +218,7 @@ impl Keys {
         // list holds. Asked for while a key or more still has room, so that
         // the encoding, which would double it, seldom does.
         let len = self.bytes.len();
-        if len >= BY_A_QUARTER && self.bytes.capacity() - len < len / 64 {
+        if len >= alloc::BY_A_QUARTER && self.bytes.capacity() - len < len / 64 {
             alloc::grow(&mut self.bytes, len / 4, what)?;
         }
         encode(&mut self.bytes)?;
@@ -528,7 +525,7 @@ mod tests {
                     most_choosing(want, n as u64, (7 + len + 8) as u64) as f64,
                 );
                 // Lists of a few KB still double.
-                let small = 2.0 * BY_A_QUARTER as f64;
+                let small = 2.0 * alloc::BY_A_QUARTER as f64;
                 assert!(held <= most + small, "{len} {want} {n}: {held} of {most}");
                 assert!(
                     most <= held * near + small,

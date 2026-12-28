@@ -87,12 +87,23 @@ All notable changes to this project are documented here. The format follows
   holds every row, and a smaller one that holds them where at most 1 row in 100
   differs. It named one, and the run could be refused again at it once the rows were
   read.
+- The rows that a report or an export of `turbo` lists count near what they take in
+  `--memory`. They counted 1.75 times their size however long they were, so budgets
+  were refused that would have held the run, and those named were larger than needed.
+- A Parquet file's whole numbers, decimals, dates and times count in the budget that
+  `turbo` names, and `auto` for a Parquet file against a CSV or JSON one, at the
+  length the least and the greatest that the footer tells have. They counted at the
+  longest their type allows.
 
 ### Fixed
 
 - Two Parquet files whose keys are long could take `auto` past `--memory`, with a report
   where more rows differ than it shows: each column holds the keys of the rows it
   chooses among, on every thread at once, and those were not counted.
+- With long keys `auto` could also pass `--memory` where a report lists many added and
+  removed rows, or repeated keys, and where an export is written beside it. The keys in
+  the report's lists count now, as do its sections of repeated keys, which hold the
+  keys shown and no longer every one that repeats, and the threads that compress it.
 - `auto` and `turbo` counted one row too many in a CSV whose last line is a carriage
   return and nothing else.
 - The delimiter compara finds by itself is no longer one that stands inside a quoted

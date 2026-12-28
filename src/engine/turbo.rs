@@ -35,7 +35,6 @@
 pub(crate) mod codec;
 mod encoding;
 mod field;
-mod in_order;
 pub(crate) mod parquet;
 mod repeats;
 mod slab;
@@ -53,7 +52,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use field::{ABSENT, Field, MAX_FIELD_LEN, TOO_LONG, Widest, count_byte, count_lines, next_of1};
 pub(crate) use field::{Scan, Wide};
-use in_order::{Most, made_in_order};
 use repeats::{Groups, Repeats};
 use slab::{
     Dialect, Slab, push_checked, same_as_written, same_bytes, text_into_checked, text_of_checked,
@@ -71,8 +69,9 @@ use crate::alloc;
 use crate::columns::{Resolved, Typed, resolve};
 use crate::contract::{Cell, Counts, EngineResult, Section, Uneven, Val};
 use crate::engine::Stage;
+use crate::engine::in_order::{Most, by_row, made_in_order};
 use crate::engine::key_order::KeyOrder;
-use crate::engine::room::{self, ReportRoom, TURBO_ROWS_16};
+use crate::engine::room::{self, Lists, ReportRoom};
 use crate::engine::sortmerge::{
     ADDED, Capped as ReportList, Filling, PackedReport, REMOVED, RowList,
 };
@@ -5284,7 +5283,7 @@ fn join_tail(
                 .max(beside.making),
         ),
         if beside.kept { 16 / KEPT_SHARE } else { 0 },
-        TURBO_ROWS_16 * times,
+        Lists::InParts(times),
         [false, exporting, exporting],
     );
     let room = room.as_ref();
@@ -5606,16 +5605,15 @@ fn pair_text(sides: &ExportSides, p: &Pick, key_size: usize, nc: usize) -> usize
 /// What the changed-row export holds of `rows` rows' keys of `cells` cells
 /// each, `bytes` of key text between them, while it orders them and writes
 /// the file ([`export_changed`]): eight bytes a cell (where each ends) and
-/// eight a row (the order's words), with the text. Counted at sixteen a cell
-/// and four a row, which covers that at any number of key columns and is the
-/// count the budget's refusals were measured against. Weighed before the
+/// eight a row (the order's words), with the text and the quarter it grows by
+/// ([`alloc::text_room`]). Weighed before the
 /// files are read too, for as many rows as the smaller file has
 /// ([`plan_text`]).
 fn changed_keys_held(rows: u64, cells: u64, bytes: u64) -> u64 {
-    rows.saturating_mul(cells)
-        .saturating_mul(16)
+    rows.saturating_mul(cells.saturating_add(1))
+        .saturating_mul(8)
         .saturating_add(bytes)
-        .saturating_add(rows.saturating_mul(4))
+        .saturating_add(bytes / 4)
 }
 
 /// Writes `changed.csv` from the picks without holding the rows.
@@ -5662,14 +5660,14 @@ fn export_changed(
         picks.len(),
         most,
         threads,
-        |r| weigh(&picks[r]),
+        by_row(|r| weigh(&picks[r])),
         keys_of,
         |keys| {
             for v in keys.cells(0, keys.cells.len()) {
                 match v {
                     None => ends.push(bytes.len() as u64 | ABSENT_KEY),
                     Some(s) => {
-                        alloc::room(&mut bytes, s.len(), "the changed keys")?;
+                        alloc::text_room(&mut bytes, s.len(), "the changed keys")?;
                         bytes.extend_from_slice(s.as_bytes());
                         ends.push(bytes.len() as u64);
                     }
@@ -5741,7 +5739,7 @@ fn export_changed(
         listed,
         most,
         threads,
-        |r| weigh(&pick_of(r)),
+        by_row(|r| weigh(&pick_of(r))),
         part,
         |(rows, part_shown)| {
             out.write(&rows)?;
@@ -5807,7 +5805,7 @@ fn export_list(
             text: Some(EXPORT_TEXT),
         },
         threads,
-        text,
+        by_row(text),
         part,
         |rows| out.write(&rows),
     )?;

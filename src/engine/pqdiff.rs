@@ -34,6 +34,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Write;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -44,9 +45,10 @@ mod repeats;
 
 use super::turbo::parquet::{ValueKind, value_kinds};
 use crate::alloc;
-use crate::columns::{compare_keys, places, resolve};
+use crate::columns::{places, resolve};
 use crate::contract::{Cell, ColumnStat, Counts, EngineResult, Section, Val};
 use crate::engine::Stage;
+use crate::engine::in_order::{Most, Run, made_in_order};
 use crate::engine::room;
 use crate::engine::sortmerge::{ADDED, Capped as ReportList, PackedReport, REMOVED};
 use crate::error::{Error, Result};
@@ -89,6 +91,15 @@ impl<'a> Look<'a> {
         null: true,
         kind: None,
     };
+
+    /// The bytes it is written in, or the most a value of its kind is.
+    fn written_most(self) -> usize {
+        match (self.null, self.kind) {
+            (true, _) => 0,
+            (false, None) => self.bytes.len(),
+            (false, Some(kind)) => kind.written_most(),
+        }
+    }
 }
 
 /// A present cell as text: its bytes, or its value written out.
@@ -817,7 +828,8 @@ fn budget_hint(bytes: u64, opt: &Options) -> String {
 /// last column is compared, it is in flight beside the cells kept of all of
 /// them, which count at [`KEPT_16`] sixteenths a byte. Then the report's lists
 /// are made from its cells while those are still held, so that they count
-/// [`REPORT_HELD_16`], beside the rows the report shows ([`Need::report`]).
+/// [`REPORT_HELD_16`], beside the rows the report shows ([`Need::report`]) or
+/// their keys, where those take more ([`ReportRoom::list`]).
 /// The export's changed cells, every compared column's at each pair that
 /// changed in any, are gathered once every column is compared, and count at
 /// [`KEPT_16`], as its added and removed rows' do from the first moment.
@@ -842,9 +854,11 @@ fn budget_hint(bytes: u64, opt: &Options) -> String {
 /// ([`ReportRoom::check`]) names the least budget that holds them.
 struct ReportRoom {
     budget: Option<u64>,
-    /// [`Need::held`] without its threads, and the lists of an export's added
-    /// and removed rows.
+    /// [`Need::held`] without its threads, and `lists`.
     base: u64,
+    /// The lists of an export's added and removed rows, gone before the
+    /// report's are made.
+    lists: u64,
     /// [`Need::report`].
     report: u64,
     threads: usize,
@@ -879,6 +893,16 @@ struct ReportRoom {
     choosing: u64,
     /// The most that one of those lists held.
     chose: std::sync::atomic::AtomicU64,
+    /// The keys of the rows the report lists, and of them those of the list
+    /// that has the most ([`ReportRoom::list`]).
+    keys: std::sync::atomic::AtomicU64,
+    most_keys: std::sync::atomic::AtomicU64,
+    /// The report's sections of repeated keys ([`section_bytes`]).
+    repeated: u64,
+    /// What is held whatever the rows once the columns are gone, and the
+    /// threads of `--threads`: what is there while the report is written.
+    fixed: u64,
+    asked: Option<usize>,
     /// What they are, in a refusal.
     what: &'static str,
 }
@@ -917,6 +941,7 @@ impl ReportRoom {
         ReportRoom {
             budget: None,
             base: need.held.saturating_sub(need.threads),
+            lists: 0,
             report: need.report,
             threads,
             plan,
@@ -935,6 +960,11 @@ impl ReportRoom {
             copied: none(),
             choosing: 0,
             chose: none(),
+            keys: none(),
+            most_keys: none(),
+            repeated: 0,
+            fixed: need::FIXED,
+            asked: opt.threads,
             what: match (opt.row_lists, exporting) {
                 (true, true) => "the report's and the export's rows",
                 (false, _) => "the export's rows",
@@ -946,6 +976,20 @@ impl ReportRoom {
     /// What the run needs under `budget` with `cells` and `changed` counted,
     /// and `kept` bytes of the export's columns.
     fn need_at(&self, budget: u64, cells: u64, changed: u64, kept: u64) -> u64 {
+        let [keys, most] = [&self.keys, &self.most_keys].map(|n| n.load(AtomicOrdering::Relaxed));
+        self.need_with(budget, cells, changed, kept, [keys, most, self.repeated])
+    }
+
+    /// [`ReportRoom::need_at`] with the keys of the report's rows given, those
+    /// of its longest list, and what its sections of repeated keys take.
+    fn need_with(
+        &self,
+        budget: u64,
+        cells: u64,
+        changed: u64,
+        kept: u64,
+        [keys, most, repeated]: [u64; 3],
+    ) -> u64 {
         let threads =
             memory::thread_need_planned(budget, self.plan).saturating_mul(self.threads as u64);
         let in_flight = self.in_flight.min(cells.saturating_add(changed));
@@ -956,16 +1000,30 @@ impl ReportRoom {
         };
         let copy = self.copy.load(AtomicOrdering::Relaxed);
         let both = cells.saturating_add(changed);
-        let told = (self.report)
+        // A list is made from a copy of its keys, beside those made before it,
+        // where the export's lists were.
+        let listed = |bytes: u64| bytes.saturating_sub(self.lists);
+        let told = (self.report.max(listed(keys.saturating_add(most))))
             .saturating_add(kept.max(in_flight).max(again))
             .saturating_add(memory_sixteenths(cells, REPORT_HELD_16))
             .saturating_add(kept_cells(changed, copy));
+        // The sections are made beside the lists, once the columns are gone.
+        let rows = repeated.saturating_add(keys);
+        let told = told.max(listed(rows).saturating_add(kept_cells(cells, 0)));
+        // They are written with the inputs gone, on lanes of their own.
+        let written = match rows.saturating_add(cells) {
+            0 => 0,
+            _ => (self.fixed.saturating_add(rows))
+                .saturating_add(kept_cells(cells, 0))
+                .saturating_add(crate::report::lanes_held(budget, self.asked)),
+        };
         let last = (kept.saturating_add(self.column))
             .saturating_add(self.chose.load(AtomicOrdering::Relaxed));
         self.base
             .saturating_add(self.copied.load(AtomicOrdering::Relaxed))
             .saturating_add(threads)
             .saturating_add(told.max(last.saturating_add(kept_cells(both, copy))))
+            .max(written)
     }
 
     /// Waits until the budget holds a column that takes `cost` in flight, its
@@ -1084,6 +1142,38 @@ impl ReportRoom {
         self.fits(cells, changed, free)
     }
 
+    /// Lets the export's kept columns go by `free` where `changed` bytes more
+    /// of its cells do not fit beside them.
+    fn make_room(&self, changed: u64, free: impl FnOnce()) {
+        let [cells, so_far] = [&self.cells, &self.changed].map(|n| n.load(AtomicOrdering::Relaxed));
+        self.fits(cells, so_far.saturating_add(changed), free);
+    }
+
+    /// Counts the keys of `rows` of `s`, which one of the report's lists shows:
+    /// their text, and an end for each cell. The rows a report shows count
+    /// [`need::SHOWN_ROW`] each before they are known, in which a key of a few
+    /// dozen bytes has room, but not three of 64.
+    fn list(
+        &self,
+        s: &KeySide<'_>,
+        key_size: usize,
+        rows: impl Iterator<Item = usize>,
+        opt: &Options,
+    ) -> Result<()> {
+        if self.budget.is_none() || !opt.row_lists {
+            return Ok(());
+        }
+        let (mut key, mut keys) = (Vec::new(), 0u64);
+        for row in rows {
+            key.clear();
+            encode_key(s, key_size, row, opt, &mut key)?;
+            keys += (key.len() + 8 * key_size) as u64;
+        }
+        self.keys.fetch_add(keys, AtomicOrdering::Relaxed);
+        self.most_keys.fetch_max(keys, AtomicOrdering::Relaxed);
+        Ok(())
+    }
+
     /// Counts a copy of `bytes` there was of one side of an exported column.
     fn copied_once(&self, bytes: u64) {
         self.copy.fetch_max(bytes, AtomicOrdering::Relaxed);
@@ -1122,7 +1212,8 @@ impl ReportRoom {
         // too: up from the least, to the first budget that holds what it needs
         // there.
         let mut least = self.need_at(0, cells, changed, 0).div_ceil(1 << 20) << 20;
-        for _ in 0..4 {
+        // One more of the report's lanes at a time, too.
+        for _ in 0..32 {
             let there = self.need_at(least, cells, changed, 0);
             if there <= least {
                 break;
@@ -1199,7 +1290,7 @@ impl ReportRoom {
             return Ok(());
         }
         let least = self.least(cells, changed);
-        let without = self.need_at(budget, 0, 0, 0);
+        let without = self.need_with(budget, 0, 0, 0, [0; 3]);
         let human = crate::source::human;
         Err(Error::input(format!(
             "{} need {} here beside the {} the run needs without them, more than the {} budget",
@@ -2127,7 +2218,7 @@ const PICK_KEYS: &str = "the keys of the report's rows";
 
 /// Appends the key of row `row` of `s` to `out`, encoded for [`least`]: each
 /// key cell as the report holds it ([`render`]), so that the rows a list
-/// keeps are the rows its section, sorted by key ([`key_order`]), starts with.
+/// keeps are the rows its section, sorted by key ([`by_key`]), starts with.
 fn encode_key(
     s: &KeySide<'_>,
     key_size: usize,
@@ -2185,20 +2276,6 @@ fn encode_key(
     Ok(())
 }
 
-/// The bytes of text from which it grows by a quarter ([`text_room`]).
-const BY_A_QUARTER: usize = 16 << 10;
-
-/// Room for `extra` more bytes of cells' text. Once there is some it grows by a
-/// quarter, not to twice as much, so that what a column's cells take past their
-/// text while they are written out is no more than they count ([`KEPT_16`]).
-#[inline]
-fn text_room(out: &mut Vec<u8>, extra: usize, what: &str) -> Result<()> {
-    if out.len() < BY_A_QUARTER || out.capacity() - out.len() >= extra {
-        return alloc::room(out, extra, what);
-    }
-    alloc::grow(out, extra.max(out.len() / 4), what)
-}
-
 /// Appends a cell as the text its [`value_of`] reads as, without the string,
 /// and says whether it is present.
 fn render(c: Look<'_>, opt: &Options, out: &mut Vec<u8>, what: &str) -> Result<bool> {
@@ -2209,27 +2286,27 @@ fn render(c: Look<'_>, opt: &Options, out: &mut Vec<u8>, what: &str) -> Result<b
         let Some(v) = value_of(c, opt) else {
             return Ok(false);
         };
-        text_room(out, v.len(), what)?;
+        alloc::text_room(out, v.len(), what)?;
         out.extend_from_slice(v.as_bytes());
         return Ok(true);
     }
     match c.kind {
         Some(kind) => {
-            text_room(out, kind.written_most(), what)?;
+            alloc::text_room(out, kind.written_most(), what)?;
             kind.write(c.bytes, out);
         }
         // As `text_of` reads it: the bytes, unless they are not UTF-8. A string
         // of its own for those had several threads wait for each other.
         None => match std::str::from_utf8(c.bytes) {
             Ok(text) => {
-                text_room(out, text.len(), what)?;
+                alloc::text_room(out, text.len(), what)?;
                 out.extend_from_slice(text.as_bytes());
             }
             Err(_) => {
                 for part in c.bytes.utf8_chunks() {
                     let (valid, wrong) = (part.valid(), part.invalid());
                     let instead = if wrong.is_empty() { "" } else { "\u{FFFD}" };
-                    text_room(out, valid.len() + instead.len(), what)?;
+                    alloc::text_room(out, valid.len() + instead.len(), what)?;
                     out.extend_from_slice(valid.as_bytes());
                     out.extend_from_slice(instead.as_bytes());
                 }
@@ -2256,27 +2333,73 @@ fn cells_at(
 /// The mean length from which [`Listed::cells`] takes a column's cells for long.
 const LONG_CELL: usize = 64;
 
-/// The order of `n` rows by their keys, `keys` a column each: as
-/// [`compare_keys`] orders them, an absent cell after every value, the row's
+/// How rows `i` and `j` are ordered by their keys, `keys` a column each: as
+/// [`crate::columns::compare_keys`] orders them, an absent cell after every value, the row's
 /// place breaking ties.
-fn key_order(keys: &[Cells], n: usize, what: &str) -> Result<Vec<u32>> {
+fn by_key(keys: &[Cells], i: u32, j: u32) -> Ordering {
+    for k in keys {
+        match (k.get(i as usize), k.get(j as usize)) {
+            (None, None) => continue,
+            (None, Some(_)) => return Ordering::Greater,
+            (Some(_), None) => return Ordering::Less,
+            (Some(x), Some(y)) => match x.cmp(y) {
+                Ordering::Equal => continue,
+                other => return other,
+            },
+        }
+    }
+    i.cmp(&j)
+}
+
+/// The order of `n` rows, `by` telling which of two comes first.
+fn ordered(n: usize, what: &str, by: impl Fn(u32, u32) -> Ordering) -> Result<Vec<u32>> {
     let mut order: Vec<u32> = alloc::sized(n, what)?;
     order.extend(0..n as u32);
-    order.sort_unstable_by(|&i, &j| {
-        for k in keys {
-            match (k.get(i as usize), k.get(j as usize)) {
-                (None, None) => continue,
-                (None, Some(_)) => return Ordering::Greater,
-                (Some(_), None) => return Ordering::Less,
-                (Some(x), Some(y)) => match x.cmp(y) {
-                    Ordering::Equal => continue,
-                    other => return other,
-                },
-            }
-        }
-        i.cmp(&j)
-    });
+    order.sort_unstable_by(|&i, &j| by(i, j));
     Ok(order)
+}
+
+const REPEATED: &str = "the duplicated keys the report shows";
+
+/// The first rows of the repeated keys that a report shows of `ix`, up to
+/// `cap`: those with the most rows, and of as many those with the least keys.
+fn repeated_shown(
+    s: &KeySide<'_>,
+    key_size: usize,
+    ix: &Index,
+    cap: usize,
+    opt: &Options,
+) -> Result<Vec<u32>> {
+    if cap == 0 || !opt.row_lists {
+        return Ok(Vec::new());
+    }
+    let mut key = |&row: &u32, out: &mut Vec<u8>| {
+        for byte in (!ix.extra[row as usize]).to_be_bytes() {
+            alloc::push(out, byte, REPEATED)?;
+        }
+        encode_key(s, key_size, row as usize, opt, out)
+    };
+    let mut least = Least::new(cap, REPEATED);
+    for (row, _) in ix.extra.iter().enumerate().filter(|(_, more)| **more > 0) {
+        least.offer(row as u32, &mut key)?;
+    }
+    least.finish(&mut key)
+}
+
+/// What the report's section of the repeated keys at `rows` takes: a list a
+/// row, and an allocation for each value.
+fn section_bytes(s: &KeySide<'_>, key_size: usize, rows: &[u32]) -> u64 {
+    let row = size_of::<Vec<Cell>>() + alloc::block((key_size + 1) * size_of::<Cell>());
+    let value = |cell: Look<'_>| match cell.null {
+        true => 0,
+        false => alloc::block(cell.written_most()),
+    };
+    let values = |&at: &u32| {
+        s.col[..key_size]
+            .iter()
+            .map(move |c| value(c.at(at as usize)))
+    };
+    (rows.len() * row + rows.iter().flat_map(values).sum::<usize>()) as u64
 }
 
 /// The rows one export file lists, in key order.
@@ -2287,42 +2410,13 @@ fn key_order(keys: &[Cells], n: usize, what: &str) -> Result<Vec<u32>> {
 /// hundred thousand changed rows of five million that second pass took twice
 /// as long as the first; reordering a column's few megabytes of written-out
 /// text while they are still in cache costs a fraction of it.
-/// The most rows an export block holds.
+/// The most rows of an export file encoded and not yet written, for each of
+/// the threads that encode them.
 const EXPORT_ROWS: usize = 8192;
 
-/// The most export blocks encoded and not yet written at once, however many
-/// threads: past this many lanes the file's write, not its encoding, is what
-/// they wait on.
-const EXPORT_WINDOW: usize = 16;
-
-/// The blocks of an export file in flight ([`Listed::write`]): which are
-/// taken and written, and those encoded, a slot each in the window.
-struct Turns {
-    /// The first row of the next block to take, and how many are taken.
-    next: usize,
-    taken: usize,
-    /// How many are written.
-    written: usize,
-    /// The encoded blocks not yet written, block `b` in slot `b % window`.
-    done: Vec<Option<Result<Vec<u8>>>>,
-    /// The write ended or failed: no more blocks are taken.
-    stop: bool,
-}
-
-struct Window {
-    at: Mutex<Turns>,
-    moved: std::sync::Condvar,
-}
-
-impl Window {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Turns> {
-        self.at.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn wait<'a>(&self, at: std::sync::MutexGuard<'a, Turns>) -> std::sync::MutexGuard<'a, Turns> {
-        self.moved.wait(at).unwrap_or_else(|e| e.into_inner())
-    }
-}
+/// The most threads that encode an export file, however many there are: past
+/// this many the file's write, not its encoding, is what they wait on.
+const EXPORT_LANES: usize = 16;
 
 /// The most text, as sized before it is encoded, of an export file's blocks
 /// encoded and not yet written ([`Listed::write`]), and what the write is
@@ -2337,6 +2431,9 @@ struct Listed {
     order: Vec<u32>,
     /// The key cells, in the file's order.
     keys: Vec<Cells>,
+    /// What it held beside those while it was made: a key column more, in the
+    /// order the rows were found.
+    ordering: u64,
 }
 
 impl Listed {
@@ -2346,7 +2443,23 @@ impl Listed {
         self.keys.iter().fold(rows, |sum, k| sum + cells_bytes(k))
     }
 
-    /// Sorted the way [`compare_keys`] sorts every engine's export: by each key
+    /// What making the list of `found` takes, before it is made.
+    fn before(
+        found: &[usize],
+        key_side: &KeySide<'_>,
+        key_size: usize,
+        row_of: impl Fn(usize) -> usize,
+    ) -> u64 {
+        let column = |col: &Col<'_>| {
+            let text = found.iter().map(|&id| col.at(row_of(id)).written_most());
+            (text.sum::<usize>() + 8 * found.len()) as u64
+        };
+        let (all, one) = (key_side.col[..key_size].iter().map(column))
+            .fold((0, 0), |(all, one), c| (all + c, c.max(one)));
+        all + one + found.len() as u64 * LISTED_ROW
+    }
+
+    /// Sorted the way [`crate::columns::compare_keys`] sorts every engine's export: by each key
     /// column's text, an absent value last. Text compares as its UTF-8 bytes,
     /// which is how `String` orders, and the cells were made valid UTF-8 when
     /// they were written out.
@@ -2365,31 +2478,23 @@ impl Listed {
                 EXPORTED,
             )?);
         }
-        let mut order: Vec<u32> = alloc::sized(found.len(), "the export's row order")?;
-        order.extend(0..found.len() as u32);
-        let by_key = |x: u32, y: u32| {
-            for k in &keys {
-                match (k.get(x as usize), k.get(y as usize)) {
-                    (None, None) => continue,
-                    (None, Some(_)) => return Ordering::Greater,
-                    (Some(_), None) => return Ordering::Less,
-                    (Some(a), Some(b)) => match a.cmp(b) {
-                        Ordering::Equal => continue,
-                        other => return other,
-                    },
-                }
-            }
-            Ordering::Equal
-        };
         // In place, as `alloc::stable_order` sorts: the index as the last key makes
         // the unstable sort's order the stable one, without `sort_by`'s
         // scratch copy of every row's index.
-        order.sort_unstable_by(|&x, &y| by_key(x, y).then(x.cmp(&y)));
-        let keys = keys
-            .iter()
+        let order = ordered(found.len(), "the export's row order", |x, y| {
+            by_key(&keys, x, y)
+        })?;
+        // A column goes once it is put in order: no more than one is there twice.
+        let ordering = keys.iter().map(cells_bytes).max().unwrap_or(0);
+        let keys = (keys.into_iter())
             .map(|k| k.permuted(&order))
             .collect::<Result<Vec<_>>>()?;
-        Ok(Listed { found, order, keys })
+        Ok(Listed {
+            found,
+            order,
+            keys,
+            ordering,
+        })
     }
 
     /// A column's cells at these rows, in the file's order; `row_of` turns
@@ -2434,16 +2539,10 @@ impl Listed {
     ///
     /// Quoting a field means scanning it, and at sixty thousand rows of
     /// thirty-eight fields that was a serial eighty milliseconds, as long as
-    /// the second column pass. So rows are encoded in blocks on every lane, by
+    /// the second column pass. So rows are encoded in runs on every lane, by
     /// the same writer with the same settings the header went through, and
-    /// the blocks are written in order as they are done, at most
-    /// [`EXPORT_WINDOW`] in flight and [`EXPORT_IN_FLIGHT`] of text as they
-    /// are sized: a block is cut at [`EXPORT_ROWS`] rows or at its share of
-    /// that, whichever comes first, and at one row at least. Written a wave
-    /// of 8,192-row blocks a lane at a time, 32 lanes held the whole of the
-    /// 200,000-row pair's changed file at once, 65 MB that no budget counted;
-    /// in flight, the file is written while the lanes encode the blocks after
-    /// it, at 4 threads in about four fifths of the time.
+    /// the runs are written in order as they are done ([`made_in_order`]), at
+    /// most [`EXPORT_IN_FLIGHT`] of text in flight as they are sized.
     fn write(
         &self,
         dir: &ExportDir,
@@ -2468,12 +2567,12 @@ impl Listed {
             let fields = self.keys.iter().chain(cols.iter().copied());
             fields.map(|c| c.span(lo, hi)).sum::<usize>() + (hi - lo) * header.width()
         };
-        let encode = |(lo, hi): (usize, usize)| -> Result<Vec<u8>> {
-            let mut text: Vec<u8> = alloc::sized(sized(lo, hi), EXPORT_BLOCK)?;
+        let encode = |run: Range<usize>| -> Result<Vec<u8>> {
+            let mut text: Vec<u8> = alloc::sized(sized(run.start, run.end), EXPORT_BLOCK)?;
             let mut sink = Checked::new(&mut text, EXPORT_BLOCK);
             let mut enc = csv::Writer::from_writer(&mut sink);
             let mut wrote = Ok(());
-            for i in lo..hi {
+            for i in run {
                 let fields = self.keys.iter().chain(cols.iter().copied());
                 wrote = enc.write_record(fields.map(|c| c.field(i)));
                 if wrote.is_err() {
@@ -2488,109 +2587,36 @@ impl Listed {
             flushed.map_err(|e| Error::new(format!("cannot write {}: {e}", path.display())))?;
             Ok(text)
         };
-        let rows = self.order.len();
-        let window = threads.clamp(1, EXPORT_WINDOW);
-        let share = (EXPORT_IN_FLIGHT / window).max(1);
-        // The rows of the block from `lo`: up to `EXPORT_ROWS`, fewer where
-        // they size past a block's share of the window, which the sizes found
-        // by halving say, as they only grow with the rows.
-        let block_end = |lo: usize| -> usize {
-            let mut hi = (lo + EXPORT_ROWS).min(rows);
-            if sized(lo, hi) > share {
-                let (mut fits, mut over) = (lo + 1, hi);
+        // The sizes only grow with the rows, so where they take too much the end
+        // is found by halving. A row asked by itself cost an export 2% more
+        // instructions.
+        let cut = |rows: Range<usize>, most: usize| -> Run {
+            let (from, mut to) = (rows.start, rows.end);
+            if sized(from, to) > most {
+                let (mut fits, mut over) = (from + 1, to);
                 while over - fits > 1 {
-                    let mid = fits + (over - fits) / 2;
-                    if sized(lo, mid) <= share {
-                        fits = mid;
-                    } else {
-                        over = mid;
+                    let middle = fits + (over - fits) / 2;
+                    match sized(from, middle) <= most {
+                        true => fits = middle,
+                        false => over = middle,
                     }
                 }
-                hi = fits;
+                to = fits;
             }
-            hi
-        };
-        // The blocks are taken in order, by the lanes and by this thread when
-        // the next block to write is not yet taken; none is taken more than
-        // `window` past the last one written, so what is held is that many
-        // blocks, encoded or being encoded, and this thread writes each as
-        // soon as it is there while the lanes encode those after it.
-        let line = Window {
-            at: Mutex::new(Turns {
-                next: 0,
-                taken: 0,
-                written: 0,
-                done: (0..window).map(|_| None).collect(),
-                stop: false,
-            }),
-            moved: std::sync::Condvar::new(),
-        };
-        // The next block, if the window has room for it: its number and rows.
-        let take = |at: &mut Turns| -> Option<(usize, usize, usize)> {
-            if at.stop || at.next >= rows || at.taken >= at.written + window {
-                return None;
+            Run {
+                rows: to - from,
+                text: sized(from, to),
+                longest: 0,
             }
-            let (lo, hi) = (at.next, block_end(at.next));
-            at.next = hi;
-            at.taken += 1;
-            Some((at.taken - 1, lo, hi))
         };
-        let encoded = |lo: usize, hi: usize| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode((lo, hi))))
-                .unwrap_or_else(|_| Err(panicked()))
+        let threads = threads.clamp(1, EXPORT_LANES);
+        let most = Most {
+            rows: EXPORT_ROWS * threads,
+            text: Some(EXPORT_IN_FLIGHT),
         };
-        let lane = || loop {
-            let mut at = line.lock();
-            let (b, lo, hi) = loop {
-                if at.stop || at.next >= rows {
-                    return;
-                }
-                if let Some(next) = take(&mut at) {
-                    break next;
-                }
-                at = line.wait(at);
-            };
-            drop(at);
-            let text = encoded(lo, hi);
-            let mut at = line.lock();
-            at.done[b % window] = Some(text);
-            drop(at);
-            line.moved.notify_all();
-        };
-        std::thread::scope(|scope| -> Result<()> {
-            let lanes = if rows > 0 { window.min(threads) - 1 } else { 0 };
-            let _lanes: Vec<_> = (0..lanes)
-                .filter_map(|_| parallel::spawn_scoped(scope, lane).ok())
-                .collect();
-            let wrote = (|| -> Result<()> {
-                for b in 0.. {
-                    let mut at = line.lock();
-                    let text = loop {
-                        if let Some(text) = at.done[b % window].take() {
-                            drop(at);
-                            break text;
-                        }
-                        if b == at.taken {
-                            let Some((_, lo, hi)) = take(&mut at) else {
-                                return Ok(());
-                            };
-                            drop(at);
-                            break encoded(lo, hi);
-                        }
-                        at = line.wait(at);
-                    };
-                    file.write_all(&text?)
-                        .map_err(|e| crate::output::write_failed(path, &e))?;
-                    line.lock().written = b + 1;
-                    line.moved.notify_all();
-                }
-                Ok(())
-            })();
-            // The lanes stop at the next block they would take, the write
-            // having ended or failed.
-            line.lock().stop = true;
-            line.moved.notify_all();
-            wrote
+        made_in_order(self.order.len(), most, threads, cut, encode, |text| {
+            file.write_all(&text)
+                .map_err(|e| crate::output::write_failed(path, &e))
         })?;
         file.commit()
     }
@@ -3195,6 +3221,7 @@ pub(crate) fn compare_staged(
         crate::Engine::Auto,
         opt,
     );
+    let columns = columns_held([&a_meta, &b_meta], &resolved.compared, exporting);
     let need = need_of(
         &ColumnSizes {
             keys: key_size,
@@ -3205,7 +3232,7 @@ pub(crate) fn compare_staged(
         },
         (a_rows, b_rows),
         threads,
-        columns_held([&a_meta, &b_meta], &resolved.compared, exporting),
+        columns,
         memory::stated(opt.memory),
         plan,
     )?;
@@ -3562,7 +3589,8 @@ pub(crate) fn compare_staged(
     let rows = |list: &Vec<i32>| list_bytes(list.capacity(), size_of::<i32>());
     let parts = || a_parts.iter().chain(&b_parts);
     let listed_rows = (parts().map(|p| rows(&p.held) + rows(&p.all))).sum::<u64>();
-    let choosing = most_at_once(parts().map(|p| p.keys), CHOOSING_AT_ONCE.min(threads));
+    // A part a thread, or at one thread A's and B's, both at once.
+    let choosing = most_at_once(parts().map(|p| p.keys), CHOOSING_AT_ONCE);
     need.before = (need.held)
         .saturating_add(ai.bytes().saturating_add(bi.bytes()))
         .saturating_add(listed_rows.saturating_add(choosing))
@@ -3626,6 +3654,15 @@ pub(crate) fn compare_staged(
     } else {
         None
     };
+    let lists = export_lists.as_ref().map_or(0, |(added, removed)| {
+        let ordering = added.ordering.max(removed.ordering);
+        let lists = added.bytes().saturating_add(removed.bytes());
+        need.before = (need.held)
+            .saturating_add(lists)
+            .saturating_add(ordering)
+            .max(need.before);
+        lists
+    });
 
     let matched = pair_a.len();
     let words = matched.div_ceil(64);
@@ -3649,6 +3686,13 @@ pub(crate) fn compare_staged(
             .saturating_add(column.saturating_mul(nc as u64));
         phases.mark("repeated keys");
     }
+    // Those the report shows are chosen a file at a time, by how often each
+    // repeats and its key.
+    let most = ai.dup_keys.max(bi.dup_keys) as u64;
+    if opt.row_lists && cap > 0 {
+        let choosing = least::most_choosing(cap, most, need.key.saturating_add(4));
+        need.before = need.before.max(need.held.saturating_add(choosing));
+    }
     if let Some(budget) = stated {
         if need.at(1) > budget {
             let and = match repeats {
@@ -3661,6 +3705,8 @@ pub(crate) fn compare_staged(
     }
     let floor = need.at(1);
     let npairs = pair_a.len();
+    let a_shown = repeated_shown(&a_keys, key_size, &ai, cap, opt)?;
+    let b_shown = repeated_shown(&b_keys, key_size, &bi, cap, opt)?;
 
     // --- the compared columns, one at a time ------------------------------
     //
@@ -3783,23 +3829,26 @@ pub(crate) fn compare_staged(
     // Each thread is counted as the budget has the arenas chosen from the
     // planning estimate, so the count is the same on every machine and in a
     // library call.
-    let lists = match &export_lists {
-        Some((added, removed)) => added.bytes().saturating_add(removed.bytes()),
-        None => 0,
-    };
     let mut report_room = ReportRoom::new(&need, threads, plan, opt);
     report_room.budget = stated.filter(|_| opt.row_lists || exporting);
     report_room.base = report_room.base.saturating_add(lists);
+    report_room.lists = lists;
+    report_room.fixed = need::FIXED.saturating_add(columns);
     // The rows of a repeated key are told apart later, beside the pairs.
     let rows = match &repeats {
         Some(_) => a_rows.min(b_rows),
         None => npairs as u64,
     };
     report_room.choosing = choosing_room(&need, rows, opt);
+    report_room.repeated = section_bytes(&a_keys, key_size, &a_shown)
+        .saturating_add(section_bytes(&b_keys, key_size, &b_shown));
     if stash {
         *report_room.kept.get_mut() = stash_bytes;
     }
     let report_room = report_room;
+    for (side, held) in [(&b_keys, added_held), (&a_keys, removed_held)] {
+        report_room.list(side, key_size, held.iter().map(|&row| row as usize), opt)?;
+    }
     // The columns the export keeps are let go.
     let let_go = || {
         for slot in &stashed {
@@ -4090,6 +4139,7 @@ pub(crate) fn compare_staged(
             }
         }
     }
+    report_room.list(&a_keys, key_size, keep.iter().map(|&p| pa[p] as usize), opt)?;
     // Every list that chose is counted. An export's changed cells are still to
     // be: refused now, the run would name a budget that they are refused under.
     if !exporting {
@@ -4109,7 +4159,17 @@ pub(crate) fn compare_staged(
                 bits &= bits - 1;
             }
         }
-        let changed_list = Listed::new(changed_found, &a_keys, |p| pair_a[p] as usize, opt)?;
+        // The columns kept go before the list is made, if they do not fit
+        // beside it.
+        let a_row = |p: usize| pair_a[p] as usize;
+        if report_room.budget.is_some() && report_room.keeps() {
+            report_room.make_room(
+                Listed::before(&changed_found, &a_keys, key_size, a_row),
+                let_go,
+            );
+        }
+        let changed_list = Listed::new(changed_found, &a_keys, a_row, opt)?;
+        report_room.copied_once(changed_list.ordering);
         report_room.add(0, changed_list.bytes(), let_go);
         // Each column's cells at the changed pairs, out of the column as the
         // first pass kept it, or read again where there was no room to keep it:
@@ -4177,20 +4237,6 @@ pub(crate) fn compare_staged(
     // Every list below is sized before it is filled and every value is
     // checked: these are the report's rows, up to `cap + 1` a section, and at
     // a heap limit the last of them is where the ceiling is met.
-    let key_values = |s: &KeySide<'_>, row: i32, room: usize| -> Result<Vec<Val>> {
-        let mut out = alloc::sized(key_size + room, "a report row")?;
-        for col in &s.col[..key_size] {
-            out.push(value_checked(col.at(row as usize), opt, REPORT_KEY)?);
-        }
-        Ok(out)
-    };
-    // A row's values as the report's cells, with room for `room` more.
-    let to_cells = |r: Vec<Val>, room: usize| -> Result<Vec<Cell>> {
-        let mut out = alloc::sized(r.len() + room, "a report row")?;
-        out.extend(r.into_iter().map(Cell::Value));
-        Ok(out)
-    };
-
     // Nothing is decoded when the caller asked for no rows. The counts above are
     // already final -- `changed_total` is the population count of the mismatch
     // mask, not the length of anything kept -- so this only drops what a report
@@ -4245,7 +4291,9 @@ pub(crate) fn compare_staged(
             ends.push(cells.len());
         }
         changed.reserve_diffs(cells.len(), text);
-        for i in key_order(&keys, keep.len(), "the changed rows the report shows")? {
+        for i in ordered(keep.len(), "the changed rows the report shows", |i, j| {
+            by_key(&keys, i, j)
+        })? {
             let i = i as usize;
             let diffs = cells[ends[i]..ends[i + 1]].iter().map(|&(c, j)| {
                 let (out, j) = (&cols[c as usize], j as usize);
@@ -4282,7 +4330,7 @@ pub(crate) fn compare_staged(
         }
         let text = text_of(&mut keys.iter()) + text_of(&mut cols.iter().map(|c| vals(c, from_b)));
         list.reserve(held.len(), text);
-        for i in key_order(&keys, held.len(), what[0])? {
+        for i in ordered(held.len(), what[0], |i, j| by_key(&keys, i, j))? {
             let i = i as usize;
             let values = cols.iter().map(|c| vals(c, from_b).text(i));
             list.hold_cells(keys.iter().map(|k| k.text(i)).chain(values))?;
@@ -4304,30 +4352,29 @@ pub(crate) fn compare_staged(
     // The rest of the run keeps the columns' names and tallies.
     drop(cols);
 
-    let dup_section = |s: &KeySide<'_>, ix: &Index| -> Result<Section> {
-        let mut all: Vec<(Vec<Val>, i64)> = Vec::new();
-        for (r, &more) in ix.extra.iter().enumerate().filter(|(_, more)| **more > 0) {
-            let row = (key_values(s, r as i32, 0)?, 1 + more as i64);
-            alloc::push(&mut all, row, "the duplicated keys the report shows")?;
-        }
-        let order = alloc::stable_order(&all, "the duplicated keys the report shows", |x, y| {
-            y.1.cmp(&x.1)
-                .then_with(|| compare_keys(&x.0, &y.0, key_size))
+    let dup_section = |s: &KeySide<'_>, ix: &Index, shown: &[u32]| -> Result<Section> {
+        let more = |i: u32| ix.extra[shown[i as usize] as usize];
+        let keys = keys_of(s, &mut shown.iter().map(|&row| row as usize))?;
+        let order = ordered(shown.len(), REPEATED, |i, j| {
+            (more(j).cmp(&more(i))).then_with(|| by_key(&keys, i, j))
         })?;
-        let total = all.len();
+        drop(keys);
         let mut cols_out = opt.key.clone();
         cols_out.push("count".to_string());
-        let mut rows = alloc::sized(cap.min(total), "the duplicated keys the report shows")?;
-        for &i in order.iter().take(cap) {
-            let (k, n) = std::mem::take(&mut all[i as usize]);
-            let mut row = to_cells(k, 1)?;
-            row.push(Cell::Count(n));
+        let mut rows = alloc::sized(shown.len(), REPEATED)?;
+        for i in order {
+            let mut row = alloc::sized(key_size + 1, REPEATED)?;
+            for col in &s.col[..key_size] {
+                let cell = col.at(shown[i as usize] as usize);
+                row.push(Cell::Value(value_checked(cell, opt, REPORT_KEY)?));
+            }
+            row.push(Cell::Count(1 + i64::from(more(i))));
             rows.push(row);
         }
         Ok(Section {
             cols: cols_out,
             rows,
-            truncated: total > cap,
+            truncated: ix.dup_keys > cap as i64,
         })
     };
     let empty_dups = || {
@@ -4336,7 +4383,10 @@ pub(crate) fn compare_staged(
         Section::capped(cols_out, Vec::new(), cap)
     };
     let (dup_a, dup_b) = if opt.row_lists {
-        (dup_section(&a_keys, &ai)?, dup_section(&b_keys, &bi)?)
+        (
+            dup_section(&a_keys, &ai, &a_shown)?,
+            dup_section(&b_keys, &bi, &b_shown)?,
+        )
     } else {
         (empty_dups(), empty_dups())
     };
@@ -4388,7 +4438,10 @@ mod tests {
                 past = past.max((cells.text.capacity() as u64).saturating_sub(counted));
             }
             // A few of them, or a few KB, are not in it.
-            assert!(past <= (BY_A_QUARTER + long) as u64, "{long}: {past}");
+            assert!(
+                past <= (alloc::BY_A_QUARTER + long) as u64,
+                "{long}: {past}"
+            );
         }
     }
 
@@ -4486,6 +4539,12 @@ mod tests {
             copied: none(),
             choosing: 0,
             chose: none(),
+            lists: 0,
+            keys: Default::default(),
+            most_keys: Default::default(),
+            repeated: 0,
+            fixed: 0,
+            asked: Some(1),
             what: "the report's rows",
         }
     }

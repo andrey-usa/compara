@@ -272,6 +272,72 @@ struct Chunk {
     /// The encodings the chunk's pages use, a bit each (the footer's list),
     /// with bit 31 for one this reader has no number for.
     encodings: u32,
+    span: Span,
+}
+
+/// How long the whole numbers of a chunk are by the least and the greatest the
+/// footer says it has: the most digits either has, [`Span::NEGATIVE`] beside
+/// them where one is, or 0 where it does not say. Numbers, decimals, dates and
+/// times are stored so. A chunk has one of these, and a wide file many chunks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Span(u8);
+
+impl Span {
+    const NEGATIVE: u8 = 0x80;
+
+    /// The least and the greatest as a chunk of type `physical` stores them.
+    fn of(physical: Physical, least: &[u8], greatest: &[u8]) -> Span {
+        let value = |stored: &[u8]| {
+            Some(match physical {
+                Physical::Int32 => i128::from(i32::from_le_bytes(stored.try_into().ok()?)),
+                Physical::Int64 => i128::from(i64::from_le_bytes(stored.try_into().ok()?)),
+                Physical::FixedLen if (1..=size_of::<i128>()).contains(&stored.len()) => {
+                    big_endian(stored)
+                }
+                _ => return None,
+            })
+        };
+        let (Some(least), Some(greatest)) = (value(least), value(greatest)) else {
+            return Span::default();
+        };
+        // Told the wrong way round, they tell nothing.
+        if least > greatest {
+            return Span::default();
+        }
+        let digits = least.unsigned_abs().max(greatest.unsigned_abs());
+        let digits = digits.checked_ilog10().unwrap_or(0) as u8 + 1;
+        Span(digits | if least < 0 { Span::NEGATIVE } else { 0 })
+    }
+
+    /// The most bytes any of its values is written in as `render` has them.
+    fn widest(self, render: Render) -> Option<u64> {
+        let negative = self.0 & Span::NEGATIVE != 0;
+        let digits = u64::from(self.0 & !Span::NEGATIVE);
+        if digits == 0 {
+            return None;
+        }
+        let sign = u64::from(negative);
+        // The digits of ten thousand days, or as many seconds, and more: years
+        // of four digits, 1696 to 4707, on either side of 1970.
+        let dated = |most: u64| digits <= most - sign;
+        match render {
+            // Past 2^63 an unsigned value has the bits of a negative one.
+            Render::Int { signed: false } if negative => None,
+            Render::Int { .. } => Some(digits + sign),
+            Render::Decimal { scale } => Some(match u64::try_from(scale) {
+                Ok(0) => digits + sign,
+                // A zero at the least before the point.
+                Ok(scale) => digits.max(scale + 1) + 1 + sign,
+                Err(_) => digits + u64::from(scale.unsigned_abs()) + sign,
+            }),
+            Render::Date if dated(6) => Some(10),
+            Render::Timestamp { unit, utc } => {
+                let places = u64::from(per_second(unit).ilog10());
+                dated(11 + places).then_some(19 + 1 + places + u64::from(utc))
+            }
+            _ => None,
+        }
+    }
 }
 
 struct RowGroup {
@@ -1083,10 +1149,12 @@ impl Arena<'_> {
 /// A field word.
 const FIELD_BYTES: u64 = size_of::<Field>() as u64;
 
-/// The widest text a typed value is written as; `None` for a value that is
-/// its bytes.
-fn widest(info: &ColumnInfo) -> Option<u64> {
-    Some(match info.render {
+/// The widest text a typed value is written as, by what the footer tells of
+/// its chunk's; `None` for a value that is its bytes. Told wrong, the text is
+/// longer than counted, and the decode is refused at the block that would take
+/// it past the budget ([`Arena::take`]).
+fn widest(info: &ColumnInfo, span: Span) -> Option<u64> {
+    let any = match info.render {
         Render::Text => return None,
         Render::Bool => 5,
         Render::Int { .. } => match info.physical {
@@ -1113,7 +1181,8 @@ fn widest(info: &ColumnInfo) -> Option<u64> {
         Render::Time { .. } => 18,
         Render::Timestamp { .. } => 40,
         Render::Uuid => UUID_TEXT as u64,
-    })
+    };
+    Some(span.widest(info.render).map_or(any, |told| told.min(any)))
 }
 
 /// [`Reader::add_chunk`]'s bound from the footer alone, for a chunk whose page
@@ -1123,7 +1192,7 @@ fn widest(info: &ColumnInfo) -> Option<u64> {
 fn footer_bound(chunk: &Chunk, info: &ColumnInfo) -> u64 {
     let values = chunk.num_values.max(0) as u64;
     let expanded = chunk.total_uncompressed_size.max(0) as u64;
-    let Some(widest) = widest(info) else {
+    let Some(widest) = widest(info, chunk.span) else {
         return expanded;
     };
     // PLAIN, PLAIN_DICTIONARY, RLE and BIT_PACKED (levels, booleans) and
@@ -1168,7 +1237,7 @@ impl Reader {
         let end = start
             .saturating_add(chunk.total_compressed_size.max(0) as usize)
             .min(data.len());
-        let widest = widest(info);
+        let widest = widest(info, chunk.span);
         size.text |= widest.is_none();
         // The text a page of whole values holds: its size, less the length
         // before each value of a byte array.
@@ -1775,8 +1844,12 @@ fn read_column_chunk(r: &mut thrift::Reader) -> Result<Chunk> {
         total_compressed_size: 0,
         total_uncompressed_size: 0,
         encodings: 0,
+        span: Span::default(),
     };
     let mut external = false;
+    // The least and the greatest value, and what older writers had for them,
+    // which told bytes apart in another order.
+    let (mut ends, mut old) = ([None; 2], [None; 2]);
     r.read_fields(&CHUNK_FIELDS, |r, f| match f.id {
         1 => {
             external = !r.binary()?.is_empty();
@@ -1826,6 +1899,21 @@ fn read_column_chunk(r: &mut thrift::Reader) -> Result<Chunk> {
                     chunk.dictionary_page_offset = NonZeroU64::new(at.max(0) as u64);
                     Ok(true)
                 }
+                12 if g.kind == kind::STRUCT => {
+                    r.read_struct(|r, h| {
+                        let slot = match h.id {
+                            _ if h.kind != kind::BINARY => return Ok(false),
+                            1 => &mut old[1],
+                            2 => &mut old[0],
+                            5 => &mut ends[1],
+                            6 => &mut ends[0],
+                            _ => return Ok(false),
+                        };
+                        *slot = Some(r.binary()?);
+                        Ok(true)
+                    })?;
+                    Ok(true)
+                }
                 _ => Ok(false),
             })?;
             Ok(true)
@@ -1840,6 +1928,15 @@ fn read_column_chunk(r: &mut thrift::Reader) -> Result<Chunk> {
         return Err(Error::new(
             "this Parquet file keeps a column in another file, which this reader does not follow",
         ));
+    }
+    if let Some(physical) = chunk.physical {
+        let ends = match physical {
+            Physical::Int32 | Physical::Int64 if ends == [None; 2] => old,
+            _ => ends,
+        };
+        if let [Some(least), Some(greatest)] = ends {
+            chunk.span = Span::of(physical, least, greatest);
+        }
     }
     Ok(chunk)
 }
@@ -2668,20 +2765,25 @@ fn write_long_decimal(out: &mut Vec<u8>, bytes: &[u8], scale: i32) -> Result<()>
     if bytes.len() > size_of::<i128>() {
         return write_wide_decimal(out, bytes, scale);
     }
+    write_decimal(out, big_endian(bytes), scale);
+    Ok(())
+}
+
+/// The number of up to sixteen bytes in two's complement, its highest first.
+#[inline(always)]
+fn big_endian(bytes: &[u8]) -> i128 {
     // Eight bytes at a time from the end, the first of them with the sign
     // before them.
     let word = |bytes: &[u8]| {
         let sign = bytes.first().map_or(0, |&b| i64::from(b as i8) >> 63);
         bytes.iter().fold(sign, |word, &b| word << 8 | i64::from(b))
     };
-    let unscaled = match bytes.split_last_chunk() {
+    match bytes.split_last_chunk() {
         Some((above, low)) if !above.is_empty() => {
             i128::from(word(above)) << 64 | i128::from(u64::from_be_bytes(*low))
         }
         _ => i128::from(word(bytes)),
-    };
-    write_decimal(out, unscaled, scale);
-    Ok(())
+    }
 }
 
 /// The most digits a decimal of `length` bytes has.
@@ -2901,6 +3003,90 @@ mod tests {
             assert_eq!(read, shown.as_bytes(), "{name:?}");
             assert_eq!(shown, String::from_utf8_lossy(&name));
         }
+    }
+
+    /// No value from the least to the greatest a footer tells is written longer
+    /// than they bound it, and the longest is written near that: numbers,
+    /// decimals, dates and times, in every type that stores them.
+    #[test]
+    fn values_are_written_no_longer_than_their_chunk_s_ends_tell() {
+        let mut renders = vec![
+            Render::Int { signed: true },
+            Render::Int { signed: false },
+            Render::Date,
+        ];
+        renders.extend([-3, 0, 1, 2, 9, 25].map(|scale| Render::Decimal { scale }));
+        for unit in [Unit::Millis, Unit::Micros, Unit::Nanos] {
+            renders.extend([false, true].map(|utc| Render::Timestamp { unit, utc }));
+        }
+        let mut state = 9u64;
+        let mut random = || {
+            state = (state.wrapping_mul(6_364_136_223_846_793_005)).wrapping_add(1_442_695);
+            (state >> 11) as i64
+        };
+        let stored = |physical, v: i64| match physical {
+            Physical::Int32 => (v as i32).to_le_bytes().to_vec(),
+            Physical::Int64 => v.to_le_bytes().to_vec(),
+            _ => i128::from(v).to_be_bytes().to_vec(),
+        };
+        let mut told = 0;
+        for physical in [Physical::Int32, Physical::Int64, Physical::FixedLen] {
+            let bits = if physical == Physical::Int32 { 31 } else { 63 };
+            for _ in 0..4_000 {
+                let mut end = || {
+                    let v = random() << 1 >> (64 - bits + random() as u32 % bits);
+                    if random() % 2 == 0 { v } else { !v }
+                };
+                let (one, other) = (end(), end());
+                let (least, greatest) = (one.min(other), one.max(other));
+                let span = Span::of(
+                    physical,
+                    &stored(physical, least),
+                    &stored(physical, greatest),
+                );
+                let apart = greatest.abs_diff(least);
+                for &render in &renders {
+                    let Some(most) = span.widest(render) else {
+                        continue;
+                    };
+                    told += 1;
+                    for i in 0..12 {
+                        let v = match i {
+                            0 => least,
+                            1 => greatest,
+                            2 if least <= 0 && greatest >= 0 => 0,
+                            3 if least <= -1 && greatest >= -1 => -1,
+                            _ => least.wrapping_add_unsigned(random() as u64 % apart.max(1)),
+                        };
+                        let long = text(|out| write_number(out, v, render)).len() as u64;
+                        assert!(long <= most, "{render:?} {least}..={greatest}: {v}, {most}");
+                    }
+                }
+                let signed = Render::Int { signed: true };
+                let [x, y] =
+                    [least, greatest].map(|v| text(|out| write_number(out, v, signed)).len());
+                let widest = span.widest(signed).unwrap();
+                assert!(
+                    widest <= x.max(y) as u64 + 1,
+                    "{least}..={greatest}: {widest}"
+                );
+            }
+        }
+        assert!(told > 60_000, "{told}");
+        // Told the wrong way round, not at all or of another type: nothing.
+        let four = 7i32.to_le_bytes();
+        for (physical, least, greatest) in [
+            (Physical::Int32, &four[..], &(-7i32).to_le_bytes()[..]),
+            (Physical::Int64, &four[..], &four[..]),
+            (Physical::Int32, &[], &four[..]),
+            (Physical::Double, &[0; 8], &[0; 8]),
+            (Physical::FixedLen, &[0; 17], &[0; 17]),
+        ] {
+            assert_eq!(Span::of(physical, least, greatest), Span::default());
+        }
+        assert_eq!(Span::default().widest(Render::Date), None);
+        // The chunk of a wide file takes no more for it.
+        assert!(size_of::<Chunk>() <= 64, "{}", size_of::<Chunk>());
     }
 
     /// Numbers, decimals, dates and times as the standard library's formatting

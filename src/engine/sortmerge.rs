@@ -33,7 +33,9 @@ use crate::buffered::{Buffered, Flushed};
 use crate::columns::{differs_text, names_listed, names_read, resolve};
 use crate::contract::{Cell, CellDiff, ColumnStat, Counts, EngineResult, Section, Uneven, Val};
 use crate::engine::key_order::KeyOrder;
-use crate::engine::room::{self, CELLS_ROWS_16, HELD_ROWS_16, ReportRoom, diff_bytes, row_bytes};
+use crate::engine::room::{
+    self, CELLS_ROWS_16, HELD_ROWS_16, Lists, ReportRoom, diff_bytes, row_bytes,
+};
 use crate::error::{Error, Result};
 use crate::groups::{self, Rows as _, Settled};
 use crate::options::Options;
@@ -193,11 +195,11 @@ pub(crate) fn compare_after(
             weigh.merge_base(held, read_ahead, opt)
         }),
         MERGE_KEEP_16,
-        if exporting {
+        Lists::Doubling(if exporting {
             CELLS_ROWS_16
         } else {
             HELD_ROWS_16
-        },
+        }),
         [false, exporting, exporting],
     );
     let dups = || Dups::new(&opt.key, opt.max_rows, opt.row_lists).within(room.as_ref());
@@ -3294,8 +3296,9 @@ impl Capped {
 /// three times while the block it doubles out of is moved.
 ///
 /// The rows to come may be shorter than that: a list takes at most eight times
-/// what those before it hold, and a quarter under a budget or a heap limit
-/// (`tight`), where the lists take 1.4 times what they hold at the most.
+/// what those before it hold, and an eighth under a budget or a heap limit
+/// (`tight`), where the lists take 1.25 times what they hold at the most
+/// ([`room::Lists::InParts`]).
 pub(crate) struct Filling<N> {
     new: N,
     /// The rows still to come, as far as is known.
@@ -3360,7 +3363,7 @@ impl<N: Fn() -> Capped> Filling<N> {
         self.rows = self.rows.saturating_sub(rows);
         let to_come = self.rows as f64 * (held as f64 / rows.max(1) as f64);
         let most = if self.tight {
-            self.held / 4
+            self.held / 8
         } else {
             self.held.saturating_mul(8)
         };
@@ -4022,19 +4025,21 @@ mod tests {
     }
 
     /// A list filled a row at a time takes little past its rows once it is
-    /// filled, and under a budget at most 1.4 times what they hold as it
+    /// filled, and under a budget at most 1.25 times what they hold as it
     /// fills, whether they are as long as each other, longer and longer or
-    /// shorter, or one is much longer: the room the budget counts it at.
+    /// shorter, long and then bare, or one is much longer: the room the budget
+    /// counts it at.
     #[test]
     fn a_list_takes_little_more_than_its_rows_as_it_fills() {
         const ROWS: usize = 20_000;
         let long = "x".repeat(200_000);
         type Length = fn(usize) -> usize;
         // How long each row is, and the longest that is much longer.
-        let shapes: [(&str, Length, u64); 4] = [
+        let shapes: [(&str, Length, u64); 5] = [
             ("alike", |_| 40, 0),
             ("longer", |r| r / 100, 0),
             ("shorter", |r| 200 - r / 100, 0),
+            ("then bare", |r| if r < 4_000 { 400 } else { 0 }, 0),
             (
                 "one long",
                 |r| if r == 9_000 { 200_000 } else { r % 50 },
@@ -4075,7 +4080,7 @@ mod tests {
                     // The first list doubles, and so may the longest row's.
                     let few = 2 * FIRST_LIST + 2 * longest;
                     assert!(
-                        room <= held * 7 / 5 + few,
+                        room <= held * 5 / 4 + few,
                         "{what}, row {r}: room for {room}, {held} held"
                     );
                 }
@@ -4114,7 +4119,13 @@ mod tests {
             ..Options::with_key(["id"])
         };
         let made = |whole: bool| {
-            let room = ReportRoom::of(&opt, room::Base::default(), 0, 16, [false; 3]);
+            let room = ReportRoom::of(
+                &opt,
+                room::Base::default(),
+                0,
+                Lists::Doubling(16),
+                [false; 3],
+            );
             let mut list = Capped::new(10, false, ADDED, 4).within(room.as_ref());
             for row in rows {
                 let text: String = row.iter().copied().flatten().collect();
@@ -4129,7 +4140,7 @@ mod tests {
                     list.hold_text(text.len(), row.into_iter()).unwrap();
                 }
             }
-            let counted = room.unwrap().counted();
+            let counted = room.unwrap().counted()[0];
             (counted, RowList::from(list).into_cells().unwrap())
         };
         assert_eq!(made(true), made(false));

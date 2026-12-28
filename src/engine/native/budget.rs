@@ -272,7 +272,7 @@ pub(super) fn room(
     });
     let least = |more: u64| {
         ReportRoom::before(opt, base(more), threads, 0).map_or(0, |room| {
-            let floor = room.least(0, 0);
+            let floor = room.least([0; 2], 0);
             room.named(opt, unread, floor).0
         })
     };

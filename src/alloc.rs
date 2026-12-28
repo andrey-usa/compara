@@ -387,6 +387,20 @@ pub fn room<T>(v: &mut Vec<T>, extra: usize, what: &str) -> Result<()> {
     more_room(v, extra, what)
 }
 
+/// The bytes from which text grows by a quarter ([`text_room`]).
+pub(crate) const BY_A_QUARTER: usize = 16 << 10;
+
+/// Room for `extra` more bytes of text that a budget counts. Once there is
+/// some it grows by a quarter, not to twice as much, so that what it takes
+/// past itself while it is written out can be counted, and is little.
+#[inline]
+pub(crate) fn text_room(text: &mut Vec<u8>, extra: usize, what: &str) -> Result<()> {
+    if text.len() < BY_A_QUARTER || text.capacity() - text.len() >= extra {
+        return room(text, extra, what);
+    }
+    grow(text, extra.max(text.len() / 4), what)
+}
+
 /// [`room`]'s growth: the doubling, made beside what is promised.
 #[cold]
 #[inline(never)]
