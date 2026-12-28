@@ -246,6 +246,8 @@ struct ColumnInfo {
     render: Render,
     /// Whether a chunk of it is of another kind ([`Chunk::own`]).
     mixed: bool,
+    /// Whether a chunk of it has bytes that are no text ([`Span::BYTES`]).
+    bytes: bool,
     /// Bytes per value for `FIXED_LEN_BYTE_ARRAY`, 0 for any other type.
     type_length: usize,
     /// One when the column is optional, so a definition level below it is a null.
@@ -278,15 +280,31 @@ struct Chunk {
 /// How long the whole numbers of a chunk are by the least and the greatest the
 /// footer says it has: the most digits either has, [`Span::NEGATIVE`] beside
 /// them where one is, or 0 where it does not say. Numbers, decimals, dates and
-/// times are stored so. A chunk has one of these, and a wide file many chunks.
+/// times are stored so. Of byte arrays, whether they are text by those two
+/// ([`Span::BYTES`]). A chunk has one of these, and a wide file many chunks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Span(u8);
 
 impl Span {
     const NEGATIVE: u8 = 0x80;
 
+    /// Of a chunk of byte arrays: the least or the greatest is no UTF-8. Of
+    /// bytes that are no text the greatest begins with a high one.
+    const BYTES: Span = Span(Span::NEGATIVE);
+
     /// The least and the greatest as a chunk of type `physical` stores them.
     fn of(physical: Physical, least: &[u8], greatest: &[u8]) -> Span {
+        if physical == Physical::ByteArray {
+            // One cut short within a character may be the start of a text.
+            let text = |stored| match std::str::from_utf8(stored) {
+                Ok(_) => true,
+                Err(e) => e.error_len().is_none(),
+            };
+            return match text(least) && text(greatest) {
+                true => Span::default(),
+                false => Span::BYTES,
+            };
+        }
         let value = |stored: &[u8]| {
             Some(match physical {
                 Physical::Int32 => i128::from(i32::from_le_bytes(stored.try_into().ok()?)),
@@ -374,9 +392,19 @@ pub(crate) struct ValueKind {
     type_length: usize,
 }
 
-/// Every leaf column's kind, in schema order, and none for one whose chunks
-/// are of several. `data` is the whole file.
-pub(crate) fn value_kinds(data: &[u8]) -> Result<Vec<Option<ValueKind>>> {
+/// What the footer says of a column's values.
+#[derive(Clone, Copy)]
+pub(crate) struct Values {
+    /// How they are stored, and none where the column's chunks are of several
+    /// kinds.
+    pub(crate) kind: Option<ValueKind>,
+    /// Whether they are byte arrays, and some seen to be no text.
+    pub(crate) bytes: bool,
+}
+
+/// What the footer says of every leaf column, in schema order. `data` is the
+/// whole file.
+pub(crate) fn values(data: &[u8]) -> Result<Vec<Values>> {
     if !looks_like_parquet(data) {
         return Err(Error::new("not a Parquet file"));
     }
@@ -400,9 +428,12 @@ pub(crate) fn value_kinds(data: &[u8]) -> Result<Vec<Option<ValueKind>>> {
         columns = leaf_columns(&schema, data)?;
     }
     rows_agree(rows, held)?;
-    let mut kinds = alloc::sized(columns.len(), LISTED)?;
-    kinds.extend(columns.iter().map(|c| (!c.mixed).then_some(c.own().kind())));
-    Ok(kinds)
+    let mut values = alloc::sized(columns.len(), LISTED)?;
+    values.extend(columns.iter().map(|c| Values {
+        kind: (!c.mixed).then_some(c.own().kind()),
+        bytes: c.bytes,
+    }));
+    Ok(values)
 }
 
 /// How a file joined to others has each of its columns, from the schema in its
@@ -512,8 +543,7 @@ impl ValueKind {
     /// as a rule: of random ones half are no ASCII, and each of those is written
     /// as a character of three bytes at the most. No other value's text is
     /// longer than the columnar path takes a word's or its bytes' to be, but
-    /// that of byte arrays that are no text, which the footer does not tell. 0
-    /// for those.
+    /// that of byte arrays that are no text ([`Values::bytes`]). 0 for those.
     pub(crate) fn written_mostly(self) -> usize {
         let fraction = |unit| match unit {
             Unit::Millis => 4,
@@ -1500,6 +1530,7 @@ impl RowGroup {
             if let Some(own) = chunk.own {
                 column.mixed |= own.kind() != column.own().kind();
             }
+            column.bytes |= physical == Physical::ByteArray && chunk.span == Span::BYTES;
         }
         Ok(())
     }
@@ -1735,6 +1766,7 @@ fn leaf_columns(schema: &[SchemaElement], data: &[u8]) -> Result<Vec<ColumnInfo>
             physical,
             render,
             mixed: false,
+            bytes: false,
             type_length: match physical {
                 Physical::FixedLen => element.type_length.max(0) as usize,
                 // It says nothing of any other type, whose kinds are compared
@@ -3085,6 +3117,17 @@ mod tests {
             assert_eq!(Span::of(physical, least, greatest), Span::default());
         }
         assert_eq!(Span::default().widest(Render::Date), None);
+        // Of byte arrays, whether both are text, or the start of one.
+        let bytes = |least: &[u8], greatest: &[u8]| Span::of(Physical::ByteArray, least, greatest);
+        for text in ["", "z", "caf\u{e9}", "\u{1F980}"] {
+            assert_eq!(bytes(b"", text.as_bytes()), Span::default(), "{text}");
+        }
+        assert_eq!(bytes(b"a", &"caf\u{e9}".as_bytes()[..4]), Span::default());
+        for high in [&[0xFF, 0x01][..], b"caf\xE9 au lait"] {
+            assert_eq!(bytes(b"a", high), Span::BYTES);
+            assert_eq!(bytes(high, b"z"), Span::BYTES);
+        }
+        assert_eq!(Span::BYTES.widest(Render::Decimal { scale: 2 }), None);
         // The chunk of a wide file takes no more for it.
         assert!(size_of::<Chunk>() <= 64, "{}", size_of::<Chunk>());
     }
@@ -3356,6 +3399,7 @@ mod tests {
                 utc: false,
             },
             mixed: false,
+            bytes: false,
             type_length: 0,
             max_def_level: 0,
         };
@@ -3598,7 +3642,7 @@ mod tests {
             let parts = parts.iter().zip(&paths);
             let parts: Vec<(&str, &[u8])> = parts.map(|(p, n)| (n.as_str(), &p[..])).collect();
             let whole = crate::parquet::joined_file(&parts);
-            let kinds = value_kinds(&whole).unwrap();
+            let stored = values(&whole).unwrap();
             let name = format!("compara-{}-{}", files.join("-"), std::process::id());
             let path = std::env::temp_dir().join(name);
             std::fs::write(&path, &whole).unwrap();
@@ -3607,7 +3651,7 @@ mod tests {
             let own: Vec<Reader> = own.collect();
             for (leaf, name) in joined.column_names().unwrap().iter().enumerate() {
                 let one_kind = alike.contains(&name.as_str());
-                assert_eq!(kinds[leaf].is_some(), one_kind, "{name}");
+                assert_eq!(stored[leaf].kind.is_some(), one_kind, "{name}");
                 let read = |reader: &Reader| -> (Vec<Option<Vec<u8>>>, u64) {
                     let (fields, arena) = reader
                         .project(&[Some(name)], 1, usize::MAX, None)
@@ -3825,6 +3869,7 @@ mod tests {
                 physical: Physical::ByteArray,
                 render: Render::Text,
                 mixed: false,
+                bytes: false,
                 type_length: 0,
                 max_def_level: 0,
             };

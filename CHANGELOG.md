@@ -40,6 +40,9 @@ All notable changes to this project are documented here. The format follows
 - `compara-gen-data --repeat-keys` writes a pair in which one key in ten has two
   rows in each file.
 - `compara-gen-data --columns N` writes a pair of 20 or more columns.
+- For the library: `memory::hold_budgets_as_the_command_line()`, called before any
+  thread is started, sets the process's allocator up as the command line does, so that
+  a comparison with `Options::memory` set does not pass its budget by a heap a thread.
 
 ### Changed
 
@@ -52,6 +55,10 @@ All notable changes to this project are documented here. The format follows
 - Of the objects under a prefix, or matching a pattern, the ends are no longer all held
   in memory at once, 64 KB of each. They go to the temporary file as they come, and a
   prefix it has no room for is refused before most of them are fetched.
+- Text under a prefix that is partitioned by its paths is asked for once an object, not
+  twice.
+- Many small objects of text under a prefix that is partitioned by its paths, or
+  compressed, are downloaded sixteen at a time, not four.
 - `turbo`, which also compares a Parquet file with a CSV one, writes a Parquet file's
   columns into its rows a block of rows at a time.
 - `turbo` takes less time on Parquet columns of numbers, decimals, dates and times, and
@@ -67,6 +74,9 @@ All notable changes to this project are documented here. The format follows
 - In a container with a memory limit, or under `ulimit -d`, `--export-dir` gathers the
   changed values of two Parquet files on every thread where the limit has ample room.
   Under any limit it used one.
+- The files of a folder are listed once, and the memory estimate and the run go by the
+  same ones. They were listed again for the run, and `--engine sortmerge` and `native`
+  opened them once more for the estimate.
 - Messages that count one file, column or key say so in the singular:
   `1 Parquet file read`, not `1 Parquet files read as one`.
 - A column's name is held fewer times, and an export's header is written from the names
@@ -104,6 +114,10 @@ All notable changes to this project are documented here. The format follows
   removed rows, or repeated keys, and where an export is written beside it. The keys in
   the report's lists count now, as do its sections of repeated keys, which hold the
   keys shown and no longer every one that repeats, and the threads that compress it.
+- For two Parquet files with columns of bytes that are no text, such as digests, the
+  `--memory` that `auto` names was refused in its turn where most rows differ, since
+  each such byte is written as three. `--export-dir` could also pass the budget there: a
+  block of rows was counted without the quotes it is written with.
 - `auto` and `turbo` counted one row too many in a CSV whose last line is a carriage
   return and nothing else.
 - The delimiter compara finds by itself is no longer one that stands inside a quoted

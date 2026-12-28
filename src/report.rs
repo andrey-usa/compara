@@ -1262,9 +1262,15 @@ pub fn lanes_for(opt: &Options) -> usize {
 }
 
 /// What the lanes of a report hold under a stated `budget`, beside its rows
-/// and once the inputs are gone.
-pub(crate) fn lanes_held(budget: u64, threads: Option<usize>) -> u64 {
-    LANE_HELD.saturating_mul(lanes_within(budget, threads) as u64)
+/// and once the inputs are gone, and the stacks they leave of the `ended`
+/// threads that the comparison had at once: the C library keeps the stack of a
+/// thread that ended for the next one.
+pub(crate) fn lanes_held(budget: u64, threads: Option<usize>, ended: usize) -> u64 {
+    let lanes = lanes_within(budget, threads);
+    let left = ended.saturating_sub(lanes) as u64;
+    LANE_HELD
+        .saturating_mul(lanes as u64)
+        .saturating_add(left.saturating_mul(crate::parallel::ENGINE_STACK))
 }
 
 /// The gzip lanes of a report under a stated `budget`, from it and

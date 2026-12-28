@@ -1312,6 +1312,46 @@ fn named_memory(said: &str) -> Option<&str> {
     said[at..].split('`').next()
 }
 
+/// Bytes that are no text take more in a report and an export than in the
+/// file: one that is no UTF-8 is written as U+FFFD, three bytes. The footer's
+/// least and greatest value show it, and the budget `auto` names counts it;
+/// it counted the bytes as they are stored, and was refused again.
+#[test]
+fn a_budget_named_for_bytes_that_are_no_text_answers() {
+    let budget = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/budget");
+    let dir = std::env::temp_dir().join(format!(
+        "compara-pq-bytes-{}-{}",
+        std::process::id(),
+        fixture_id()
+    ));
+    std::fs::create_dir_all(&dir).expect("a temp directory");
+    for (threads, output) in ["1", "4", "16"]
+        .into_iter()
+        .flat_map(|t| [(t, "-o"), (t, "--export-dir")])
+    {
+        let run = |memory: &str| {
+            let out = Command::new(env!("CARGO_BIN_EXE_compara"))
+                .arg("compare")
+                .args(["a", "b"].map(|s| budget.join(format!("long_bytes_{s}.parquet"))))
+                .args(["-k", "id", "--threads", threads, "--memory", memory, output])
+                .arg(dir.join(format!("out{output}")))
+                .env("COMPARA_CONTAIN", "0")
+                .env_remove("COMPARA_MEMORY")
+                .output()
+                .expect("compara runs");
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            (out.status.code(), said)
+        };
+        let case = format!("{output} at {threads} threads");
+        let (code, said) = run("1M");
+        assert_eq!(code, Some(2), "{case}: {said}");
+        let named = named_memory(&said).unwrap_or_else(|| panic!("{case}: {said}"));
+        let (code, again) = run(named);
+        assert_eq!(code, Some(1), "{case}, at the {named} named: {again}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Text that shares nearly all of each value with the one before it takes far
 /// more in memory than in the file, and only `turbo` reads it. Under a budget
 /// too small for a page of it, the budget a refusal names counted the text as
@@ -1456,7 +1496,10 @@ fn a_budget_decides_a_parquet_pair_the_same_from_the_command_line_and_a_library_
 /// line's smaller stack, as decided from the budget, where nothing in a
 /// library process chooses the C library's arenas. With the runtime's 2 MB
 /// stacks the 20,000-row pair here held 45 MB at the 28 MB turbo's refusal
-/// names; it holds 22 MB. The call runs in a process of its own, this test
+/// names; it holds 22 MB. What is left is glibc's heap a thread: `auto` on
+/// 200,000 rows at 32 threads held 44 to 47 MB at the 44 MB named, and holds
+/// 36 MB in a process that first calls `hold_budgets_as_the_command_line`, as
+/// the last one here does. The call runs in a process of its own, this test
 /// run again alone, whose data size (what `ulimit -d` bounds) is read while
 /// it runs; Linux only, where that size is in /proc.
 #[cfg(target_os = "linux")]
@@ -1477,9 +1520,13 @@ fn a_library_compare_holds_the_budget_the_command_line_names() {
     if let Ok(call) = std::env::var(CALL) {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-        let [a, b, engine, memory] = call.split('\t').collect::<Vec<_>>()[..] else {
+        let [a, b, engine, threads, memory, process] = call.split('\t').collect::<Vec<_>>()[..]
+        else {
             panic!("{CALL}: {call}");
         };
+        if process == "as the command line" {
+            compara::memory::hold_budgets_as_the_command_line();
+        }
         let (peak, done) = (
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicBool::new(false)),
@@ -1498,7 +1545,7 @@ fn a_library_compare_holds_the_budget_the_command_line_names() {
         };
         let mut opt = Options::with_key(["account_id", "txn_id"]);
         opt.engine = engine.to_string();
-        opt.threads = Some(16);
+        opt.threads = threads.parse().ok();
         opt.memory = compara::memory::parse_size(memory);
         opt.row_lists = false;
         let answered = compare(Path::new(a), Path::new(b), &mut opt).map(|_| ());
@@ -1520,22 +1567,28 @@ fn a_library_compare_holds_the_budget_the_command_line_names() {
     ));
     std::fs::create_dir_all(&dir).expect("a temp directory");
     let (a, b) = (dir.join("a.parquet"), dir.join("b.parquet"));
-    generate_as(20_000, &a, &b, 7, Format::Parquet, Compression::None).expect("the pair");
-    for engine in ["turbo", "auto"] {
+    for (rows, engine, threads, process) in [
+        (20_000, "turbo", "16", "as it started"),
+        (20_000, "auto", "16", "as it started"),
+        (200_000, "auto", "32", "as the command line"),
+    ] {
+        let case = format!("{engine} on {rows} rows at {threads} threads, a process {process}");
+        generate_as(rows, &a, &b, 7, Format::Parquet, Compression::None).expect("the pair");
         let out = Command::new(env!("CARGO_BIN_EXE_compara"))
             .arg("compare")
             .arg(&a)
             .arg(&b)
-            .args(["-k", "account_id,txn_id", "--threads", "16"])
+            .args(["-k", "account_id,txn_id", "--threads", threads])
             .args(["--engine", engine, "--memory", "1M"])
             .env("COMPARA_CONTAIN", "0")
             .env_remove("COMPARA_MEMORY")
             .output()
             .expect("compara runs");
         let said = String::from_utf8_lossy(&out.stderr);
-        let memory = named_memory(&said).unwrap_or_else(|| panic!("{engine}: {said}"));
+        let memory = named_memory(&said).unwrap_or_else(|| panic!("{case}: {said}"));
         let budget = compara::memory::parse_size(memory).expect("a named size");
-        let call = [a.to_str().unwrap(), b.to_str().unwrap(), engine, memory].join("\t");
+        let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+        let call = [a, b, engine, threads, memory, process].join("\t");
         // The C library's and the runtime's own settings left as a host
         // process has them, unset.
         let out = Command::new(std::env::current_exe().expect("this test"))
@@ -1552,19 +1605,19 @@ fn a_library_compare_holds_the_budget_the_command_line_names() {
         let line = printed
             .lines()
             .find_map(|l| Some(l.split_once("library call: ")?.1))
-            .unwrap_or_else(|| panic!("{engine}: {printed}"));
+            .unwrap_or_else(|| panic!("{case}: {printed}"));
         assert!(
             line.contains("answered=true"),
-            "{engine} at {memory}: {line}"
+            "{case}, at {memory}: {line}"
         );
         let peak_kb: u64 = line
             .rsplit("vmdata_peak_kb=")
             .next()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or_else(|| panic!("{engine}: {line}"));
+            .unwrap_or_else(|| panic!("{case}: {line}"));
         assert!(
             peak_kb << 10 <= budget,
-            "{engine}: a library call at the named --memory {memory} held {peak_kb} KB"
+            "{case}: a library call at the named --memory {memory} held {peak_kb} KB"
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -1690,12 +1743,14 @@ fn the_keys_a_report_s_rows_are_chosen_by_are_counted_in_a_stated_budget() {
         let values = vec![value; ROWS];
         raw_parquet(file, [(Stored::Plain, &keys), (Stored::Plain, &values)], 0);
     }
-    holds_at_the_budget_named(&dir, &["--max-rows", "9999"]);
+    let report = dir.join("report.html");
+    let report = report.to_str().unwrap();
+    holds_at_the_budget_named(&dir, &["--max-rows", "9999", "-o", report]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Has `auto` compare `a.parquet` and `b.parquet` of `dir` on `id`, with a
-/// report, under the least budget it names, once a smaller one was refused and
+/// Has `auto` compare `a.parquet` and `b.parquet` of `dir` on `id`, with
+/// `more`, under the least budget it names, once a smaller one was refused and
 /// so on until it answers, and there again under a heap limit of as much.
 #[cfg(target_os = "linux")]
 fn holds_at_the_budget_named(dir: &Path, more: &[&str]) {
@@ -1713,8 +1768,6 @@ fn holds_at_the_budget_named(dir: &Path, more: &[&str]) {
             .args(["-k", "id", "--engine", "auto", "--threads", threads])
             .args(["--memory", &format!("{memory}M")])
             .args(more)
-            .arg("-o")
-            .arg(dir.join("report.html"))
             .env("COMPARA_CONTAIN", "0")
             .env_remove("COMPARA_MEMORY")
             .output()
@@ -1722,7 +1775,7 @@ fn holds_at_the_budget_named(dir: &Path, more: &[&str]) {
         let said = String::from_utf8_lossy(&ran.stderr).into_owned();
         (ran.status.code(), said)
     };
-    for threads in ["1", "4", "16"] {
+    for threads in ["1", "4", "8", "16"] {
         // The least budget named each time, until it answers there.
         let (mut memory, mut tries) = (1, 0);
         loop {
@@ -1756,8 +1809,8 @@ fn the_keys_a_report_lists_are_counted_in_a_stated_budget() {
         fixture_id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let export = dir.join("export");
-    let export = export.to_str().unwrap();
+    let [export, report] = ["export", "report.html"].map(|name| dir.join(name));
+    let [export, report] = [&export, &report].map(|path| path.to_str().unwrap());
     // Which key row `i` of A has, and of B: none in common; every one twice in
     // each file; and a third in A alone, a third in both, a third in B alone.
     type KeyOf = fn(usize) -> usize;
@@ -1774,8 +1827,36 @@ fn the_keys_a_report_lists_are_counted_in_a_stated_budget() {
             let columns = [(Stored::Plain, &keys[..]), (Stored::Plain, &values[..])];
             raw_parquet(&dir.join(file), columns, 0);
         }
-        holds_at_the_budget_named(&dir, &[]);
-        holds_at_the_budget_named(&dir, &["--max-rows", "100", "--export-dir", export]);
+        holds_at_the_budget_named(&dir, &["-o", report]);
+        let both = ["--max-rows", "100", "--export-dir", export, "-o", report];
+        holds_at_the_budget_named(&dir, &both);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cell with a comma or a quote is written between quotes, so an export's
+/// block is longer than its cells: by a few bytes, for which its buffer took
+/// twice the room, or by as much again. Few rows of long cells are one block.
+#[test]
+#[cfg(target_os = "linux")]
+fn an_export_s_quoted_cells_hold_in_a_stated_budget() {
+    let dir = std::env::temp_dir().join(format!(
+        "compara-pq-quoted-{}-{}",
+        std::process::id(),
+        fixture_id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let export = dir.join("export");
+    let ids: Vec<String> = (0..1_900).map(|i| format!("{i:04}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    for cell in ["x".repeat(2_040) + ",", "\"x".repeat(1_020)] {
+        for (file, side) in [("a.parquet", "a"), ("b.parquet", "b")] {
+            let cell = format!("{side}{cell}");
+            let cells = vec![cell.as_str(); ids.len()];
+            let columns = [(Stored::Plain, &ids[..]), (Stored::Plain, &cells[..])];
+            raw_parquet(&dir.join(file), columns, 0);
+        }
+        holds_at_the_budget_named(&dir, &["--export-dir", export.to_str().unwrap()]);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

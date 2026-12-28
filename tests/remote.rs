@@ -863,6 +863,89 @@ fn a_prefix_is_of_one_format_and_its_text_columns_are_the_first_objects() {
     }
 }
 
+/// Text partitioned by its paths is downloaded whole, so of its objects' ends
+/// no more are asked for than come with the first. Its columns are those of all
+/// its objects: a name that only a later one has is among them where they are
+/// JSON, and refused where they are CSV, as one in Parquet is.
+#[test]
+fn partitioned_text_is_asked_for_once() {
+    const OBJECTS: usize = 60;
+    // As many requests as run at once: those of the ends on their way.
+    const AHEAD: usize = 16;
+    let f = fixture("1k", &["--format", "parquet"]);
+    let bucket = f.0.join("bkt");
+    let csv = format!("id,v\n{}", "1234567,7654321\n".repeat(3_000));
+    for i in 0..OBJECTS {
+        for dir in ["text", "mixed"] {
+            let day = bucket.join(format!("{dir}/day={i:02}"));
+            std::fs::create_dir_all(&day).unwrap();
+            std::fs::write(day.join("f"), &csv).unwrap();
+        }
+    }
+    let last = bucket.join(format!("mixed/day={}/f", OBJECTS - 1));
+    std::fs::copy(bucket.join("t_a.parquet"), last).unwrap();
+    for (dir, day, text) in [
+        ("json", 1, "{\"id\":1,\"v\":2}\n"),
+        ("json", 2, "{\"id\":1,\"v\":2,\"later\":3}\n"),
+        ("unlike", 1, "id,v\n1,2\n"),
+        ("unlike", 2, "id,v,later\n1,2,3\n"),
+    ] {
+        let day = bucket.join(format!("{dir}/day={day}"));
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("f"), text).unwrap();
+    }
+    let Some(server) = Server::start(&f.0, &[]) else {
+        eprintln!("skipping: no python to run the object server");
+        return;
+    };
+    let env = s3_env(&server.url);
+    // What a run ends with and says, its requests, and the bytes sent for them.
+    let run = |args: &[&str]| {
+        let before = server.requests().len();
+        let out = Command::new(env!("CARGO_BIN_EXE_compara"))
+            .args(args)
+            .envs(borrowed(&env))
+            .output()
+            .unwrap();
+        let asked = server.requests().split_off(before);
+        let sent = asked.iter().map(|(_, sent)| sent).sum::<u64>();
+        let [said, err] = [out.stdout, out.stderr].map(|b| String::from_utf8(b).unwrap());
+        (out.status.code(), said, err, asked.len(), sent)
+    };
+    let (text, mixed) = ("s3://bkt/text/", "s3://bkt/mixed/");
+    let (code, _, err, asked, _) = run(&["compare", text, text, "-k", "day,id"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(asked <= 2 * (1 + AHEAD + OBJECTS), "{asked} requests");
+
+    let (code, said, err, asked, sent) = run(&["columns", text]);
+    assert_eq!((code, said.as_str()), (Some(0), "id\nv\nday\n"), "{err}");
+    assert!(asked <= 1 + AHEAD + OBJECTS, "{asked} requests");
+    let most = (AHEAD + 1 + OBJECTS) as u64 * csv.len() as u64 + (32 << 10);
+    assert!(sent < most, "{sent} bytes, {most}");
+
+    let (code, said, err, ..) = run(&["columns", "s3://bkt/json/"]);
+    let mut names: Vec<&str> = said.lines().collect();
+    names.sort_unstable();
+    assert_eq!(
+        (code, names),
+        (Some(0), vec!["day", "id", "later", "v"]),
+        "{err}"
+    );
+    let (code, _, err, ..) = run(&["columns", "s3://bkt/unlike/"]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("has the header `id,v,later,day`"), "{err}");
+
+    for args in [
+        &["columns", mixed][..],
+        &["compare", mixed, text, "-k", "id"],
+    ] {
+        let (code, _, err, ..) = run(args);
+        assert_eq!(code, Some(2), "{args:?}: {err}");
+        let says = "s3://bkt/mixed/day=59/f is Parquet but s3://bkt/mixed/day=00/f is ";
+        assert!(err.contains(says), "{args:?}: {err}");
+    }
+}
+
 /// A Parquet object that says its footer is longer than it is itself, alone
 /// or under a prefix, is refused for that, whatever length it says.
 #[test]

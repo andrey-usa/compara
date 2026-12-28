@@ -137,7 +137,14 @@ pub struct Options {
     /// whose threads get an arena each, as glibc gives them unless the
     /// process says otherwise (`MALLOC_ARENA_MAX=1` does), can hold more:
     /// gen-data's 200,000-row Parquet pairs under `auto` at 16 threads, up
-    /// to 1.5 times the budget the command line names.
+    /// to 1.3 times the budget the command line names, and 1.5 times at 32.
+    /// [`hold_budgets_as_the_command_line`], called before any thread is
+    /// started, sets the process up as the command line does. The rows a
+    /// result lists ([`Options::row_lists`]) come on top either way: they are
+    /// handed over as strings, 50 to 85 MB for 50,000 changed rows of 20
+    /// columns.
+    ///
+    /// [`hold_budgets_as_the_command_line`]: crate::memory::hold_budgets_as_the_command_line
     #[serde(skip)]
     pub memory: Option<u64>,
 

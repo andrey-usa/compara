@@ -43,7 +43,7 @@ use memmap2::Mmap;
 
 mod repeats;
 
-use super::turbo::parquet::{ValueKind, value_kinds};
+use super::turbo::parquet::{ValueKind, Values, values};
 use crate::alloc;
 use crate::columns::{places, resolve};
 use crate::contract::{Cell, ColumnStat, Counts, EngineResult, Section, Val};
@@ -636,14 +636,14 @@ impl Hasher for FoldHasher {
 // ---------------------------------------------------------------------------
 
 /// One file's mapping, footer, column table and name, where the key and then
-/// the compared columns are in it ([`slots`]), and its columns' kinds.
+/// the compared columns are in it ([`slots`]), and what its columns' values are.
 type FileParts<'f> = (
     &'f [u8],
     &'f parquet::FileMeta,
     &'f parquet::Meta<'f>,
     &'f str,
     &'f [usize],
-    &'f [Option<ValueKind>],
+    &'f [Values],
 );
 
 /// Where each of `names`, which [`resolve`] found in the file, is among the
@@ -671,10 +671,16 @@ struct ColumnSizes<'f> {
 
 /// What the column at `at` holds, read by as many as `ways` threads, and what
 /// a value of it takes as text: of some kinds, more than their bytes tell.
-fn held_at((data, fm, _, path, _, kinds): FileParts<'_>, at: usize, ways: usize) -> ColumnHeld {
+///
+/// Bytes that are no text take twice their own: of random ones half are no
+/// ASCII, and each of those is written as a character of three.
+fn held_at((data, fm, _, path, _, values): FileParts<'_>, at: usize, ways: usize) -> ColumnHeld {
     let mut held = parquet::column_held(data, fm, at, path, ways);
-    let written = kinds[at].map_or(0, ValueKind::written_mostly);
+    let written = values[at].kind.map_or(0, ValueKind::written_mostly);
     held.text = held.text.max(written as u64);
+    if values[at].bytes {
+        held.text = held.text.saturating_mul(2);
+    }
     held
 }
 
@@ -902,6 +908,9 @@ struct ReportRoom {
     /// What is held whatever the rows once the columns are gone, and the
     /// threads of `--threads`: what is there while the report is written.
     fixed: u64,
+    /// The most threads a step of the comparison starts, whose stacks are
+    /// there too.
+    ended: usize,
     asked: Option<usize>,
     /// What they are, in a refusal.
     what: &'static str,
@@ -964,6 +973,7 @@ impl ReportRoom {
             most_keys: none(),
             repeated: 0,
             fixed: need::FIXED,
+            ended: threads.saturating_sub(1),
             asked: opt.threads,
             what: match (opt.row_lists, exporting) {
                 (true, true) => "the report's and the export's rows",
@@ -1015,7 +1025,7 @@ impl ReportRoom {
             0 => 0,
             _ => (self.fixed.saturating_add(rows))
                 .saturating_add(kept_cells(cells, 0))
-                .saturating_add(crate::report::lanes_held(budget, self.asked)),
+                .saturating_add(crate::report::lanes_held(budget, self.asked, self.ended)),
         };
         let last = (kept.saturating_add(self.column))
             .saturating_add(self.chose.load(AtomicOrdering::Relaxed));
@@ -1366,7 +1376,7 @@ fn columns_held(files: [&parquet::Meta<'_>; 2], compared: &[String], exporting: 
         };
     let read = files
         .iter()
-        .map(|meta| meta.listed + (meta.names.len() * size_of::<Option<ValueKind>>()) as u64)
+        .map(|meta| meta.listed + (meta.names.len() * size_of::<Values>()) as u64)
         .sum::<u64>();
     compared.iter().fold(read, |sum, name| {
         let name = size_of::<String>() + alloc::block(name.len());
@@ -1948,10 +1958,15 @@ fn prefetch_at(p: *const u8) {
     }
 }
 
+/// The rows from which a side is hashed on more than one thread, and the keys
+/// from which its rows are matched on more.
+const SPLIT_ROWS: usize = 1 << 15;
+const SPLIT_KEYS: usize = 1 << 14;
+
 fn build_index(as_id: &[bool], s: &KeySide<'_>, opt: &Options, threads: usize) -> Result<Index> {
     let n = s.rows;
     let mut hs = alloc::filled(0u64, n, "one hash per row")?;
-    let ways = if n < (1 << 15) { 1 } else { threads.max(1) };
+    let ways = if n < SPLIT_ROWS { 1 } else { threads.max(1) };
     if ways == 1 {
         hash_rows(as_id, s, 0, &mut hs, opt);
     } else {
@@ -2418,9 +2433,11 @@ const EXPORT_ROWS: usize = 8192;
 /// this many the file's write, not its encoding, is what they wait on.
 const EXPORT_LANES: usize = 16;
 
-/// The most text, as sized before it is encoded, of an export file's blocks
-/// encoded and not yet written ([`Listed::write`]), and what the write is
-/// counted at under a stated budget ([`ReportRoom`]).
+/// The most an export file's blocks encoded and not yet written hold, and what
+/// the write is counted at under a stated budget ([`ReportRoom`]), or the
+/// cells' bytes where those are fewer. As sized before they are encoded they
+/// take half of it ([`Listed::write`]): quoting makes a block longer, and one
+/// that is longer than it was sized takes twice the room.
 const EXPORT_IN_FLIGHT: usize = 8 << 20;
 
 struct Listed {
@@ -2542,7 +2559,8 @@ impl Listed {
     /// the second column pass. So rows are encoded in runs on every lane, by
     /// the same writer with the same settings the header went through, and
     /// the runs are written in order as they are done ([`made_in_order`]), at
-    /// most [`EXPORT_IN_FLIGHT`] of text in flight as they are sized.
+    /// most half of what the write is counted at in flight as they are sized
+    /// ([`EXPORT_IN_FLIGHT`]).
     fn write(
         &self,
         dir: &ExportDir,
@@ -2610,9 +2628,10 @@ impl Listed {
             }
         };
         let threads = threads.clamp(1, EXPORT_LANES);
+        let cells: usize = cols.iter().map(|c| c.text.len()).sum();
         let most = Most {
             rows: EXPORT_ROWS * threads,
-            text: Some(EXPORT_IN_FLIGHT),
+            text: Some(EXPORT_IN_FLIGHT.min(cells) / 2),
         };
         made_in_order(self.order.len(), most, threads, cut, encode, |text| {
             file.write_all(&text)
@@ -3165,26 +3184,28 @@ pub(crate) fn compare_staged(
     // their bytes. Anything else, a column
     // that the files of one side do not agree on too, goes to `turbo`, which
     // compares every value as the text it reads as.
-    let kinds = |data: &[u8], names: &[String]| -> Result<Vec<Option<ValueKind>>> {
-        match value_kinds(data) {
-            Ok(k) if k.len() == names.len() => Ok(k),
+    let stored = |data: &[u8], names: &[String]| -> Result<Vec<Values>> {
+        match values(data) {
+            Ok(of) if of.len() == names.len() => Ok(of),
             Err(e) if e.is_out_of_memory() => Err(e),
             _ => Err(Error::unsupported(
                 "the parquet schema is not one this path reads",
             )),
         }
     };
-    let (a_kinds, b_kinds) = (kinds(&a_map, a_meta.names)?, kinds(&b_map, b_meta.names)?);
+    let (a_values, b_values) = (stored(&a_map, a_meta.names)?, stored(&b_map, b_meta.names)?);
     // Both footers are read, and with them the most of the small lists.
     alloc::halve_reserve();
     // The key columns' places in each file, then the compared columns'.
     let named = || opt.key.iter().chain(&resolved.compared);
     let (a_slots, b_slots) = (slots(a_meta.names, named())?, slots(b_meta.names, named())?);
     for ((name, &at_a), &at_b) in named().zip(&a_slots).zip(&b_slots) {
-        let alike = a_kinds[at_a].zip(b_kinds[at_b]).is_some_and(|(ka, kb)| {
-            let stored = ka.is_word() || ka.is_uuid() || ka.is_long_decimal();
-            ka.is_text() && kb.is_text() || ka == kb && stored
-        });
+        let alike = (a_values[at_a].kind)
+            .zip(b_values[at_b].kind)
+            .is_some_and(|(ka, kb)| {
+                let stored = ka.is_word() || ka.is_uuid() || ka.is_long_decimal();
+                ka.is_text() && kb.is_text() || ka == kb && stored
+            });
         if !alike {
             return Err(Error::unsupported(format!(
                 "{name} is not stored as text, as UUIDs, as decimals of one scale or as one \
@@ -3225,8 +3246,8 @@ pub(crate) fn compare_staged(
     let need = need_of(
         &ColumnSizes {
             keys: key_size,
-            a: (&a_map, &a_fm, &a_meta, &a_name, &a_slots, &a_kinds),
-            b: (&b_map, &b_fm, &b_meta, &b_name, &b_slots, &b_kinds),
+            a: (&a_map, &a_fm, &a_meta, &a_name, &a_slots, &a_values),
+            b: (&b_map, &b_fm, &b_meta, &b_name, &b_slots, &b_values),
             shown: shown_rows,
             ways: threads.div_ceil(2),
         },
@@ -3360,7 +3381,7 @@ pub(crate) fn compare_staged(
         col: a_key_cols
             .into_iter()
             .zip(&a_slots)
-            .map(|(c, &at)| Col::new(c, &a_map, a_kinds[at]))
+            .map(|(c, &at)| Col::new(c, &a_map, a_values[at].kind))
             .collect(),
         id: vec![Vec::new(); key_size],
         rows: 0,
@@ -3369,7 +3390,7 @@ pub(crate) fn compare_staged(
         col: b_key_cols
             .into_iter()
             .zip(&b_slots)
-            .map(|(c, &at)| Col::new(c, &b_map, b_kinds[at]))
+            .map(|(c, &at)| Col::new(c, &b_map, b_values[at].kind))
             .collect(),
         id: vec![Vec::new(); key_size],
         rows: 0,
@@ -3441,7 +3462,7 @@ pub(crate) fn compare_staged(
         all: Vec<i32>,
     }
     let split = |keys_here: usize| {
-        if keys_here < (1 << 14) {
+        if keys_here < SPLIT_KEYS {
             1
         } else {
             threads.max(1)
@@ -3816,8 +3837,8 @@ pub(crate) fn compare_staged(
                 (a, b.join().unwrap_or_else(|_| Err(panicked())))
             })
         };
-        let a_col = Col::new(a?, &a_map, a_kinds[a_slots[c]]);
-        let b_col = Col::new(b?, &b_map, b_kinds[b_slots[c]]);
+        let a_col = Col::new(a?, &a_map, a_values[a_slots[c]].kind);
+        let b_col = Col::new(b?, &b_map, b_values[b_slots[c]].kind);
         if a_col.rows() != a_keys.rows || b_col.rows() != b_keys.rows {
             return Err(Error::new(
                 "parquet columns disagree about how many rows the file has",
@@ -3834,6 +3855,13 @@ pub(crate) fn compare_staged(
     report_room.base = report_room.base.saturating_add(lists);
     report_room.lists = lists;
     report_room.fixed = need::FIXED.saturating_add(columns);
+    // Of few rows a step makes no more tasks than they have blocks, or reads
+    // a column on each lane beside its other side.
+    let rows = a_keys.rows.max(b_keys.rows);
+    if rows < SPLIT_ROWS && ai.firsts.len().max(bi.firsts.len()) < SPLIT_KEYS {
+        let tasks = rows.div_ceil(BLOCK).max(fit + 1);
+        report_room.ended = tasks.min(threads).saturating_sub(1);
+    }
     // The rows of a repeated key are told apart later, beside the pairs.
     let rows = match &repeats {
         Some(_) => a_rows.min(b_rows),
@@ -4544,6 +4572,7 @@ mod tests {
             most_keys: Default::default(),
             repeated: 0,
             fixed: 0,
+            ended: 0,
             asked: Some(1),
             what: "the report's rows",
         }

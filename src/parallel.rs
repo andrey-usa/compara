@@ -114,7 +114,7 @@ pub enum Work {
 /// from 4 MB, the 200,000- and 2M-row pairs and one whose every key repeats,
 /// 4 to 24 MB, threads 4 and 16: refused in 200 of 794 runs, up to 22.5 MB,
 /// against 17, up to 7.5 MB, with each counted at the runtime's.
-const ENGINE_STACK: u64 = 512 << 10;
+pub(crate) const ENGINE_STACK: u64 = 512 << 10;
 
 /// The stack a thread for `work` is started on.
 fn stack_size(work: Work) -> u64 {

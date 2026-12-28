@@ -702,13 +702,14 @@ fn all_mapped(maps: impl std::io::Read, blocks: &[(usize, usize)], size: usize) 
 /// same mapping as the block.
 const CHUNK_HEADER: usize = 16;
 
-/// Set once [`arenas_for`] has chosen one arena with no other thread running
+/// Set once one arena was chosen with no other thread running
 /// ([`main_arena_only`]).
 static MAIN_ARENA_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether every block glibc hands out comes from the program break's heap
 /// or a mapping of its own: one arena, set before any other thread could
-/// have made another ([`arenas_for`]), with glibc.
+/// have made another ([`arenas_for`], [`hold_budgets_as_the_command_line`]),
+/// with glibc.
 pub fn main_arena_only() -> bool {
     cfg!(all(target_os = "linux", target_env = "gnu"))
         && MAIN_ARENA_ONLY.load(std::sync::atomic::Ordering::Acquire)
@@ -1344,6 +1345,38 @@ pub fn arenas_for(need: std::result::Result<u64, &'static str>, stated: Option<u
     chosen
 }
 
+/// Sets this process's C allocator as the command line sets its own for a run
+/// near its budget, for a Rust program that calls
+/// [`compare`](crate::engine::compare) with
+/// [`Options::memory`](crate::Options::memory): glibc gives each thread a
+/// heap, which keeps what it once grew to, and that can take a comparison past
+/// its budget.
+///
+/// It changes the allocator of the whole process, for good, so the library
+/// never calls it by itself. Every thread then takes its memory from one heap,
+/// a block of 128 KB or more is a mapping of its own, and free memory goes
+/// back to the system. It costs time where many threads allocate at once: they
+/// wait for one lock.
+///
+/// Call it first thing in `main`, before any thread is started: glibc fixes
+/// how many heaps there may be when a second thread first asks for memory.
+/// Returns whether that was so. `false` says that other threads were running,
+/// whose heaps stay, or that the C library is not glibc, for which nothing is
+/// set.
+///
+/// What is refused, and the budget a refusal names, are the same without it.
+/// The rows a result lists ([`Options::row_lists`](crate::Options::row_lists))
+/// are no part of what this holds down: the caller gets them as strings, which
+/// the command line never makes and no budget counts.
+pub fn hold_budgets_as_the_command_line() -> bool {
+    let alone = threads_running() == Some(1);
+    one_arena(true);
+    if alone {
+        MAIN_ARENA_ONLY.store(true, std::sync::atomic::Ordering::Release);
+    }
+    main_arena_only()
+}
+
 /// What [`arenas_for`] chose, if it was called.
 pub fn arenas_chosen() -> Option<Arenas> {
     ARENAS.get().copied()
@@ -1590,6 +1623,18 @@ pub fn estimated_need(
     threads: usize,
     outputs: Outputs,
 ) -> std::result::Result<u64, &'static str> {
+    let [a, b] = inputs.map(crate::source::Named::new);
+    estimated_need_of([&a, &b], engine, threads, outputs)
+}
+
+/// [`estimated_need`] of two inputs that keep what is found out about them
+/// here, for the run or another estimate.
+pub fn estimated_need_of(
+    inputs: [&crate::source::Named; 2],
+    engine: Engine,
+    threads: usize,
+    outputs: Outputs,
+) -> std::result::Result<u64, &'static str> {
     let ((a, held_a), (b, held_b)) = (sized(inputs[0])?, sized(inputs[1])?);
     // The two sides are opened at once, each decompressed by a decoder of
     // its own.
@@ -1710,14 +1755,23 @@ pub fn most_rows_for_arenas(limit: u64, threads: usize) -> u64 {
 /// [`MOST_PARTS`] such files, their rows summed, or of more uncompressed text
 /// files, from [`MOST_PARTS`] of them scaled by bytes ([`sampled`]).
 pub fn input(spec: &str) -> std::result::Result<Input, &'static str> {
-    sized(spec).map(|(input, _)| input)
+    sized(&crate::source::Named::new(spec)).map(|(input, _)| input)
 }
+
+/// [`input`], and the room its decompression takes, or why there is none.
+pub(crate) type Sized = std::result::Result<(Input, u64), &'static str>;
 
 /// [`input`], and the room its decompression takes: the heap its decoders
 /// hold, what the largest zstd window it needs takes ([`ZSTD_DECODER`]), and
 /// inside a container the in-memory file a single compressed input expands
 /// into, which [`hold`] takes off the heap limit.
-fn sized(spec: &str) -> std::result::Result<(Input, u64), &'static str> {
+fn sized(named: &crate::source::Named) -> Sized {
+    *named.sized.get_or_init(|| look(named))
+}
+
+/// [`sized`] of an input not looked at before.
+fn look(named: &crate::source::Named) -> Sized {
+    let spec = named.spec();
     if spec == "-" {
         return Err("an input is standard input");
     }
@@ -1727,7 +1781,7 @@ fn sized(spec: &str) -> std::result::Result<(Input, u64), &'static str> {
     match std::fs::metadata(spec) {
         Ok(meta) if meta.is_file() => file_input(std::path::Path::new(spec), meta.len(), true),
         Ok(meta) if !meta.is_dir() => Err("an input is not a file"),
-        _ => parts(spec),
+        _ => parts(named),
     }
 }
 
@@ -1740,20 +1794,22 @@ pub const MOST_PARTS: usize = 128;
 /// [`sized`] of a directory, glob or Delta table: its parts as the comparison
 /// will list them, their rows summed and the most columns of any, with the
 /// partition columns their paths add.
-fn parts(spec: &str) -> std::result::Result<(Input, u64), &'static str> {
-    let (files, partitions) = crate::source::local_parts(spec)
-        .map_err(|_| "a directory or glob could not be listed")?
+fn parts(named: &crate::source::Named) -> Sized {
+    let unlisted = |_| "a directory or glob could not be listed";
+    let files = named
+        .files()
+        .map_err(unlisted)?
         .ok_or("an input is not a file")?;
-    let partitions = partitions as u64;
+    let partitions = crate::source::partition_columns(files).map_err(unlisted)? as u64;
     if files.len() > MOST_PARTS {
-        return Ok((with_partitions(sampled(&files)?, partitions), 0));
+        return Ok((with_partitions(sampled(files)?, partitions), 0));
     }
     let mut sum: Option<(Input, u64)> = None;
-    for path in files {
-        let bytes = std::fs::metadata(&path)
+    for (_, path) in files {
+        let bytes = std::fs::metadata(path)
             .map_err(|_| "an input cannot be read")?
             .len();
-        let (part, decoder) = file_input(&path, bytes, false)?;
+        let (part, decoder) = file_input(path, bytes, false)?;
         sum = Some(match (sum, part) {
             (None, part) => (part, decoder),
             (
@@ -1849,10 +1905,10 @@ const MAGIC: u64 = 6;
 /// stored byte holds goes with how they are encoded, and neither are
 /// compressed ones, whose stored bytes do not say what they expand to: a
 /// directory that holds either gets no estimate.
-fn sampled(files: &[std::path::PathBuf]) -> std::result::Result<Input, &'static str> {
+fn sampled(files: &[(String, std::path::PathBuf)]) -> std::result::Result<Input, &'static str> {
     use std::io::Read;
     let mut sizes = Vec::with_capacity(files.len());
-    for path in files {
+    for (_, path) in files {
         let file = std::fs::File::open(path).map_err(|_| "an input cannot be read")?;
         let bytes = file
             .metadata()
@@ -1876,7 +1932,7 @@ fn sampled(files: &[std::path::PathBuf]) -> std::result::Result<Input, &'static 
     // end adds), as lines over bytes, compared as fractions.
     let mut densest = (0u64, 1u64);
     let (mut left_bytes, mut left_parts) = (0u64, 0u64);
-    for ((path, &size), &read) in files.iter().zip(&sizes).zip(&read) {
+    for (((_, path), &size), &read) in files.iter().zip(&sizes).zip(&read) {
         bytes = bytes.saturating_add(size);
         if !read {
             left_bytes = left_bytes.saturating_add(size);
