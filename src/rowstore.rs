@@ -1179,6 +1179,7 @@ fn stores_base(stores: [&RowStore; 2], beside: u64, opt: &Options) -> room::Base
     let held = held.saturating_add(names);
     let input = |store: &RowStore| crate::memory::Input::Text {
         rows: store.rows.len() as u64,
+        fewest: store.rows.len() as u64,
         columns: store.rows.width() as u64,
         bytes: store.rows.bytes_text() as u64,
     };

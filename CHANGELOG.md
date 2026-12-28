@@ -23,7 +23,8 @@ All notable changes to this project are documented here. The format follows
   off, thousands of them, are an error, exit code 2, that names the key.
 - For the library: `Counts` has the public field `changed_dup_keys`, so code that
   writes it out field by field needs it. `Profile::apply_to` takes the profile itself,
-  and `Want::for_options` returns a `Result`.
+  and `Want::for_options` returns a `Result`. `memory::Input::Text` has the field
+  `fewest`, the fewest rows the file may have.
 - **A quote that is never closed in a CSV stops the run**, exit code 2, with its line.
   Every row after it was read as part of one value and was not compared: a file of
   two rows with `1,"a` in the first counted as one row, and as unchanged beside
@@ -131,6 +132,11 @@ All notable changes to this project are documented here. The format follows
   block of rows was counted without the quotes it is written with.
 - With many threads a larger `--memory` could be refused where a smaller one answered,
   for Parquet files whose text is stored as what each value adds to the one before.
+- Under a heap limit, a container's or `ulimit -d`, two JSON files with very many
+  columns could end in an abort, `failed to allocate an alternative stack`. How freely a
+  run starts its threads goes by an estimate of the memory it needs, and that counted
+  neither columns nor the rows of a JSON array written on one line. It counts both now,
+  and more of what `--engine turbo` holds of Parquet files and `--engine native` of CSV.
 - `auto` and `turbo` counted one row too many in a CSV whose last line is a carriage
   return and nothing else.
 - The delimiter compara finds by itself is no longer one that stands inside a quoted

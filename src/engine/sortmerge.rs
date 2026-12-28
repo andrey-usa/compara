@@ -647,6 +647,7 @@ impl Weigh {
             crate::memory::thread_need_planned(self.budget, self.plan).saturating_mul(counted);
         let input = |side: Side| crate::memory::Input::Text {
             rows: side.rows as u64,
+            fewest: side.rows as u64,
             columns: self.width as u64,
             bytes: side.file as u64,
         };

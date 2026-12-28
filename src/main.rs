@@ -610,9 +610,8 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
     // return alone) to `native` only under a heap limit below sortmerge's
     // floor, which no estimate's room for arenas is under, so the estimate
     // need not know.
-    let engine = opt
-        .engine_name()
-        .map_or(compara::Engine::Auto, compara::engine::resolve_engine);
+    let asked = opt.engine_name().unwrap_or(compara::Engine::Auto);
+    let engine = compara::engine::resolve_engine(asked);
     let inputs = [a_spec, b_spec].map(compara::source::Named::new);
     // A disk-based or baseline engine named where `turbo` fits gains nothing
     // over `auto`: the answer is the same and `turbo` is the fastest. Someone
@@ -631,7 +630,7 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
             None => Some("no memory limit is set"),
             Some(limit) => compara::memory::estimated_need_of(
                 inputs.each_ref(),
-                compara::Engine::Turbo,
+                compara::Engine::Auto,
                 threads,
                 outputs,
             )
@@ -657,7 +656,13 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
     let stated = compara::memory::stated(opt.memory);
     let need = match (compara::memory::heap_limit(), stated) {
         (None, None) => Err("there is no heap limit and no stated budget"),
-        _ => compara::memory::estimated_need_of(inputs.each_ref(), engine, threads, outputs),
+        // `auto` reads two Parquet files a page at a time, where a named
+        // `turbo` decodes them.
+        _ => {
+            let by_auto = asked == compara::Engine::Auto && engine == compara::Engine::Turbo;
+            let engine = if by_auto { asked } else { engine };
+            compara::memory::estimated_need_of(inputs.each_ref(), engine, threads, outputs)
+        }
     };
     let arenas = compara::memory::arenas_for(need, stated);
     // Made here, before either input is opened to be compared: a run that can

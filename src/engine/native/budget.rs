@@ -220,6 +220,7 @@ pub(super) fn room(
     let rows = sum(&|side| side.rows);
     let input = |side: &Counted| memory::Input::Text {
         rows: side.rows,
+        fewest: side.rows,
         columns: width,
         bytes: side.text,
     };

@@ -5482,6 +5482,7 @@ fn report_base(
         match side.rows {
             Rows::Text { .. } => crate::memory::Input::Text {
                 rows,
+                fewest: rows,
                 columns,
                 bytes,
             },
@@ -8423,6 +8424,7 @@ fn plan_text(
     let mut planned = [None, None];
     let mut sides = [crate::memory::Input::Text {
         rows: 0,
+        fewest: 0,
         columns: 0,
         bytes: 0,
     }; 2];
@@ -8442,6 +8444,7 @@ fn plan_text(
         planned[at] = Some((side_rows, index));
         sides[at] = crate::memory::Input::Text {
             rows: side_rows,
+            fewest: side_rows,
             columns: header.len() as u64,
             bytes,
         };
@@ -9834,14 +9837,17 @@ mod check_tests {
                     report_rows: report.then_some(opt.max_rows as u64),
                     export,
                 };
-                let cli = crate::memory::estimated_need(
-                    [&a.to_string_lossy(), &b.to_string_lossy()],
-                    crate::Engine::Auto,
-                    threads,
-                    outputs,
-                );
-                let case = format!("{} {} at {threads}", a.display(), b.display());
-                assert_eq!(Ok(planned([&x, &y], &opt)), cli, "{case}");
+                for engine in [crate::Engine::Auto, crate::Engine::Turbo] {
+                    let cli = crate::memory::estimated_need(
+                        [&a.to_string_lossy(), &b.to_string_lossy()],
+                        engine,
+                        threads,
+                        outputs,
+                    );
+                    opt.engine = engine.label().to_string();
+                    let case = format!("{} {} at {threads}, {engine}", a.display(), b.display());
+                    assert_eq!(Ok(planned([&x, &y], &opt)), cli, "{case}");
+                }
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
