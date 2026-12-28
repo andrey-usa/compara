@@ -59,6 +59,54 @@ fn amortised(len: usize, cap: usize, extra: usize) -> usize {
     len.saturating_add(extra).max(cap.saturating_mul(2))
 }
 
+/// What a store's buffers hold and have room for, to count rows by that are
+/// not in it yet, or never will be.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Rooms {
+    /// Of the text, the cells' ends and the rows' starts: entries, and room.
+    text: (usize, usize),
+    ends: (usize, usize),
+    starts: (usize, usize),
+}
+
+impl Rooms {
+    /// With another row, of `text` bytes and `cells` cells, as
+    /// [`Packed::try_room`] makes room for one.
+    pub(crate) fn and_row(mut self, text: usize, cells: usize) -> Rooms {
+        for ((len, cap), more, least) in [
+            (&mut self.text, text, 8),
+            (&mut self.ends, cells, 4),
+            (&mut self.starts, 1, 4),
+        ] {
+            if *cap - *len < more {
+                // The least a vector of so small entries is made with.
+                *cap = amortised(*len, *cap, more).max(least);
+            }
+            *len += more;
+        }
+        self
+    }
+
+    /// With no row, and the room as it is.
+    pub(crate) fn emptied(self) -> Rooms {
+        let empty = |(_, cap)| (0, cap);
+        Rooms {
+            text: empty(self.text),
+            ends: empty(self.ends),
+            starts: empty(self.starts),
+        }
+    }
+
+    pub(crate) fn rows(&self) -> usize {
+        self.starts.0
+    }
+
+    /// The bytes there is room for: [`Packed::held`].
+    pub(crate) fn bytes(&self) -> usize {
+        self.text.1 + self.ends.1 * 4 + self.starts.1 * 8
+    }
+}
+
 /// `v.try_reserve(extra)`, amortised, beside promised room.
 #[cold]
 #[inline(never)]
@@ -223,6 +271,15 @@ impl Packed {
     /// The bytes held, for a caller that keeps to a budget.
     pub fn bytes(&self) -> usize {
         self.text.len() + self.ends.len() * 4 + self.starts.len() * 8
+    }
+
+    /// What its buffers hold and have room for.
+    pub(crate) fn rooms(&self) -> Rooms {
+        Rooms {
+            text: (self.text.len(), self.text.capacity()),
+            ends: (self.ends.len(), self.ends.capacity()),
+            starts: (self.starts.len(), self.starts.capacity()),
+        }
     }
 
     /// The bytes allocated, the room each buffer grew into included.
@@ -1612,6 +1669,33 @@ mod tests {
             assert_eq!(kept.bytes(), fresh.bytes(), "mask {mask:b}");
             for row in 0..kept.len() {
                 assert_eq!(kept.row_raw(row), fresh.row_raw(row), "mask {mask:b}");
+            }
+        }
+    }
+
+    /// Rows are counted by the room their buffers will take, before they are
+    /// held and once no more are: the room a store then has.
+    #[test]
+    fn rows_are_counted_by_the_room_a_store_takes_for_them() {
+        let of = |rows: &Packed| (rows.held(), rows.len());
+        for (cells, long) in [(1, 0), (3, 2), (3, 40), (7, 1), (20, 300)] {
+            let mut from = Packed::new(cells);
+            for long in [long * 3, long] {
+                let cell = "x".repeat(long);
+                from.push(vec![Some(cell.as_str()); cells]).unwrap();
+            }
+            let (mut held, mut rooms) = (Packed::new(cells), Rooms::default());
+            for round in 1..4 {
+                for row in 0..500 * round {
+                    let one = usize::from(row % 5 != 0);
+                    assert!(held.try_push_row_of(&from, one));
+                    rooms = rooms.and_row(from.row_raw(one).1.len(), cells);
+                    let counted = (rooms.bytes(), rooms.rows());
+                    assert_eq!(counted, of(&held), "{cells} cells of {long}, row {row}");
+                }
+                held.clear();
+                rooms = rooms.emptied();
+                assert_eq!((rooms.bytes(), rooms.rows()), of(&held));
             }
         }
     }

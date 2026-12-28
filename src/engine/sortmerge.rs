@@ -41,7 +41,7 @@ use crate::groups::{self, Rows as _, Settled};
 use crate::options::Options;
 use crate::phases::Phases;
 use crate::report::{Checked, PackedRow, PayloadHead, ReportSections, Rows};
-use crate::rowstore::{CellRows, Joined, Packed, fit};
+use crate::rowstore::{CellRows, Joined, Packed, Rooms, fit};
 use crate::sections::{ExportDir, ExportHeader, assemble, finish_export, row_headers};
 use crate::source::WorkDir;
 
@@ -192,7 +192,7 @@ pub(crate) fn compare_after(
     let room = ReportRoom::of(
         opt,
         weigh.map_or(room::Base::default(), |weigh| {
-            weigh.merge_base(held, read_ahead, opt)
+            weigh.merge_base(held, read_ahead, opt, opt.thread_budget() as u64)
         }),
         MERGE_KEEP_16,
         Lists::Doubling(if exporting {
@@ -201,7 +201,13 @@ pub(crate) fn compare_after(
             HELD_ROWS_16
         }),
         [false, exporting, exporting],
-    );
+    )
+    .or_else(|| {
+        // With no list, the rows of a repeated key are all there is to count.
+        let weigh = weigh?;
+        let base = weigh.merge_base(held, read_ahead, opt, weigh.threads);
+        ReportRoom::before(opt, base, weigh.threads, MERGE_KEEP_16).map(Arc::new)
+    });
     let dups = || Dups::new(&opt.key, opt.max_rows, opt.row_lists).within(room.as_ref());
     let (mut dup_a, mut dup_b) = (dups(), dups());
     let mut join = |mut ca: Box<dyn Cursor>, mut cb: Box<dyn Cursor>| {
@@ -416,6 +422,8 @@ struct Weigh {
     budget: u64,
     /// Whether the budget came from `--memory`, not `COMPARA_MEMORY`.
     flag: bool,
+    /// Whether a report or an export holds rows.
+    lists: bool,
     width: usize,
     /// The threads it starts besides the caller's: B's, and one a file to
     /// write its batches, whose stacks the merge's read-ahead takes over.
@@ -500,6 +508,7 @@ impl Weigh {
         let weigh = Weigh {
             budget,
             flag: opt.memory.is_some(),
+            lists: opt.row_lists || opt.export_dir.is_some(),
             width: opt.key.len() + compared.len(),
             threads: if opt.thread_budget() > 1 { 3 } else { 1 },
             plan,
@@ -586,7 +595,7 @@ impl Weigh {
              threads), more than the {} budget",
             crate::source::human(self.budget)
         ))
-        .with_hint(room::budget_hint(least, None, self.flag)))
+        .with_hint(room::budget_hint(least, None, self.flag) + room::unread(self.lists)))
     }
 
     /// Refuses the run once what file `side` has shown so far takes it past
@@ -627,15 +636,15 @@ impl Weigh {
 
     /// What the merge holds besides its lists and [`MERGE_KEEP_16`], for the
     /// budget's [`ReportRoom`]: the program's own, and what the merge of
-    /// `sides` takes past that share.
-    fn merge_base(&self, sides: [Side; 2], ahead: bool, opt: &Options) -> room::Base {
+    /// `sides` takes past that share, with `counted` threads in the room.
+    fn merge_base(&self, sides: [Side; 2], ahead: bool, opt: &Options, counted: u64) -> room::Base {
         let kept = self.budget / 16 * MERGE_KEEP_16;
         // The room counts its own threads, but not the records' buffers.
         let threads = self
             .a_thread(self.budget, sides)
             .saturating_mul(self.threads);
-        let theirs = crate::memory::thread_need_planned(self.budget, self.plan)
-            .saturating_mul(opt.thread_budget() as u64);
+        let theirs =
+            crate::memory::thread_need_planned(self.budget, self.plan).saturating_mul(counted);
         let input = |side: Side| crate::memory::Input::Text {
             rows: side.rows as u64,
             columns: self.width as u64,
@@ -2520,10 +2529,17 @@ fn at_key(c: &mut Box<dyn Cursor>, row: &Packed, key_size: usize) -> bool {
 /// orders are apart, not with how often the key repeats. Under a tolerance no
 /// two rows are surely each other's partners before all are read, and the
 /// whole group is held.
+///
+/// Under a stated budget the rows held count in it, and what is made to compare
+/// them. Once that passes it no more are held, but they go on being counted, as
+/// the report's lists are: the refusal is made at the merge's end, and names a
+/// budget that holds every group.
 struct Repeats<'o> {
     opt: &'o Options,
     /// Each file's rows held, in file order.
     held: [Packed; 2],
+    /// What `held` takes, or would once no more are held.
+    rooms: [Rooms; 2],
     /// `0..`, as many as either file's rows held.
     ids: Vec<u32>,
     /// The bytes held at which equal rows are next looked for.
@@ -2531,6 +2547,8 @@ struct Repeats<'o> {
     room: Option<&'o Arc<ReportRoom>>,
     /// The most held so far, counted in `room`.
     counted: u64,
+    /// Whether the budget was passed.
+    over: bool,
 }
 
 /// The bytes of a key's rows held before equal ones are looked for.
@@ -2541,10 +2559,12 @@ impl<'o> Repeats<'o> {
         Repeats {
             opt,
             held: [Packed::new(width), Packed::new(width)],
+            rooms: Default::default(),
             ids: Vec::new(),
             full: REPEATS_FULL,
             room,
             counted: 0,
+            over: false,
         }
     }
 
@@ -2560,6 +2580,7 @@ impl<'o> Repeats<'o> {
         let key_size = self.opt.key.len();
         let drops = self.opt.tolerance <= 0.0;
         self.held.iter_mut().for_each(Packed::clear);
+        self.rooms = self.rooms.map(Rooms::emptied);
         self.full = REPEATS_FULL;
         if !(drops && same_rows((ar, 0), (br, 0), self.opt)) {
             self.hold(0, (ar, 0))?;
@@ -2576,7 +2597,7 @@ impl<'o> Repeats<'o> {
             let x = a.peek().filter(|_| more_a);
             let y = b.peek().filter(|_| more_b);
             let met = drops
-                && self.held.iter().all(Packed::is_empty)
+                && self.rooms.iter().all(|held| held.rows() == 0)
                 && matches!((x, y), (Some(x), Some(y)) if same_rows(x, y, self.opt));
             if !met {
                 for (side, row) in [x, y].into_iter().enumerate() {
@@ -2600,6 +2621,9 @@ impl<'o> Repeats<'o> {
                 dups.record(row, count)?;
             }
         }
+        if self.over {
+            return Ok(false);
+        }
         let (n, m) = self.ids()?;
         let mut rows = held_rows(&self.held, self.opt);
         let (ids_a, ids_b) = (&self.ids[..n], &self.ids[..m]);
@@ -2621,6 +2645,12 @@ impl<'o> Repeats<'o> {
     }
 
     fn hold(&mut self, side: usize, (rows, at): (&Packed, usize)) -> Result<()> {
+        let room = self.rooms[side].and_row(rows.row_raw(at).1.len(), rows.width());
+        self.rooms[side] = room;
+        self.count();
+        if self.over {
+            return Ok(());
+        }
         let held = &mut self.held[side];
         if !held.try_push_row_of(rows, at) {
             return Err(refused_saying(
@@ -2630,14 +2660,35 @@ impl<'o> Repeats<'o> {
                 ", or a column more in `--key` tells them apart",
             ));
         }
-        if let Some(room) = self.room {
-            let held = self.held.iter().map(|rows| rows.held() as u64).sum::<u64>();
-            if held > self.counted {
-                room.hold(held - self.counted);
-                self.counted = held;
+        Ok(())
+    }
+
+    /// Counts what the group takes with the rows it has: they, and the lists
+    /// that [`Repeats::let_go`] and [`groups::settle`] make of them. Lets go of
+    /// them all where the budget does not hold that.
+    fn count(&mut self) {
+        let Some(room) = self.room else {
+            return;
+        };
+        let [n, m] = self.rooms.each_ref().map(Rooms::rows);
+        let paired = if self.opt.tolerance > 0.0 {
+            groups::matching_bytes(n + m)
+        } else {
+            ((n + m) * size_of::<u32>()) as u64
+        };
+        let lists = n.max(m) * size_of::<u32>() + (n + m) * groups::HASHED;
+        let rows: usize = self.rooms.iter().map(Rooms::bytes).sum();
+        let held = (rows + lists) as u64 + paired;
+        if held > self.counted {
+            room.hold_group(held - self.counted);
+            self.counted = held;
+            if !self.over && room.over() {
+                self.over = true;
+                let width = self.held[0].width();
+                self.held = [Packed::new(width), Packed::new(width)];
+                self.ids = Vec::new();
             }
         }
-        Ok(())
     }
 
     /// Makes `ids` as long as the longer of the two sides held, and says how
@@ -2654,17 +2705,20 @@ impl<'o> Repeats<'o> {
     /// Lets go of the rows held that have an equal one on the other side.
     fn let_go(&mut self) -> Result<()> {
         let (n, m) = self.ids()?;
-        let mut left = [Vec::new(), Vec::new()];
+        let sized = |rows: usize| crate::alloc::sized::<u32>(rows, groups::ROWS);
+        let mut left = [sized(n)?, sized(m)?];
         {
             let ids = (&self.ids[..n], &self.ids[..m]);
             let mut rows = held_rows(&self.held, self.opt);
             groups::pair_off(groups::EACH, &mut rows, ids, 0, |of_a, at| {
-                crate::alloc::push(&mut left[usize::from(!of_a)], at, groups::ROWS)
+                left[usize::from(!of_a)].push(at as u32);
+                Ok(())
             })?;
         }
-        for (held, mut left) in self.held.iter_mut().zip(left) {
+        for ((held, room), mut left) in self.held.iter_mut().zip(&mut self.rooms).zip(left) {
             left.sort_unstable();
-            held.keep_rows(left);
+            held.keep_rows(left.into_iter().map(|row| row as usize));
+            *room = held.rooms();
         }
         let bytes: usize = self.held.iter().map(Packed::bytes).sum();
         self.full = REPEATS_FULL.max(2 * bytes);

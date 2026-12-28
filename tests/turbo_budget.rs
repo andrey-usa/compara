@@ -232,6 +232,87 @@ fn a_report_of_repeated_keys_holds_the_budget_it_answers_under() {
     );
 }
 
+/// One key on nearly every row, a second on far fewer, and groups of fifty
+/// rows, all in another order in the other file, with no list of rows to count:
+/// what the engines hold to compare the groups is within the budget.
+///
+/// A refusal before the files are read says that repeated keys may take more,
+/// and the next names a budget that holds them all, with a report too; where a
+/// few rows repeat a key, the first budget named answers. `sortmerge` holds no
+/// more than its budget where it refuses it, too.
+#[test]
+fn a_key_on_very_many_rows_holds_the_budget_it_answers_under() {
+    let scratch = Scratch::new("group");
+    let rows = 150_000;
+    let pair = |name: &str, key: fn(usize) -> usize| {
+        scratch.pair(name, |last| {
+            let mut text = String::from("id,v,w\n");
+            for row in 0..rows {
+                // Each file by a step of its own, and one row in three another.
+                let row = row * if last == 'a' { 7_919 } else { 104_729 } % rows;
+                let end = if row % 3 == 0 { last } else { 'c' };
+                text.push_str(&format!("{},{row:030},{end}\n", key(row)));
+            }
+            text
+        })
+    };
+    let one = pair("one", |row| (row / 25_000).min(1));
+    let fifties = pair("fifties", |row| row / 50);
+    let few = pair("few", |row| row.max(100));
+    let report = scratch.path("r.html");
+    let near = ["--tolerance", "0.5"];
+    let (fused, insert) = (Some("COMPARA_FUSED_JOIN"), Some("COMPARA_PARALLEL_INSERT"));
+    let mut over = Vec::new();
+    // The last two: how often a budget is refused, from 4 MB on, and the most the
+    // last one named may be.
+    for (keys, engine, threads, env, extra, refused, most) in [
+        ("one", "auto", "1", None, &[][..], 2, 17),
+        ("one", "auto", "4", None, &[], 2, 19),
+        ("one", "auto", "4", fused, &[], 2, 21),
+        ("one", "auto", "4", insert, &[], 2, 17),
+        ("one", "sortmerge", "1", None, &[], 2, 31),
+        ("one", "sortmerge", "4", None, &[], 2, 32),
+        ("one", "sortmerge", "4", None, &near, 2, 41),
+        ("fifties", "auto", "1", None, &[], 2, 16),
+        ("fifties", "auto", "4", None, &[], 2, 18),
+        ("fifties", "auto", "1", None, &["-o", &report], 1, 24),
+        ("few", "auto", "1", None, &[], 1, 13),
+        ("few", "auto", "4", None, &[], 1, 14),
+        ("few", "sortmerge", "4", None, &[], 1, 14),
+    ] {
+        let args = [&["--engine", engine, "--threads", threads], extra].concat();
+        let args: Vec<String> = args.into_iter().map(String::from).collect();
+        let case = format!("{keys}, {engine}, t{threads} {env:?} {extra:?}");
+        let files = match keys {
+            "one" => &one,
+            "few" => &few,
+            _ => &fifties,
+        };
+        over.extend(climbed(&case, files, &args, env));
+        let mut memory = 4;
+        for early in [true, false].into_iter().take(refused) {
+            let args = [&args[..], &["--memory".into(), format!("{memory}M")]].concat();
+            let (code, said, held) = watched(compare(files, &args, env));
+            assert_eq!(code, 2, "{case} at {memory}M: {said}");
+            let warned = said.contains("where many keys repeat");
+            assert_eq!(warned, early, "{case} at {memory}M: {said}");
+            if engine == "sortmerge" && held > memory * 1024 {
+                over.push(format!("{case}: refused at {memory}M, held {held} KB"));
+            }
+            memory = named(&said).unwrap_or_else(|| panic!("{case}: {said}"));
+        }
+        assert!(memory <= most, "{case}: {memory}M named");
+        let args = [&args[..], &["--memory".into(), format!("{memory}M")]].concat();
+        let (code, said, _) = watched(compare(files, &args, env));
+        assert_eq!(code, 1, "{case} at {memory}M: {said}");
+    }
+    assert!(
+        over.is_empty(),
+        "answered over budget:\n{}",
+        over.join("\n")
+    );
+}
+
 /// Wide tables: their columns' names are most of what is held.
 #[test]
 fn a_wide_table_holds_the_budget_it_answers_under() {

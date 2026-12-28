@@ -1611,6 +1611,15 @@ impl RowIndex {
         lists as u64
     }
 
+    /// Gives back the room of the lists of keys, a place a row, that the rows
+    /// that repeat a key left unused: the groups' own lists are made next.
+    fn fit_keys(&mut self) {
+        if !self.later.is_empty() {
+            crate::rowstore::fit(&mut self.first_row);
+            crate::rowstore::fit(&mut self.occurrences);
+        }
+    }
+
     /// Packs a slot: the top `32 - pos_bits` bits of the hash above the
     /// position plus one. Zero tag bits (past two billion rows) degrades to
     /// no tag rather than a wrong answer.
@@ -1804,6 +1813,7 @@ impl RowIndex {
         }
         if let Some(arrays) = arrays {
             if idx.insert_parallel(side, key_size, opt, threads, arrays)? {
+                idx.fit_keys();
                 side.slab.release_all();
                 phases.mark("index insert (parallel)");
                 return Ok((idx, fparts));
@@ -1824,6 +1834,7 @@ impl RowIndex {
             }
             idx.insert(side, row as i32, key_size, opt, &mut probe, &mut mine)?;
         }
+        idx.fit_keys();
         side.slab.release_all();
         phases.mark("index insert (serial)");
         Ok((idx, fparts))
@@ -2048,6 +2059,7 @@ impl RowIndex {
                 fits(idx.row_at.len())?;
             }
             idx.rows = idx.row_at.len() as i64;
+            idx.fit_keys();
             Ok(Some((idx, fparts)))
         })?;
         match (&built, sink) {
@@ -5031,6 +5043,31 @@ struct Beside {
 }
 
 impl Beside {
+    /// What the ordinary join of two text files held at the most until its
+    /// rows are joined, as [`plan_text`] counts it, of their rows as read: the
+    /// lists of keys with a place for every row, and none given back.
+    fn swept(&self, sides: [(&Side, &RowIndex); 2], opt: &Options) -> Option<room::Base> {
+        let mut indexes = 0u64;
+        let mut read = self.held;
+        for (side, index) in sides {
+            if index.swept || matches!(side.rows, Rows::Columnar { .. }) {
+                return None;
+            }
+            let rows = u64::try_from(index.rows).unwrap_or(0);
+            let width = Offsets::width(side.slab.data().len() as u64);
+            indexes = indexes.saturating_add(index_bytes(rows, width));
+            read = read.saturating_add(side.slab.held());
+        }
+        let sweep = SWEEP_THREAD.saturating_mul(opt.thread_budget() as u64);
+        let held = read
+            .saturating_add(indexes)
+            .saturating_add(sweep.min(indexes / 4));
+        let mut base = report_base(sides, opt, false, 0);
+        base.held = room::Base::of(0, held).held;
+        base.retained = 0;
+        Some(base)
+    }
+
     /// What a group's lists are weighed beside ([`repeats::settle`]).
     fn weighed(
         &self,
@@ -5042,6 +5079,7 @@ impl Beside {
         let held = self.held.saturating_add(size_of_val(seen) as u64);
         repeats::Weighed {
             base: report_base(sides, opt, exporting, held),
+            swept: self.swept(sides, opt),
             keep_16: if self.kept { 16 / KEPT_SHARE } else { 0 },
         }
     }
@@ -6032,12 +6070,6 @@ fn fused_join<'x>(
     // taken back, as are the rows of A that repeat a key B has not. Marking the
     // same rows of B seen again changes nothing.
     let repeats = Repeats::of(&mut ai, b_later);
-    let beside = Beside {
-        held: names,
-        kept: ctx.keep_picks,
-        ..Beside::default()
-    };
-    let weighed = beside.weighed([(a, &ai), (b, bi)], opt, false, &seen);
     let mut passed: Vec<i32> = Vec::new();
     alloc::grow(&mut passed, repeats.in_a().len(), groups::ROWS)?;
     passed.extend(repeats.in_a());
@@ -6046,6 +6078,13 @@ fn fused_join<'x>(
     } else {
         Repeats::default()
     };
+    let beside = Beside {
+        // `again` is made in the room the reading took, counted beside it.
+        held: names.saturating_add((passed.capacity() * size_of::<i32>()) as u64),
+        kept: ctx.keep_picks,
+        ..Beside::default()
+    };
+    let weighed = beside.weighed([(a, &ai), (b, bi)], opt, false, &seen);
     let groups = repeats::settle(&ctx, &ai, &seen, repeats, threads, weighed)?;
     alloc::grow(&mut passed, groups.firsts.len(), groups::ROWS)?;
     passed.extend(&groups.firsts);
@@ -8009,7 +8048,7 @@ fn plan_parquet(
             least,
             human(budget)
         ))
-        .with_hint(room::budget_hint(least, smaller, flag)));
+        .with_hint(room::unread_hint(least, smaller, flag)));
     }
     let lanes = (2..=per_file as u64)
         .take_while(|&lanes| at(lanes) <= budget)
@@ -8291,7 +8330,7 @@ fn plan_one_sided(
             least,
             crate::source::human(budget)
         ))
-        .with_hint(room::budget_hint(least, smaller, flag)));
+        .with_hint(room::unread_hint(least, smaller, flag)));
     }
     // Under the decode's bound, a column at a time.
     let over = budget.saturating_sub(named).saturating_sub(text);
@@ -8439,7 +8478,11 @@ fn plan_text(
     } else {
         None
     };
-    let need = room::ReportRoom::floor(opt, base, others, kept, "turbo", &what, unread)?;
+    let need = room::ReportRoom::floor(opt, base, others, kept, "turbo", &what, unread);
+    let need = need.map_err(|e| match unread {
+        Some(_) => e,
+        None => e.hint_after(room::unread(false)),
+    })?;
     // Each index may take what was planned for it and half of what the
     // budget has left.
     let spare = Spare {

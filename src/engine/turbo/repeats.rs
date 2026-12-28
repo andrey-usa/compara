@@ -57,6 +57,16 @@ impl Repeats {
     fn held(&self) -> u64 {
         ((self.a.capacity() + self.b.capacity()) * size_of::<u64>()) as u64
     }
+
+    /// The most rows a key can have in both files together: those of the key
+    /// that repeats most in each. Both lists are in order.
+    fn longest(&self) -> usize {
+        let of = |list: &[u64]| {
+            let keys = list.chunk_by(|&x, &y| parts(x).0 == parts(y).0);
+            1 + keys.map(<[u64]>::len).max().unwrap_or(0)
+        };
+        of(&self.a) + of(&self.b)
+    }
 }
 
 /// The rows in `list`, which is in order, that repeat the key at `key`.
@@ -123,10 +133,58 @@ fn task_of(rows: usize) -> usize {
 /// so that what the threads hold at once is a count and not a matter of time.
 const LARGE: usize = 1 << 14;
 
-/// The run's budget, as a group's lists are weighed against it.
+/// The run's budget, as a group's lists are weighed against it: beside either
+/// of two counts of what the run holds, as each bounds it.
 pub(super) struct Weighed {
+    /// What it holds now, and what the allocator may have kept: the lists are
+    /// made in that before they need more.
     pub(super) base: room::Base,
+    /// The most it held until now, where that was counted before the reading,
+    /// for two threads fewer ([`super::plan_text`]). Nothing was given back
+    /// that this does not have, so the lists are on top.
+    pub(super) swept: Option<room::Base>,
     pub(super) keep_16: u64,
+}
+
+/// What a row of a group takes in the lists it is compared by: its place and
+/// its hash.
+const LISTED: usize = size_of::<u32>() + groups::HASHED;
+
+impl Weighed {
+    /// Refuses the run where the budget does not hold `bytes` of the groups'
+    /// own lists at once, naming one that holds those of any group.
+    fn weigh(&self, ctx: &JoinCtx, repeats: &Repeats, bytes: u64) -> Result<()> {
+        let threads = ctx.opt.thread_budget() as u64;
+        let floor = |bytes: u64| {
+            let need = |(base, threads)| {
+                room::ReportRoom::floor_need(ctx.opt, base, threads, self.keep_16)
+            };
+            let now = (self.base.joined(bytes), threads);
+            let swept = self
+                .swept
+                .map(|base| (base.and(bytes), threads.saturating_sub(2)));
+            let (base, threads) = swept.filter(|&by| need(by) < need(now)).unwrap_or(now);
+            room::ReportRoom::floor(
+                ctx.opt,
+                base,
+                threads,
+                self.keep_16,
+                "turbo",
+                "both files' key indexes, the rows of the key that repeats most, and the program \
+                 and its threads",
+                None,
+            )
+            .map(|_| ())
+        };
+        floor(bytes).or_else(|refused| {
+            let rows = repeats.longest();
+            let mut lists = (rows * LISTED) as u64;
+            if !carries(ctx) {
+                lists += groups::matching_bytes(rows);
+            }
+            floor(bytes.max(lists)).and(Err(refused))
+        })
+    }
 }
 
 /// What a task made: its part, A's first rows, and the most bytes that one of
@@ -145,13 +203,28 @@ pub(super) fn settle(
     seen: &[AtomicU64],
     mut repeats: Repeats,
     threads: usize,
-    weighed: Weighed,
+    mut weighed: Weighed,
 ) -> Result<Groups> {
     if repeats.a.is_empty() && repeats.b.is_empty() {
         return Ok(Groups::default());
     }
     repeats.a.sort_unstable();
     repeats.b.sort_unstable();
+    if crate::memory::stated(ctx.opt.memory).is_some() {
+        // Of the groups that are not weighed one by one, one a thread.
+        let small = (repeats.longest().min(LARGE) * LISTED * threads) as u64;
+        // Beside what the allocator may have kept alone, a few rows that repeat
+        // a key would refuse a budget that was named, and holds.
+        let more = weighed.swept.is_some()
+            || repeats.held().saturating_add(small) > weighed.base.held / 16;
+        weighed.base = weighed.base.and(repeats.held());
+        weighed.swept = weighed.swept.map(|swept| swept.and(repeats.held()));
+        // What a report or an export lists is weighed next, with
+        // [`Groups::most`] beside it, and names a budget for them all.
+        if more && !ctx.keep_picks {
+            weighed.weigh(ctx, &repeats, small)?;
+        }
+    }
     let kinds = kinds(ctx)?;
     let sizes = [&repeats.a, &repeats.b].map(|list| task_of(list.len()));
     let tasks = [(&repeats.a, sizes[0]), (&repeats.b, sizes[1])];
@@ -175,6 +248,7 @@ pub(super) fn settle(
                 alloc::filled(ABSENT, ctx.key_size, ROW_SCRATCH)?,
             ],
             weighed: &weighed,
+            repeats: &repeats,
             beside: 0,
             most: 0,
         };
@@ -362,10 +436,16 @@ struct GroupRows<'c> {
     /// The key fields of a row of each file, for [`GroupRows::one_key`].
     keys: [Vec<Field>; 2],
     weighed: &'c Weighed,
+    repeats: &'c Repeats,
     /// What the group's lists of rows take, beside those [`groups`] makes.
     beside: u64,
     /// The most bytes the group took.
     most: u64,
+}
+
+/// [`Rows::carries`](groups::Rows::carries) for the rows of a join.
+fn carries(ctx: &JoinCtx) -> bool {
+    ctx.opt.tolerance <= 0.0 && !ctx.a.slab.json_text() && !ctx.by_row()
 }
 
 impl GroupRows<'_> {
@@ -572,7 +652,7 @@ impl groups::Rows for GroupRows<'_> {
     /// is the text that spells it and the string of that text is it too, and a
     /// column of files that store it otherwise goes by the row.
     fn carries(&self) -> bool {
-        self.ctx.opt.tolerance <= 0.0 && !self.ctx.a.slab.json_text() && !self.ctx.by_row()
+        carries(self.ctx)
     }
 
     fn tolerance(&self) -> f64 {
@@ -594,16 +674,6 @@ impl groups::Rows for GroupRows<'_> {
         if bytes < (LARGE * size_of::<u64>()) as u64 {
             return Ok(());
         }
-        room::ReportRoom::floor(
-            self.ctx.opt,
-            self.weighed.base.joined(bytes),
-            self.ctx.opt.thread_budget() as u64,
-            self.weighed.keep_16,
-            "turbo",
-            "both files' key indexes, the rows of the key that repeats most, and the program \
-             and its threads",
-            None,
-        )
-        .map(|_| ())
+        self.weighed.weigh(self.ctx, self.repeats, bytes)
     }
 }

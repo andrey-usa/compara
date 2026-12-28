@@ -7,7 +7,7 @@ Set one in front of the command, or for the whole session with `export`:
 <!-- run -->
 ```console
 $ COMPARA_MEMORY=2M compara compare examples/orders_2026-08.csv examples/orders_2026-09.csv -k order_id,line_no
-error: comparing these files with the turbo engine needs about 6 MB here (both files' key indexes, and the program and its threads), more than the 2.0 MB budget: give `COMPARA_MEMORY=6M` or more
+error: comparing these files with the turbo engine needs about 6 MB here (both files' key indexes, and the program and its threads), more than the 2.0 MB budget: give `COMPARA_MEMORY=6M` or more; where many keys repeat it may be refused again, once they are read
 ```
 
 ## Memory and disk
