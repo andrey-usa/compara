@@ -1809,7 +1809,11 @@ fn a_glob_with_many_stars_answers_at_once() {
     let got = compare_within(&stars("b"), &one, &["-k", "id"], limit);
     assert!(got.0 == 2 && got.1.contains("no files match"), "{}", got.1);
     let got = compare_within(&stars("a"), &one, &["-k", "id"], limit);
-    assert!(got.0 == 0 && got.1.contains("1 CSV files"), "{}", got.1);
+    assert!(
+        got.0 == 0 && got.1.contains("1 CSV file read ("),
+        "{}",
+        got.1
+    );
 }
 
 /// Directories that each hold two links to the next, with no loop: the last
@@ -1917,7 +1921,11 @@ fn a_glob_is_pruned_by_the_pattern() {
     std::fs::write(g.join("want").join("a.csv"), "id,v\n1,2\n").unwrap();
     let one = fwd(&one);
     let got = compare(&format!("{}/g/*/*.csv", fwd(&d.0)), &one, &["-k", "id"]);
-    assert!(got.0 == 0 && got.1.contains("1 CSV files"), "{}", got.1);
+    assert!(
+        got.0 == 0 && got.1.contains("1 CSV file read ("),
+        "{}",
+        got.1
+    );
     // Reaching the links, the bound still refuses.
     let got = compare(
         &format!("{}/g/other/*/*.csv", fwd(&d.0)),

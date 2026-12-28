@@ -180,7 +180,7 @@ function paint(){
 }
 function renderColumns(){
   const m=C.matched||1,cols=[...D.columns].sort((a,b)=>b.changed-a.changed),mx=Math.max(1,...cols.map(c=>c.changed));
-  cnt.textContent=`${fmt(cols.length)} columns`;note.innerHTML='';
+  cnt.textContent=pl(cols.length,'column');note.innerHTML='';
   vp.style.setProperty('--cols','1fr');
   vp.innerHTML=`<table class="cols" style="border-collapse:collapse;width:100%"><thead><tr><th style="text-align:left">Column</th><th style="text-align:right">Changed</th><th style="text-align:right">% of matched</th><th style="text-align:right">Blanked in B</th><th style="text-align:right">Filled in B</th><th style="width:30%"></th></tr></thead><tbody>${cols.map(c=>`<tr style="height:34px;border-bottom:1px solid var(--rule)"><td><button class="act" data-col="${CMP.indexOf(c.name)}" title="Show changed rows for this column">${esc(c.name)}</button></td><td style="text-align:right">${fmt(c.changed)}</td><td style="text-align:right">${(100*c.changed/m).toFixed(2)}%</td><td style="text-align:right">${fmt(c.blanked)}</td><td style="text-align:right">${fmt(c.filled)}</td><td><div class="cbar" style="width:${100*c.changed/mx}%;opacity:${c.changed?1:0}"></div></td></tr>`).join('')}</tbody></table>${cols.length?'':'<div class="empty">No columns were compared.</div>'}`;
 }

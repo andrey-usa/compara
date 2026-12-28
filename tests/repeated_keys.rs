@@ -193,7 +193,7 @@ fn a_run_says_that_the_rows_of_a_repeated_key_differ() {
 
     let (code, said) = compara(&a, &b, &["-o", &page, "--no-compress", "--json", &json]);
     assert_eq!(code, 1, "{said}");
-    let line = "| matched 2 (changed 1, 1 of them repeated keys) | added 0 | removed 0 |";
+    let line = "| matched 2 (changed 1, 1 of them a repeated key) | added 0 | removed 0 |";
     assert!(said.contains(line), "{said}");
     let summary: Value = serde_json::from_str(&fs::read_to_string(&json).unwrap()).unwrap();
     assert_eq!(summary["counts"]["changed_dup_keys"], 1);
@@ -253,7 +253,7 @@ fn one_key_in_every_row_is_answered_or_refused_at_a_limit() {
                     [out.stdout, out.stderr].map(|t| String::from_utf8_lossy(&t).into_owned());
                 match out.status.code() {
                     Some(1)
-                        if text[0].contains("matched 2 (changed 1, 1 of them repeated keys)") =>
+                        if text[0].contains("matched 2 (changed 1, 1 of them a repeated key)") =>
                     {
                         answered += 1;
                     }

@@ -129,6 +129,29 @@ fn columns_does_not_claim_a_row_count_it_would_have_to_read_for() {
     assert!(stderr.contains("row count needs a full read"), "{stderr}");
 }
 
+/// One column, one row and one file are not said as many are.
+#[test]
+fn one_of_a_thing_is_counted_as_one() {
+    let f = Fixture::new(1);
+    let one = f.path("one.csv");
+    std::fs::write(&one, "id\n1\n").unwrap();
+    let said = run(&["columns"], &one).2;
+    assert!(said.contains("csv: 1 column ("), "{said}");
+    for (folder, files, want) in [
+        ("p1", 1, "1 CSV file read ("),
+        ("p2", 2, "2 CSV files read as one ("),
+    ] {
+        let folder = f.path(folder);
+        std::fs::create_dir(&folder).unwrap();
+        for n in 0..files {
+            std::fs::write(folder.join(format!("{n}.csv")), format!("id\n{n}\n")).unwrap();
+        }
+        let folder = folder.to_str().unwrap();
+        let said = run(&["compare", folder, folder, "-k"], Path::new("id")).2;
+        assert!(said.contains(want), "{said}");
+    }
+}
+
 #[test]
 fn head_previews_the_same_rows_from_every_format() {
     let f = Fixture::new(2_000);

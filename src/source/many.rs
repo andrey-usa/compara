@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::ledger::{Claim, write_failed};
-use super::{Expanded, GzipAgain, Temp, human, read_up_to, refusal_or, temp_file};
+use super::{Expanded, GzipAgain, Temp, count, human, read_up_to, refusal_or, temp_file};
 use crate::buffered::Buffered;
 use crate::engine::turbo::{DELIMITERS, Scan, Wide, detect_delimiter};
 use crate::error::{Error, Result};
@@ -2366,10 +2366,11 @@ impl Combined {
         } else {
             format!(", partitioned by {}", self.partitions.join(", "))
         };
+        let file = format!("{} file", self.kind.map_or("", |k| k.label()));
         format!(
-            "{} {} files read as one ({}{partitions})",
-            self.parts,
-            self.kind.map_or("", |k| k.label()),
+            "{} read{} ({}{partitions})",
+            count(self.parts, &file),
+            if self.parts == 1 { "" } else { " as one" },
             human(self.tail.end())
         )
     }

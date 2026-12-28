@@ -36,7 +36,7 @@ use object_store::{
 use super::delta;
 use super::ledger::{ledger, temp_disk};
 use super::many::{self, Combined, read_at, write_at};
-use super::{Source, Temp, Want, human, room_for, temp_file, temp_write_failed};
+use super::{Source, Temp, Want, count, human, room_for, temp_file, temp_write_failed};
 use crate::alloc::{self, FILES, Small};
 use crate::error::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -704,9 +704,9 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
             source.joined(&mut combined)?;
             let _ = size;
             source.steps.push(format!(
-                "downloaded {} in {} objects in {:.1}s",
+                "downloaded {} in {} in {:.1}s",
                 human(listed_bytes),
-                objects.len(),
+                count(objects.len(), "object"),
                 started.elapsed().as_secs_f64()
             ));
             source
@@ -796,10 +796,10 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
             columns.push_str(", unsigned (no credentials here; a public bucket)");
         }
         source.steps.push(format!(
-            "downloaded {} of {} in {} objects{columns} in {secs:.1}s ({}/s)",
+            "downloaded {} of {} in {}{columns} in {secs:.1}s ({}/s)",
             human(fetched),
             human(listed_bytes),
-            parts.len(),
+            count(parts.len(), "object"),
             human((fetched as f64 / secs.max(1e-3)) as u64)
         ));
     }
