@@ -57,6 +57,8 @@ All notable changes to this project are documented here. The format follows
   prefix it has no room for is refused before most of them are fetched.
 - Text under a prefix that is partitioned by its paths is asked for once an object, not
   twice.
+- Many small objects of text under a prefix that is partitioned by its paths, or
+  compressed, are downloaded sixteen at a time, not four.
 - `turbo`, which also compares a Parquet file with a CSV one, writes a Parquet file's
   columns into its rows a block of rows at a time.
 - `turbo` takes less time on Parquet columns of numbers, decimals, dates and times, and

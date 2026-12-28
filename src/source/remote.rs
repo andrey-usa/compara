@@ -885,9 +885,25 @@ fn below<'a>(m: &'a ObjectMeta, prefix: &str) -> &'a str {
         .trim_start_matches('/')
 }
 
-/// Downloads each object whole, four at a time, and appends it to `combined`
-/// in order -- expanded when compressed, its partition values added when
-/// text -- each download deleted once it is in.
+/// How many of `objects`, the first of them, are downloaded whole at once: four,
+/// or of small ones as many as are asked for at once, take no more on the disk
+/// than four parts of a large one, and have what they hold in half of the
+/// `room` under a heap limit, the other side being read meanwhile.
+fn at_once(objects: &[ObjectMeta], room: Option<u64>) -> usize {
+    let (mut bytes, mut holding) = (0u64, 0u64);
+    let small = objects.iter().take_while(|m| {
+        bytes = bytes.saturating_add(m.size);
+        holding += request_room(m.size) + TAIL;
+        bytes <= 4 * PART && room.is_none_or(|free| holding <= free / 2)
+    });
+    small.take(concurrency()).count().max(4).min(objects.len())
+}
+
+/// Downloads each object whole, some at a time ([`at_once`]), and appends it to
+/// `combined` in order -- expanded when compressed, its partition values added
+/// when text -- each download deleted once it is in. None is on its way
+/// meanwhile: a long one is minutes in the expanding, and a server not listened
+/// to for so long would be taken for stalled.
 async fn append_whole<'a>(
     store: &Arc<dyn ObjectStore>,
     root: &str,
@@ -895,8 +911,13 @@ async fn append_whole<'a>(
     values_of: &impl Fn(usize) -> &'a [String],
     combined: &mut Combined,
 ) -> Result<()> {
-    for (g, group) in objects.chunks(4).enumerate() {
-        let done = futures::future::try_join_all(group.iter().enumerate().map(|(i, m)| {
+    let mut next = 0;
+    while next < objects.len() {
+        let room = crate::memory::headroom();
+        let group = next..next + at_once(&objects[next..], room);
+        next = group.end;
+        let done = futures::future::try_join_all(group.map(|i| {
+            let m = &objects[i];
             let reader = Reader::Store(store.clone(), m.location.clone());
             async move {
                 let name = format!("{root}{}", m.location.as_ref());
@@ -907,8 +928,9 @@ async fn append_whole<'a>(
                 let (temp, file) = temp_file("part")?;
                 temp.claim().take_download(size, &name)?;
                 file.set_len(size)?;
-                write_at(&file, &tail, size - tail.len() as u64)?;
                 let rest = size - tail.len() as u64;
+                write_at(&file, &tail, rest)?;
+                drop(tail);
                 if rest > 0 {
                     fetch_ranges(
                         &reader,
@@ -921,7 +943,7 @@ async fn append_whole<'a>(
                     .await?;
                 }
                 temp.claim().written();
-                Ok::<_, Error>((name, temp, values_of(4 * g + i)))
+                Ok::<_, Error>((name, temp, values_of(i)))
             }
         }))
         .await?;
@@ -4499,6 +4521,42 @@ mod tests {
         assert!(metadata_url_via(&url("http://metadata.google.internal/x.csv"), false).is_none());
         assert!(metadata_url_via(&url("http://localhost:8080/a.csv"), true).is_none());
         assert!(metadata_url_via(&url("http://169.254.169.254.nip.invalid/a.csv"), true).is_none());
+    }
+
+    /// Four large objects are downloaded at once and no more, sixteen small
+    /// ones, and of others as many as take 32 MB together, or as a heap limit
+    /// has room for.
+    #[test]
+    fn small_objects_are_downloaded_sixteen_at_once() {
+        const MB: u64 = 1 << 20;
+        let objects = |sizes: &[u64]| -> Vec<ObjectMeta> {
+            let object = |(i, &size): (usize, &u64)| ObjectMeta {
+                location: ObjectPath::from(format!("day={i}/f.csv")),
+                last_modified: Default::default(),
+                size,
+                e_tag: None,
+                version: None,
+            };
+            sizes.iter().enumerate().map(object).collect()
+        };
+        for (sizes, at_a_time) in [
+            (vec![MB / 64; 40], vec![16, 16, 8]),
+            (vec![4 * MB; 20], vec![8, 8, 4]),
+            (vec![100 * MB; 9], vec![4, 4, 1]),
+            (vec![9 * MB, 9 * MB, 9 * MB], vec![3]),
+            ([vec![MB; 10], vec![30 * MB; 6]].concat(), vec![10, 4, 2]),
+        ] {
+            let objects = objects(&sizes);
+            let (mut next, mut groups) = (0, Vec::new());
+            while next < objects.len() {
+                groups.push(at_once(&objects[next..], None));
+                next += groups[groups.len() - 1];
+            }
+            assert_eq!(groups, at_a_time, "{sizes:?}");
+        }
+        let small = objects(&[MB / 64; 40]);
+        let held = |room| at_once(&small, Some(room));
+        assert_eq!([MB, 6 * MB, 64 * MB].map(held), [4, 12, 16]);
     }
 
     #[test]
