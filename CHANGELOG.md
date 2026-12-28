@@ -55,6 +55,8 @@ All notable changes to this project are documented here. The format follows
 - Of the objects under a prefix, or matching a pattern, the ends are no longer all held
   in memory at once, 64 KB of each. They go to the temporary file as they come, and a
   prefix it has no room for is refused before most of them are fetched.
+- Text under a prefix that is partitioned by its paths is asked for once an object, not
+  twice.
 - `turbo`, which also compares a Parquet file with a CSV one, writes a Parquet file's
   columns into its rows a block of rows at a time.
 - `turbo` takes less time on Parquet columns of numbers, decimals, dates and times, and

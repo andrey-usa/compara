@@ -191,7 +191,7 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
     // The end of the object first: its size comes with it, and for Parquet
     // the footer.
     let mut public = false;
-    let got = match tail(&reader, spec, None).await {
+    let got = match tail(&reader, spec, None, TAIL).await {
         Ok(found) => found,
         Err(Refused(status)) if signable(&url) && matches!(reader, Reader::Http(..)) => {
             // A plain GET of a private object: sign it as its cloud would.
@@ -200,14 +200,14 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
                     "{spec}: HTTP {status} unsigned, and signing it failed: {e}"
                 ))
             })?;
-            tail(&reader, spec, None)
+            tail(&reader, spec, None, TAIL)
                 .await
                 .map_err(|e| e.into_error(spec))?
         }
         // No credentials anywhere: a public bucket reads unsigned.
         Err(FetchError::Other(message)) if store_scheme && no_credentials(&message) => {
             let unsigned = store_signed(spec, &url, false, true).await?;
-            match tail(&unsigned, spec, None).await {
+            match tail(&unsigned, spec, None, TAIL).await {
                 Ok(found) => {
                     reader = unsigned;
                     public = true;
@@ -619,16 +619,20 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
         // is written to its place as it comes, and none is kept: they are 64 KB
         // an object, and a prefix can have thousands.
         let mut parts: Vec<Part> = alloc::sized(objects.len(), FILES)?;
+        // How much of an end is asked for: once the first object is known, no
+        // more than tells whether another is Parquet, where none of it is used.
+        let most = std::cell::Cell::new(TAIL);
         let mut ends = futures::stream::iter(objects.iter().map(|m| {
             // Its name and its key, kept with its end.
             let length = m.location.as_ref().len();
             let there = room.take(root.len() + length).and(room.take(length));
             let store = store.clone();
+            let most = most.get();
             async move {
                 there?;
                 let reader = Reader::Store(store, m.location.clone());
                 let name = format!("{root}{}", m.location.as_ref());
-                let (size, tail, etag) = tail(&reader, &name, Some(m.size))
+                let (size, tail, etag) = tail(&reader, &name, Some(m.size), most)
                     .await
                     .map_err(|e| e.into_error(&name))?
                     .ranged(&name)?;
@@ -664,6 +668,13 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
                     false if want.footer_only => 1,
                     _ => objects.len(),
                 };
+                if used == 0 {
+                    // The rest are looked at as each is put in.
+                    break;
+                }
+                if !parquet && want.footer_only {
+                    most.set(size_of_val(&part.last) as u64);
+                }
                 let ends = objects[..used].iter().map(|m| m.size.min(TAIL)).sum();
                 combined.claim.take_download(ends, spec)?;
                 // Asked before anything is written, not found out from a full
@@ -674,7 +685,7 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
                 };
                 cap.needs(asked, spec)?;
             }
-            if used > 0 && part.is_parquet() != parquet {
+            if part.is_parquet() != parquet {
                 return Err(Error::new(format!(
                     "{} is {} but {} is {}; the parts of one side must be of one format",
                     part.name,
@@ -889,7 +900,7 @@ async fn append_whole<'a>(
             let reader = Reader::Store(store.clone(), m.location.clone());
             async move {
                 let name = format!("{root}{}", m.location.as_ref());
-                let (size, tail, etag) = tail(&reader, &name, Some(m.size))
+                let (size, tail, etag) = tail(&reader, &name, Some(m.size), TAIL)
                     .await
                     .map_err(|e| e.into_error(&name))?
                     .ranged(&name)?;
@@ -1567,21 +1578,21 @@ fn brief(e: &str) -> String {
     out
 }
 
-/// The object's size and its last [`TAIL`] bytes (all of it, if smaller),
-/// or its first from a plain HTTP server that gives no end by `bytes=-n`
-/// ([`start_of`]). A plain HTTP server that answers 5xx (not 501) or 429, or
-/// drops the connection, is
-/// asked again, three times, a little later each time, as a range is, and so
-/// is any server whose answer does not hold the bytes it says it does;
-/// object_store asks again itself after its own failures. A server that
-/// sends nothing for the silence budget ([`Heard::silence`]), however many
-/// tries that is, has stalled. `known` is the object's size where a listing
-/// gave it: a store that refuses `bytes=-n` is then asked for the end by its
-/// first byte at once ([`store_start`]).
+/// The object's size and its last `most` bytes (all of it, if smaller),
+/// [`TAIL`] or fewer; or its first from a plain HTTP server that gives no end
+/// by `bytes=-n` ([`start_of`]). A plain HTTP server that answers 5xx (not 501)
+/// or 429, or drops the connection, is asked again, three times, a little later
+/// each time, as a range is, and so is any server whose answer does not hold
+/// the bytes it says it does; object_store asks again itself after its own
+/// failures. A server that sends nothing for the silence budget
+/// ([`Heard::silence`]), however many tries that is, has stalled. `known` is
+/// the object's size where a listing gave it: a store that refuses `bytes=-n`
+/// is then asked for the end by its first byte at once ([`store_start`]).
 async fn tail(
     reader: &Reader,
     spec: &str,
     known: Option<u64>,
+    most: u64,
 ) -> std::result::Result<Got, FetchError> {
     // Its connection's buffer grows as a part's does ([`room_for_requests`]).
     let (_, _room) = room_for_requests(1, TAIL)
@@ -1591,7 +1602,7 @@ async fn tail(
     let tries = async {
         let mut attempt = 0u32;
         loop {
-            let result = tail_once(reader, spec, known, &heard).await;
+            let result = tail_once(reader, spec, known, most, &heard).await;
             let retryable = match &result {
                 Err(FetchError::Transient(_) | FetchError::Stalled { .. }) => true,
                 // 501 says the server does not do what was asked.
@@ -1615,6 +1626,7 @@ async fn tail_once(
     reader: &Reader,
     spec: &str,
     known: Option<u64>,
+    most: u64,
     heard: &Heard,
 ) -> std::result::Result<Got, FetchError> {
     // Refused before at this store or host: not asked again.
@@ -1632,7 +1644,7 @@ async fn tail_once(
                 .get_opts(
                     path,
                     GetOptions {
-                        range: Some(GetRange::Suffix(TAIL)),
+                        range: Some(GetRange::Suffix(most)),
                         ..Default::default()
                     },
                 )
@@ -1645,7 +1657,7 @@ async fn tail_once(
                     if meta.size == 0 {
                         return Ok(Got::Tail(0, Vec::new(), meta.e_tag));
                     }
-                    let from = meta.size.saturating_sub(TAIL);
+                    let from = meta.size.saturating_sub(most);
                     store
                         .get_opts(
                             path,
