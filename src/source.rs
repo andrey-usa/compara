@@ -239,16 +239,47 @@ pub fn is_remote(spec: &str) -> bool {
         )
 }
 
-/// The files a local directory, glob or Delta table names, as [`Source::open`]
-/// reads them, and how many partition columns their paths add; `None` for a
-/// spec that is none of these. For [`crate::memory::estimated_need`].
-pub fn local_parts(spec: &str) -> Result<Option<(Vec<PathBuf>, usize)>> {
-    let Some((files, ..)) = many::local_files(spec)? else {
-        return Ok(None);
-    };
-    let partitions = many::table_partitions(files.iter().map(|f| f.0.as_str()))?
-        .map_or(0, |(names, _)| names.len());
-    Ok(Some((files.into_iter().map(|f| f.1).collect(), partitions)))
+/// An input as it was named, and what was found out about it before it is
+/// opened: the files of a directory, glob or Delta table are listed once, for
+/// the memory estimate ([`crate::memory::estimated_need_of`]) and for the run
+/// ([`Source::open_named`]), which so go by the same files.
+pub struct Named<'a> {
+    spec: &'a str,
+    files: std::cell::OnceCell<many::LocalParts>,
+    /// What the estimate read of it, kept for a second one.
+    pub(crate) sized: std::cell::OnceCell<crate::memory::Sized>,
+}
+
+impl<'a> Named<'a> {
+    pub fn new(spec: &'a str) -> Named<'a> {
+        Named {
+            spec,
+            files: std::cell::OnceCell::new(),
+            sized: std::cell::OnceCell::new(),
+        }
+    }
+
+    pub fn spec(&self) -> &'a str {
+        self.spec
+    }
+
+    /// The files a local directory, glob or Delta table names, in path order,
+    /// each with its path below it; `None` for a spec that is none of these.
+    pub(crate) fn files(&self) -> Result<Option<&[(String, PathBuf)]>> {
+        if self.files.get().is_none() {
+            let Some(found) = many::local_files(self.spec)? else {
+                return Ok(None);
+            };
+            let _ = self.files.set(found);
+        }
+        Ok(self.files.get().map(|found| &found.0[..]))
+    }
+}
+
+/// How many partition columns the paths of `files` add ([`Named::files`]).
+pub(crate) fn partition_columns(files: &[(String, PathBuf)]) -> Result<usize> {
+    let columns = many::table_partitions(files.iter().map(|f| f.0.as_str()))?;
+    Ok(columns.map_or(0, |(names, _)| names.len()))
 }
 
 /// The compression the first bytes of a file say it has, if any: "gzip",
@@ -387,7 +418,7 @@ fn never_stopped() -> Error {
 impl Source {
     /// Opens `spec` -- a path, `-` or a URL -- as a local file.
     pub fn open(spec: &str, want: &Want) -> Result<Source> {
-        Source::open_unless(spec, want, &Stop::new())?.ok_or_else(never_stopped)
+        Source::open_unless(Named::new(spec), want, &Stop::new())?.ok_or_else(never_stopped)
     }
 
     /// Opens both sides of a comparison at once: a download is network-bound,
@@ -398,27 +429,38 @@ impl Source {
     /// nobody would read were in, or never where a pipe has no end. The
     /// error is A's where both are refused for reasons of their own.
     pub fn open_both(a: &str, b: &str, want: &Want) -> Result<(Source, Source)> {
+        Source::open_named(Named::new(a), Named::new(b), want)
+    }
+
+    /// [`Source::open_both`] of inputs that may have been listed already.
+    pub fn open_named(a: Named, b: Named, want: &Want) -> Result<(Source, Source)> {
         let stop = Stop::new();
-        let open = |spec: &str| {
-            let opened = Source::open_unless(spec, want, &stop);
+        let open = |input: Named| {
+            let opened = Source::open_unless(input, want, &stop);
             if opened.is_err() {
                 stop.now();
             }
             opened
+        };
+        // Taken by the thread that opens it, which there may not be.
+        let b = std::sync::Mutex::new(Some(b));
+        let open_b = || {
+            let named = b.lock().ok().and_then(|mut b| b.take());
+            named.map_or(Ok(None), open)
         };
         let (a, b) = std::thread::scope(|scope| {
             // A thread wants a stack, and under a small memory limit there may
             // be none to give: then B is read after A, on this one, if A is
             // not refused. Opening B may run a transfer, so its thread keeps
             // the runtime's stack.
-            let other = parallel::spawn_scoped_for(scope, parallel::Work::Input, || open(b)).ok();
+            let other = parallel::spawn_scoped_for(scope, parallel::Work::Input, open_b).ok();
             let a = open(a);
             let b = match other {
                 Some(h) => h
                     .join()
                     .unwrap_or_else(|_| Err(Error::new("reading B panicked"))),
                 None if a.is_err() => Ok(None),
-                None => open(b),
+                None => open_b(),
             };
             (a, b)
         });
@@ -430,7 +472,13 @@ impl Source {
 
     /// [`Source::open`], or `None` if it was a download or standard input,
     /// and `stop` ended it.
-    fn open_unless(spec: &str, want: &Want, stop: &Stop) -> Result<Option<Source>> {
+    fn open_unless(input: Named, want: &Want, stop: &Stop) -> Result<Option<Source>> {
+        let spec = input.spec;
+        let listed = match input.files.into_inner() {
+            Some(found) => Some(found),
+            None if spec == "-" || is_remote(spec) => None,
+            None => many::local_files(spec)?,
+        };
         let source = if spec == "-" {
             match Source::stdin(stop)? {
                 Some(source) => source,
@@ -441,7 +489,7 @@ impl Source {
                 Some(source) => source,
                 None => return Ok(None),
             }
-        } else if let Some((files, note, bytes)) = many::local_files(spec)? {
+        } else if let Some((files, note, bytes)) = listed {
             Source::local_many(spec, files, &note, bytes, want.delimiter)?
         } else {
             let path = PathBuf::from(spec);
@@ -2701,6 +2749,48 @@ mod tests {
         let (head, rest) = e.split_once('(').expect("the sizes");
         let (_, tail) = rest.split_once("so far)").expect("the sizes");
         format!("{head}{tail}").replace('\\', "/")
+    }
+
+    /// The run reads the files that the memory estimate looked at: a folder is
+    /// listed once for both. A file put there since is not read, and one gone
+    /// since is refused by its name, where a second listing would have passed
+    /// over it without a word.
+    #[test]
+    fn the_estimate_and_the_run_go_by_one_listing() {
+        use crate::memory::{Outputs, estimated_need, estimated_need_of};
+        let dir = std::env::temp_dir().join(format!("compara-one-listing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = |n: u32| dir.join(format!("{n}.csv"));
+        for n in 1..=3 {
+            std::fs::write(part(n), format!("id,v\n{n},{n}\n")).unwrap();
+        }
+        let spec = dir.to_str().unwrap();
+        let outputs = Outputs {
+            report_rows: None,
+            export: false,
+        };
+        let auto = crate::Engine::Auto;
+        let looked = || {
+            let named = [Named::new(spec), Named::new(spec)];
+            let need = estimated_need_of(named.each_ref(), auto, 4, outputs).expect("a need");
+            assert_eq!(Ok(need), estimated_need([spec, spec], auto, 4, outputs));
+            named
+        };
+
+        let [a, b] = looked();
+        std::fs::write(part(4), "id,v\n4,4\n").unwrap();
+        let (a, _b) = Source::open_named(a, b, &Want::all()).expect("the files listed");
+        let read = std::fs::read_to_string(a.path()).unwrap();
+        // The parts lie a little apart, with empty lines between.
+        let rows: Vec<&str> = read.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(rows, ["id,v", "1,1", "2,2", "3,3"]);
+
+        let [a, b] = looked();
+        std::fs::remove_file(part(2)).unwrap();
+        let gone = Source::open_named(a, b, &Want::all()).err().expect("gone");
+        assert!(gone.to_string().contains("2.csv"), "{gone}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A gzip or zstd part of a directory, a glob or a Delta table is held to

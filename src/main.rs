@@ -609,6 +609,7 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
     let engine = opt
         .engine_name()
         .map_or(compara::Engine::Auto, compara::engine::resolve_engine);
+    let inputs = [a_spec, b_spec].map(compara::source::Named::new);
     // A disk-based or baseline engine named where `turbo` fits gains nothing
     // over `auto`: the answer is the same and `turbo` is the fastest. Someone
     // trying the engines against each other is told so once, on standard
@@ -624,8 +625,8 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
         };
         let fits = match limit {
             None => Some("no memory limit is set"),
-            Some(limit) => compara::memory::estimated_need(
-                [a_spec, b_spec],
+            Some(limit) => compara::memory::estimated_need_of(
+                inputs.each_ref(),
                 compara::Engine::Turbo,
                 threads,
                 outputs,
@@ -652,7 +653,7 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
     let stated = compara::memory::stated(opt.memory);
     let need = match (compara::memory::heap_limit(), stated) {
         (None, None) => Err("there is no heap limit and no stated budget"),
-        _ => compara::memory::estimated_need([a_spec, b_spec], engine, threads, outputs),
+        _ => compara::memory::estimated_need_of(inputs.each_ref(), engine, threads, outputs),
     };
     let arenas = compara::memory::arenas_for(need, stated);
     // Made here, before either input is opened to be compared: a run that can
@@ -674,7 +675,8 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
         }
     }
 
-    let (a, b) = Source::open_both(a_spec, b_spec, &Want::for_options(&opt)?)?;
+    let [a, b] = inputs;
+    let (a, b) = Source::open_named(a, b, &Want::for_options(&opt)?)?;
     for source in [&a, &b] {
         delimiter_note(source, &opt);
     }

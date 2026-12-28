@@ -1623,6 +1623,18 @@ pub fn estimated_need(
     threads: usize,
     outputs: Outputs,
 ) -> std::result::Result<u64, &'static str> {
+    let [a, b] = inputs.map(crate::source::Named::new);
+    estimated_need_of([&a, &b], engine, threads, outputs)
+}
+
+/// [`estimated_need`] of two inputs that keep what is found out about them
+/// here, for the run or another estimate.
+pub fn estimated_need_of(
+    inputs: [&crate::source::Named; 2],
+    engine: Engine,
+    threads: usize,
+    outputs: Outputs,
+) -> std::result::Result<u64, &'static str> {
     let ((a, held_a), (b, held_b)) = (sized(inputs[0])?, sized(inputs[1])?);
     // The two sides are opened at once, each decompressed by a decoder of
     // its own.
@@ -1743,14 +1755,23 @@ pub fn most_rows_for_arenas(limit: u64, threads: usize) -> u64 {
 /// [`MOST_PARTS`] such files, their rows summed, or of more uncompressed text
 /// files, from [`MOST_PARTS`] of them scaled by bytes ([`sampled`]).
 pub fn input(spec: &str) -> std::result::Result<Input, &'static str> {
-    sized(spec).map(|(input, _)| input)
+    sized(&crate::source::Named::new(spec)).map(|(input, _)| input)
 }
+
+/// [`input`], and the room its decompression takes, or why there is none.
+pub(crate) type Sized = std::result::Result<(Input, u64), &'static str>;
 
 /// [`input`], and the room its decompression takes: the heap its decoders
 /// hold, what the largest zstd window it needs takes ([`ZSTD_DECODER`]), and
 /// inside a container the in-memory file a single compressed input expands
 /// into, which [`hold`] takes off the heap limit.
-fn sized(spec: &str) -> std::result::Result<(Input, u64), &'static str> {
+fn sized(named: &crate::source::Named) -> Sized {
+    *named.sized.get_or_init(|| look(named))
+}
+
+/// [`sized`] of an input not looked at before.
+fn look(named: &crate::source::Named) -> Sized {
+    let spec = named.spec();
     if spec == "-" {
         return Err("an input is standard input");
     }
@@ -1760,7 +1781,7 @@ fn sized(spec: &str) -> std::result::Result<(Input, u64), &'static str> {
     match std::fs::metadata(spec) {
         Ok(meta) if meta.is_file() => file_input(std::path::Path::new(spec), meta.len(), true),
         Ok(meta) if !meta.is_dir() => Err("an input is not a file"),
-        _ => parts(spec),
+        _ => parts(named),
     }
 }
 
@@ -1773,20 +1794,22 @@ pub const MOST_PARTS: usize = 128;
 /// [`sized`] of a directory, glob or Delta table: its parts as the comparison
 /// will list them, their rows summed and the most columns of any, with the
 /// partition columns their paths add.
-fn parts(spec: &str) -> std::result::Result<(Input, u64), &'static str> {
-    let (files, partitions) = crate::source::local_parts(spec)
-        .map_err(|_| "a directory or glob could not be listed")?
+fn parts(named: &crate::source::Named) -> Sized {
+    let unlisted = |_| "a directory or glob could not be listed";
+    let files = named
+        .files()
+        .map_err(unlisted)?
         .ok_or("an input is not a file")?;
-    let partitions = partitions as u64;
+    let partitions = crate::source::partition_columns(files).map_err(unlisted)? as u64;
     if files.len() > MOST_PARTS {
-        return Ok((with_partitions(sampled(&files)?, partitions), 0));
+        return Ok((with_partitions(sampled(files)?, partitions), 0));
     }
     let mut sum: Option<(Input, u64)> = None;
-    for path in files {
-        let bytes = std::fs::metadata(&path)
+    for (_, path) in files {
+        let bytes = std::fs::metadata(path)
             .map_err(|_| "an input cannot be read")?
             .len();
-        let (part, decoder) = file_input(&path, bytes, false)?;
+        let (part, decoder) = file_input(path, bytes, false)?;
         sum = Some(match (sum, part) {
             (None, part) => (part, decoder),
             (
@@ -1882,10 +1905,10 @@ const MAGIC: u64 = 6;
 /// stored byte holds goes with how they are encoded, and neither are
 /// compressed ones, whose stored bytes do not say what they expand to: a
 /// directory that holds either gets no estimate.
-fn sampled(files: &[std::path::PathBuf]) -> std::result::Result<Input, &'static str> {
+fn sampled(files: &[(String, std::path::PathBuf)]) -> std::result::Result<Input, &'static str> {
     use std::io::Read;
     let mut sizes = Vec::with_capacity(files.len());
-    for path in files {
+    for (_, path) in files {
         let file = std::fs::File::open(path).map_err(|_| "an input cannot be read")?;
         let bytes = file
             .metadata()
@@ -1909,7 +1932,7 @@ fn sampled(files: &[std::path::PathBuf]) -> std::result::Result<Input, &'static 
     // end adds), as lines over bytes, compared as fractions.
     let mut densest = (0u64, 1u64);
     let (mut left_bytes, mut left_parts) = (0u64, 0u64);
-    for ((path, &size), &read) in files.iter().zip(&sizes).zip(&read) {
+    for (((_, path), &size), &read) in files.iter().zip(&sizes).zip(&read) {
         bytes = bytes.saturating_add(size);
         if !read {
             left_bytes = left_bytes.saturating_add(size);

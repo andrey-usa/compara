@@ -70,6 +70,9 @@ All notable changes to this project are documented here. The format follows
 - In a container with a memory limit, or under `ulimit -d`, `--export-dir` gathers the
   changed values of two Parquet files on every thread where the limit has ample room.
   Under any limit it used one.
+- The files of a folder are listed once, and the memory estimate and the run go by the
+  same ones. They were listed again for the run, and `--engine sortmerge` and `native`
+  opened them once more for the estimate.
 - Messages that count one file, column or key say so in the singular:
   `1 Parquet file read`, not `1 Parquet files read as one`.
 - A column's name is held fewer times, and an export's header is written from the names
