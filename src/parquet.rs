@@ -58,6 +58,7 @@ const ENC_PLAIN: i64 = 0;
 const ENC_PLAIN_DICTIONARY: i64 = 2;
 const ENC_RLE: i64 = 3;
 const ENC_BIT_PACKED: i64 = 4;
+const ENC_DELTA_BYTE_ARRAY: i64 = 7;
 const ENC_RLE_DICTIONARY: i64 = 8;
 /// Those of values that are read here, and those of levels alone, which a
 /// column's footer lists with them.
@@ -701,6 +702,11 @@ struct ChunkMeta {
     total_uncompressed_size: i64,
 }
 
+// Every compare holds one of these a chunk and counts them ([`listed_by`]), so a
+// field more is a larger budget for all of them. What only the estimate goes by
+// is noted as the footer is read ([`Notes`]).
+const _: () = assert!(size_of::<ChunkMeta>() <= 56);
+
 #[derive(Default, Clone)]
 struct RowGroupMeta {
     columns: Vec<ChunkMeta>,
@@ -734,15 +740,34 @@ trait Notes {
     fn chunk(&mut self, _at: Range<usize>, _elsewhere: bool) -> Result<()> {
         Ok(())
     }
+    /// A chunk whose pages keep a value as what it adds to the one before
+    /// (DELTA_BYTE_ARRAY) decodes to `_more` bytes of text than its pages have.
+    fn front_coded(&mut self, _more: u64) {}
 }
 
 impl Notes for () {}
 
+/// What the text of a file's front-coded chunks has past their pages, all of
+/// them together: ten times the pages and more, in a column of paths. A sum, not
+/// a figure in each [`ChunkMeta`], which every compare would hold and count.
+struct FrontCoded(u64);
+
+impl Notes for FrontCoded {
+    fn front_coded(&mut self, more: u64) {
+        self.0 = self.0.saturating_add(more);
+    }
+}
+
 fn read_column_meta(t: &mut Thrift, out: &mut ChunkMeta, notes: &mut impl Notes) -> Result<()> {
     let (mut id, mut last, mut seen) = (0i16, 0i16, 0u32);
+    let (mut fronts, mut text) = (false, 0i64);
     loop {
         let ty = t.field_of(&COLUMN_FIELDS, &mut seen, &mut id, &mut last)?;
         if ty == T_STOP {
+            let more = text.saturating_sub(out.total_uncompressed_size.max(0));
+            if fronts && more > 0 {
+                notes.front_coded(more as u64);
+            }
             return Ok(());
         }
         match id {
@@ -752,9 +777,11 @@ fn read_column_meta(t: &mut Thrift, out: &mut ChunkMeta, notes: &mut impl Notes)
                 for _ in 0..count {
                     if of != T_I32 {
                         t.skip_nested(of, 1, true)?;
-                    } else if !ENCODINGS_READ.contains(&t.zigzag()?) {
-                        out.unread = true;
+                        continue;
                     }
+                    let encoding = t.zigzag()?;
+                    fronts |= encoding == ENC_DELTA_BYTE_ARRAY;
+                    out.unread |= !ENCODINGS_READ.contains(&encoding);
                 }
             }
             4 => out.codec = i32::try_from(t.zigzag()?).unwrap_or(-1),
@@ -772,7 +799,21 @@ fn read_column_meta(t: &mut Thrift, out: &mut ChunkMeta, notes: &mut impl Notes)
                     _ => {}
                 }
             }
+            16 if ty == T_STRUCT => text = read_text_bytes(t)?,
             _ => t.skip(ty)?,
+        }
+    }
+}
+
+/// The bytes of a chunk's values, unencoded, of its SizeStatistics; 0 where
+/// they do not say.
+fn read_text_bytes(t: &mut Thrift) -> Result<i64> {
+    let (mut id, mut last, mut bytes) = (0i16, 0i16, 0);
+    loop {
+        match t.field(&mut id, &mut last)? {
+            T_STOP => return Ok(bytes),
+            T_I64 if id == 1 => bytes = t.zigzag()?,
+            ty => t.skip(ty)?,
         }
     }
 }
@@ -4318,7 +4359,8 @@ pub struct Figures {
     /// About what [`read_column`] holds for every column together: a word or a
     /// handle a row, and the expanded pages the handles point into.
     pub held: u64,
-    /// What every column's pages expand to together ([`Meta::expanded`]).
+    /// What every column's pages expand to together ([`Meta::expanded`]), or
+    /// the text they decode to where that is more ([`FrontCoded`]).
     pub expanded: u64,
 }
 
@@ -4345,21 +4387,21 @@ pub fn figures(path: &std::path::Path) -> Option<Figures> {
     // refusal through [`alloc`] gives up the room kept for saying what ran
     // out, and nothing is refused here. Beside what is promised, as any
     // checked allocation of its size ([`crate::memory::beside_promises`]).
-    let mut whole = Vec::new();
-    let want = len as usize + 12;
-    if !crate::memory::beside_promises(want, || whole.try_reserve_exact(want).is_ok()) {
+    let mut footer = Vec::new();
+    let want = len as usize;
+    if !crate::memory::beside_promises(want, || footer.try_reserve_exact(want).is_ok()) {
         return None;
     }
-    whole.resize(len as usize + 12, 0u8);
-    whole[..4].copy_from_slice(b"PAR1");
+    footer.resize(want, 0u8);
     f.seek(SeekFrom::Start(size - 8 - len)).ok()?;
-    f.read_exact(&mut whole[4..]).ok()?;
-    let fm = match read_file_meta(&whole, &path.to_string_lossy()) {
+    f.read_exact(&mut footer).ok()?;
+    let mut front_coded = FrontCoded(0);
+    let fm = match read_footer_noting(&footer, &path.to_string_lossy(), &mut front_coded) {
         Ok(fm) => fm,
         Err(e) => {
             // The run goes on without the estimate, and what a refusal gave
             // up of the reserve is put back for it, once there is room.
-            drop(whole);
+            drop(footer);
             if e.is_out_of_memory() {
                 drop(e);
                 alloc::hold_reserve();
@@ -4375,7 +4417,7 @@ pub fn figures(path: &std::path::Path) -> Option<Figures> {
         rows: fm.rows.max(0) as u64,
         columns: fm.names.len() as u64,
         held: over(words).saturating_add(over(owned_by)),
-        expanded: over(expanded_by),
+        expanded: over(expanded_by).saturating_add(front_coded.0),
     })
 }
 

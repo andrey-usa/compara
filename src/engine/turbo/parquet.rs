@@ -360,6 +360,9 @@ impl Span {
 
 struct RowGroup {
     num_rows: usize,
+    /// What its chunks' pages expand to, or the text they decode to where a
+    /// value is kept as what it adds to the one before ([`Reader::figures`]).
+    decoded: u64,
     chunks: Vec<Chunk>,
 }
 
@@ -689,16 +692,12 @@ impl Reader {
         self.rows
     }
 
-    /// The file as [`crate::memory::estimated_need`] has it from its footer:
-    /// its rows, its columns, and what every column's pages expand to.
+    /// The file as [`crate::memory::estimated_need`] has it from its footer
+    /// ([`crate::parquet::figures`]): its rows, its columns, and what every
+    /// column's pages expand to, or the text they decode to where a value is
+    /// kept as what it adds to the one before.
     pub(super) fn figures(&self) -> crate::memory::Input {
-        let expanded = self
-            .row_groups
-            .iter()
-            .flat_map(|g| &g.chunks)
-            .fold(0u64, |sum, c| {
-                sum.saturating_add(c.total_uncompressed_size.max(0) as u64)
-            });
+        let expanded = (self.row_groups.iter()).fold(0u64, |sum, g| sum.saturating_add(g.decoded));
         crate::memory::Input::Parquet {
             rows: self.rows as u64,
             columns: self.columns.len() as u64,
@@ -1840,6 +1839,7 @@ fn read_row_group(
 ) -> Result<RowGroup> {
     let mut chunks = Vec::new();
     let mut num_rows = 0usize;
+    let mut decoded = 0u64;
     r.read_fields(&GROUP_FIELDS, |r, f| match f.id {
         1 => {
             let n = r.structs()?;
@@ -1851,7 +1851,15 @@ fn read_row_group(
             }
             chunks = alloc::sized(sound, LISTED)?;
             for _ in 0..n {
-                let chunk = read_column_chunk(r)?;
+                let (chunk, text) = read_column_chunk(r)?;
+                // DELTA_BYTE_ARRAY.
+                let text = if chunk.encodings & 1 << 7 != 0 {
+                    text
+                } else {
+                    0
+                };
+                let bytes = chunk.total_uncompressed_size.max(text).max(0) as u64;
+                decoded = decoded.saturating_add(bytes);
                 alloc::push(&mut chunks, chunk, LISTED)?;
             }
             Ok(true)
@@ -1862,10 +1870,16 @@ fn read_row_group(
         }
         _ => Ok(false),
     })?;
-    Ok(RowGroup { num_rows, chunks })
+    Ok(RowGroup {
+        num_rows,
+        decoded,
+        chunks,
+    })
 }
 
-fn read_column_chunk(r: &mut thrift::Reader) -> Result<Chunk> {
+/// A chunk, and the bytes of its values, unencoded, where the footer says so,
+/// else 0.
+fn read_column_chunk(r: &mut thrift::Reader) -> Result<(Chunk, i64)> {
     let mut chunk = Chunk {
         physical: None,
         own: None,
@@ -1879,6 +1893,7 @@ fn read_column_chunk(r: &mut thrift::Reader) -> Result<Chunk> {
         span: Span::default(),
     };
     let mut external = false;
+    let mut text = 0;
     // The least and the greatest value, and what older writers had for them,
     // which told bytes apart in another order.
     let (mut ends, mut old) = ([None; 2], [None; 2]);
@@ -1931,6 +1946,16 @@ fn read_column_chunk(r: &mut thrift::Reader) -> Result<Chunk> {
                     chunk.dictionary_page_offset = NonZeroU64::new(at.max(0) as u64);
                     Ok(true)
                 }
+                16 if g.kind == kind::STRUCT => {
+                    r.read_struct(|r, h| {
+                        let said = h.id == 1 && h.kind == kind::I64;
+                        if said {
+                            text = r.i64()?;
+                        }
+                        Ok(said)
+                    })?;
+                    Ok(true)
+                }
                 12 if g.kind == kind::STRUCT => {
                     r.read_struct(|r, h| {
                         let slot = match h.id {
@@ -1970,7 +1995,7 @@ fn read_column_chunk(r: &mut thrift::Reader) -> Result<Chunk> {
             chunk.span = Span::of(physical, least, greatest);
         }
     }
-    Ok(chunk)
+    Ok((chunk, text))
 }
 
 // ---------------------------------------------------------------------------
@@ -3011,6 +3036,46 @@ mod tests {
         let mut out = Vec::new();
         f(&mut out);
         String::from_utf8(out).expect("ascii")
+    }
+
+    /// The estimate is made from the footer by one reader and weighed by this
+    /// one: both take the text of a column whose values are kept as what each
+    /// adds to the one before, not the pages it is in, and only of such a one.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "the fixtures are read through a file-backed memory map, which Miri does not support"
+    )]
+    fn the_estimate_counts_front_coded_text_as_it_decodes() {
+        let bytes = |path: &Path| {
+            let first = crate::parquet::figures(path).unwrap().expanded;
+            match Reader::open(path).unwrap().figures() {
+                crate::memory::Input::Parquet { bytes, .. } => assert_eq!(bytes, first, "{path:?}"),
+                _ => unreachable!(),
+            }
+            first
+        };
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/formats");
+        // Its pages expand to 6,013 bytes, those of four columns to less than
+        // their text.
+        let more = (1_812 - 639) + (1_732 - 1_620) + (1_968 - 975) + (493 - 487);
+        assert_eq!(bytes(&root.join("b_dba_v1.parquet")), 6_013 + more);
+        // The lists of encodings in its footer the other way about: RLE last.
+        let mut file = std::fs::read(root.join("b_dba_v1.parquet")).unwrap();
+        for at in 0..file.len() - 3 {
+            if file[at..at + 3] == [0x25, 6, 14] {
+                file[at + 1..at + 3].reverse();
+            }
+        }
+        let name = format!("compara-front-coded-{}.parquet", std::process::id());
+        let turned = std::env::temp_dir().join(name);
+        std::fs::write(&turned, file).unwrap();
+        assert_eq!(bytes(&turned), 6_013 + more);
+        std::fs::remove_file(turned).unwrap();
+        // Its text is less than its pages, or not told by the footer.
+        assert_eq!(bytes(&root.join("half_delta.parquet")), 313);
+        // Of two columns the text is more, but in a dictionary: held once.
+        assert_eq!(bytes(&root.join("a_dict_snappy.parquet")), 10_757);
     }
 
     /// A name is looked up by the bytes it is shown as, not copied.

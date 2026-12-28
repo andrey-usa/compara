@@ -127,6 +127,8 @@ All notable changes to this project are documented here. The format follows
   `--memory` that `auto` names was refused in its turn where most rows differ, since
   each such byte is written as three. `--export-dir` could also pass the budget there: a
   block of rows was counted without the quotes it is written with.
+- With many threads a larger `--memory` could be refused where a smaller one answered,
+  for Parquet files whose text is stored as what each value adds to the one before.
 - `auto` and `turbo` counted one row too many in a CSV whose last line is a carriage
   return and nothing else.
 - The delimiter compara finds by itself is no longer one that stands inside a quoted
