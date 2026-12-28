@@ -28,7 +28,7 @@
 //! that way.
 
 use std::borrow::Cow;
-use std::fmt::LowerExp;
+use std::fmt::{LowerExp, Write as _};
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::Path;
@@ -2350,11 +2350,13 @@ fn write_number(out: &mut Vec<u8>, value: i64, render: Render) {
         Render::Timestamp { unit, utc } => write_timestamp(out, value, unit, utc),
         // Past 2^63 an unsigned value has the bits of a negative one.
         Render::Int { signed: false } => {
-            out.extend_from_slice((value as u64).to_string().as_bytes());
+            out.extend_from_slice(Digits::of(value as u64).bytes());
         }
         _ => {
-            let mut buffer = itoa(value);
-            out.append(&mut buffer);
+            if value < 0 {
+                out.push(b'-');
+            }
+            out.extend_from_slice(Digits::of(value.unsigned_abs()).bytes());
         }
     }
 }
@@ -2365,8 +2367,79 @@ fn push_date(arena: &mut Arena, scratch: &mut Vec<u8>, days: i64) -> Result<Fiel
     push_bytes(arena, scratch)
 }
 
-fn itoa(value: i64) -> Vec<u8> {
-    value.to_string().into_bytes()
+/// The digits of a number, on the stack: a string for each was an allocation
+/// a cell, and lanes that share an arena wait for each other at its lock.
+struct Digits {
+    /// They are written from the last to the first, and end where this does.
+    text: [u8; Digits::MOST],
+    from: usize,
+}
+
+/// `00` to `99`.
+static PAIRS: [[u8; 2]; 100] = {
+    let mut pairs = [[0; 2]; 100];
+    let mut n = 0;
+    while n < 100 {
+        pairs[n] = [b'0' + n as u8 / 10, b'0' + n as u8 % 10];
+        n += 1;
+    }
+    pairs
+};
+
+impl Digits {
+    /// As many as a `u128` has.
+    const MOST: usize = 39;
+
+    #[inline]
+    fn of(value: u64) -> Digits {
+        let mut digits = Digits {
+            text: [b'0'; Digits::MOST],
+            from: Digits::MOST,
+        };
+        digits.before(value);
+        digits
+    }
+
+    fn of_wide(mut value: u128) -> Digits {
+        /// The most digits that every `u64` of so many holds.
+        const AT_ONCE: usize = 19;
+        const PART: u128 = 10u128.pow(AT_ONCE as u32);
+        let mut digits = Digits {
+            text: [b'0'; Digits::MOST],
+            from: Digits::MOST,
+        };
+        while value > u128::from(u64::MAX) {
+            let to = digits.from - AT_ONCE;
+            digits.before((value % PART) as u64);
+            // The noughts before it are there.
+            digits.from = to;
+            value /= PART;
+        }
+        digits.before(value as u64);
+        digits
+    }
+
+    /// Writes `value` before what there is.
+    #[inline]
+    fn before(&mut self, mut value: u64) {
+        while value >= 100 {
+            self.from -= 2;
+            self.text[self.from..][..2].copy_from_slice(&PAIRS[(value % 100) as usize]);
+            value /= 100;
+        }
+        if value >= 10 {
+            self.from -= 2;
+            self.text[self.from..][..2].copy_from_slice(&PAIRS[value as usize]);
+        } else {
+            self.from -= 1;
+            self.text[self.from] = b'0' + value as u8;
+        }
+    }
+
+    #[inline]
+    fn bytes(&self) -> &[u8] {
+        &self.text[self.from..]
+    }
 }
 
 /// A float as the shortest digits that read back as the same value, laid out the
@@ -2396,46 +2469,96 @@ fn write_float<F: Copy + Into<f64> + LowerExp + FromStr + PartialEq>(out: &mut V
     }
     // `{:e}` gives the shortest digits as `d.ddde±X`, so the value is those
     // digits with the point after position `n`.
-    let sci = format!("{v:e}");
-    let (mantissa, exponent) = sci.split_once('e').unwrap_or((&sci, "0"));
-    let mut digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    let k = digits.len() as i32;
-    let n = exponent.parse::<i32>().unwrap_or(0) + 1;
+    let mut sci = Short::default();
+    let _ = write!(sci, "{v:e}");
+    let mut parts = sci.bytes().split(|&b| b == b'e');
+    let mut digits = Short::default();
+    for &b in parts.next().unwrap_or_default() {
+        if b.is_ascii_digit() {
+            digits.push(b);
+        }
+    }
+    let k = digits.len as i32;
+    let n = exponent_of(parts.next().unwrap_or_default()) + 1;
     // Halfway between two last digits it gives the upper one, and every other
     // writer the even one, unless that does not read back: under a power of two
     // the floats are closer.
-    if is_halfway(x, n - k) {
-        let last = digits.pop().unwrap_or('0');
-        let sign = if x < 0.0 { "-" } else { "" };
-        let even = char::from(last as u8 & !1);
-        let reads_back = format!("{sign}{digits}{even}e{}", n - k)
-            .parse()
-            .is_ok_and(|e: F| e == v);
-        digits.push(if reads_back { even } else { last });
+    if is_halfway(x, n - k)
+        && let Some((last, digits)) = digits.text[..digits.len].split_last_mut()
+    {
+        let even = *last & !1;
+        let mut text = Short::default();
+        if x < 0.0 {
+            text.push(b'-');
+        }
+        digits.iter().chain([&even]).for_each(|&b| text.push(b));
+        let _ = write!(text, "e{}", n - k);
+        let read = std::str::from_utf8(text.bytes()).map(str::parse);
+        if read.is_ok_and(|read| read.is_ok_and(|e: F| e == v)) {
+            *last = even;
+        }
     }
+    let digits = digits.bytes();
     if x < 0.0 {
         out.push(b'-');
     }
     if k <= n && n <= 21 {
-        out.extend_from_slice(digits.as_bytes());
+        out.extend_from_slice(digits);
         out.extend(std::iter::repeat_n(b'0', (n - k) as usize));
     } else if n > 0 && n <= 21 {
-        out.extend_from_slice(&digits.as_bytes()[..n as usize]);
+        out.extend_from_slice(&digits[..n as usize]);
         out.push(b'.');
-        out.extend_from_slice(&digits.as_bytes()[n as usize..]);
+        out.extend_from_slice(&digits[n as usize..]);
     } else if n > -6 && n <= 0 {
         out.extend_from_slice(b"0.");
         out.extend(std::iter::repeat_n(b'0', (-n) as usize));
-        out.extend_from_slice(digits.as_bytes());
+        out.extend_from_slice(digits);
     } else {
-        out.push(digits.as_bytes()[0]);
+        out.push(digits[0]);
         if k > 1 {
             out.push(b'.');
-            out.extend_from_slice(&digits.as_bytes()[1..]);
+            out.extend_from_slice(&digits[1..]);
         }
         out.push(b'e');
         out.push(if n > 0 { b'+' } else { b'-' });
-        out.extend_from_slice((n - 1).abs().to_string().as_bytes());
+        out.extend_from_slice(Digits::of((n - 1).unsigned_abs().into()).bytes());
+    }
+}
+
+/// The number after the `e` of what `{:e}` writes.
+fn exponent_of(text: &[u8]) -> i32 {
+    let (sign, digits) = match text {
+        [b'-', digits @ ..] => (-1, digits),
+        digits => (1, digits),
+    };
+    let more = |n: i32, &b: &u8| n * 10 + i32::from(b - b'0');
+    sign * digits.iter().fold(0, more)
+}
+
+/// A few bytes of text on the stack: a float as `{:e}` writes it takes 24.
+#[derive(Default)]
+struct Short {
+    text: [u8; 32],
+    len: usize,
+}
+
+impl Short {
+    fn push(&mut self, b: u8) {
+        self.text[self.len] = b;
+        self.len += 1;
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.text[..self.len]
+    }
+}
+
+impl std::fmt::Write for Short {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let to = self.text.get_mut(self.len..self.len + s.len());
+        to.ok_or(std::fmt::Error)?.copy_from_slice(s.as_bytes());
+        self.len += s.len();
+        Ok(())
     }
 }
 
@@ -2498,8 +2621,8 @@ fn write_uuid(out: &mut Vec<u8>, bytes: &[u8; 16]) {
 /// An unscaled integer and a scale, written out in full: `12345` at scale 2 is
 /// `123.45`, which is what a CSV of the same column holds.
 fn write_decimal(out: &mut Vec<u8>, unscaled: i128, scale: i32) {
-    let digits = unscaled.unsigned_abs().to_string();
-    write_scaled(out, unscaled < 0, &digits, scale);
+    let digits = Digits::of_wide(unscaled.unsigned_abs());
+    write_scaled(out, unscaled < 0, digits.bytes(), scale);
 }
 
 /// The most digits a decimal is read with, before its point or after it, and
@@ -2553,17 +2676,17 @@ fn write_wide_decimal(out: &mut Vec<u8>, bytes: &[u8], scale: i32) -> Result<()>
     for nine in nines.iter().rev() {
         digits.push_str(&format!("{nine:09}"));
     }
-    write_scaled(out, negative, &digits, scale);
+    write_scaled(out, negative, digits.as_bytes(), scale);
     Ok(())
 }
 
 /// `digits` with the decimal point `scale` places from their end.
-fn write_scaled(out: &mut Vec<u8>, negative: bool, digits: &str, scale: i32) {
+fn write_scaled(out: &mut Vec<u8>, negative: bool, digits: &[u8], scale: i32) {
     if negative {
         out.push(b'-');
     }
     if scale <= 0 {
-        out.extend_from_slice(digits.as_bytes());
+        out.extend_from_slice(digits);
         for _ in 0..-scale {
             out.push(b'0');
         }
@@ -2571,15 +2694,15 @@ fn write_scaled(out: &mut Vec<u8>, negative: bool, digits: &str, scale: i32) {
     }
     let scale = scale as usize;
     if digits.len() > scale {
-        out.extend_from_slice(&digits.as_bytes()[..digits.len() - scale]);
+        out.extend_from_slice(&digits[..digits.len() - scale]);
         out.push(b'.');
-        out.extend_from_slice(&digits.as_bytes()[digits.len() - scale..]);
+        out.extend_from_slice(&digits[digits.len() - scale..]);
     } else {
         out.extend_from_slice(b"0.");
         for _ in 0..scale - digits.len() {
             out.push(b'0');
         }
-        out.extend_from_slice(digits.as_bytes());
+        out.extend_from_slice(digits);
     }
 }
 
@@ -2605,7 +2728,13 @@ fn two(out: &mut Vec<u8>, value: u32) {
 
 fn write_date(out: &mut Vec<u8>, days: i64) {
     let (year, month, day) = civil_from_days(days);
-    out.extend_from_slice(format!("{year:04}").as_bytes());
+    match year {
+        0..=9999 => {
+            two(out, year as u32 / 100);
+            two(out, year as u32 % 100);
+        }
+        _ => out.extend_from_slice(format!("{year:04}").as_bytes()),
+    }
     out.push(b'-');
     two(out, month);
     out.push(b'-');
@@ -2628,17 +2757,21 @@ fn write_fraction(out: &mut Vec<u8>, fraction: i64, unit: Unit) {
     if fraction == 0 {
         return;
     }
-    let digits = match unit {
+    let mut fraction = fraction as u64;
+    let mut places = match unit {
         Unit::Millis => 3,
         Unit::Micros => 6,
         Unit::Nanos => 9,
     };
-    let mut text = format!("{fraction:0digits$}", digits = digits);
-    while text.ends_with('0') {
-        text.pop();
+    while fraction % 10 == 0 {
+        fraction /= 10;
+        places -= 1;
     }
+    let mut digits = Digits::of(fraction);
+    // With the noughts before it, which are there.
+    digits.from = Digits::MOST - places;
     out.push(b'.');
-    out.extend_from_slice(text.as_bytes());
+    out.extend_from_slice(digits.bytes());
 }
 
 fn write_time(out: &mut Vec<u8>, value: i64, unit: Unit) {
@@ -2702,6 +2835,62 @@ mod tests {
             let shown = schema_name(&name).expect("a short name");
             assert_eq!(read, shown.as_bytes(), "{name:?}");
             assert_eq!(shown, String::from_utf8_lossy(&name));
+        }
+    }
+
+    /// Numbers, decimals, dates and times as the standard library's formatting
+    /// has them, at every length and beside each power of ten, and floats that
+    /// read back as themselves.
+    #[test]
+    fn typed_cells_are_written_as_the_standard_library_has_them() {
+        let int = |signed| Render::Int { signed };
+        let mut state = 5u64;
+        let mut random = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(0x9E37_79B9_7F4A_7C15);
+            state ^ state >> 29
+        };
+        let mut values = vec![0, 1, u128::MAX, 1 << 127, u128::from(u64::MAX) + 1];
+        for power in (0..39).map(|n| 10u128.pow(n)) {
+            values.extend([power - 1, power, power + 1, power * 3]);
+        }
+        for i in 0..if cfg!(miri) { 40 } else { 20_000 } {
+            values.push((u128::from(random()) << 64 | u128::from(random())) >> (i % 128));
+        }
+        for value in values {
+            assert_eq!(Digits::of_wide(value).bytes(), value.to_string().as_bytes());
+            let (word, wide) = (value as i64, value as i128);
+            for word in [word, word.wrapping_neg()] {
+                let signed = text(|o| write_number(o, word, int(true)));
+                assert_eq!(signed, word.to_string());
+                let unsigned = text(|o| write_number(o, word, int(false)));
+                assert_eq!(unsigned, (word as u64).to_string());
+            }
+            for scale in [1usize, 4, 38, 45] {
+                let sign = if wide < 0 { "-" } else { "" };
+                let digits = format!("{:0>1$}", wide.unsigned_abs(), scale + 1);
+                let (whole, rest) = digits.split_at(digits.len() - scale);
+                let got = text(|o| write_decimal(o, wide, scale as i32));
+                assert_eq!(got, format!("{sign}{whole}.{rest}"));
+            }
+            let days = word % 5_000_000;
+            let (year, month, day) = civil_from_days(days);
+            let date = format!("{year:04}-{month:02}-{day:02}");
+            assert_eq!(text(|o| write_date(o, days)), date);
+            for (unit, places) in [(Unit::Millis, 3), (Unit::Micros, 6), (Unit::Nanos, 9)] {
+                let fraction = (word % per_second(unit)).abs();
+                let want = format!(".{fraction:0places$}");
+                let want = want.trim_end_matches('0').trim_end_matches('.');
+                assert_eq!(text(|o| write_fraction(o, fraction, unit)), want);
+            }
+            let (double, single) = (f64::from_bits(word as u64), f32::from_bits(word as u32));
+            if double.is_finite() && double != 0.0 {
+                assert_eq!(text(|o| write_float(o, double)).parse(), Ok(double));
+            }
+            if single.is_finite() && single != 0.0 {
+                assert_eq!(text(|o| write_float(o, single)).parse(), Ok(single));
+            }
         }
     }
 

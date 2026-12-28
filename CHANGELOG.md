@@ -53,6 +53,9 @@ All notable changes to this project are documented here. The format follows
   prefix it has no room for is refused before most of them are fetched.
 - `turbo`, which also compares a Parquet file with a CSV one, writes a Parquet file's
   columns into its rows a block of rows at a time.
+- `turbo` takes less time on Parquet columns of numbers, decimals, dates and times, and
+  so does an export of them: each value was made a string of its own before it was
+  written.
 - A column's name is held fewer times, and an export's header is written from the names
   where they are. Files of thousands of columns or of long names take less memory, and
   a smaller budget (`--memory`) answers for them.
