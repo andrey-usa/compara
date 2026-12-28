@@ -1246,6 +1246,9 @@ fn gzip_lanes() -> usize {
 /// a lane, `turbo` took 84% longer under 16 MB and 25% under 32, on 4 cores.
 const LANE_BUDGET: u64 = 8 << 20;
 
+/// What a lane holds, with an engine's stack.
+const LANE_HELD: u64 = 1800 << 10;
+
 /// The most gzip lanes a stated budget gives a report without `--threads`:
 /// a fixed number, for what a run holds not to follow the machine's cores.
 const LANES_MOST: usize = 8;
@@ -1258,9 +1261,14 @@ pub fn lanes_for(opt: &Options) -> usize {
     }
 }
 
+/// What the lanes of a report hold under a stated `budget`, beside its rows
+/// and once the inputs are gone.
+pub(crate) fn lanes_held(budget: u64, threads: Option<usize>) -> u64 {
+    LANE_HELD.saturating_mul(lanes_within(budget, threads) as u64)
+}
+
 /// The gzip lanes of a report under a stated `budget`, from it and
-/// `--threads` alone: as many as it has room for, one at least. No budget is
-/// refused for them, being held once the inputs are gone, so a lane a core
+/// `--threads` alone: as many as it has room for, one at least. A lane a core
 /// was as much more held as the machine has cores: on 64, a report of 12 MB
 /// of rows held 84 MB under a budget of 47.
 fn lanes_within(budget: u64, threads: Option<usize>) -> usize {

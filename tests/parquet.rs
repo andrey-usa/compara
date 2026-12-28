@@ -1690,6 +1690,15 @@ fn the_keys_a_report_s_rows_are_chosen_by_are_counted_in_a_stated_budget() {
         let values = vec![value; ROWS];
         raw_parquet(file, [(Stored::Plain, &keys), (Stored::Plain, &values)], 0);
     }
+    holds_at_the_budget_named(&dir, &["--max-rows", "9999"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Has `auto` compare `a.parquet` and `b.parquet` of `dir` on `id`, with a
+/// report, under the least budget it names, once a smaller one was refused and
+/// so on until it answers, and there again under a heap limit of as much.
+#[cfg(target_os = "linux")]
+fn holds_at_the_budget_named(dir: &Path, more: &[&str]) {
     // What `compare` ends with and says under `memory`, in megabytes, and under
     // a heap limit of `limit`.
     let run = |threads: &str, memory: u64, limit: Option<u64>| {
@@ -1700,9 +1709,10 @@ fn the_keys_a_report_s_rows_are_chosen_by_are_counted_in_a_stated_budget() {
             .arg(limit)
             .arg(env!("CARGO_BIN_EXE_compara"))
             .arg("compare")
-            .args([&a, &b])
-            .args(["-k", "id", "--engine", "auto", "--max-rows", "9999"])
-            .args(["--threads", threads, "--memory", &format!("{memory}M")])
+            .args([dir.join("a.parquet"), dir.join("b.parquet")])
+            .args(["-k", "id", "--engine", "auto", "--threads", threads])
+            .args(["--memory", &format!("{memory}M")])
+            .args(more)
             .arg("-o")
             .arg(dir.join("report.html"))
             .env("COMPARA_CONTAIN", "0")
@@ -1725,11 +1735,47 @@ fn the_keys_a_report_s_rows_are_chosen_by_are_counted_in_a_stated_budget() {
                 digits.parse::<u64>().ok()
             });
             tries += 1;
-            assert!(code == Some(2) && tries < 4, "{threads} threads: {said}");
+            assert!(code == Some(2) && tries < 5, "{threads} threads: {said}");
             memory = named.unwrap_or_else(|| panic!("no budget named: {said}"));
         }
         let (code, said) = run(threads, memory, Some(memory));
         assert_eq!(code, Some(1), "{threads} threads at {memory}M: {said}");
+    }
+}
+
+/// The keys of the rows a report lists are held twice while a list is made, and
+/// those that repeat in a section of their own: counted, where they are long,
+/// with the export's own lists of them and without.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_keys_a_report_lists_are_counted_in_a_stated_budget() {
+    const ROWS: usize = 30_000;
+    let dir = std::env::temp_dir().join(format!(
+        "compara-pq-listed-keys-{}-{}",
+        std::process::id(),
+        fixture_id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let export = dir.join("export");
+    let export = export.to_str().unwrap();
+    // Which key row `i` of A has, and of B: none in common; every one twice in
+    // each file; and a third in A alone, a third in both, a third in B alone.
+    type KeyOf = fn(usize) -> usize;
+    let pairs: [[KeyOf; 2]; 3] = [
+        [|i| i, |i| ROWS + i],
+        [|i| i / 2, |i| i / 2],
+        [|i| i, |i| ROWS / 2 + i],
+    ];
+    for of in pairs {
+        for (file, of, value) in [("a.parquet", of[0], "x"), ("b.parquet", of[1], "y")] {
+            let keys: Vec<String> = (0..ROWS).map(|i| format!("{:0600}", of(i))).collect();
+            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+            let values = vec![value; ROWS];
+            let columns = [(Stored::Plain, &keys[..]), (Stored::Plain, &values[..])];
+            raw_parquet(&dir.join(file), columns, 0);
+        }
+        holds_at_the_budget_named(&dir, &[]);
+        holds_at_the_budget_named(&dir, &["--max-rows", "100", "--export-dir", export]);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
