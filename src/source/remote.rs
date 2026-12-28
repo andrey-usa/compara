@@ -35,8 +35,8 @@ use object_store::{
 
 use super::delta;
 use super::ledger::{ledger, temp_disk};
-use super::many::{self, Combined, read_at, write_at};
-use super::{Source, Temp, Want, count, human, room_for, temp_file, temp_write_failed};
+use super::many::{self, Combined, Start, read_at, write_at};
+use super::{First, Source, Temp, Want, count, human, room_for, temp_file, temp_write_failed};
 use crate::alloc::{self, FILES, Small};
 use crate::error::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -191,7 +191,7 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
     // The end of the object first: its size comes with it, and for Parquet
     // the footer.
     let mut public = false;
-    let got = match tail(&reader, spec, None, TAIL).await {
+    let got = match tail(&reader, spec, None).await {
         Ok(found) => found,
         Err(Refused(status)) if signable(&url) && matches!(reader, Reader::Http(..)) => {
             // A plain GET of a private object: sign it as its cloud would.
@@ -200,14 +200,14 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
                     "{spec}: HTTP {status} unsigned, and signing it failed: {e}"
                 ))
             })?;
-            tail(&reader, spec, None, TAIL)
+            tail(&reader, spec, None)
                 .await
                 .map_err(|e| e.into_error(spec))?
         }
         // No credentials anywhere: a public bucket reads unsigned.
         Err(FetchError::Other(message)) if store_scheme && no_credentials(&message) => {
             let unsigned = store_signed(spec, &url, false, true).await?;
-            match tail(&unsigned, spec, None, TAIL).await {
+            match tail(&unsigned, spec, None).await {
                 Ok(found) => {
                     reader = unsigned;
                     public = true;
@@ -276,6 +276,8 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
 
     let mut note = String::new();
     let mut ranges: Vec<Range<u64>> = Vec::new();
+    // What the start of a text object took where its header is looked for.
+    let mut started_with = 0;
     let parquet = tail_end == size && size >= 12 && tail.ends_with(b"PAR1");
     if parquet {
         let footer_at = footer_place(&tail, size, spec)?;
@@ -295,7 +297,9 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
         }
         let mut read = Vec::new();
         let (names, chunks) = footer(&tail, size, footer_at, (&file, 0), &mut read)
-            .and_then(|footer| crate::parquet::chunk_ranges(footer, &|n| want.needs(n)))
+            .and_then(|footer| {
+                crate::parquet::chunk_ranges(footer, &|n| want.needs(n), &mut { want.rows })
+            })
             .map_err(|e| e.context(format!("{spec}: ")))?;
         drop(read);
         let wanted = names.iter().filter(|n| want.needs(n)).count();
@@ -303,14 +307,37 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
         ranges.extend(chunks);
         note = format!(", {wanted} of {} columns", names.len());
     } else {
-        ranges.push(0..tail_at);
-        ranges.push(tail_end..size);
+        // All that is not held, before the end or after the start.
+        let (from, until) = match tail_at {
+            0 => (tail_end, size),
+            _ => (0, tail_at),
+        };
+        let mut at = from;
+        let mut told = Start::More;
+        if let Some(first) = want.first_rows() {
+            let object = (&reader, etag.as_deref(), size, spec);
+            let mut head = Vec::new();
+            (at, told) = start_of_text(
+                object,
+                &file,
+                from..until,
+                (want.delimiter, first),
+                (&mut cap, &claim),
+                &mut head,
+            )
+            .await?;
+            started_with = at - from;
+        }
+        if !matches!(told, Start::Has(..)) {
+            ranges.push(at..until);
+        }
     }
     let ranges = coalesce(ranges, if tail_end == size { tail_at } else { size });
-    let fetched: u64 = ranges.iter().map(|r| r.end - r.start).sum::<u64>() + tail.len() as u64;
-    cap.needs(fetched - tail.len() as u64, spec)?;
+    let rest: u64 = ranges.iter().map(|r| r.end - r.start).sum();
+    let fetched = rest + started_with + tail.len() as u64;
+    cap.needs(rest, spec)?;
     room_for(fetched, spec)?;
-    claim.take_download(fetched - tail.len() as u64, spec)?;
+    claim.take_download(rest, spec)?;
     fetch_ranges(&reader, &file, ranges, etag.as_deref(), size, spec).await?;
     claim.written();
     file.sync_data().ok();
@@ -619,20 +646,16 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
         // is written to its place as it comes, and none is kept: they are 64 KB
         // an object, and a prefix can have thousands.
         let mut parts: Vec<Part> = alloc::sized(objects.len(), FILES)?;
-        // How much of an end is asked for: once the first object is known, no
-        // more than tells whether another is Parquet, where none of it is used.
-        let most = std::cell::Cell::new(TAIL);
         let mut ends = futures::stream::iter(objects.iter().map(|m| {
             // Its name and its key, kept with its end.
             let length = m.location.as_ref().len();
             let there = room.take(root.len() + length).and(room.take(length));
             let store = store.clone();
-            let most = most.get();
             async move {
                 there?;
                 let reader = Reader::Store(store, m.location.clone());
                 let name = format!("{root}{}", m.location.as_ref());
-                let (size, tail, etag) = tail(&reader, &name, Some(m.size), most)
+                let (size, tail, etag) = tail(&reader, &name, Some(m.size))
                     .await
                     .map_err(|e| e.into_error(&name))?
                     .ranged(&name)?;
@@ -662,18 +685,13 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
             if i == 0 {
                 parquet = part.is_parquet();
                 used = match parquet {
-                    // Downloaded whole, below.
-                    false if combined.has_partitions() => 0,
-                    // Text for `columns` needs the header, which the first has.
-                    false if want.footer_only => 1,
+                    // Downloaded whole, below, or as far as its first rows.
+                    false if combined.has_partitions() || want.first_rows().is_some() => 0,
                     _ => objects.len(),
                 };
                 if used == 0 {
                     // The rest are looked at as each is put in.
                     break;
-                }
-                if !parquet && want.footer_only {
-                    most.set(size_of_val(&part.last) as u64);
                 }
                 let ends = objects[..used].iter().map(|m| m.size.min(TAIL)).sum();
                 combined.claim.take_download(ends, spec)?;
@@ -709,14 +727,26 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
             // is downloaded whole and rewritten into place rather than read
             // in place.
             drop(parts);
-            cap.needs(listed_bytes, spec)?;
-            append_whole(&store, root, &objects, &values_of, &mut combined).await?;
+            let mut said = human(listed_bytes);
+            let starts = match want.first_rows() {
+                Some(first) => {
+                    let from = (&store, root, spec);
+                    let how = (want.delimiter, first);
+                    append_starts(from, &objects, &values_of, how, &mut combined, &mut cap).await?
+                }
+                None => None,
+            };
+            if let Some(fetched) = starts {
+                said = format!("{} of {said}", human(fetched));
+            } else {
+                cap.needs(listed_bytes, spec)?;
+                append_whole(&store, root, &objects, &values_of, &mut combined).await?;
+            }
             let size = combined.finish()?;
             source.joined(&mut combined)?;
             let _ = size;
             source.steps.push(format!(
-                "downloaded {} in {} in {:.1}s",
-                human(listed_bytes),
+                "downloaded {said} in {} in {:.1}s",
                 count(objects.len(), "object"),
                 started.elapsed().as_secs_f64()
             ));
@@ -764,11 +794,12 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
                 .take_download(footer_bytes - tails + first, spec)?;
             fetch_jobs(footers, &combined.file, spec).await?;
             let mut wanted = 0;
+            let mut rows = want.rows;
             // The footers read back, one at a time.
             let mut read = Vec::new();
             for (p, &at) in parts.iter().zip(&footer_at) {
                 let (names, chunks) = footer(&[], p.size, at, (&combined.file, p.base), &mut read)
-                    .and_then(|f| crate::parquet::chunk_ranges(f, &|n| want.needs(n)))
+                    .and_then(|f| crate::parquet::chunk_ranges(f, &|n| want.needs(n), &mut rows))
                     .map_err(|e| e.context(format!("{}: ", p.name)))?;
                 if columns.is_empty() {
                     wanted = names.iter().filter(|n| want.needs(n)).count();
@@ -921,7 +952,7 @@ async fn append_whole<'a>(
             let reader = Reader::Store(store.clone(), m.location.clone());
             async move {
                 let name = format!("{root}{}", m.location.as_ref());
-                let (size, tail, etag) = tail(&reader, &name, Some(m.size), TAIL)
+                let (size, tail, etag) = tail(&reader, &name, Some(m.size))
                     .await
                     .map_err(|e| e.into_error(&name))?
                     .ranged(&name)?;
@@ -954,6 +985,137 @@ async fn append_whole<'a>(
         }
     }
     Ok(())
+}
+
+/// Reads the start of the text object `(reader, validator, size, name)`, for
+/// what is wanted first of it: `ask` of it, which begins where what is held of
+/// it in `file` ends, and in steps, each as much again, until that is there. How
+/// far it came, and what `head`, all that is held from its first byte, has.
+async fn start_of_text(
+    (reader, etag, size, name): (&Reader, Option<&str>, u64, &str),
+    file: &File,
+    ask: Range<u64>,
+    (by, first): (Option<u8>, First),
+    (cap, claim): (&mut Cap, &super::ledger::Claim),
+    head: &mut Vec<u8>,
+) -> Result<(u64, Start)> {
+    let mut have = ask.start;
+    head.clear();
+    loop {
+        if have > 0 {
+            let held = head.len();
+            alloc::grow(head, have as usize - held, "the start of an object")?;
+            head.resize(have as usize, 0);
+            read_at(file, &mut head[held..], held as u64)
+                .map_err(|e| Error::new(format!("{name}: {e}")))?;
+            let told = many::start_has(head, by, have == size, first);
+            if told != Start::More {
+                return Ok((have, told));
+            }
+        }
+        // Not there as far as a header is looked for: the whole is read.
+        let to = (2 * have).max(TAIL).min(ask.end);
+        if to == have || have >= many::HEADER_WINDOW {
+            return Ok((have, Start::Whole));
+        }
+        cap.needs(to - have, name)?;
+        claim.take_download(to - have, name)?;
+        let part = std::iter::once(have..to).collect();
+        fetch_ranges(reader, file, part, etag, size, name).await?;
+        have = to;
+    }
+}
+
+/// How many objects' starts are read together by [`append_starts`], into one
+/// file that the next as many are written over.
+const STARTS: usize = 256;
+
+/// Appends the start of each object of text under a prefix, as far as the names
+/// of its columns are told and, of the first ones, the rows wanted are there: no
+/// more is read of one than the 64 KB that ends in, or as much again until it
+/// does. The bytes read; or `None`, with nothing appended, where the first
+/// object is to be read whole, and so all of them.
+async fn append_starts<'a>(
+    (store, root, spec): (&Arc<dyn ObjectStore>, &str, &str),
+    objects: &[ObjectMeta],
+    values_of: &impl Fn(usize) -> &'a [String],
+    (delimiter, mut first): (Option<u8>, First),
+    combined: &mut Combined,
+    cap: &mut Cap,
+) -> Result<Option<u64>> {
+    let (temp, file) = temp_file("starts")?;
+    let most: u64 = (objects.chunks(STARTS))
+        .map(|group| group.iter().map(|m| m.size.min(TAIL)).sum())
+        .max()
+        .unwrap_or(0);
+    temp.claim().take_download(most, spec)?;
+    let (mut fetched, mut head) = (0, Vec::new());
+    for (g, group) in objects.chunks(STARTS).enumerate() {
+        let mut from: Vec<(String, Reader)> = alloc::sized(group.len(), FILES)?;
+        from.extend(group.iter().map(|m| {
+            let reader = Reader::Store(store.clone(), m.location.clone());
+            (format!("{root}{}", m.location.as_ref()), reader)
+        }));
+        let mut jobs: Vec<Job> = alloc::sized(group.len(), FILES)?;
+        jobs.extend(
+            group
+                .iter()
+                .zip(&from)
+                .enumerate()
+                .map(|(k, (m, from))| Job {
+                    reader: &from.1,
+                    range: 0..m.size.min(TAIL),
+                    shift: k as u64 * TAIL,
+                    etag: None,
+                    size: m.size,
+                    spec: &from.0,
+                }),
+        );
+        let starts = group.iter().map(|m| m.size.min(TAIL)).sum();
+        cap.needs(starts, spec)?;
+        fetched += starts;
+        fetch_jobs(jobs, &file, spec).await?;
+        for (k, (m, (name, reader))) in group.iter().zip(&from).enumerate() {
+            let i = g * STARTS + k;
+            let by = combined.delimiter().or(delimiter);
+            let held = m.size.min(TAIL) as usize;
+            head.clear();
+            alloc::grow(&mut head, held, "the start of an object")?;
+            head.resize(held, 0);
+            read_at(&file, &mut head, k as u64 * TAIL)
+                .map_err(|e| Error::new(format!("{name}: {e}")))?;
+            let mut told = many::start_has(&head, by, held as u64 == m.size, first);
+            if told == Start::More {
+                let (temp, file) = temp_file("start")?;
+                let object = (reader, None, m.size, name.as_str());
+                let room = (&mut *cap, &**temp.claim());
+                let at;
+                (at, told) =
+                    start_of_text(object, &file, 0..m.size, (by, first), room, &mut head).await?;
+                fetched += at;
+            }
+            match told {
+                Start::Has(end, rows) => {
+                    combined.append_start(name, &head[..end], values_of(i))?;
+                    if let First::Rows(wanted) = &mut first {
+                        *wanted = wanted.saturating_sub(rows);
+                    }
+                }
+                _ if i == 0 => return Ok(None),
+                // Refused by what it is, as a comparison refuses it.
+                Start::Other if !combined.has_partitions() => {
+                    combined.append_start(name, &head, values_of(i))?;
+                }
+                _ => {
+                    cap.needs(m.size, spec)?;
+                    fetched += m.size;
+                    let one = std::slice::from_ref(m);
+                    append_whole(store, root, one, &|_| values_of(i), combined).await?;
+                }
+            }
+        }
+    }
+    Ok(Some(fetched))
 }
 
 /// Writes the local file `from` to `dest`: in one request when it is small,
@@ -1600,8 +1762,8 @@ fn brief(e: &str) -> String {
     out
 }
 
-/// The object's size and its last `most` bytes (all of it, if smaller),
-/// [`TAIL`] or fewer; or its first from a plain HTTP server that gives no end
+/// The object's size and its last [`TAIL`] bytes (all of it, if smaller), or
+/// its first from a plain HTTP server that gives no end
 /// by `bytes=-n` ([`start_of`]). A plain HTTP server that answers 5xx (not 501)
 /// or 429, or drops the connection, is asked again, three times, a little later
 /// each time, as a range is, and so is any server whose answer does not hold
@@ -1614,7 +1776,6 @@ async fn tail(
     reader: &Reader,
     spec: &str,
     known: Option<u64>,
-    most: u64,
 ) -> std::result::Result<Got, FetchError> {
     // Its connection's buffer grows as a part's does ([`room_for_requests`]).
     let (_, _room) = room_for_requests(1, TAIL)
@@ -1624,7 +1785,7 @@ async fn tail(
     let tries = async {
         let mut attempt = 0u32;
         loop {
-            let result = tail_once(reader, spec, known, most, &heard).await;
+            let result = tail_once(reader, spec, known, &heard).await;
             let retryable = match &result {
                 Err(FetchError::Transient(_) | FetchError::Stalled { .. }) => true,
                 // 501 says the server does not do what was asked.
@@ -1648,7 +1809,6 @@ async fn tail_once(
     reader: &Reader,
     spec: &str,
     known: Option<u64>,
-    most: u64,
     heard: &Heard,
 ) -> std::result::Result<Got, FetchError> {
     // Refused before at this store or host: not asked again.
@@ -1666,7 +1826,7 @@ async fn tail_once(
                 .get_opts(
                     path,
                     GetOptions {
-                        range: Some(GetRange::Suffix(most)),
+                        range: Some(GetRange::Suffix(TAIL)),
                         ..Default::default()
                     },
                 )
@@ -1679,7 +1839,7 @@ async fn tail_once(
                     if meta.size == 0 {
                         return Ok(Got::Tail(0, Vec::new(), meta.e_tag));
                     }
-                    let from = meta.size.saturating_sub(most);
+                    let from = meta.size.saturating_sub(TAIL);
                     store
                         .get_opts(
                             path,

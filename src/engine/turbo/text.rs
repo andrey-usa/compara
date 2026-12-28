@@ -62,7 +62,7 @@ fn json_space(c: u8) -> bool {
 /// Decided by the first object, which is walked once: its own bytes, a row's
 /// worth. A later object that leaves its line in a file read line by line is
 /// refused by the key walk ([`json_later_keys`]).
-pub(super) fn json_framed(data: &[u8]) -> bool {
+pub(crate) fn json_framed(data: &[u8]) -> bool {
     let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
     let Some(first) = data.iter().position(|&b| !json_space(b)) else {
         return false;

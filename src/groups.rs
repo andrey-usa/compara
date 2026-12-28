@@ -189,7 +189,7 @@ pub(crate) fn pair_off(
     from: usize,
     mut left: impl FnMut(bool, usize) -> Result<()>,
 ) -> Result<bool> {
-    let held = (size_of::<u64>() * (a.len() + b.len() - 2 * from)) as u64;
+    let held = (HASHED * (a.len() + b.len() - 2 * from)) as u64;
     rows.holds(held)?;
     let ha = hashed(rows, true, a, from)?;
     let hb = hashed(rows, false, b, from)?;
@@ -303,6 +303,16 @@ struct Matching {
     tolerance: f64,
     /// The comparisons left ([`EACH`]).
     left: u64,
+}
+
+/// The bytes a row takes in the list of hashes a group is compared by
+/// ([`hashed`]).
+pub(crate) const HASHED: usize = size_of::<u64>();
+
+/// The most that rows which are not told apart by their hashes take to be
+/// paired, `n` of them in both files together.
+pub(crate) fn matching_bytes(n: usize) -> u64 {
+    Matching::bytes(0, n)
 }
 
 impl Matching {

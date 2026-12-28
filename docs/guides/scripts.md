@@ -25,6 +25,7 @@ Something changed. See diff/.
 | `1` | They differ |
 | `2` | An error, such as a missing file. The message says what to do |
 | `3` | Duplicate keys, only with `--fail-on-dups` |
+| `4` | A column that only one file has, only with `--fail-on-columns` |
 
 An error is neither yes nor no. Where that matters, look at the code itself, as the next example does.
 

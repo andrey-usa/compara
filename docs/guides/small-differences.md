@@ -62,3 +62,14 @@ A 800 rows | B 799 rows | matched 787 (changed 104, 2 of them repeated keys) | a
 ```
 
 Name the column after `-i`, and the note is gone.
+
+In a script nobody reads the note. `--fail-on-columns` gives such a column an exit code of its own, `4`:
+
+```console
+$ compara compare examples/orders_2026-08.csv examples/orders_2026-09.csv -k order_id,line_no -i updated_at --fail-on-columns
+A 800 rows | B 799 rows | matched 787 (changed 104, 2 of them repeated keys) | added 10 | removed 12 | duplicate keys A 1, B 1 | engine turbo, 0.004s
+note: column only in B, not compared: carrier
+exit 4 (--fail-on-columns): the files don't have the same columns
+$ echo $?
+4
+```

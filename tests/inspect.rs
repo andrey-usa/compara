@@ -668,7 +668,60 @@ fn a_column_only_one_file_has_is_named_in_a_note() {
     assert_eq!(stderr, "");
 }
 
-/// `--fail-on-dups` names itself when it sets the exit code.
+/// `--fail-on-columns` makes of that note an exit code, and names itself:
+/// whichever file has the column, whether rows differ or not, by every engine.
+/// It says nothing of a column the options leave out.
+#[test]
+fn a_column_only_one_file_has_can_fail_the_run() {
+    let f = Fixture::new(1);
+    let write = |name: &str, text: &str| {
+        let path = f.path(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let wide = write("wide.csv", "id,v,w\n1,a,p\n2,b,q\n");
+    let narrow = write("narrow.csv", "id,v\n1,a\n2,b\n");
+    let differs = write("differs.csv", "id,v\n1,a\n3,b\n");
+    let twice = write("twice.csv", "id,v\n1,a\n1,a\n2,b\n");
+    let said = "exit 4 (--fail-on-columns): the files don't have the same columns\n";
+    for engine in ["auto", "turbo", "sortmerge", "native"] {
+        let run = |a: &str, b: &str, more: &[&str]| {
+            let args = ["compare", a, b, "-k", "id", "--engine", engine];
+            let (code, stdout, stderr) = cli(&[&args[..], more].concat());
+            assert!(stdout.contains(" rows | "), "{stdout}{stderr}");
+            // Not the one on naming an engine.
+            let lines = stderr.split_inclusive('\n');
+            let lines = lines.filter(|line| !line.starts_with("note: every engine"));
+            (code, lines.collect::<String>())
+        };
+        let flag = "--fail-on-columns";
+        for (a, b, side) in [
+            (&wide, &narrow, "A"),
+            (&narrow, &wide, "B"),
+            (&wide, &differs, "A"),
+        ] {
+            let note = format!("note: column only in {side}, not compared: w\n");
+            for more in [&[flag][..], &[flag, "--exit-zero"], &[flag, "-i", "v"]] {
+                assert_eq!(run(a, b, more), (4, format!("{note}{said}")), "{engine}");
+            }
+            assert_eq!(run(a, b, &["--exit-zero"]), (0, note), "{engine}");
+        }
+        for (b, more, code) in [
+            (&narrow, &["-i", "w"][..], 0),
+            (&differs, &["-i", "w"], 1),
+            (&narrow, &["-c", "v"], 0),
+            (&wide, &[], 0),
+        ] {
+            let more = [&[flag], more].concat();
+            assert_eq!(run(&wide, b, &more), (code, String::new()), "{engine}");
+        }
+        // A repeated key that has to fail the run too comes first.
+        let (code, stderr) = run(&wide, &twice, &[flag, "--fail-on-dups"]);
+        assert_eq!(code, 3, "{engine}: {stderr}");
+        assert!(!stderr.contains("exit 4"), "{engine}: {stderr}");
+    }
+}
+
 /// Two files that write their keys in ways of their own read as all rows
 /// new: the note says that a key goes by its text. Not where a key matches, or
 /// a file has no rows.
@@ -703,6 +756,7 @@ fn a_pair_with_no_key_in_common_is_told_that_keys_match_by_their_text() {
     }
 }
 
+/// `--fail-on-dups` names itself when it sets the exit code.
 #[test]
 fn exit_3_says_it_came_from_fail_on_dups() {
     let f = Fixture::new(10);

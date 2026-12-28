@@ -2955,6 +2955,65 @@ fn a_header_of_a_hundred_thousand_columns_is_refused_not_aborted() {
     );
 }
 
+/// Two JSON files of 100,000 columns, one object a line and one array on one
+/// line, are compared or refused under a heap limit. Their names are most of
+/// what they take, and the estimate counted none: 25 MB where a run takes 44
+/// and more. At twice that its threads started as they do far from a limit,
+/// with no look at the room, and at 56 to 69 MB one run in six ended in
+/// "failed to allocate an alternative stack" (exit 134).
+#[test]
+fn a_hundred_thousand_columns_of_json_are_compared_or_refused() {
+    let dir = std::env::temp_dir().join(format!("compara-oom-wjson-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let object = |row: usize, last: &str| {
+        let members: Vec<String> = (0..100_000)
+            .map(|c| format!("\"c{c}\":\"{}\"", if c == 99_999 { last } else { "" }))
+            .collect();
+        format!(
+            "{{\"account_id\":\"{row}\",\"txn_id\":\"{row}\",{}}}",
+            members.join(",")
+        )
+    };
+    let side = |last: &str| -> Vec<String> { (0..16).map(|row| object(row, last)).collect() };
+    let (a, b) = (side("x"), side("y"));
+    let (lines, array) = (
+        |s: &[String]| s.join("\n"),
+        |s: &[String]| format!("[{}]", s.join(",")),
+    );
+    let mut failed = Vec::new();
+    for (name, texts) in [
+        ("w.ndjson", [lines(&a), lines(&b)]),
+        ("w.json", [array(&a), array(&b)]),
+    ] {
+        let paths = ["a", "b"].map(|side| dir.join(format!("{side}_{name}")));
+        for (path, text) in paths.iter().zip(&texts) {
+            fs::write(path, text).expect("write");
+        }
+        let args = format!(
+            "--threads 4 --max-rows 5 -o {}",
+            dir.join("r.html").display()
+        );
+        for cap_mb in (48..76).step_by(2) {
+            for _ in 0..3 {
+                let run = run_script(cap_mb * 1024, &paths[0], &paths[1], &args);
+                match run.code {
+                    Some(0 | 1) => {}
+                    // Out of memory, saying what needed the room.
+                    Some(2) if run.stderr.contains("needs") => {}
+                    code => failed.push(format!("{name}, {cap_mb} MB: {code:?}: {}", run.stderr)),
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        failed.is_empty(),
+        "{} runs neither answered nor refused:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
 /// The `--json` summary of a 100,000-column table is written under a heap
 /// limit that used to abort it. `summary()` built a `serde_json::Value` of
 /// every column's four-key map before anything was printed: at `ulimit -d`

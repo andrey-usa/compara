@@ -2,7 +2,7 @@
 //! shared by the engines that hold them ([`ReportRoom`]).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 
 use crate::error::{Error, Result};
 use crate::options::Options;
@@ -54,6 +54,8 @@ pub(crate) struct ReportRoom {
     every: [bool; 3],
     /// Bytes counted at their own size: an export's changed keys.
     fixed: AtomicU64,
+    /// Whether the rows of a repeated key are among them.
+    groups: AtomicBool,
     /// Per list, its counted bytes, rows, and the most bytes one row took.
     bytes: [AtomicU64; 3],
     rows: [AtomicU64; 3],
@@ -248,11 +250,27 @@ pub(crate) fn budget_hint(least: u64, smaller: Option<(u64, String)>, flag: bool
     let again = smaller.is_some();
     let mut hint = budgets_hint(least, smaller, flag);
     if again {
-        hint.push_str(
-            "; with more or longer rows that differ it may be refused again, once they are read",
-        );
+        hint.push_str(unread(true));
     }
     hint
+}
+
+/// What a refusal before the files are read says of the budget it names: what
+/// may take more is known only then. `lists`: a report or an export holds rows.
+pub(crate) fn unread(lists: bool) -> &'static str {
+    if lists {
+        "; with more or longer rows that differ, or where many keys repeat, it may be refused \
+         again, once they are read"
+    } else {
+        "; where many keys repeat it may be refused again, once they are read"
+    }
+}
+
+/// [`budget_hint`] of a refusal before the files are read, `smaller` told where
+/// a report or an export holds rows.
+pub(crate) fn unread_hint(least: u64, smaller: Option<(u64, String)>, flag: bool) -> String {
+    let more = if smaller.is_none() { unread(false) } else { "" };
+    budget_hint(least, smaller, flag) + more
 }
 
 /// [`budget_hint`] of a run that `least` holds however many rows differ.
@@ -305,6 +323,7 @@ impl ReportRoom {
             shown: opt.row_lists.then_some(opt.max_rows as u64),
             every,
             fixed: AtomicU64::new(0),
+            groups: AtomicBool::new(false),
             bytes: Default::default(),
             rows: Default::default(),
             most: Default::default(),
@@ -454,6 +473,7 @@ impl ReportRoom {
             shown: opt.row_lists.then_some(opt.max_rows as u64),
             every: [false; 3],
             fixed: AtomicU64::new(0),
+            groups: AtomicBool::new(false),
             bytes: Default::default(),
             rows: Default::default(),
             most: Default::default(),
@@ -578,6 +598,13 @@ impl ReportRoom {
         self.fixed.fetch_add(bytes, AtomicOrdering::Relaxed);
     }
 
+    /// [`ReportRoom::hold`] for the rows of a repeated key while they are
+    /// compared.
+    pub(crate) fn hold_group(&self, bytes: u64) {
+        self.groups.store(true, AtomicOrdering::Relaxed);
+        self.hold(bytes);
+    }
+
     /// The bytes and the rows counted for the lists so far.
     pub(crate) fn counted(&self) -> [u64; 2] {
         [&self.bytes, &self.rows].map(|all| {
@@ -648,19 +675,32 @@ impl ReportRoom {
             }
             hint.push_str(&format!(", or `--max-rows {lo}` or fewer"));
         }
-        let what = match (self.shown.is_some(), self.every.contains(&true)) {
-            (true, true) => "the report's and the export's rows",
-            (false, _) => "the export's rows",
-            (true, false) => "the report's rows",
+        let groups = self.groups.load(AtomicOrdering::Relaxed);
+        let what = match (self.shown.is_some(), self.every.contains(&true), groups) {
+            (true, true, false) => "the report's and the export's rows",
+            (true, true, true) => "the report's, the export's and the repeated keys' rows",
+            (false, true, false) => "the export's rows",
+            (false, true, true) => "the export's and the repeated keys' rows",
+            (true, false, false) => "the report's rows",
+            (true, false, true) => "the report's and the repeated keys' rows",
+            (false, false, _) => "the repeated keys' rows",
         };
-        Err(Error::input(format!(
-            "{what} need {} here beside the {} the run needs without them, more than the {} \
-             budget",
-            human(need.saturating_sub(self.without(self.budget))),
-            human(self.without(self.budget)),
-            human(self.budget),
-        ))
-        .with_hint(hint))
+        let without = self.without(self.budget);
+        let budget = human(self.budget);
+        let said = match need.saturating_sub(without) {
+            // What was held before there were any is over the budget alone.
+            0 => format!(
+                "comparing these files needs {} here before {what}, more than the {budget} budget",
+                human(without)
+            ),
+            more => format!(
+                "{what} need {} here beside the {} the run needs without them, more than the \
+                 {budget} budget",
+                human(more),
+                human(without)
+            ),
+        };
+        Err(Error::input(said).with_hint(hint))
     }
 }
 

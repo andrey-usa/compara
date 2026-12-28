@@ -27,10 +27,11 @@ note: column only in B, not compared: carrier
 | `1` | They differ |
 | `2` | An error |
 | `3` | A file has duplicate keys, only with `--fail-on-dups` |
+| `4` | A file has a column that the other doesn't, only with `--fail-on-columns` |
 
-With `--exit-zero`, `1` becomes `0`.
+With `--exit-zero`, `1` becomes `0`. `3` and `4` stay, and where both apply it's `3`.
 
-A column that only one file has doesn't change the exit code. A note names it.
+A column that only one file has doesn't change the exit code without `--fail-on-columns`. A note names it.
 
 ## What goes where
 

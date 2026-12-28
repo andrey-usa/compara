@@ -11,7 +11,7 @@ On a machine that others use too, `--memory` says how much compara may take. If 
 <!-- run -->
 ```console
 $ compara compare examples/orders_2026-08.csv examples/orders_2026-09.csv -k order_id,line_no --memory 2M
-error: comparing these files with the turbo engine needs about 6 MB here (both files' key indexes, and the program and its threads), more than the 2.0 MB budget: give `--memory 6M` or more
+error: comparing these files with the turbo engine needs about 6 MB here (both files' key indexes, and the program and its threads), more than the 2.0 MB budget: give `--memory 6M` or more; where many keys repeat it may be refused again, once they are read
 ```
 
 For CSV files you can also add `--engine sortmerge`. It sorts on disk from the start, and works with much less.

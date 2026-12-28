@@ -3278,13 +3278,7 @@ pub(crate) fn compare_staged(
         parquet::encodings_read(&b_fm, &b_slots, &b_name)?;
         let room = ReportRoom::new(&need, threads, plan, opt);
         let (least, smaller) = room.named(&need, (a_rows, b_rows), opt);
-        let hint = match smaller {
-            Some(_) => room::budget_hint(least, smaller, opt.memory.is_some()),
-            None => format!(
-                "{}; where many keys repeat it may be refused again, once they are read",
-                budget_hint(need.at(1), opt)
-            ),
-        };
+        let hint = room::unread_hint(least, smaller, opt.memory.is_some());
         return Err(over_budget(&need, budget, "").with_hint(hint));
     }
     // As many columns at once as the budget holds (what the machine has free

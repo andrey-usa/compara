@@ -176,6 +176,14 @@ impl Error {
         }
     }
 
+    /// The same error with `more` after its hint.
+    pub(crate) fn hint_after(self, more: &str) -> Self {
+        Error {
+            hint: format!("{}{more}", self.hint),
+            ..self
+        }
+    }
+
     /// The same error with its message replaced by what `f` returns for it,
     /// when it returns one; its kind and hint kept. Used to name the part a
     /// combined file's line falls in, on the way out.

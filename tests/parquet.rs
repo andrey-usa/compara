@@ -551,6 +551,40 @@ fn a_real_error_is_not_dressed_up_as_an_unsupported_codec() {
     );
 }
 
+/// A page that will not decode is said with the file it is in: which of the
+/// two to replace. `turbo`'s refusals named neither.
+#[test]
+fn a_page_that_will_not_decode_names_its_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "compara-pq-corrupt-{}-{}",
+        std::process::id(),
+        fixture_id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ids: &[&str] = &["1", "2", "3"];
+    let columns = [(Stored::Plain, ids), (Stored::Plain, &["a", "x", "c"][..])];
+    let (whole, bad) = (dir.join("whole.parquet"), dir.join("bad.parquet"));
+    let text = dir.join("text.csv");
+    std::fs::write(&text, "id,v\n1,a\n2,y\n3,c\n").unwrap();
+    raw_parquet(&whole, columns, 0);
+    // Pages that are none of what the footer says they are compressed with.
+    for (codec, name) in [(1, "Snappy"), (2, "gzip"), (6, "zstd")] {
+        raw_parquet(&bad, columns, codec);
+        for (a, b) in [(&whole, &bad), (&bad, &whole), (&text, &bad), (&bad, &text)] {
+            for engine in [Engine::Auto, Engine::Turbo] {
+                let mut opt = Options::with_key(["id"]);
+                opt.engine = engine.to_string();
+                let said = compare(a, b, &mut opt)
+                    .expect_err(&format!("{name} pages that are not"))
+                    .to_string();
+                let names = |path: &Path| said.contains(&path.display().to_string());
+                assert!(names(&bad) && !names(&whole), "{name}, {engine}: {said}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The counts do not depend on the pass that only produces a sample.
 ///
 /// A key matches from either side or from neither, so the number of B's keys

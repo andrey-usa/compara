@@ -23,7 +23,8 @@ All notable changes to this project are documented here. The format follows
   off, thousands of them, are an error, exit code 2, that names the key.
 - For the library: `Counts` has the public field `changed_dup_keys`, so code that
   writes it out field by field needs it. `Profile::apply_to` takes the profile itself,
-  and `Want::for_options` returns a `Result`.
+  and `Want::for_options` returns a `Result`. `memory::Input::Text` has the field
+  `fewest`, the fewest rows the file may have.
 - **A quote that is never closed in a CSV stops the run**, exit code 2, with its line.
   Every row after it was read as part of one value and was not compared: a file of
   two rows with `1,"a` in the first counted as one row, and as unchanged beside
@@ -37,6 +38,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `--fail-on-columns` makes the exit code 4 when a column is in one file only, unless
+  `-i` names it or `-c` names the columns to compare. A note was all that said so.
 - `compara-gen-data --repeat-keys` writes a pair in which one key in ten has two
   rows in each file.
 - `compara-gen-data --columns N` writes a pair of 20 or more columns.
@@ -59,6 +62,12 @@ All notable changes to this project are documented here. The format follows
   twice.
 - Many small objects of text under a prefix that is partitioned by its paths, or
   compressed, are downloaded sixteen at a time, not four.
+- `compara columns` reads no more of a CSV object than the 64 KB its header ends in, or
+  as much again until it does. It downloaded the whole object.
+- `compara head` downloads no more of an object than the rows it shows are in: the
+  start of a CSV or of newline-delimited JSON, or the first row groups of a Parquet
+  file. Of the later objects under a prefix it reads the start of text and the footer
+  of Parquet. It downloaded them all.
 - `turbo`, which also compares a Parquet file with a CSV one, writes a Parquet file's
   columns into its rows a block of rows at a time.
 - `turbo` takes less time on Parquet columns of numbers, decimals, dates and times, and
@@ -107,6 +116,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `compara columns` on a prefix of text printed the names in the first object alone. A
+  name that only a later JSON object has was missing, and CSV objects with unlike
+  headers were not refused, as they are by `compare` and in a local folder.
 - Two Parquet files whose keys are long could take `auto` past `--memory`, with a report
   where more rows differ than it shows: each column holds the keys of the rows it
   chooses among, on every thread at once, and those were not counted.
@@ -118,6 +130,15 @@ All notable changes to this project are documented here. The format follows
   `--memory` that `auto` names was refused in its turn where most rows differ, since
   each such byte is written as three. `--export-dir` could also pass the budget there: a
   block of rows was counted without the quotes it is written with.
+- With many threads a larger `--memory` could be refused where a smaller one answered,
+  for Parquet files whose text is stored as what each value adds to the one before.
+- Under a heap limit, a container's or `ulimit -d`, two JSON files with very many
+  columns could end in an abort, `failed to allocate an alternative stack`. How freely a
+  run starts its threads goes by an estimate of the memory it needs, and that counted
+  neither columns nor the rows of a JSON array written on one line. It counts both now,
+  and more of what `--engine turbo` holds of Parquet files and `--engine native` of CSV.
+- `--engine turbo`, and `auto` on a Parquet file beside a text one, name the file when a
+  Parquet page in it will not decode. They said what was wrong and not in which file.
 - `auto` and `turbo` counted one row too many in a CSV whose last line is a carriage
   return and nothing else.
 - The delimiter compara finds by itself is no longer one that stands inside a quoted

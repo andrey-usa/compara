@@ -1199,14 +1199,28 @@ pub enum Arenas {
 impl Arenas {
     /// One line saying which was chosen and why, for `COMPARA_PHASES`.
     pub fn describe(&self) -> String {
-        let mb = |b: u64| (b + (1 << 20) - 1) >> 20;
         // The limit that chose: the heap's, or a budget stated under it.
-        let bound = |limit: u64, heap: Option<u64>| {
+        let bound = |limit: u64, heap: Option<u64>, unit: u64| {
             if heap == Some(limit) {
-                format!("heap limit {} MB", limit >> 20)
+                ("heap limit", limit / unit)
             } else {
-                format!("stated budget {} MB", mb(limit))
+                ("stated budget", limit.div_ceil(unit))
             }
+        };
+        // The limit and the need in megabytes, or in the largest unit in which
+        // the limit is on the side of the line that it is on.
+        let figures = |limit: u64, heap: Option<u64>, need: u64| {
+            let shown = |unit: u64| (bound(limit, heap, unit), need.div_ceil(unit));
+            let far = |limit: u64, need: u64| need.saturating_mul(ROOM_FOR_ARENAS) <= limit;
+            let (unit, name) = [(1 << 20, "MB"), (1 << 10, "KB")]
+                .into_iter()
+                .find(|&(unit, _)| {
+                    let ((_, l), n) = shown(unit);
+                    far(l, n) == far(limit, need)
+                })
+                .unwrap_or((1, "bytes"));
+            let ((what, limit), need) = shown(unit);
+            (format!("{what} {limit} {name}"), format!("{need} {name}"))
         };
         match *self {
             Arenas::Unlimited => {
@@ -1218,31 +1232,34 @@ impl Arenas {
                 } else {
                     ""
                 };
+                let (limit, need) = figures(limit, heap, need);
                 format!(
-                    "malloc arenas: one a thread ({}, at least {ROOM_FOR_ARENAS}x the {} MB this \
-                     run is estimated to need){starts}",
-                    bound(limit, heap),
-                    mb(need)
+                    "malloc arenas: one a thread ({limit}, at least {ROOM_FOR_ARENAS}x the {need} \
+                     this run is estimated to need){starts}"
                 )
             }
             Arenas::One {
                 limit,
                 heap,
                 need: Ok(need),
-            } => format!(
-                "malloc arenas: one shared by every thread ({}, under {ROOM_FOR_ARENAS}x the {} MB \
-                 this run is estimated to need)",
-                bound(limit, heap),
-                mb(need)
-            ),
+            } => {
+                let (limit, need) = figures(limit, heap, need);
+                format!(
+                    "malloc arenas: one shared by every thread ({limit}, under {ROOM_FOR_ARENAS}x \
+                     the {need} this run is estimated to need)"
+                )
+            }
             Arenas::One {
                 limit,
                 heap,
                 need: Err(why),
-            } => format!(
-                "malloc arenas: one shared by every thread ({}; no estimate: {why})",
-                bound(limit, heap)
-            ),
+            } => {
+                let (what, limit) = bound(limit, heap, 1 << 20);
+                format!(
+                    "malloc arenas: one shared by every thread ({what} {limit} MB; no estimate: \
+                     {why})"
+                )
+            }
         }
     }
 
@@ -1414,6 +1431,14 @@ pub fn thread_need_planned(stated: u64, plan: u64) -> u64 {
 /// ([`need_of`]), on the threads `opt` gives (`--threads`, not the machine's
 /// cores), with the outputs it asks for: what [`thread_need_planned`] weighs.
 pub fn planned(inputs: [Input; 2], engine: Engine, opt: &crate::options::Options) -> u64 {
+    // `turbo` under `auto` is planned as the command line plans it, which does
+    // not know yet which of its readers will answer.
+    let asked = opt.engine_name().unwrap_or(engine);
+    let engine = if asked == Engine::Auto && engine == Engine::Turbo {
+        asked
+    } else {
+        engine
+    };
     let outputs = Outputs {
         report_rows: opt.row_lists.then_some(opt.max_rows as u64),
         export: opt.export_dir.is_some(),
@@ -1423,14 +1448,16 @@ pub fn planned(inputs: [Input; 2], engine: Engine, opt: &crate::options::Options
 
 /// [`Input::Text`] of a text file's `data`, as [`estimated_need`] has it from
 /// the file: its rows as its first and last [`SAMPLE`] bytes predict them,
-/// the columns of its first line, its bytes.
+/// the columns of its first row, its bytes.
 pub fn text_input(data: &[u8]) -> Input {
     let head = &data[..data.len().min(SAMPLE)];
     let from = data.len().saturating_sub(SAMPLE).max(SAMPLE);
     let tail = data.get(from..).unwrap_or_default();
+    let (rows, fewest) = text_rows(data.len() as u64, head, tail);
     Input::Text {
-        rows: text_rows(data.len() as u64, head, tail),
-        columns: text_columns(head),
+        rows,
+        fewest,
+        columns: FirstRow::of(&data[..data.len().min(FIRST_ROW)]).columns(),
         bytes: data.len() as u64,
     }
 }
@@ -1455,9 +1482,15 @@ fn threads_running() -> Option<usize> {
 pub enum Input {
     /// CSV, TSV, newline-delimited JSON, mapped where they are: their rows as
     /// the lines of their first and last [`SAMPLE`] bytes predict them, the
-    /// columns of their first line, and their bytes (a compressed file's as
-    /// it expands).
-    Text { rows: u64, columns: u64, bytes: u64 },
+    /// columns of their first row, and their bytes (a compressed file's as
+    /// it expands). The rows are the most that may be, and `fewest` the least:
+    /// what a row holds goes by those.
+    Text {
+        rows: u64,
+        fewest: u64,
+        columns: u64,
+        bytes: u64,
+    },
     /// Parquet, decoded into the heap: its rows and columns, and what its
     /// pages expand to, from its footer.
     Parquet { rows: u64, columns: u64, bytes: u64 },
@@ -1467,6 +1500,12 @@ impl Input {
     fn rows(self) -> u64 {
         match self {
             Input::Text { rows, .. } | Input::Parquet { rows, .. } => rows,
+        }
+    }
+
+    fn fewest(self) -> u64 {
+        match self {
+            Input::Text { fewest: rows, .. } | Input::Parquet { rows, .. } => rows,
         }
     }
 
@@ -1497,107 +1536,104 @@ pub struct Outputs {
 pub const SAMPLE: usize = 64 << 10;
 
 /// The need constants: the most each measure was seen to take, half as much
-/// again, rounded up (`need = FIXED + THREAD x threads + per side, ROW x rows
-/// (+ CELL x cells + BYTES_16 x bytes / 16 for Parquet) + REPORT_CELL x shown
-/// cells + REPORT_BYTES_16 x shown bytes / 16 + EXPORT_CELL x cells +
-/// EXPORT_BYTES_16 x bytes / 16`; for text `native` holds, the report's terms
-/// are replaced by the larger of them and `NATIVE_ROW x rows + NATIVE_BYTES_16
-/// x bytes / 16 + NATIVE_COPY_ROW x shown rows + NATIVE_COPY_BYTES_16 x shown
-/// bytes / 16`, and there are no export terms). A `_BYTES_16` constant is a
-/// count of sixteenths of a byte, so a measure under a byte a byte is not
-/// rounded up to a whole one.
+/// again, rounded up. `need = FIXED + THREAD x threads`, and per side
 ///
-/// Fitted as the least envelope of the peak `VmData` of runs with no limit
-/// (an arena per thread), each pair at 1, 4, 16 and 64 threads with no
-/// output, a report, an export and both: gen-data's CSV, newline-delimited
-/// JSON and Parquet (plain and zstd) at 100, 50,000, 200,000 and 1M rows a
-/// side; 3-column pairs of 24-byte rows at 200,000 and 1M rows as CSV and
-/// Parquet (plain and gzip); 200,000-row pairs with half of B's rows gone,
-/// every row changed, and no key in common; gen-data's rows with a note 256
-/// bytes longer (200,000 and 50,000 rows), 1 KB longer (50,000) and 4 KB
-/// longer (20,000), changed and with no key in common, as CSV and Parquet;
-/// and 1M-row pairs of the key alone (two string columns as CSV and Parquet,
-/// one string and one integer column as Parquet). What a report and an
-/// export hold goes with the bytes of the rows they write, not their cells:
-/// with rows and cells alone, the 4 KB rows' Parquet export took seven times
-/// the estimate. The 4 KB rows were first held out of the fit: the fit of the
-/// rest, half as much again, covered each of their runs at 1.2 times its
-/// peak or more. The `native` terms were fitted on that engine's own runs of
-/// the CSV pairs over what the text terms leave; with the 4 KB rows, the
-/// narrow and key pairs, or the 1M and 100,000- against 10,000-row pairs held
-/// out in turn, the fit of the rest covered them at 1.26 times or more.
+/// - text: `TEXT_ROW x rows + TEXT_COLUMN x columns`;
+/// - Parquet, by `auto`: `PARQUET_ROW x rows + PARQUET_COLUMN x columns +
+///   PARQUET_CELL x cells + PARQUET_BYTES_16 x bytes / 16`;
+/// - Parquet that `turbo` decodes: `TURBO_CELL x cells + TURBO_BYTES_16 x bytes
+///   / 16`;
+///
+/// and `REPORT_CELL x shown cells + REPORT_BYTES_16 x shown bytes / 16 +
+/// EXPORT_CELL x cells + EXPORT_BYTES_16 x bytes / 16`. For text `native` holds,
+/// the report's terms are replaced by the larger of them and `NATIVE_ROW x rows +
+/// NATIVE_BYTES_16 x bytes / 16 + NATIVE_COPY_ROW x shown rows +
+/// NATIVE_COPY_BYTES_16 x shown bytes / 16`, and there are no export terms. A
+/// `_BYTES_16` constant is a count of sixteenths of a byte, so a measure under a
+/// byte a byte is not rounded up to a whole one.
+///
+/// Fitted by scripts/need_fit.py, which makes the pairs, measures them and
+/// prints these constants and the table their test holds them to: the least
+/// envelope of the peak `VmData` of 2,560 runs with no limit (an arena a
+/// thread), each pair at 1, 4, 16 and 64 threads with no output, a report, an
+/// export and both. What a report and an export hold goes with the bytes of the
+/// rows they write more than with their cells.
+///
+/// A pair unlike all of those may take more than two thirds of its estimate:
+/// of 1,088 runs of 141 pairs that were not in the fit, 59 did, and 2 a little
+/// more than all of it (text whose every value stands in a dictionary, one key
+/// in every row). So more is asked of a limit before a run goes by it
+/// ([`ROOM_FOR_ARENAS`]).
 pub mod need {
     /// Whatever the inputs: the program's own data and reserves.
     pub const FIXED: u64 = 8 << 20;
     /// Each thread the run may start: its stack as the runtime maps it (an
     /// engine's thread takes less under a heap limit) and its arena's heap.
-    /// Measured 2.64 MB.
+    /// Measured 2.64 MB, and held at this: the budgets a refusal names count it.
     pub const THREAD: u64 = 4 << 20;
     /// Each thread the run may start, with one arena shared by every thread
     /// ([`super::Arenas::One`]): its stack, which is an engine's smaller one
     /// there, and no heap of its own.
     pub const THREAD_SHARED: u64 = 512 << 10;
-    /// Each row of a text input: its entries in the index. Measured 24.7 B.
+    /// Each row of a text input: its entries in the index.
     pub const TEXT_ROW: u64 = 38;
+    /// Each column of a text input: its name, in the lists and lookups made of
+    /// it, and every thread's place for it.
+    pub const TEXT_COLUMN: u64 = 1089;
     /// Each row of a Parquet input: its key, its hash and its place.
-    /// Measured 13.9 B.
-    pub const PARQUET_ROW: u64 = 21;
-    /// Each cell of a Parquet input: its decoded value or handle. Measured
-    /// 11.9 B.
-    pub const PARQUET_CELL: u64 = 18;
+    pub const PARQUET_ROW: u64 = 29;
+    /// Each column of a Parquet input: its name, and what the footer says of
+    /// it.
+    pub const PARQUET_COLUMN: u64 = 410;
+    /// Each cell of a Parquet input: its decoded value or handle.
+    pub const PARQUET_CELL: u64 = 5;
     /// Each byte a Parquet input's pages expand to: the values decoded out
-    /// of them, in sixteenths. Measured 1.43 B (22.8 sixteenths).
-    pub const PARQUET_BYTES_16: u64 = 35;
-    /// Each cell a report may show, text: its place in the rows kept packed
-    /// and in the payload. Measured 1.5 B.
-    pub const TEXT_REPORT_CELL: u64 = 3;
+    /// of them, in sixteenths.
+    pub const PARQUET_BYTES_16: u64 = 40;
+    /// Each cell of a Parquet input that `turbo` decodes: the value's text, and
+    /// where it ends. `auto` compares two such files a page at a time and
+    /// holds a tenth of it for numbers and dates.
+    pub const TURBO_CELL: u64 = 25;
+    /// Each byte the pages of one expand to, in sixteenths.
+    pub const TURBO_BYTES_16: u64 = 80;
+    /// Each cell a report may show, text: with the bytes counted, nothing.
+    pub const TEXT_REPORT_CELL: u64 = 0;
     /// Each byte of the rows a report may show, text (their share of the
     /// inputs' bytes): the rows kept packed and the payload written from
-    /// them, in sixteenths. Measured 2.84 B (45.4 sixteenths).
-    pub const TEXT_REPORT_BYTES_16: u64 = 69;
-    /// The same a cell, Parquet. Measured 0 B: what its report holds went
-    /// with the bytes.
-    pub const PARQUET_REPORT_CELL: u64 = 0;
-    /// The same a byte, Parquet, in sixteenths. Measured 0.66 B (10.6
-    /// sixteenths).
-    pub const PARQUET_REPORT_BYTES_16: u64 = 16;
+    /// them, in sixteenths.
+    pub const TEXT_REPORT_BYTES_16: u64 = 52;
+    /// The same a cell, Parquet.
+    pub const PARQUET_REPORT_CELL: u64 = 13;
+    /// The same a byte, Parquet, in sixteenths.
+    pub const PARQUET_REPORT_BYTES_16: u64 = 24;
     /// Each cell of a text input, with an export: every row may be one it
-    /// writes. Measured 9.5 B.
-    pub const TEXT_EXPORT_CELL: u64 = 15;
-    /// Each byte of a text input, with an export, in sixteenths. Measured
-    /// 2.79 B (44.6 sixteenths).
-    pub const TEXT_EXPORT_BYTES_16: u64 = 67;
-    /// The same a cell, Parquet. Measured 12.4 B.
-    pub const PARQUET_EXPORT_CELL: u64 = 19;
-    /// The same a byte, Parquet, in sixteenths. Measured 1.92 B (30.7
-    /// sixteenths).
-    pub const PARQUET_EXPORT_BYTES_16: u64 = 47;
+    /// writes.
+    pub const TEXT_EXPORT_CELL: u64 = 3;
+    /// Each byte of a text input, with an export, in sixteenths.
+    pub const TEXT_EXPORT_BYTES_16: u64 = 29;
+    /// The same a cell, Parquet.
+    pub const PARQUET_EXPORT_CELL: u64 = 29;
+    /// The same a byte, Parquet, in sixteenths.
+    pub const PARQUET_EXPORT_BYTES_16: u64 = 9;
     /// Each row of a text input the `native` engine reads, on top of the
     /// text terms: it holds the rows themselves, where the other engines
     /// index a file they map, and each row has its place and its key's entry.
-    /// Fitted on `native`'s own runs (gen-data's CSV pairs above, at 1, 4,
-    /// 16 and 64 threads and each output) over what the text terms leave.
-    /// Measured 34.0 B.
+    /// Fitted on `native`'s own runs over what the text terms leave.
     pub const NATIVE_ROW: u64 = 51;
     /// Each byte of a text input the `native` engine reads, in sixteenths:
-    /// the rows' text and each cell's end. Measured 1.63 B (26.0
-    /// sixteenths). By bytes alone, 3-column rows of 37 bytes needed 2.54 B
-    /// a byte, which put rows 4 KB wide at 2.5 times their peak. `native` writes
-    /// an export from the rows it holds, so the export terms are not added
-    /// to these: measured, an export took it no more than the same run
-    /// without one.
-    pub const NATIVE_BYTES_16: u64 = 39;
-    /// Each row a report may show, with `native`: its copy, made while the
-    /// rows it is copied from are still held, so it adds to what `native`
-    /// holds, where the report's own terms do not. Fitted on `native`'s runs
-    /// with a report (the pairs above, at 1, 4, 16 and 64 threads, each twice)
-    /// over what the text and `native` terms leave, where the report's terms
-    /// alone fell short. Measured 41.8 B.
-    pub const NATIVE_COPY_ROW: u64 = 63;
+    /// the rows' text and each cell's end. `native` writes an export from the
+    /// rows it holds, so the export terms are not added to these: measured, an
+    /// export took it no more than the same run without one.
+    pub const NATIVE_BYTES_16: u64 = 48;
+    /// Each row a report may show, with `native`: with the bytes counted,
+    /// nothing. The copies are made while the rows they are copied from are
+    /// still held, so they add to what `native` holds, where the report's own
+    /// terms do not. Fitted on `native`'s runs with a report over what the text
+    /// and `native` terms leave, where the report's terms alone fell short.
+    pub const NATIVE_COPY_ROW: u64 = 0;
     /// Each byte of the rows a report may show, with `native`, in sixteenths:
-    /// the copies' text, in buffers grown as they fill. Measured 1.89 B (30.2
-    /// sixteenths).
-    pub const NATIVE_COPY_BYTES_16: u64 = 46;
+    /// the copies' text, in buffers grown as they fill.
+    pub const NATIVE_COPY_BYTES_16: u64 = 47;
     /// The rows a report may show, in [`super::Outputs::report_rows`]: each
     /// section's (changed rows show both sides, added and removed rows one).
     pub const REPORT_SECTIONS: u64 = 4;
@@ -1612,8 +1648,9 @@ fn sixteenths_of(bytes: u64, sixteenths: u64) -> u64 {
 /// on `threads` threads writing `outputs` needs, from what is known before
 /// either input is opened ([`input`]), and the heap its decoders hold.
 /// `engine` is the one that will run as far as that is known before the run
-/// ([`crate::engine::resolve_engine`]); only [`Engine::Native`] changes the
-/// estimate. `Err` says why there is none: an input read from standard input
+/// ([`crate::engine::resolve_engine`]), and [`Engine::Auto`] where `auto` was
+/// asked for and `turbo` answers: [`Engine::Native`] holds a text file's rows,
+/// and [`Engine::Turbo`] by name a Parquet file's values. `Err` says why there is none: an input read from standard input
 /// or a URL, a compressed file whose expansion nothing bounds, or a directory
 /// or glob of too many parts or of a compressed one that does not say what it
 /// expands to ([`compressed`]).
@@ -1650,7 +1687,11 @@ pub fn need_of(inputs: [Input; 2], engine: Engine, threads: usize, outputs: Outp
     let holds_rows = engine == Engine::Native;
     let parquet = inputs.iter().any(|i| matches!(i, Input::Parquet { .. }));
     let text = inputs.iter().any(|i| matches!(i, Input::Text { .. }));
+    // `turbo` decodes every value of a Parquet file; `auto` compares two of
+    // them a page at a time, and gives one beside a text file to `turbo`.
+    let decodes = parquet && (text || engine != Engine::Auto);
     let rows = inputs[0].rows().saturating_add(inputs[1].rows());
+    let fewest = inputs[0].fewest().saturating_add(inputs[1].fewest());
     let columns = inputs[0].columns().max(inputs[1].columns());
     let bytes = inputs[0].bytes().saturating_add(inputs[1].bytes());
     let mut total = FIXED.saturating_add(THREAD.saturating_mul(threads as u64));
@@ -1658,23 +1699,36 @@ pub fn need_of(inputs: [Input; 2], engine: Engine, threads: usize, outputs: Outp
     let mut held = 0u64;
     for side in inputs {
         total = total.saturating_add(match side {
-            Input::Text { rows, bytes, .. } if holds_rows => {
-                held = held.saturating_add(
-                    NATIVE_ROW
-                        .saturating_mul(rows)
-                        .saturating_add(sixteenths_of(bytes, NATIVE_BYTES_16)),
-                );
-                TEXT_ROW.saturating_mul(rows)
+            Input::Text {
+                rows,
+                columns,
+                bytes,
+                ..
+            } if holds_rows => {
+                held = held
+                    .saturating_add(NATIVE_ROW.saturating_mul(rows))
+                    .saturating_add(sixteenths_of(bytes, NATIVE_BYTES_16));
+                (TEXT_ROW.saturating_mul(rows)).saturating_add(TEXT_COLUMN.saturating_mul(columns))
             }
-            Input::Text { rows, .. } => TEXT_ROW.saturating_mul(rows),
+            Input::Text { rows, columns, .. } => {
+                (TEXT_ROW.saturating_mul(rows)).saturating_add(TEXT_COLUMN.saturating_mul(columns))
+            }
             Input::Parquet {
                 rows,
                 columns,
                 bytes,
-            } => PARQUET_ROW
-                .saturating_mul(rows)
-                .saturating_add(PARQUET_CELL.saturating_mul(rows.saturating_mul(columns)))
-                .saturating_add(sixteenths_of(bytes, PARQUET_BYTES_16)),
+            } => {
+                let cells = rows.saturating_mul(columns);
+                if decodes {
+                    (TURBO_CELL.saturating_mul(cells))
+                        .saturating_add(sixteenths_of(bytes, TURBO_BYTES_16))
+                } else {
+                    (PARQUET_ROW.saturating_mul(rows))
+                        .saturating_add(PARQUET_COLUMN.saturating_mul(columns))
+                        .saturating_add(PARQUET_CELL.saturating_mul(cells))
+                        .saturating_add(sixteenths_of(bytes, PARQUET_BYTES_16))
+                }
+            }
         });
     }
     // A pair of one of each pays the dearer of the two.
@@ -1682,9 +1736,12 @@ pub fn need_of(inputs: [Input; 2], engine: Engine, threads: usize, outputs: Outp
     let (mut report, mut copies) = (0u64, 0u64);
     if let Some(per_section) = outputs.report_rows {
         let shown = rows.min(per_section.saturating_mul(REPORT_SECTIONS));
-        // The inputs' bytes, in the share of their rows the report shows.
+        // The inputs' bytes, in the share of their rows the report shows, were
+        // their rows as few as may be: by the most, a file whose short rows are
+        // the ones sampled showed a share of what it does.
+        let fewest = fewest.clamp(1, rows.max(1));
         let shown_bytes =
-            u64::try_from(u128::from(bytes) * u128::from(shown) / u128::from(rows.max(1)))
+            u64::try_from(u128::from(bytes) * u128::from(shown.min(fewest)) / u128::from(fewest))
                 .unwrap_or(u64::MAX);
         let per_cell = dearer(TEXT_REPORT_CELL, PARQUET_REPORT_CELL);
         let per_16 = dearer(TEXT_REPORT_BYTES_16, PARQUET_REPORT_BYTES_16);
@@ -1725,6 +1782,7 @@ pub fn most_rows_for_arenas(limit: u64, threads: usize) -> u64 {
     let need = |rows: u64| {
         let side = Input::Text {
             rows: rows / 2,
+            fewest: rows / 2,
             columns: 20,
             bytes: (rows / 2).saturating_mul(ENV_ROW_BYTES),
         };
@@ -1816,6 +1874,7 @@ fn parts(named: &crate::source::Named) -> Sized {
                 Some((
                     Input::Text {
                         rows,
+                        fewest,
                         columns,
                         bytes,
                     },
@@ -1823,12 +1882,14 @@ fn parts(named: &crate::source::Named) -> Sized {
                 )),
                 Input::Text {
                     rows: r,
+                    fewest: f,
                     columns: c,
                     bytes: b,
                 },
             ) => (
                 Input::Text {
                     rows: rows.saturating_add(r),
+                    fewest: fewest.saturating_add(f),
                     columns: columns.max(c),
                     bytes: bytes.saturating_add(b),
                 },
@@ -1868,10 +1929,12 @@ fn with_partitions(input: Input, partitions: u64) -> Input {
     match input {
         Input::Text {
             rows,
+            fewest,
             columns,
             bytes,
         } => Input::Text {
             rows,
+            fewest,
             columns: columns.saturating_add(partitions),
             bytes,
         },
@@ -1927,7 +1990,7 @@ fn sampled(files: &[(String, std::path::PathBuf)]) -> std::result::Result<Input,
         sizes.push(bytes);
     }
     let read = sample(&sizes);
-    let (mut rows, mut columns, mut bytes) = (0u64, 0u64, 0u64);
+    let (mut rows, mut fewest, mut columns, mut bytes) = (0u64, 0u64, 0u64, 0u64);
     // The most lines a byte of any part read has (its rows but the one its
     // end adds), as lines over bytes, compared as fractions.
     let mut densest = (0u64, 1u64);
@@ -1941,6 +2004,7 @@ fn sampled(files: &[(String, std::path::PathBuf)]) -> std::result::Result<Input,
         }
         let Input::Text {
             rows: r,
+            fewest: f,
             columns: c,
             ..
         } = file_input(path, size, false)?.0
@@ -1948,6 +2012,7 @@ fn sampled(files: &[(String, std::path::PathBuf)]) -> std::result::Result<Input,
             return Err("a directory or glob of more than 128 parts holds Parquet parts");
         };
         rows = rows.saturating_add(r);
+        fewest = fewest.saturating_add(f);
         columns = columns.max(c);
         let lines = r.saturating_sub(1);
         if u128::from(lines) * u128::from(densest.1)
@@ -1960,6 +2025,8 @@ fn sampled(files: &[(String, std::path::PathBuf)]) -> std::result::Result<Input,
     let scaled = u64::try_from(scaled.div_ceil(u128::from(densest.1))).unwrap_or(u64::MAX);
     Ok(Input::Text {
         rows: rows.saturating_add(scaled).saturating_add(left_parts),
+        // A part left out has a row or more.
+        fewest: fewest.saturating_add(left_parts),
         columns,
         bytes,
     })
@@ -1993,11 +2060,13 @@ fn file_input(
     single: bool,
 ) -> std::result::Result<(Input, u64), &'static str> {
     use std::io::Read;
-    let file = std::fs::File::open(path).map_err(|_| "an input cannot be read")?;
+    let unread = |_| "an input cannot be read";
+    let mut file = std::fs::File::open(path).map_err(unread)?;
     let mut head = Vec::with_capacity(SAMPLE);
-    file.take(SAMPLE as u64)
+    (&mut file)
+        .take(SAMPLE as u64)
         .read_to_end(&mut head)
-        .map_err(|_| "an input cannot be read")?;
+        .map_err(unread)?;
     match crate::source::compression(&head) {
         Some(kind @ ("gzip" | "zstd")) => return compressed(path, bytes, kind, single),
         Some(_) => return Err("an input is compressed in a format not read"),
@@ -2014,11 +2083,26 @@ fn file_input(
             0,
         ));
     }
-    let tail = file_tail(path, bytes).map_err(|_| "an input cannot be read")?;
+    let tail = file_tail(path, bytes).map_err(unread)?;
+    let (rows, fewest) = text_rows(bytes, &head, &tail);
+    let (mut first, mut read) = (FirstRow::of(&head), head.len());
+    while !first.ended && head.len() == SAMPLE {
+        if read >= FIRST_ROW {
+            return Err("an input's first row does not end in its first 4 MB");
+        }
+        head.clear();
+        (&mut file)
+            .take(SAMPLE as u64)
+            .read_to_end(&mut head)
+            .map_err(unread)?;
+        first.read(&head);
+        read += head.len();
+    }
     Ok((
         Input::Text {
-            rows: text_rows(bytes, &head, &tail),
-            columns: text_columns(&head),
+            rows,
+            fewest,
+            columns: first.columns(),
             bytes,
         },
         0,
@@ -2200,10 +2284,16 @@ fn compressed(
     } else {
         0
     };
+    let first = FirstRow::of(&head);
+    if !first.ended && head.len() == SAMPLE {
+        return Err("a compressed input's first row is longer than what is read of it here");
+    }
+    let (rows, fewest) = text_rows(expanded, &head, b"");
     Ok((
         Input::Text {
-            rows: text_rows(expanded, &head, b""),
-            columns: text_columns(&head),
+            rows,
+            fewest,
+            columns: first.columns(),
             bytes: expanded,
         },
         decoder.saturating_add(in_memory),
@@ -2339,51 +2429,146 @@ fn file_tail(path: &std::path::Path, bytes: u64) -> std::io::Result<Vec<u8>> {
     Ok(tail)
 }
 
-/// The columns of a text input that begins with `head`, from its first line:
-/// a newline-delimited JSON object's keys (`":`), else one more than the
-/// commonest of the delimiters sniffed for. Either may count a quoted one too
-/// many, which only raises the estimate.
-fn text_columns(head: &[u8]) -> u64 {
-    let line = head.split(|&b| b == b'\n').next().unwrap_or_default();
-    let count = |pat: &[u8]| line.windows(pat.len()).filter(|w| *w == pat).count() as u64;
-    if line.trim_ascii_start().starts_with(b"{") {
-        return count(b"\":").max(1);
+/// The most of a text input's start [`file_input`] reads to where its first
+/// row ends: the names of 100,000 columns and more. A longer one gets no
+/// estimate.
+const FIRST_ROW: usize = 4 << 20;
+
+/// Counts the columns of a text input from its start, block after block, until
+/// its first row ends: the members of a JSON input's first object, those of
+/// objects in it too, else one more than the commonest of the delimiters
+/// sniffed for in the first line. That may count a quoted one too many, which
+/// only raises the estimate.
+#[derive(Default)]
+struct FirstRow {
+    /// Whether it is JSON: known at the first byte that is not blank.
+    json: Option<bool>,
+    /// Whether the row's end was seen.
+    ended: bool,
+    members: u64,
+    /// How many of the objects open here the next byte is in.
+    depth: u32,
+    quoted: bool,
+    escaped: bool,
+    delimiters: [u64; 4],
+}
+
+impl FirstRow {
+    fn of(start: &[u8]) -> FirstRow {
+        let mut row = FirstRow::default();
+        row.read(start.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(start));
+        row
     }
-    [b",", b"\t", b";", b"|"]
-        .iter()
-        .map(|d| count(*d))
-        .max()
-        .unwrap_or(0)
-        + 1
+
+    fn read(&mut self, block: &[u8]) {
+        for &b in block {
+            if self.ended {
+                return;
+            }
+            if self.json.is_none() && !b.is_ascii_whitespace() {
+                self.json = Some(matches!(b, b'{' | b'['));
+            }
+            match self.json {
+                Some(true) => self.of_json(b),
+                Some(false) if matches!(b, b'\n' | b'\r') => self.ended = true,
+                // A tab before the first name stands for an empty one.
+                _ => {
+                    for (count, delimiter) in self.delimiters.iter_mut().zip(*b",\t;|") {
+                        *count += u64::from(b == delimiter);
+                    }
+                }
+            }
+        }
+    }
+
+    fn of_json(&mut self, b: u8) {
+        if self.quoted {
+            self.quoted = self.escaped || b != b'"';
+            self.escaped = !self.escaped && b == b'\\';
+            return;
+        }
+        match b {
+            b'"' => self.quoted = true,
+            b':' => self.members += 1,
+            b'{' => self.depth += 1,
+            b'}' => {
+                self.depth = self.depth.saturating_sub(1);
+                self.ended = self.depth == 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn columns(&self) -> u64 {
+        match self.json {
+            Some(true) => self.members.max(1),
+            _ => self.delimiters.iter().max().unwrap_or(&0) + 1,
+        }
+    }
+}
+
+/// Whether a text input that begins with `head` is a JSON array of objects,
+/// whose rows need not have a line each.
+fn is_array(head: &[u8]) -> bool {
+    let head = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    let rest = head.trim_ascii_start().strip_prefix(b"[");
+    rest.is_some_and(|rest| rest.trim_ascii_start().starts_with(b"{"))
+}
+
+/// How often one object of a JSON array ends in `s` and the next begins. Those
+/// of an array in a row are among them, which only raises the estimate.
+fn objects_apart(s: &[u8]) -> u64 {
+    let (mut count, mut seen) = (0, b' ');
+    for &b in s.iter().filter(|b| !b.is_ascii_whitespace()) {
+        count += u64::from(seen == b',' && b == b'{');
+        seen = if b == b',' && seen != b'}' { b' ' } else { b };
+    }
+    count
 }
 
 /// The rows of a text input of `bytes` bytes that begins with `head` and
-/// ends with `tail` ([`file_tail`]): its lines, counted when the two are all
-/// of it, else the more of the two predictions from the lines each holds.
+/// ends with `tail` ([`file_tail`]): its lines, or the objects of a JSON array,
+/// counted when the two are all of it, else the more of the two predictions
+/// from those each holds; and the fewer of the two.
 ///
 /// A prediction from the head alone was low by as much as the head's lines
 /// were longer than the rest's: a header, a few wide rows or a long first
 /// record ahead of narrow ones. The tail adds one read of the same size and
 /// takes in what the head misses, short of a file whose head and tail both
 /// hold longer lines than its middle.
-fn text_rows(bytes: u64, head: &[u8], tail: &[u8]) -> u64 {
+fn text_rows(bytes: u64, head: &[u8], tail: &[u8]) -> (u64, u64) {
     // A byte count of at most 255 at a time, which the compiler vectorises:
     // counted into a u64 a byte at a time, it took about 5 instructions a
     // byte, all of a directory's estimate.
-    let newlines = |s: &[u8]| {
+    let lines = |s: &[u8], end: u8| {
         s.chunks(255)
-            .map(|c| u64::from(c.iter().fold(0u8, |n, &b| n + u8::from(b == b'\n'))))
+            .map(|c| u64::from(c.iter().fold(0u8, |n, &b| n + u8::from(b == end))))
             .sum::<u64>()
     };
+    let array = is_array(head);
+    // Lines may end in a carriage return alone.
+    let returns = !array && !head.contains(&b'\n') && head.contains(&b'\r');
+    let ends = |s: &[u8]| match (array, returns) {
+        (true, _) => objects_apart(s),
+        (_, true) => lines(s, b'\r'),
+        _ => lines(s, b'\n'),
+    };
     if (head.len() + tail.len()) as u64 >= bytes || head.is_empty() {
-        return newlines(head) + newlines(tail) + 1;
+        let rows = ends(head) + ends(tail) + 1;
+        return (rows, rows);
     }
     let predicted = |s: &[u8]| {
         bytes
-            .saturating_mul(newlines(s) + 1)
+            .saturating_mul(ends(s) + 1)
             .div_ceil(s.len().max(1) as u64)
     };
-    predicted(head).max(if tail.is_empty() { 0 } else { predicted(tail) })
+    let first = predicted(head);
+    let last = if tail.is_empty() {
+        first
+    } else {
+        predicted(tail)
+    };
+    (first.max(last), first.min(last))
 }
 
 /// Hands memory the allocator holds but nothing uses back to the system, after
@@ -3068,6 +3253,28 @@ mod tests {
         let said = arenas_within(Some(need), Some(12 << 30), Ok(need)).describe();
         assert!(said.contains("heap limit 300 MB"));
         assert!(Arenas::Unlimited.describe().contains("no stated budget"));
+        // And two figures that are on their sides of the line as it says.
+        let odd = 26_258 * 1024 + 300;
+        for (limit, need, says) in [
+            (2 * need, need, "600 MB, at least 2x the 300 MB"),
+            (2 * need - 1, need, "599 MB, under 2x the 300 MB"),
+            (52_520 << 10, odd, "52520 KB, at least 2x the 26259 KB"),
+            (52_516 << 10, odd, "51 MB, under 2x the 26 MB"),
+            (
+                2 * odd,
+                odd,
+                "53776984 bytes, at least 2x the 26888492 bytes",
+            ),
+            (2 * odd - 1, odd, "51 MB, under 2x the 26 MB"),
+        ] {
+            let said = arenas(Some(limit), Ok(need)).describe();
+            assert!(said.contains(&format!("(heap limit {says} ")), "{said}");
+        }
+        let said = arenas_within(None, Some(2 * need - 1), Ok(need)).describe();
+        assert!(
+            said.contains("(stated budget 629145599 bytes, under 2x the 314572800 bytes "),
+            "{said}"
+        );
         // A thread's figure follows the arenas.
         assert_eq!(one(need, None).thread_need(), need::THREAD_SHARED);
         assert_eq!(Arenas::Unlimited.thread_need(), need::THREAD);
@@ -3077,96 +3284,14 @@ mod tests {
         );
     }
 
-    /// `native`'s estimate is at least half as much again as its dearest runs
-    /// measured for its constants (`VmData`, no limit, an arena a thread; 4
-    /// cores, so fewer threads count as 4), each pair's tightest.
-    #[test]
-    fn native_s_estimate_covers_what_it_was_measured_to_hold() {
-        const MB: u64 = 1 << 20;
-        let o = |report_rows, export| Outputs {
-            report_rows,
-            export,
-        };
-        let (none, rep, exp) = (o(None, false), o(Some(50_000), false), o(None, true));
-        let both = o(Some(50_000), true);
-        // (what, rows in A and B, columns, bytes of both, threads, outputs,
-        // peak in MB); "+1K", "+4K": a note that much longer on every row,
-        // "dis": no key in common, "keys": the key columns alone.
-        let measured = [
-            (
-                "3 columns 1M",
-                1_000_100,
-                1_000_050,
-                3,
-                74_007_188,
-                4,
-                none,
-                229.2,
-            ),
-            ("+4K", 20_002, 20_001, 20, 171_211_599, 4, none, 276.4),
-            ("dis +4K", 20_002, 20_001, 20, 171_210_720, 4, exp, 276.1),
-            ("100k / 10k", 100_010, 10_001, 20, 20_238_124, 4, none, 45.3),
-            ("200k", 200_020, 200_010, 20, 73_585_579, 4, none, 125.2),
-            ("1M", 1_000_100, 1_000_050, 20, 367_930_613, 16, none, 591.2),
-            ("1M", 1_000_100, 1_000_050, 20, 367_930_613, 4, rep, 563.9),
-            ("dis +1K", 50_005, 50_003, 20, 120_804_658, 1, none, 167.4),
-            // With a report, what it holds and the copies of the rows shown.
-            ("dis +4K", 20_002, 20_001, 20, 171_210_720, 16, rep, 613.1),
-            ("dis +1K", 50_005, 50_003, 20, 120_804_658, 1, both, 347.4),
-            (
-                "3 columns 1M",
-                1_000_100,
-                1_000_050,
-                3,
-                74_007_188,
-                4,
-                rep,
-                256.9,
-            ),
-            (
-                "200k all changed",
-                200_020,
-                200_010,
-                20,
-                73_585_178,
-                64,
-                rep,
-                245.8,
-            ),
-            (
-                "keys 1M", 1_000_100, 1_000_050, 2, 58_004_386, 64, none, 269.6,
-            ),
-        ];
-        for (what, a, b, columns, bytes, threads, outputs, peak) in measured {
-            let side = |rows: u64| Input::Text {
-                rows,
-                columns,
-                bytes: bytes * rows / (a + b),
-            };
-            let pair = [side(a), side(b)];
-            let need = need_of(pair, Engine::Native, threads.max(4), outputs);
-            let peak = (peak * MB as f64) as u64;
-            assert!(
-                need >= peak / 2 * 3,
-                "{what}: estimate {} MB under 1.5x the {} MB measured",
-                need / MB,
-                peak / MB
-            );
-            // The engines that index a file they map do not hold its rows
-            // (an export they write from rows they make).
-            if !outputs.export {
-                let indexed = need_of(pair, Engine::Turbo, threads.max(4), outputs);
-                assert!(indexed < need, "{what}");
-            }
-        }
-    }
-
     /// Only `native` adds its terms, and only to text: it reads no other
-    /// format, and refuses a Parquet input.
+    /// format, and refuses a Parquet input. Only `auto` reads two Parquet files
+    /// without holding every value.
     #[test]
-    fn only_native_on_text_is_estimated_to_hold_the_rows() {
+    fn each_engine_is_estimated_by_what_it_holds() {
         let text = Input::Text {
             rows: 200_000,
+            fewest: 200_000,
             columns: 20,
             bytes: 200_000 * ENV_ROW_BYTES,
         };
@@ -3181,13 +3306,18 @@ mod tests {
         };
         for pair in [[text, text], [parquet, parquet], [text, parquet]] {
             let auto = need_of(pair, Engine::Auto, 4, none);
+            // A named engine decodes a Parquet file's values, which `auto` does
+            // beside text alone.
+            let more = pair == [parquet, parquet];
             for engine in [Engine::Turbo, Engine::SortMerge] {
-                assert_eq!(need_of(pair, engine, 4, none), auto);
+                let named = need_of(pair, engine, 4, none);
+                assert_eq!(named > auto, more);
+                assert!(named >= auto);
             }
         }
         assert_eq!(
             need_of([parquet, parquet], Engine::Native, 4, none),
-            need_of([parquet, parquet], Engine::Auto, 4, none)
+            need_of([parquet, parquet], Engine::Turbo, 4, none)
         );
         let held = (need::TEXT_ROW + need::NATIVE_ROW) * 200_000
             + sixteenths_of(200_000 * ENV_ROW_BYTES, need::NATIVE_BYTES_16);
@@ -3230,36 +3360,17 @@ mod tests {
             need_of([text, text], Engine::Native, 4, rep)
                 < need_of([text, text], Engine::Native, 4, none) + report
         );
-        // Rows of many short cells, where a report's cells cost more than the
-        // rows held and their copies: the report's terms.
-        let few = Input::Text {
-            rows: 2_000,
-            columns: 2_000,
-            bytes: 2_000 * 4_000,
-        };
-        assert_eq!(
-            need_of([few, few], Engine::Native, 4, rep),
-            need_of([few, few], Engine::Native, 4, none).max(need_of(
-                [few, few],
-                Engine::Auto,
-                4,
-                rep
-            ))
-        );
-        for pair in [
-            [text, text],
-            [parquet, parquet],
-            [text, parquet],
-            [few, few],
-        ] {
+        for pair in [[text, text], [parquet, parquet], [text, parquet]] {
             let auto = need_of(pair, Engine::Auto, 4, rep);
             for engine in [Engine::Turbo, Engine::SortMerge] {
-                assert_eq!(need_of(pair, engine, 4, rep), auto);
+                let named = need_of(pair, engine, 4, rep);
+                assert_eq!(named > auto, pair == [parquet, parquet]);
+                assert!(named >= auto);
             }
         }
         assert_eq!(
             need_of([parquet, parquet], Engine::Native, 4, rep),
-            need_of([parquet, parquet], Engine::Auto, 4, rep)
+            need_of([parquet, parquet], Engine::Turbo, 4, rep)
         );
     }
 
@@ -3271,6 +3382,7 @@ mod tests {
     fn no_run_under_sortmerge_s_floor_gets_an_arena_a_thread() {
         let empty = Input::Text {
             rows: 0,
+            fewest: 0,
             columns: 1,
             bytes: 0,
         };
@@ -3287,209 +3399,122 @@ mod tests {
         ));
     }
 
+    /// The runs of scripts/need_fit.py that the estimate is nearest to (its
+    /// `table`): the pair, engine, threads and output, the rows of A and of B,
+    /// the columns, the bytes of both (a Parquet file's as its pages expand), and
+    /// the peak `VmData` in MB with no limit and an arena a thread, on 4 cores.
+    const MEASURED: &str = "\
+coded-hard-words-1000000 auto 4 none 1000000 1000000 3 78193960 287.4
+csv-100 auto 64 both 101 101 20 37362 131.2
+csv-1000000 auto 4 none 1000100 1000050 20 367930613 56.1
+csv-hard-one-key-1000000 auto 4 none 1000000 1000000 3 75777804 94.9
+csv-hard-one-key-1000000 auto 4 report 1000000 1000000 3 75777804 97.1
+csv-long-keys auto 16 export 200000 200000 4 50800036 104.5
+csv-long-keys-apart auto 4 export 200000 200000 4 51400036 78.2
+csv-note4096-20000 auto 1 both 20002 20001 20 172811799 567.4
+csv-note4096-20000 auto 1 export 20002 20001 20 172811799 213.4
+csv-words-1000000 auto 16 report 1000000 1000000 3 58000024 81.1
+ndjson-100 auto 64 report 101 101 20 89726 131.3
+ndjson-100 auto 64 both 101 101 20 89726 130.0
+ndjson-wide-100000 auto 16 none 16 16 100000 50489124 186.5
+parquet-wide-100000 auto 4 export 16 16 100000 38799704 209.7
+zstd-1000000 auto 64 report 1000100 1000050 20 160927949 624.3
+zstd-1000000 auto 16 none 1000100 1000050 20 160927949 447.5
+zstd-apart auto 16 export 200020 200010 20 42517233 305.3
+zstd-changed auto 16 report 200020 200010 20 42324785 196.4
+zstd-keys-1000000 auto 4 none 1000100 1000050 2 70496820 167.5
+zstd-long-keys-apart auto 4 report 200000 200000 4 51291990 139.2
+zstd-note1024-50000-apart auto 4 both 50005 50003 20 116854962 410.3
+zstd-note256-50000-apart auto 4 both 50005 50003 20 39865338 188.1
+zstd-note4096-20000-apart auto 16 export 20002 20001 20 169750548 389.7
+zstd-note4096-20000-apart auto 16 both 20002 20001 20 169750548 554.3
+csv-narrow-1000000 native 1 export 1000100 1000050 3 91735730 287.4
+csv-narrow-1000000 native 1 none 1000100 1000050 3 91735730 287.4
+csv-narrow-1000000 native 1 both 1000100 1000050 3 91735730 287.4
+csv-narrow-1000000 native 1 report 1000100 1000050 3 91735730 287.4
+csv-note4096-20000 native 4 both 20002 20001 20 172811799 665.1
+csv-note4096-20000 native 1 report 20002 20001 20 172811799 665.1
+csv-note4096-20000 native 1 none 20002 20001 20 172811799 342.5
+csv-note4096-20000 native 1 export 20002 20001 20 172811799 342.5
+csv-note4096-20000-apart native 1 export 20002 20001 20 172831800 342.5
+csv-note4096-20000-apart native 1 none 20002 20001 20 172831800 342.4
+csv-note4096-20000-apart native 1 both 20002 20001 20 172831800 614.4
+csv-note4096-20000-apart native 4 report 20002 20001 20 172831800 614.4
+parquet-integers-1000000 turbo 16 none 1000000 1000000 1 16549432 129.2
+parquet-integers-1000000 turbo 16 report 1000000 1000000 1 16549432 129.8
+parquet-integers-1000000 turbo 64 export 1000000 1000000 1 16549432 229.4
+parquet-integers-1000000 turbo 64 both 1000000 1000000 1 16549432 229.0
+parquet-note4096-20000 turbo 16 both 20002 20001 20 169730591 791.9
+zstd-100 turbo 64 export 101 101 20 37070 128.8
+zstd-1000000 turbo 64 none 1000100 1000050 20 160927949 1299.1
+zstd-1000000 turbo 64 report 1000100 1000050 20 160927949 1316.7
+zstd-integers-1000000 turbo 16 none 1000000 1000000 1 16549430 129.6
+zstd-integers-1000000 turbo 16 report 1000000 1000000 1 16549430 129.5
+zstd-integers-1000000 turbo 64 export 1000000 1000000 1 16549430 228.6
+zstd-note4096-20000 turbo 64 both 20002 20001 20 169730538 962.4";
+
     /// The estimate is at least half as much again as every peak measured for
-    /// the constants (`VmData`, no limit, an arena a thread; 4 cores, so
-    /// fewer threads count as 4): the dearest of each kind and output.
+    /// the constants, and more than that of a pair that is `hard`.
     #[test]
     fn the_estimate_covers_what_was_measured() {
         const MB: u64 = 1 << 20;
         let text = |rows: u64, columns| Input::Text {
             rows,
+            fewest: rows,
             columns,
             bytes: rows * ENV_ROW_BYTES,
         };
-        let report = Some(50_000);
-        let o = |report_rows, export| Outputs {
-            report_rows,
+        let o = |report: bool, export| Outputs {
+            report_rows: report.then_some(50_000),
             export,
         };
-        let (none, rep) = (o(None, false), o(report, false));
-        let (exp, both) = (o(None, true), o(report, true));
-        // (what, Parquet, rows in A and B, columns, bytes of both (a Parquet
-        // file's as its pages expand), threads, outputs, peak in MB); "dis":
-        // no key in common, "+256", "+1K", "+4K": a note that much longer on
-        // every row, "keys": the key columns alone.
-        let measured = [
-            (
-                "csv 200k", false, 200_020, 200_010, 20, 73_585_579, 16, rep, 62.1,
-            ),
-            (
-                "csv dis", false, 200_020, 200_010, 20, 73_585_178, 16, exp, 313.3,
-            ),
-            (
-                "csv 1M",
-                false,
-                1_000_100,
-                1_000_050,
-                20,
-                367_930_613,
-                4,
-                none,
-                56.1,
-            ),
-            (
-                "csv keys 1M",
-                false,
-                1_000_000,
-                1_000_000,
-                2,
-                36_000_036,
-                4,
-                none,
-                56.1,
-            ),
-            (
-                "csv dis +256",
-                false,
-                200_020,
-                200_010,
-                20,
-                175_992_858,
-                16,
-                exp,
-                579.9,
-            ),
-            (
-                "csv dis +1K",
-                false,
-                50_005,
-                50_003,
-                20,
-                120_804_658,
-                4,
-                rep,
-                324.0,
-            ),
-            (
-                "csv dis +4K",
-                false,
-                20_002,
-                20_001,
-                20,
-                171_210_720,
-                16,
-                rep,
-                500.6,
-            ),
-            (
-                "csv dis +4K",
-                false,
-                20_002,
-                20_001,
-                20,
-                171_210_720,
-                16,
-                exp,
-                498.6,
-            ),
-            (
-                "pq zstd 50k",
-                true,
-                50_005,
-                50_003,
-                20,
-                11_912_396,
-                16,
-                none,
-                82.3,
-            ),
-            (
-                "pq zstd 50k",
-                true,
-                50_005,
-                50_003,
-                20,
-                11_912_396,
-                16,
-                rep,
-                89.8,
-            ),
-            (
-                "pq int key 1M",
-                true,
-                1_000_000,
-                1_000_000,
-                1,
-                16_000_736,
-                4,
-                none,
-                81.4,
-            ),
-            (
-                "pq zstd dis",
-                true,
-                200_020,
-                200_010,
-                20,
-                35_755_308,
-                16,
-                exp,
-                346.5,
-            ),
-            (
-                "pq zstd dis",
-                true,
-                200_020,
-                200_010,
-                20,
-                35_755_308,
-                16,
-                both,
-                350.9,
-            ),
-            (
-                "pq dis +4K",
-                true,
-                20_002,
-                20_001,
-                20,
-                173_611_466,
-                4,
-                rep,
-                365.9,
-            ),
-            (
-                "pq dis +4K",
-                true,
-                20_002,
-                20_001,
-                20,
-                173_611_466,
-                4,
-                exp,
-                583.4,
-            ),
-        ];
-        for (what, parquet, a, b, columns, bytes, threads, outputs, peak) in measured {
+        let (none, rep, exp) = (o(false, false), o(true, false), o(false, true));
+        for line in MEASURED.lines() {
+            let words: Vec<&str> = line.split(' ').collect();
+            let [what, engine, threads, output, a, b, columns, bytes, peak] = words[..] else {
+                panic!("{line}");
+            };
+            let [threads, a, b, columns, bytes] =
+                [threads, a, b, columns, bytes].map(|n| n.parse::<u64>().unwrap());
+            let engine: Engine = engine.parse().unwrap();
+            let outputs = o(output != "export", output != "report");
+            let outputs = if output == "none" { none } else { outputs };
             // The bytes split as the rows are.
             let side = |rows: u64| {
                 let bytes = bytes * rows / (a + b);
-                match parquet {
-                    true => Input::Parquet {
+                if ["parquet", "zstd", "coded"]
+                    .iter()
+                    .any(|f| what.starts_with(f))
+                {
+                    Input::Parquet {
                         rows,
                         columns,
                         bytes,
-                    },
-                    false => Input::Text {
+                    }
+                } else {
+                    Input::Text {
                         rows,
+                        fewest: rows,
                         columns,
                         bytes,
-                    },
+                    }
                 }
             };
-            let need = need_of([side(a), side(b)], Engine::Auto, threads.max(4), outputs);
-            let peak = (peak * MB as f64) as u64;
+            let need = need_of([side(a), side(b)], engine, threads.max(4) as usize, outputs);
+            let margin = if what.contains("-hard-") { 1.0 } else { 1.5 };
+            let peak = peak.parse::<f64>().unwrap() * margin;
+            // The estimate a run says is in whole megabytes.
             assert!(
-                need >= peak / 2 * 3,
-                "{what}: estimate {} MB under 1.5x the {} MB measured",
-                need / MB,
-                peak / MB
+                (need / MB + 1) as f64 >= peak,
+                "{line}: {} MB estimated",
+                need / MB
             );
         }
         // The same cells in rows four times as wide: a report or an export
         // of them needs more, a run with neither the same.
         let wide = |rows: u64| Input::Text {
             rows,
+            fewest: rows,
             columns: 20,
             bytes: rows * ENV_ROW_BYTES * 4,
         };
@@ -3517,22 +3542,98 @@ mod tests {
     #[test]
     fn a_text_input_s_rows_and_columns_come_from_its_first_bytes() {
         // All of it: its lines.
-        assert_eq!(text_rows(12, b"a,b\n1,2\n3,4\n", b""), 4);
-        assert_eq!(text_rows(12, b"a,b\n1,2", b"\n3,4\n"), 4);
+        assert_eq!(text_rows(12, b"a,b\n1,2\n3,4\n", b""), (4, 4));
+        assert_eq!(text_rows(12, b"a,b\n1,2", b"\n3,4\n"), (4, 4));
         // A sample: its lines, scaled to the file.
         let head = b"a,b\n".repeat(16 << 10);
-        assert_eq!(text_rows(1 << 20, &head[..SAMPLE], b""), (1 << 18) + 16);
+        let sampled = |tail| text_rows(1 << 20, &head[..SAMPLE], tail);
+        let rows = (1 << 18) + 16;
+        assert_eq!(sampled(b""), (rows, rows));
+        assert_eq!(sampled(&head[..SAMPLE]), (rows, rows));
+        // Two that say unlike things: the most and the fewest.
+        let long = [b"1,".as_slice(), &[b'x'; 1021], b"\n"].concat().repeat(64);
+        assert_eq!(sampled(&long), (rows, 1040));
+        let first = |s: &[u8]| FirstRow::of(s).columns();
+        assert_eq!(first(b"account_id,txn_id,v\nA,1,2\n"), 3);
+        assert_eq!(first(b"a\tb\tc\td\n"), 4);
+        assert_eq!(first(b"only\n"), 1);
         assert_eq!(
-            text_rows(1 << 20, &head[..SAMPLE], &head[..SAMPLE]),
-            (1 << 18) + 16
-        );
-        assert_eq!(text_columns(b"account_id,txn_id,v\nA,1,2\n"), 3);
-        assert_eq!(text_columns(b"a\tb\tc\td\n"), 4);
-        assert_eq!(text_columns(b"only\n"), 1);
-        assert_eq!(
-            text_columns(b"{\"account_id\":\"A\",\"txn_id\":\"T\",\"v\":1}\n{\"x\":2}\n"),
+            first(b"{\"account_id\":\"A\",\"txn_id\":\"T\",\"v\":1}\n{\"x\":2}\n"),
             3
         );
+        // A name in quotes, a member in an object, a brace in a string.
+        assert_eq!(first(b"\tb\tc\r\n1\t2\t3\r\n"), 3);
+        assert_eq!(first(b"\xEF\xBB\xBFa;b\r1;2\r"), 2);
+        let object = br#"{"a":{"b":":}\""},"c":[1,2],"d":"\\"}"#;
+        assert_eq!(first(object), 4);
+        // Of an array, the first object, on however many lines.
+        let array = [b"[\n  ".as_slice(), object, b",\n  {\"x\": 1}\n]"].concat();
+        assert_eq!(first(&array), 4);
+        assert_eq!(first(b"[]"), 1);
+        // Read in blocks, wherever they part.
+        for at in 0..array.len() {
+            let mut row = FirstRow::of(&array[..at]);
+            row.read(&array[at..]);
+            assert_eq!(row.columns(), 4, "{at}");
+        }
+    }
+
+    /// The rows of a JSON array are its objects, on one line as on many, and
+    /// those of a file whose lines end in a carriage return alone its lines.
+    #[test]
+    fn rows_that_no_line_feed_ends_are_counted() {
+        let of = |text: &str| match text_input(text.as_bytes()) {
+            Input::Text { rows, columns, .. } => (rows, columns),
+            Input::Parquet { .. } => unreachable!(),
+        };
+        assert_eq!(of("[{\"a\":1},{\"a\":2} , {\"a\":3}]"), (3, 1));
+        assert_eq!(of("a,b\r1,2\r3,4"), (3, 2));
+        // More than is read: near the count, and not under it by much.
+        let rows = 50_000;
+        let object = |row: usize| format!("{{\"id\":{row},\"v\":{{\"w\":[1,2]}}}}");
+        let objects: Vec<String> = (0..rows).map(object).collect();
+        for apart in [",", ",\n", " ,\n  "] {
+            let array = format!("[{}]", objects.join(apart));
+            let (counted, columns) = of(&array);
+            let near = rows as u64 * 9 / 10..rows as u64 * 12 / 10;
+            assert!(near.contains(&counted), "{counted} apart by {apart:?}");
+            assert_eq!(columns, 3);
+        }
+        let lines = "1,2,3\r".repeat(rows);
+        let (counted, columns) = of(&format!("a,b,c\r{lines}"));
+        assert!(
+            (rows as u64..rows as u64 + 100).contains(&counted),
+            "{counted}"
+        );
+        assert_eq!(columns, 3);
+    }
+
+    /// The columns of a first row longer than the sample are all counted, by
+    /// the command line's reader as by the engines', and a file whose first
+    /// row goes on past [`FIRST_ROW`] gets no estimate.
+    #[test]
+    fn a_first_row_longer_than_the_sample_is_read_to_its_end() {
+        let path = std::env::temp_dir().join(format!("compara-first-row-{}", std::process::id()));
+        let of = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            let read = file_input(&path, text.len() as u64, true);
+            read.map(|(input, _)| (input, text_input(text.as_bytes())))
+        };
+        let names: Vec<String> = (0..60_000).map(|c| format!("c{c}")).collect();
+        let members: Vec<String> = names.iter().map(|n| format!("\"{n}\":\"\"")).collect();
+        let object = format!("{{{}}}", members.join(","));
+        for text in [
+            format!("{}\n{}\n", names.join(","), ",".repeat(59_999)),
+            format!("{object}\n{object}\n"),
+            format!("[{object},{object}]"),
+        ] {
+            let (read, planned) = of(&text).unwrap();
+            assert_eq!(read, planned);
+            assert_eq!(read.columns(), 60_000);
+        }
+        let long = "x".repeat(FIRST_ROW);
+        assert!(of(&format!("a,{long}\n1,2\n")).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 
     /// A text input's lines are counted in blocks of at most 255 bytes, each
@@ -3551,10 +3652,10 @@ mod tests {
                 })
                 .collect();
             let n = s.iter().filter(|&&b| b == b'\n').count() as u64;
-            assert_eq!(text_rows(len as u64, &s, b""), n + 1, "{len}");
+            assert_eq!(text_rows(len as u64, &s, b""), (n + 1, n + 1), "{len}");
         }
         let s = vec![b'\n'; 1000];
-        assert_eq!(text_rows(1000, &s[..500], &s[500..]), 1001);
+        assert_eq!(text_rows(1000, &s[..500], &s[500..]).0, 1001);
     }
 
     /// A file whose first sample holds a few long lines and whose rest is
@@ -3582,6 +3683,7 @@ mod tests {
         let spec = path.to_string_lossy().into_owned();
         let Ok(Input::Text {
             rows: predicted,
+            fewest,
             columns,
             bytes,
         }) = input(&spec)
@@ -3597,8 +3699,29 @@ mod tests {
             "{predicted} of {rows}"
         );
         // From the head alone, short by more than the room an estimate has.
-        let head_only = text_rows(text.len() as u64, &text[..SAMPLE], b"");
+        let (head_only, _) = text_rows(text.len() as u64, &text[..SAMPLE], b"");
         assert!(head_only * 50 < rows, "{head_only} of {rows}");
+        // The fewest rows are the head's, and a report is weighed by those: as
+        // many rows more as the tail tells of take nothing off it.
+        assert_eq!(fewest, head_only);
+        let side = |rows| Input::Text {
+            rows,
+            fewest,
+            columns,
+            bytes,
+        };
+        let report = |rows| {
+            let of = |report_rows| {
+                let export = false;
+                let outputs = Outputs {
+                    report_rows,
+                    export,
+                };
+                need_of([side(rows); 2], Engine::Auto, 4, outputs)
+            };
+            of(Some(1000)) - of(None)
+        };
+        assert!(report(predicted) >= report(fewest));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3616,6 +3739,7 @@ mod tests {
         let spec = |p: &std::path::Path| p.to_string_lossy().into_owned();
         let three = Input::Text {
             rows: 4,
+            fewest: 4,
             columns: 3,
             bytes: 32,
         };
@@ -3702,6 +3826,7 @@ mod tests {
             input(&spec(&plain)),
             Ok(Input::Text {
                 rows: 12 + 22,
+                fewest: 12 + 22,
                 columns: 3,
                 bytes: size(10) + size(20),
             })
@@ -3710,6 +3835,7 @@ mod tests {
             input(&spec(&plain.join("2*"))),
             Ok(Input::Text {
                 rows: 22,
+                fewest: 22,
                 columns: 3,
                 bytes: size(20),
             })
@@ -3718,6 +3844,7 @@ mod tests {
             input(&spec(&hive)),
             Ok(Input::Text {
                 rows: 7 + 8,
+                fewest: 7 + 8,
                 columns: 4,
                 bytes: size(5) + size(6),
             })
@@ -3730,6 +3857,8 @@ mod tests {
             input(&spec(&many)),
             Ok(Input::Text {
                 rows: (MOST_PARTS as u64 + 1) * 3,
+                // One of the part that is not read.
+                fewest: MOST_PARTS as u64 * 3 + 1,
                 columns: 3,
                 bytes: (MOST_PARTS as u64 + 1) * size(1),
             })
@@ -3779,6 +3908,7 @@ mod tests {
         let spec = |p: &std::path::Path| p.to_string_lossy().into_owned();
         let Ok(Input::Text {
             rows: r,
+            fewest: f,
             columns: 3,
             bytes: b,
         }) = input(&spec(&uneven))
@@ -3787,6 +3917,7 @@ mod tests {
         };
         assert_eq!(b, bytes);
         assert!(r >= rows && r <= rows + rows / 4, "{r} against {rows}");
+        assert!(f <= rows && f >= 128, "{f} against {rows}");
         // One part of 500 compressed or Parquet, where no sample reads it.
         let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         std::io::Write::write_all(&mut gzip, &part(3, 0)).unwrap();
@@ -4021,10 +4152,11 @@ mod tests {
         assert!(matches!(
             input(&plain.to_string_lossy()),
             Ok(Input::Text {
-                rows,
+                rows: 202,
+                fewest: 202,
                 columns: 3,
                 bytes: b,
-            }) if b == text.len() as u64 && rows == 202
+            }) if b == text.len() as u64
         ));
         // The heavy one: the walk gives up at its bound and the sample stops
         // at its room, so the size is the expansion bound, not the sample's

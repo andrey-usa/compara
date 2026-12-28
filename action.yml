@@ -115,7 +115,7 @@ runs:
         "$BIN" compare "$A" "$B" -k "$KEY" "${extra[@]}" "${report[@]}" --json "$summary"
         code=$?
         echo "summary=$summary" >> "$GITHUB_OUTPUT"
-        if [ "$code" -ge 2 ] && [ "$code" -ne 3 ]; then
+        if [ "$code" -eq 2 ] || [ "$code" -gt 4 ]; then
           echo "::error title=compara::the comparison failed (exit $code)"
           exit "$code"
         fi
@@ -159,7 +159,8 @@ runs:
           echo "::error title=compara::the tables differ"
           exit 1
         fi
-        if [ "$code" -eq 3 ]; then
-          exit 3
+        # What --fail-on-dups and --fail-on-columns ask for.
+        if [ "$code" -ge 3 ]; then
+          exit "$code"
         fi
         exit 0
