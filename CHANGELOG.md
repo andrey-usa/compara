@@ -59,6 +59,8 @@ All notable changes to this project are documented here. The format follows
   twice.
 - Many small objects of text under a prefix that is partitioned by its paths, or
   compressed, are downloaded sixteen at a time, not four.
+- `compara columns` reads no more of a CSV object than the 64 KB its header ends in, or
+  as much again until it does. It downloaded the whole object.
 - `turbo`, which also compares a Parquet file with a CSV one, writes a Parquet file's
   columns into its rows a block of rows at a time.
 - `turbo` takes less time on Parquet columns of numbers, decimals, dates and times, and
@@ -107,6 +109,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `compara columns` on a prefix of text printed the names in the first object alone. A
+  name that only a later JSON object has was missing, and CSV objects with unlike
+  headers were not refused, as they are by `compare` and in a local folder.
 - Two Parquet files whose keys are long could take `auto` past `--memory`, with a report
   where more rows differ than it shows: each column holds the keys of the rows it
   chooses among, on every thread at once, and those were not counted.

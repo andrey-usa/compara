@@ -19,7 +19,7 @@ updated_at
 csv: 9 columns (row count needs a full read)
 ```
 
-The names go to standard output and the last line to standard error, so you can use them in a script. From a Parquet file it reads only the last part, also in the cloud.
+The names go to standard output and the last line to standard error, so you can use them in a script. From a Parquet file it reads only the last part and from a CSV only the start, also in the cloud.
 
 ## compara head
 

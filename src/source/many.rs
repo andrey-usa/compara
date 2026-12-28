@@ -881,6 +881,47 @@ fn first_record(text: &[u8], given: Option<u8>, all: bool) -> Option<Header> {
     read(detected(true))
 }
 
+/// What the start of an object tells of the names its columns have.
+#[cfg_attr(not(feature = "cloud"), allow(dead_code))]
+#[derive(Debug, PartialEq)]
+pub(crate) enum Start {
+    /// CSV, and these first bytes have its header, or all of it.
+    Header(usize),
+    /// The header does not end here.
+    More,
+    /// CSV whose names are told by more than a header: a quote in it is not
+    /// closed, it ends in a carriage return alone, which is another engine's to
+    /// read, or it has no name.
+    Whole,
+    /// Compressed, Parquet, or JSON, whose later rows can have more names.
+    Other,
+}
+
+/// What `start`, the first bytes of an object or `all` of it, tells of its
+/// columns, a CSV read by the delimiter `given` or by its own.
+#[cfg_attr(not(feature = "cloud"), allow(dead_code))]
+pub(crate) fn columns_in(start: &[u8], given: Option<u8>, all: bool) -> Start {
+    if compression(start).is_some() || start.starts_with(b"PAR1") {
+        return Start::Other;
+    }
+    match bare_text(start).iter().find(|b| !b.is_ascii_whitespace()) {
+        Some(b'{' | b'[') => return Start::Other,
+        _ if all => return Start::Header(start.len()),
+        None => return Start::More,
+        Some(_) => {}
+    }
+    match first_record(start, given, false) {
+        None => Start::More,
+        Some(Header { end, open, .. }) => {
+            let header = bare_text(&start[..end]);
+            if open || header.ends_with(b"\r") || header.trim_ascii().is_empty() {
+                return Start::Whole;
+            }
+            Start::Header(end)
+        }
+    }
+}
+
 /// The delimiter `turbo` detects in a CSV, all of it `text`.
 pub(crate) fn delimiter_of(text: &[u8]) -> u8 {
     first_record(text, None, true).map_or(b',', |header| header.by)
@@ -1326,7 +1367,7 @@ const HEAD: usize = 64 << 10;
 
 /// The most of a text part read to find its header. One that does not end
 /// there is refused, but where it is the header of a side's only file.
-const HEADER_WINDOW: u64 = 16 << 20;
+pub(crate) const HEADER_WINDOW: u64 = 16 << 20;
 
 /// The largest part read whole into the [`Tail`]'s buffer, checked and
 /// blanked there: a larger one is copied by the kernel.
@@ -1725,6 +1766,26 @@ impl Combined {
         };
         self.placed(name, base, written, false, values)?;
         Ok(stored)
+    }
+
+    /// Appends the start of a CSV part, its header with no row after it or all
+    /// there is of the part, where no more is looked at than the names. What
+    /// [`Combined::append_file`] refuses in a header is refused.
+    #[cfg_attr(not(feature = "cloud"), allow(dead_code))]
+    pub(crate) fn append_header(
+        &mut self,
+        name: &str,
+        header: &[u8],
+        values: &[String],
+    ) -> Result<()> {
+        let base = self.tail.end();
+        let written = if self.has_partitions() {
+            self.with_partitions(name, header, values)?
+        } else {
+            self.tail.append(header, name)?;
+            header.len() as u64
+        };
+        self.placed(name, base, written, false, values)
     }
 
     /// [`Combined::append_file`] of a part whose `n` bytes [`Tail::read_small`]
@@ -3314,6 +3375,29 @@ mod tests {
         assert!(partitions(&["d=1/a.csv", "b.csv"]).is_none());
         assert!(partitions(&["a.csv", "d=1/b.csv"]).is_none());
         assert!(partitions(&[]).is_none());
+    }
+
+    #[test]
+    fn a_start_tells_the_columns_where_its_header_ends_in_it() {
+        let told = |start: &str| columns_in(start.as_bytes(), None, false);
+        assert_eq!(told("id,v\n1,"), Start::Header(5));
+        assert_eq!(told("\u{feff}id,v\r\n1,"), Start::Header(9));
+        assert_eq!(told("\"a\nb\",v\n1,"), Start::Header(8));
+        for more in ["", "id,v", "id,v\r", "\"a\nb", " \n\t"] {
+            assert_eq!(told(more), Start::More, "{more:?}");
+            let all = columns_in(more.as_bytes(), None, true);
+            assert_eq!(all, Start::Header(more.len()), "{more:?}");
+        }
+        for whole in ["id,v\r1,2\r", "\nid,v\n"] {
+            assert_eq!(told(whole), Start::Whole, "{whole:?}");
+        }
+        for other in ["{\"id\":1}\n", " \n[{", "PAR1\u{15}", "BZh91"] {
+            assert_eq!(told(other), Start::Other, "{other:?}");
+            assert_eq!(columns_in(other.as_bytes(), None, true), Start::Other);
+        }
+        // By the delimiter given, a quote in a later name opens nothing.
+        let given = columns_in(b"a;\"b\nc\"\n", Some(b','), false);
+        assert_eq!(given, Start::Header(5));
     }
 
     #[test]

@@ -811,11 +811,12 @@ fn the_ends_of_a_prefixs_objects_are_not_all_held() {
     }
 }
 
-/// The columns of a prefix of text are its first object's header: of the
-/// others no more is read than their ends. And one that has text and Parquet is
-/// refused, whichever comes first, with the object that is not as the first.
+/// The columns of a prefix of CSV are told by its objects' headers: no more is
+/// read of one than its first 64 KB, beside the ends that came with the first's.
+/// And one that has text and Parquet is refused, whichever comes first, with the
+/// object that is not as the first.
 #[test]
-fn a_prefix_is_of_one_format_and_its_text_columns_are_the_first_objects() {
+fn a_prefix_is_of_one_format_and_its_csv_columns_are_read_from_the_headers() {
     let f = fixture("1k", &["--format", "parquet"]);
     let bucket = f.0.join("bkt");
     let parquet = std::fs::read(bucket.join("t_a.parquet")).unwrap();
@@ -845,7 +846,7 @@ fn a_prefix_is_of_one_format_and_its_text_columns_are_the_first_objects() {
     let (code, err) = columns("csv");
     assert_eq!(code, Some(0), "{err}");
     server.settle();
-    let most = csv.len() as u64 + 6 * (64 << 10);
+    let most = 2 * 6 * (64 << 10) + (16 << 10);
     assert!(server.sent() < most, "{} bytes, {most}", server.sent());
     for (dir, says) in [
         (
@@ -854,7 +855,7 @@ fn a_prefix_is_of_one_format_and_its_text_columns_are_the_first_objects() {
         ),
         (
             "later",
-            "s3://bkt/later/4 is Parquet but s3://bkt/later/0 is not",
+            "s3://bkt/later/4 is Parquet but s3://bkt/later/0 is CSV",
         ),
     ] {
         let (code, err) = columns(dir);
@@ -863,10 +864,105 @@ fn a_prefix_is_of_one_format_and_its_text_columns_are_the_first_objects() {
     }
 }
 
+/// `columns` says of an object what it says of a local copy, and of a CSV reads
+/// no more than its header ends in: 64 KB, or as much again until it does. JSON
+/// is read whole, for a later row can have more names, and so are lines that end
+/// in a carriage return alone.
+#[test]
+fn columns_of_a_csv_object_are_read_from_its_start() {
+    let dir = put_fixture();
+    let bucket = dir.0.join("bkt");
+    std::fs::create_dir_all(&bucket).unwrap();
+    let wide: Vec<String> = (0..9_000).map(|i| format!("column_{i}")).collect();
+    let wide = wide.join(";");
+    // A name whose quote opens in the first 64 KB and closes after them.
+    let across = format!("id,\"{}\nend\",v", "n".repeat(70 << 10));
+    let rows = |row: &str| format!("{row}\n").repeat(3 << 20 >> row.len().ilog2());
+    let (short, half, all) = (128 << 10, 512 << 10, u64::MAX);
+    let cases = [
+        ("plain.csv", format!("id,v\n{}", rows("1,2")), short),
+        ("crlf.csv", format!("id,v\r\n{}", rows("1,2\r")), short),
+        (
+            "quoted.csv",
+            format!("\"two\nlines\",v\n{}", rows("1,2")),
+            short,
+        ),
+        ("bom.csv", format!("\u{feff}id,v\n{}", rows("1,2")), short),
+        ("wide.csv", format!("{wide}\n{}", rows("1;2")), half),
+        ("across.csv", format!("{across}\n{}", rows("1,2,3")), half),
+        ("small.csv", "id,v".to_string(), short),
+        ("cr.csv", format!("id,v\r{}", "1,2\r".repeat(100_000)), all),
+        (
+            "stray.csv",
+            format!("\"id,v\n{}", "1,2\n".repeat(100_000)),
+            all,
+        ),
+        (
+            "late.json",
+            format!("{}{{\"id\":1,\"late\":2}}\n", rows("{\"id\":1}")),
+            all,
+        ),
+    ];
+    for (name, text, _) in &cases {
+        std::fs::write(bucket.join(name), text).unwrap();
+    }
+    let Some(server) = Server::start(&dir.0, &[]) else {
+        eprintln!("skipping: no python to run the object server");
+        return;
+    };
+    let env = s3_env(&server.url);
+    let columns = |file: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_compara"))
+            .args(["columns", file])
+            .envs(borrowed(&env))
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), out.stdout, err)
+    };
+    for (name, text, most) in &cases {
+        let local = columns(bucket.join(name).to_str().unwrap());
+        for url in [
+            format!("s3://bkt/{name}"),
+            format!("{}/bkt/{name}", server.url),
+        ] {
+            let before = server.requests().len();
+            let remote = columns(&url);
+            assert_eq!(remote.0, local.0, "{url}: {} {}", remote.2, local.2);
+            assert!(remote.1 == local.1, "{url}: other names than {name}");
+            let asked = server.requests().split_off(before);
+            let sent: u64 = asked.iter().map(|(_, sent)| sent).sum();
+            assert!(sent <= *most, "{url}: {sent} of {} bytes", text.len());
+        }
+    }
+    let (code, names, err) = columns("s3://bkt/late.json");
+    assert_eq!((code, &names[..]), (Some(0), &b"id\nlate\n"[..]), "{err}");
+
+    // Under a prefix of more objects than are read together, each with a header
+    // that ends past its first 64 KB, and the last then with another name.
+    let many = bucket.join("many");
+    std::fs::create_dir_all(&many).unwrap();
+    for i in 0..300 {
+        std::fs::write(many.join(format!("{i:03}")), format!("{wide}\n1;{i}\n")).unwrap();
+    }
+    let local = columns(many.to_str().unwrap());
+    let remote = columns("s3://bkt/many/");
+    assert_eq!(remote.0, Some(0), "{}", remote.2);
+    assert!(remote.1 == local.1, "s3://bkt/many/: other names");
+    std::fs::write(many.join("299"), format!("{wide}x\n")).unwrap();
+    let (code, _, err) = columns("s3://bkt/many/");
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.contains("s3://bkt/many/299 has the header `column_0;"),
+        "{err}"
+    );
+}
+
 /// Text partitioned by its paths is downloaded whole, so of its objects' ends
-/// no more are asked for than come with the first. Its columns are those of all
-/// its objects: a name that only a later one has is among them where they are
-/// JSON, and refused where they are CSV, as one in Parquet is.
+/// no more are asked for than come with the first. The columns of text, so
+/// partitioned or not, are those of all its objects: a name that only a later
+/// one has is among them where they are JSON, and refused where they are CSV, as
+/// one in Parquet is.
 #[test]
 fn partitioned_text_is_asked_for_once() {
     const OBJECTS: usize = 60;
@@ -893,6 +989,9 @@ fn partitioned_text_is_asked_for_once() {
         let day = bucket.join(format!("{dir}/day={day}"));
         std::fs::create_dir_all(&day).unwrap();
         std::fs::write(day.join("f"), text).unwrap();
+        let flat = bucket.join(format!("flat-{dir}"));
+        std::fs::create_dir_all(&flat).unwrap();
+        std::fs::write(flat.join(day.file_name().unwrap()), text).unwrap();
     }
     let Some(server) = Server::start(&f.0, &[]) else {
         eprintln!("skipping: no python to run the object server");
@@ -923,17 +1022,20 @@ fn partitioned_text_is_asked_for_once() {
     let most = (AHEAD + 1 + OBJECTS) as u64 * csv.len() as u64 + (32 << 10);
     assert!(sent < most, "{sent} bytes, {most}");
 
-    let (code, said, err, ..) = run(&["columns", "s3://bkt/json/"]);
-    let mut names: Vec<&str> = said.lines().collect();
-    names.sort_unstable();
-    assert_eq!(
-        (code, names),
-        (Some(0), vec!["day", "id", "later", "v"]),
-        "{err}"
-    );
-    let (code, _, err, ..) = run(&["columns", "s3://bkt/unlike/"]);
-    assert_eq!(code, Some(2), "{err}");
-    assert!(err.contains("has the header `id,v,later,day`"), "{err}");
+    for (dir, names) in [
+        ("json", &["day", "id", "later", "v"][..]),
+        ("flat-json", &["id", "later", "v"]),
+    ] {
+        let (code, said, err, ..) = run(&["columns", &format!("s3://bkt/{dir}/")]);
+        let mut found: Vec<&str> = said.lines().collect();
+        found.sort_unstable();
+        assert_eq!((code, &found[..]), (Some(0), names), "{dir}: {err}");
+    }
+    for (dir, header) in [("unlike", "id,v,later,day"), ("flat-unlike", "id,v,later")] {
+        let (code, _, err, ..) = run(&["columns", &format!("s3://bkt/{dir}/")]);
+        assert_eq!(code, Some(2), "{dir}: {err}");
+        assert!(err.contains(&format!("has the header `{header}`")), "{err}");
+    }
 
     for args in [
         &["columns", mixed][..],
