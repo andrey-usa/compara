@@ -36,7 +36,7 @@ use object_store::{
 use super::delta;
 use super::ledger::{ledger, temp_disk};
 use super::many::{self, Combined, Start, read_at, write_at};
-use super::{Source, Temp, Want, count, human, room_for, temp_file, temp_write_failed};
+use super::{First, Source, Temp, Want, count, human, room_for, temp_file, temp_write_failed};
 use crate::alloc::{self, FILES, Small};
 use crate::error::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -297,7 +297,9 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
         }
         let mut read = Vec::new();
         let (names, chunks) = footer(&tail, size, footer_at, (&file, 0), &mut read)
-            .and_then(|footer| crate::parquet::chunk_ranges(footer, &|n| want.needs(n)))
+            .and_then(|footer| {
+                crate::parquet::chunk_ranges(footer, &|n| want.needs(n), &mut { want.rows })
+            })
             .map_err(|e| e.context(format!("{spec}: ")))?;
         drop(read);
         let wanted = names.iter().filter(|n| want.needs(n)).count();
@@ -312,21 +314,21 @@ async fn fetch_async(spec: &str, want: &Want) -> Result<Source> {
         };
         let mut at = from;
         let mut told = Start::More;
-        if want.footer_only {
+        if let Some(first) = want.first_rows() {
             let object = (&reader, etag.as_deref(), size, spec);
             let mut head = Vec::new();
-            (at, told) = header_of(
+            (at, told) = start_of_text(
                 object,
                 &file,
                 from..until,
-                want.delimiter,
+                (want.delimiter, first),
                 (&mut cap, &claim),
                 &mut head,
             )
             .await?;
             started_with = at - from;
         }
-        if !matches!(told, Start::Header(_)) {
+        if !matches!(told, Start::Has(..)) {
             ranges.push(at..until);
         }
     }
@@ -683,8 +685,8 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
             if i == 0 {
                 parquet = part.is_parquet();
                 used = match parquet {
-                    // Downloaded whole, below, or for `columns` its headers.
-                    false if combined.has_partitions() || want.footer_only => 0,
+                    // Downloaded whole, below, or as far as its first rows.
+                    false if combined.has_partitions() || want.first_rows().is_some() => 0,
                     _ => objects.len(),
                 };
                 if used == 0 {
@@ -726,15 +728,15 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
             // in place.
             drop(parts);
             let mut said = human(listed_bytes);
-            let headers = match want.footer_only {
-                true => {
+            let starts = match want.first_rows() {
+                Some(first) => {
                     let from = (&store, root, spec);
-                    append_headers(from, &objects, &values_of, want, &mut combined, &mut cap)
-                        .await?
+                    let how = (want.delimiter, first);
+                    append_starts(from, &objects, &values_of, how, &mut combined, &mut cap).await?
                 }
-                false => None,
+                None => None,
             };
-            if let Some(fetched) = headers {
+            if let Some(fetched) = starts {
                 said = format!("{} of {said}", human(fetched));
             } else {
                 cap.needs(listed_bytes, spec)?;
@@ -792,11 +794,12 @@ async fn fetch_many(spec: &str, want: &Want) -> Result<Source> {
                 .take_download(footer_bytes - tails + first, spec)?;
             fetch_jobs(footers, &combined.file, spec).await?;
             let mut wanted = 0;
+            let mut rows = want.rows;
             // The footers read back, one at a time.
             let mut read = Vec::new();
             for (p, &at) in parts.iter().zip(&footer_at) {
                 let (names, chunks) = footer(&[], p.size, at, (&combined.file, p.base), &mut read)
-                    .and_then(|f| crate::parquet::chunk_ranges(f, &|n| want.needs(n)))
+                    .and_then(|f| crate::parquet::chunk_ranges(f, &|n| want.needs(n), &mut rows))
                     .map_err(|e| e.context(format!("{}: ", p.name)))?;
                 if columns.is_empty() {
                     wanted = names.iter().filter(|n| want.needs(n)).count();
@@ -985,14 +988,14 @@ async fn append_whole<'a>(
 }
 
 /// Reads the start of the text object `(reader, validator, size, name)`, for
-/// the names of its columns: `ask` of it, which begins where what is held of it
-/// in `file` ends, and in steps, each as much again, until its header ends. How
-/// far it came, and what `head`, all that is held from its first byte, tells.
-async fn header_of(
+/// what is wanted first of it: `ask` of it, which begins where what is held of
+/// it in `file` ends, and in steps, each as much again, until that is there. How
+/// far it came, and what `head`, all that is held from its first byte, has.
+async fn start_of_text(
     (reader, etag, size, name): (&Reader, Option<&str>, u64, &str),
     file: &File,
     ask: Range<u64>,
-    by: Option<u8>,
+    (by, first): (Option<u8>, First),
     (cap, claim): (&mut Cap, &super::ledger::Claim),
     head: &mut Vec<u8>,
 ) -> Result<(u64, Start)> {
@@ -1001,16 +1004,16 @@ async fn header_of(
     loop {
         if have > 0 {
             let held = head.len();
-            alloc::grow(head, have as usize - held, "the header of an object")?;
+            alloc::grow(head, have as usize - held, "the start of an object")?;
             head.resize(have as usize, 0);
             read_at(file, &mut head[held..], held as u64)
                 .map_err(|e| Error::new(format!("{name}: {e}")))?;
-            let told = many::columns_in(head, by, have == size);
+            let told = many::start_has(head, by, have == size, first);
             if told != Start::More {
                 return Ok((have, told));
             }
         }
-        // With no end to it as far as one is looked for, the whole is read.
+        // Not there as far as a header is looked for: the whole is read.
         let to = (2 * have).max(TAIL).min(ask.end);
         if to == have || have >= many::HEADER_WINDOW {
             return Ok((have, Start::Whole));
@@ -1023,19 +1026,20 @@ async fn header_of(
     }
 }
 
-/// How many objects' starts are read together by [`append_headers`], into one
+/// How many objects' starts are read together by [`append_starts`], into one
 /// file that the next as many are written over.
 const STARTS: usize = 256;
 
-/// Appends the header of each object of CSV under a prefix, for the names of
-/// its columns: no more is read of one than the 64 KB its header ends in, or as
-/// much again until it does. The bytes read; or `None`, with nothing appended,
-/// where the first object is to be read whole, and so all of them.
-async fn append_headers<'a>(
+/// Appends the start of each object of text under a prefix, as far as the names
+/// of its columns are told and, of the first ones, the rows wanted are there: no
+/// more is read of one than the 64 KB that ends in, or as much again until it
+/// does. The bytes read; or `None`, with nothing appended, where the first
+/// object is to be read whole, and so all of them.
+async fn append_starts<'a>(
     (store, root, spec): (&Arc<dyn ObjectStore>, &str, &str),
     objects: &[ObjectMeta],
     values_of: &impl Fn(usize) -> &'a [String],
-    want: &Want,
+    (delimiter, mut first): (Option<u8>, First),
     combined: &mut Combined,
     cap: &mut Cap,
 ) -> Result<Option<u64>> {
@@ -1073,28 +1077,34 @@ async fn append_headers<'a>(
         fetch_jobs(jobs, &file, spec).await?;
         for (k, (m, (name, reader))) in group.iter().zip(&from).enumerate() {
             let i = g * STARTS + k;
-            let by = combined.delimiter().or(want.delimiter);
+            let by = combined.delimiter().or(delimiter);
             let held = m.size.min(TAIL) as usize;
             head.clear();
-            alloc::grow(&mut head, held, "the header of an object")?;
+            alloc::grow(&mut head, held, "the start of an object")?;
             head.resize(held, 0);
             read_at(&file, &mut head, k as u64 * TAIL)
                 .map_err(|e| Error::new(format!("{name}: {e}")))?;
-            let mut told = many::columns_in(&head, by, held as u64 == m.size);
+            let mut told = many::start_has(&head, by, held as u64 == m.size, first);
             if told == Start::More {
                 let (temp, file) = temp_file("start")?;
                 let object = (reader, None, m.size, name.as_str());
                 let room = (&mut *cap, &**temp.claim());
                 let at;
-                (at, told) = header_of(object, &file, 0..m.size, by, room, &mut head).await?;
+                (at, told) =
+                    start_of_text(object, &file, 0..m.size, (by, first), room, &mut head).await?;
                 fetched += at;
             }
             match told {
-                Start::Header(end) => combined.append_header(name, &head[..end], values_of(i))?,
+                Start::Has(end, rows) => {
+                    combined.append_start(name, &head[..end], values_of(i))?;
+                    if let First::Rows(wanted) = &mut first {
+                        *wanted = wanted.saturating_sub(rows);
+                    }
+                }
                 _ if i == 0 => return Ok(None),
                 // Refused by what it is, as a comparison refuses it.
                 Start::Other if !combined.has_partitions() => {
-                    combined.append_header(name, &head, values_of(i))?;
+                    combined.append_start(name, &head, values_of(i))?;
                 }
                 _ => {
                     cap.needs(m.size, spec)?;

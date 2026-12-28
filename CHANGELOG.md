@@ -61,6 +61,10 @@ All notable changes to this project are documented here. The format follows
   compressed, are downloaded sixteen at a time, not four.
 - `compara columns` reads no more of a CSV object than the 64 KB its header ends in, or
   as much again until it does. It downloaded the whole object.
+- `compara head` downloads no more of an object than the rows it shows are in: the
+  start of a CSV or of newline-delimited JSON, or the first row groups of a Parquet
+  file. Of the later objects under a prefix it reads the start of text and the footer
+  of Parquet. It downloaded them all.
 - `turbo`, which also compares a Parquet file with a CSV one, writes a Parquet file's
   columns into its rows a block of rows at a time.
 - `turbo` takes less time on Parquet columns of numbers, decimals, dates and times, and

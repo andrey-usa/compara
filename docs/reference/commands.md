@@ -23,7 +23,7 @@ The names go to standard output and the last line to standard error, so you can 
 
 ## compara head
 
-Prints the first rows of a file. It stops there, so it's quick for a large one too:
+Prints the first rows of a file. It stops there, so it's quick for a large one too, also in the cloud:
 
 ```console
 $ compara head examples/orders_2026-08.parquet -n 3

@@ -1288,7 +1288,7 @@ fn cmd_head(argv: &[String]) -> Result<u8> {
     let mut opt = Options::default();
     apply_read_options(&args, &mut opt)?;
 
-    let source = Source::open(first, &Want::all().read_with(&opt))?;
+    let source = Source::open(first, &Want::head(want).read_with(&opt))?;
     delimiter_note(&source, &opt);
     let (columns, rows) =
         compara::engine::head(source.path(), want, &opt).map_err(|e| as_given(e, &[&source]))?;

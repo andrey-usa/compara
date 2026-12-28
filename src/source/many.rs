@@ -33,9 +33,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::ledger::{Claim, write_failed};
-use super::{Expanded, GzipAgain, Temp, count, human, read_up_to, refusal_or, temp_file};
+use super::{Expanded, First, GzipAgain, Temp, count, human, read_up_to, refusal_or, temp_file};
 use crate::buffered::Buffered;
-use crate::engine::turbo::{DELIMITERS, Scan, Wide, detect_delimiter};
+use crate::engine::turbo::{DELIMITERS, Scan, Wide, detect_delimiter, json_framed};
 use crate::error::{Error, Result};
 
 /// Whether `s` holds a glob character.
@@ -881,45 +881,99 @@ fn first_record(text: &[u8], given: Option<u8>, all: bool) -> Option<Header> {
     read(detected(true))
 }
 
-/// What the start of an object tells of the names its columns have.
+/// What the start of an object has of what is wanted first of it.
 #[cfg_attr(not(feature = "cloud"), allow(dead_code))]
 #[derive(Debug, PartialEq)]
 pub(crate) enum Start {
-    /// CSV, and these first bytes have its header, or all of it.
-    Header(usize),
-    /// The header does not end here.
+    /// All of it, in this many bytes, with this many rows in them.
+    Has(usize, usize),
+    /// Not all of it.
     More,
-    /// CSV whose names are told by more than a header: a quote in it is not
-    /// closed, it ends in a carriage return alone, which is another engine's to
-    /// read, or it has no name.
+    /// It is not told by a start: a quote in a CSV's header is not closed, the
+    /// header ends in a carriage return alone, which is another engine's to
+    /// read, or has no name; or a JSON object is not on a line of its own.
     Whole,
-    /// Compressed, Parquet, or JSON, whose later rows can have more names.
+    /// Compressed, Parquet, or JSON whose names are wanted, for a later row can
+    /// have more of them.
     Other,
 }
 
-/// What `start`, the first bytes of an object or `all` of it, tells of its
-/// columns, a CSV read by the delimiter `given` or by its own.
+/// Whether `start`, the first bytes of an object or `all` of it, has what is
+/// wanted `first`, a CSV read by the delimiter `given` or by its own.
 #[cfg_attr(not(feature = "cloud"), allow(dead_code))]
-pub(crate) fn columns_in(start: &[u8], given: Option<u8>, all: bool) -> Start {
+pub(crate) fn start_has(start: &[u8], given: Option<u8>, all: bool, first: First) -> Start {
     if compression(start).is_some() || start.starts_with(b"PAR1") {
         return Start::Other;
     }
-    match bare_text(start).iter().find(|b| !b.is_ascii_whitespace()) {
+    let wanted = match first {
+        First::Names => 0,
+        First::Rows(rows) => rows,
+    };
+    let text = bare_text(start);
+    match text.iter().find(|b| !b.is_ascii_whitespace()) {
+        Some(b'{') if first != First::Names => {
+            let from = start.len() - text.trim_ascii_start().len();
+            // The first object's line tells whether each has one. Its names
+            // are looked at where no row is wanted, too.
+            return match line_end(&start[from..], false) {
+                None if !all => Start::More,
+                _ if json_framed(start) => Start::Whole,
+                _ => rows_in(start, from, None, all, wanted.max(1)),
+            };
+        }
         Some(b'{' | b'[') => return Start::Other,
-        _ if all => return Start::Header(start.len()),
-        None => return Start::More,
-        Some(_) => {}
+        None if !all => return Start::More,
+        _ => {}
     }
-    match first_record(start, given, false) {
+    match first_record(start, given, all) {
         None => Start::More,
-        Some(Header { end, open, .. }) => {
+        // A quote in it may be open: at the end of all there is, and nowhere else.
+        Some(Header { end, .. }) if all && end == start.len() => Start::Has(end, 0),
+        Some(Header { end, by, .. }) => {
             let header = bare_text(&start[..end]);
-            if open || header.ends_with(b"\r") || header.trim_ascii().is_empty() {
-                return Start::Whole;
+            if header.ends_with(b"\r") || header.trim_ascii().is_empty() {
+                return match all {
+                    // Its rows, if it has any, are counted by nobody here: the
+                    // next object's are read for none.
+                    true => Start::Has(start.len(), 0),
+                    false => Start::Whole,
+                };
             }
-            Start::Header(end)
+            rows_in(start, end, Some(by), all, wanted)
         }
     }
+}
+
+/// Where the first `wanted` rows of `start` end, which begin at `from`: lines
+/// that are not empty, in JSON not white space alone, and of a CSV, with its
+/// delimiter `by`, do not end inside quotes.
+fn rows_in(start: &[u8], from: usize, by: Option<u8>, all: bool, wanted: usize) -> Start {
+    let (mut at, mut rows) = (from, 0);
+    let (mut row, mut quotes) = (from, Quotes::default());
+    while rows < wanted {
+        let Some(line) = line_end(&start[at..], false) else {
+            // The last line may have no end.
+            let last = !start[row..].trim_ascii().is_empty();
+            return match all {
+                true => Start::Has(start.len(), rows + usize::from(last)),
+                false => Start::More,
+            };
+        };
+        let end = at + line + 1;
+        if let Some(by) = by {
+            quotes.fields_ended(&start[at..end], by);
+        }
+        at = end;
+        if !quotes.open() {
+            let empty = match by {
+                Some(_) => matches!(&start[row..end], b"\n" | b"\r\n"),
+                None => start[row..end].trim_ascii().is_empty(),
+            };
+            rows += usize::from(!empty);
+            row = end;
+        }
+    }
+    Start::Has(at, rows)
 }
 
 /// The delimiter `turbo` detects in a CSV, all of it `text`.
@@ -1768,22 +1822,22 @@ impl Combined {
         Ok(stored)
     }
 
-    /// Appends the start of a CSV part, its header with no row after it or all
-    /// there is of the part, where no more is looked at than the names. What
-    /// [`Combined::append_file`] refuses in a header is refused.
+    /// Appends the start of a text part, cut where a row ends, where no more of
+    /// it is looked at. What [`Combined::append_file`] refuses in that is
+    /// refused.
     #[cfg_attr(not(feature = "cloud"), allow(dead_code))]
-    pub(crate) fn append_header(
+    pub(crate) fn append_start(
         &mut self,
         name: &str,
-        header: &[u8],
+        start: &[u8],
         values: &[String],
     ) -> Result<()> {
         let base = self.tail.end();
         let written = if self.has_partitions() {
-            self.with_partitions(name, header, values)?
+            self.with_partitions(name, start, values)?
         } else {
-            self.tail.append(header, name)?;
-            header.len() as u64
+            self.tail.append(start, name)?;
+            start.len() as u64
         };
         self.placed(name, base, written, false, values)
     }
@@ -3378,26 +3432,57 @@ mod tests {
     }
 
     #[test]
-    fn a_start_tells_the_columns_where_its_header_ends_in_it() {
-        let told = |start: &str| columns_in(start.as_bytes(), None, false);
-        assert_eq!(told("id,v\n1,"), Start::Header(5));
-        assert_eq!(told("\u{feff}id,v\r\n1,"), Start::Header(9));
-        assert_eq!(told("\"a\nb\",v\n1,"), Start::Header(8));
+    fn a_start_has_the_names_where_its_header_ends_in_it() {
+        let has = |start: &str, all| start_has(start.as_bytes(), None, all, First::Names);
+        assert_eq!(has("id,v\n1,", false), Start::Has(5, 0));
+        assert_eq!(has("\u{feff}id,v\r\n1,", false), Start::Has(9, 0));
+        assert_eq!(has("\"a\nb\",v\n1,", false), Start::Has(8, 0));
         for more in ["", "id,v", "id,v\r", "\"a\nb", " \n\t"] {
-            assert_eq!(told(more), Start::More, "{more:?}");
-            let all = columns_in(more.as_bytes(), None, true);
-            assert_eq!(all, Start::Header(more.len()), "{more:?}");
+            assert_eq!(has(more, false), Start::More, "{more:?}");
+            assert_eq!(has(more, true), Start::Has(more.len(), 0), "{more:?}");
         }
         for whole in ["id,v\r1,2\r", "\nid,v\n"] {
-            assert_eq!(told(whole), Start::Whole, "{whole:?}");
+            assert_eq!(has(whole, false), Start::Whole, "{whole:?}");
         }
         for other in ["{\"id\":1}\n", " \n[{", "PAR1\u{15}", "BZh91"] {
-            assert_eq!(told(other), Start::Other, "{other:?}");
-            assert_eq!(columns_in(other.as_bytes(), None, true), Start::Other);
+            assert_eq!(has(other, false), Start::Other, "{other:?}");
+            assert_eq!(has(other, true), Start::Other, "{other:?}");
         }
         // By the delimiter given, a quote in a later name opens nothing.
-        let given = columns_in(b"a;\"b\nc\"\n", Some(b','), false);
-        assert_eq!(given, Start::Header(5));
+        let given = start_has(b"a;\"b\nc\"\n", Some(b','), false, First::Names);
+        assert_eq!(given, Start::Has(5, 0));
+    }
+
+    #[test]
+    fn a_start_has_the_first_rows_where_they_end_in_it() {
+        let has =
+            |start: &str, rows, all| start_has(start.as_bytes(), None, all, First::Rows(rows));
+        // An empty line is no row, and one that ends inside quotes no end.
+        let csv = "id,v\n1,2\n\n\"3\n\n\",4\r\n\r\n5,6";
+        for (rows, end) in [(0, 5), (1, 9), (2, 19)] {
+            assert_eq!(has(csv, rows, false), Start::Has(end, rows), "{rows}");
+            assert_eq!(has(csv, rows, true), Start::Has(end, rows), "{rows}");
+        }
+        for rows in [3, 9] {
+            assert_eq!(has(csv, rows, false), Start::More);
+            assert_eq!(has(csv, rows, true), Start::Has(csv.len(), 3));
+        }
+        assert_eq!(has("id,v\n1,2\n\n", 2, true), Start::Has(10, 1));
+        let json = "\n{\"id\":1}\n\n{\"id\":2}\n{";
+        for (rows, end) in [(0, 10), (1, 10), (2, 20)] {
+            assert_eq!(has(json, rows, false), Start::Has(end, rows.max(1)));
+        }
+        assert_eq!(has(json, 3, false), Start::More);
+        // White space alone on a line is no row of JSON, and is one of a CSV.
+        let spaces = "{\"id\":1}\n \t\r\n{\"id\":2}\n{";
+        assert_eq!(has(spaces, 2, false), Start::Has(22, 2));
+        assert_eq!(has("id\n1\n \n2\n", 2, false), Start::Has(7, 2));
+        assert_eq!(has("{\"id\":", 1, false), Start::More);
+        assert_eq!(has("{\"id\":1}", 1, true), Start::Has(8, 1));
+        for whole in ["{\n\"id\":1}\n", "{\"id\":1} {\"id\":2}\n"] {
+            assert_eq!(has(whole, 1, false), Start::Whole, "{whole:?}");
+        }
+        assert_eq!(has("[{\"id\":1}]\n", 1, false), Start::Other);
     }
 
     #[test]

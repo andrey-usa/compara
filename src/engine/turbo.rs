@@ -58,11 +58,11 @@ use slab::{
 };
 use stops::{CsvText, Stops};
 pub(crate) use text::refuse_non_text;
-pub(crate) use text::{DELIMITERS, detect_delimiter};
+pub(crate) use text::{DELIMITERS, detect_delimiter, json_framed};
 use text::{
     KeyBudget, LaterKeys, Names, RowParser, Runs, csv_header, guard_span, json_array_row_starts,
-    json_framed, json_header, json_later_keys, json_row_indent, json_rows_match,
-    json_rows_match_at, shared_tail, sniff_dialect,
+    json_header, json_later_keys, json_row_indent, json_rows_match, json_rows_match_at,
+    shared_tail, sniff_dialect,
 };
 
 use crate::alloc;

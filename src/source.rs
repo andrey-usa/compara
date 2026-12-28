@@ -153,6 +153,16 @@ pub fn given_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// What is read of a text input from its start alone.
+#[cfg_attr(not(feature = "cloud"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum First {
+    /// The names of its columns.
+    Names,
+    /// Those, and this many rows.
+    Rows(usize),
+}
+
 /// Which columns a comparison reads, so a remote Parquet object is fetched
 /// only as far as that.
 #[derive(Clone, Debug, Default)]
@@ -164,6 +174,8 @@ pub struct Want {
     ignore: Vec<String>,
     /// Only the footer: `columns` asks for nothing else.
     footer_only: bool,
+    /// Only the first rows, this many: what `head` shows.
+    rows: Option<usize>,
     /// The delimiter the comparison reads CSV with, where one is given: the
     /// files of a directory are joined by it.
     delimiter: Option<u8>,
@@ -183,6 +195,23 @@ impl Want {
         }
     }
 
+    /// Every column of the first `rows` rows.
+    pub fn head(rows: usize) -> Self {
+        Want {
+            rows: Some(rows),
+            ..Want::default()
+        }
+    }
+
+    /// Of a text input, the rows wanted after its header, where not all are.
+    #[cfg_attr(not(feature = "cloud"), allow(dead_code))]
+    fn first_rows(&self) -> Option<First> {
+        match self.rows {
+            Some(rows) => Some(First::Rows(rows)),
+            None => self.footer_only.then_some(First::Names),
+        }
+    }
+
     /// What a comparison with these options reads: the key, and the compared
     /// columns -- all but the ignored ones, or those `--compare` names. A
     /// superset of what the engines resolve, never less: a column present on
@@ -198,6 +227,7 @@ impl Want {
             compare: opt.compare.as_ref().map(sorted).transpose()?,
             ignore: sorted(&opt.ignore)?,
             footer_only: false,
+            rows: None,
             delimiter: None,
         }
         .read_with(opt))

@@ -992,8 +992,9 @@ fn read_footer_noting(meta: &[u8], path: &str, notes: &mut impl Notes) -> Result
 }
 
 /// What a remote Parquet object must hold for the columns `want` to be read:
-/// their column chunks in every row group, as byte ranges of the file, with
-/// the column names in file order. `footer` is the file's metadata, without
+/// their column chunks in every row group, or in the first ones that have
+/// `rows` rows, as byte ranges of the file, with the column names in file order.
+/// `rows` is what it still wants then. `footer` is the file's metadata, without
 /// the length and the magic after it, which is all of the file this needs.
 ///
 /// A chunk is read from its first page, the dictionary's when there is one,
@@ -1006,10 +1007,15 @@ fn read_footer_noting(meta: &[u8], path: &str, notes: &mut impl Notes) -> Result
 pub(crate) fn chunk_ranges(
     footer: &[u8],
     want: &dyn Fn(&str) -> bool,
+    rows: &mut Option<usize>,
 ) -> Result<(Vec<String>, Vec<std::ops::Range<u64>>)> {
     let fm = read_footer(footer, "the remote parquet footer")?;
     let mut out = Vec::new();
     for g in &fm.groups {
+        if *rows == Some(0) {
+            break;
+        }
+        *rows = rows.map(|n| n.saturating_sub(usize::try_from(g.rows).unwrap_or(0)));
         for (i, name) in fm.names.iter().enumerate() {
             let Some(c) = g.columns.get(i) else {
                 continue;
@@ -4749,7 +4755,7 @@ mod tests {
             let fm = read_file_meta(&data, &path).unwrap();
             let end = data.len() - 8;
             let len = u32::from_le_bytes(data[end..end + 4].try_into().unwrap()) as usize;
-            let (_, ranges) = chunk_ranges(&data[end - len..end], &|_| true).unwrap();
+            let (_, ranges) = chunk_ranges(&data[end - len..end], &|_| true, &mut None).unwrap();
             let chunks: Vec<&ChunkMeta> = fm.groups.iter().flat_map(|g| &g.columns).collect();
             assert_eq!(ranges.len(), chunks.len(), "{path}");
             for (range, c) in ranges.iter().zip(chunks) {

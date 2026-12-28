@@ -958,6 +958,104 @@ fn columns_of_a_csv_object_are_read_from_its_start() {
     );
 }
 
+/// `head` shows the rows a local copy has, from no more of an object than they
+/// are in: the start of text, or the first row groups of Parquet.
+#[test]
+fn head_reads_no_more_of_an_object_than_the_rows_it_shows() {
+    let f = fixture("20k", &["--format", "parquet", "--row-group-size", "2000"]);
+    let bucket = f.0.join("bkt");
+    let size = |name: &str| std::fs::metadata(bucket.join(name)).unwrap().len();
+    let group = size("t_a.parquet") / 10;
+    let csv = |rows: usize| {
+        let row = |i| format!("{i},\"two\nlines\",{:040}\n\n", i * 7);
+        "id,t,v\n".to_string() + &(0..rows).map(row).collect::<String>()
+    };
+    let json = |rows: usize| {
+        let row = |i| format!("{{\"id\":{i},\"v\":\"{:040}\"}}\n", i * 7);
+        (0..rows).map(row).collect::<String>()
+    };
+    let late = json(9_000) + "{\"id\":1,\"late\":2}\n";
+    // A line of white space alone is no row of JSON.
+    let few = json(3).replacen('\n', "\n \t\r\n", 1);
+    // Objects of 3 rows, then one of many, then one whose rows are not wanted.
+    for (dir, few, many) in [("csv", csv(3), csv(9_000)), ("json", few, late.clone())] {
+        for (i, text) in [&few, &few, &many, &many].into_iter().enumerate() {
+            for part in ["flat", "day"] {
+                let folder = match part {
+                    "flat" => bucket.join(format!("flat-{dir}")),
+                    _ => bucket.join(format!("part-{dir}/day={i}")),
+                };
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(folder.join(format!("{i}")), text).unwrap();
+            }
+        }
+    }
+    std::fs::create_dir_all(bucket.join("parts")).unwrap();
+    for side in ["a", "b"] {
+        let to = bucket.join(format!("parts/{side}"));
+        std::fs::copy(bucket.join(format!("t_{side}.parquet")), to).unwrap();
+    }
+    std::fs::write(bucket.join("a.csv"), csv(9_000)).unwrap();
+    std::fs::write(bucket.join("a.json"), &late).unwrap();
+    std::fs::write(
+        bucket.join("lines.json"),
+        late.replace("{\"id\"", "{\n\"id\""),
+    )
+    .unwrap();
+    let Some(server) = Server::start(&f.0, &[]) else {
+        eprintln!("skipping: no python to run the object server");
+        return;
+    };
+    let env = s3_env(&server.url);
+    let head = |file: &str, rows: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_compara"))
+            .args(["head", "--csv", "-n", rows, file])
+            .envs(borrowed(&env))
+            .output()
+            .unwrap();
+        let [said, err] = [out.stdout, out.stderr].map(|b| String::from_utf8(b).unwrap());
+        (out.status.code(), said, err)
+    };
+    let start = 128 << 10;
+    let whole = size("a.csv");
+    for (name, rows, most) in [
+        ("a.csv", "0", start),
+        ("a.csv", "10", start),
+        ("a.csv", "5000", 640 << 10),
+        ("a.csv", "20000", u64::MAX),
+        ("a.json", "0", start),
+        ("a.json", "10", start),
+        ("a.json", "20000", u64::MAX),
+        ("lines.json", "10", u64::MAX),
+        ("flat-csv", "7", 4 * start),
+        // All of the third object, and four rows of the last.
+        ("flat-csv", "9010", whole + 3 * start),
+        ("flat-csv", "20000", u64::MAX),
+        ("part-csv", "7", 4 * start),
+        ("flat-json", "7", 4 * start),
+        ("part-json", "7", 4 * start),
+        ("part-json", "9007", u64::MAX),
+        ("t_a.parquet", "0", 2 * start),
+        ("t_a.parquet", "2000", group * 3 / 2 + 2 * start),
+        ("t_a.parquet", "2001", group * 5 / 2 + 2 * start),
+        ("parts", "10", group * 3 / 2 + 3 * start),
+        ("parts", "30000", u64::MAX),
+    ] {
+        let folder = bucket.join(name).is_dir();
+        let local = head(bucket.join(name).to_str().unwrap(), rows);
+        assert_eq!(local.0, Some(0), "{name} {rows}: {}", local.2);
+        let before = server.sent();
+        let remote = head(
+            &format!("s3://bkt/{name}{}", ["", "/"][usize::from(folder)]),
+            rows,
+        );
+        let sent = server.sent() - before;
+        assert_eq!(remote.0, Some(0), "{name} {rows}: {}", remote.2);
+        assert!(remote.1 == local.1, "{name} {rows}: other rows");
+        assert!(sent <= most, "{name} {rows}: {sent} bytes, {most}");
+    }
+}
+
 /// Text partitioned by its paths is downloaded whole, so of its objects' ends
 /// no more are asked for than come with the first. The columns of text, so
 /// partitioned or not, are those of all its objects: a name that only a later
@@ -991,8 +1089,15 @@ fn partitioned_text_is_asked_for_once() {
         std::fs::write(day.join("f"), text).unwrap();
         let flat = bucket.join(format!("flat-{dir}"));
         std::fs::create_dir_all(&flat).unwrap();
-        std::fs::write(flat.join(day.file_name().unwrap()), text).unwrap();
+        // More of it than its start is read of, and all of JSON.
+        let rows = text.lines().next_back().unwrap();
+        let rows = format!("{rows}\n").repeat(if dir == "json" { 9_000 } else { 1 });
+        std::fs::write(flat.join(day.file_name().unwrap()), format!("{text}{rows}")).unwrap();
     }
+    let late = "{\"id\":1,\"v\":2,\"last\":3}\n";
+    let first = bucket.join("flat-json/day=1");
+    let text = std::fs::read_to_string(&first).unwrap();
+    std::fs::write(&first, text + late).unwrap();
     let Some(server) = Server::start(&f.0, &[]) else {
         eprintln!("skipping: no python to run the object server");
         return;
@@ -1024,7 +1129,7 @@ fn partitioned_text_is_asked_for_once() {
 
     for (dir, names) in [
         ("json", &["day", "id", "later", "v"][..]),
-        ("flat-json", &["id", "later", "v"]),
+        ("flat-json", &["id", "last", "later", "v"]),
     ] {
         let (code, said, err, ..) = run(&["columns", &format!("s3://bkt/{dir}/")]);
         let mut found: Vec<&str> = said.lines().collect();
