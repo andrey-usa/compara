@@ -6009,12 +6009,13 @@ fn fused_join<'x>(
     let runs_len = ctx.runs.as_ref().map_or(0, Runs::len);
 
     // The report's rows are copied as they are joined, while their pages are
-    // in memory, rather than read back from disk afterwards.
+    // in memory, rather than read back from disk afterwards. A Parquet file's
+    // are in memory already, and are no stretch of a text to copy.
     let sink = RowSink {
         ctx: &ctx,
         seen: &seen,
         nc,
-        keep_rows: ctx.keep_picks,
+        keep_rows: ctx.keep_picks && matches!(b.rows, Rows::Text { .. }),
         kept_room: Arc::new(KeptRoom {
             left: AtomicUsize::new(kept_room(opt)),
             budget: crate::memory::stated(opt.memory),

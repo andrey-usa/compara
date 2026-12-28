@@ -281,9 +281,8 @@ def case(binary, seed, keep):
         budget = ["--memory", "64M"] * (rng.random() < 0.4)
         first = None
         for engine, env in ways:
-            # The fused join is of text: of a Parquet B only the test's variable
-            # makes it one, and then not with a report.
-            if env and (a.suffix == ".parquet" or trim or fold or tolerance or most and b.suffix == ".parquet"):
+            # The fused join reads A as text.
+            if env and (a.suffix == ".parquet" or trim or fold or tolerance):
                 continue
             out = at / f"out-{engine}{len(env)}"
             command = [binary, "compare", a, b, "-k", ",".join(keys), "--engine", engine, *options, *budget]
