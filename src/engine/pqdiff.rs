@@ -47,15 +47,16 @@ use crate::alloc;
 use crate::columns::{compare_keys, places, resolve};
 use crate::contract::{Cell, ColumnStat, Counts, EngineResult, Section, Val};
 use crate::engine::Stage;
+use crate::engine::room;
 use crate::engine::sortmerge::{ADDED, Capped as ReportList, PackedReport, REMOVED};
 use crate::error::{Error, Result};
 use crate::keyhash::{self, tail_word};
-use crate::least::{self, Least};
+use crate::least::{self, CHOOSING_AT_ONCE, Gate, Least, most_at_once};
 use crate::memory;
 use crate::normal;
 use crate::options::Options;
 use crate::parallel;
-use crate::parquet;
+use crate::parquet::{self, ColumnHeld};
 use crate::phases::Phases;
 use crate::report::Checked;
 use crate::sections::{ExportDir, ExportHeader, packed_result};
@@ -440,50 +441,132 @@ struct Ids<'v> {
     stored: HashMap<&'v [u8], i32, BuildHasherDefault<FoldHasher>>,
     /// Under `--ignore-case`, in place of `stored`.
     folded: HashMap<normal::Folded<'v>, i32, BuildHasherDefault<FoldHasher>>,
+    /// The id of the first value.
+    from: i32,
 }
 
+/// The id of a value that the other dictionary does not have, where nothing
+/// needs its own.
+const ELSEWHERE: i32 = -2;
+
 impl<'v> Ids<'v> {
-    /// An id space for the dictionaries of `a` and `b`, with room for the
-    /// larger of the two taken up front. Every value of the larger one gets an
-    /// id, so the table reaches that size whatever the other holds, and
-    /// growing to it by doubling held the old table and the new one at once,
-    /// half again the final table, at the moment the most else was held.
-    fn for_dicts(a: &Col<'_>, b: &Col<'_>, opt: &Options) -> Result<Self> {
+    /// An id space with room for `n` values, those of `col`, from the id
+    /// `from`. The room is all taken here, or refused: growing to it by doubling
+    /// held the old table and the new one at once, half again the final table,
+    /// at the moment the most else was held.
+    fn with_room(n: usize, col: &Col<'_>, from: i32, opt: &Options) -> Result<Self> {
         let mut ids = Ids {
             stored: HashMap::default(),
             folded: HashMap::default(),
+            from,
         };
-        let most = a.c.dict.len().max(b.c.dict.len());
-        if opt.ignore_case && a.rewritten(opt) {
-            alloc::map_room(&mut ids.folded, most, INTERNED)?;
+        if opt.ignore_case && col.rewritten(opt) {
+            alloc::map_room(&mut ids.folded, n, INTERNED)?;
         } else {
-            alloc::map_room(&mut ids.stored, most, INTERNED)?;
+            alloc::map_room(&mut ids.stored, n, INTERNED)?;
         }
         Ok(ids)
     }
 
-    /// The table grows with the distinct values, which on a key column is one
-    /// per row: its growth refuses rather than aborts.
-    fn of(&mut self, v: &'v [u8]) -> Result<i32> {
-        if let Some(&id) = self.stored.get(v) {
-            return Ok(id);
+    /// The id of `v`: with `GIVE` a new one if it has none, for which there is
+    /// room, and otherwise [`ELSEWHERE`].
+    #[inline]
+    fn of<const GIVE: bool>(&mut self, v: &'v [u8]) -> i32 {
+        if GIVE {
+            let next = self.from + self.stored.len() as i32;
+            *self.stored.entry(v).or_insert(next)
+        } else {
+            self.stored.get(v).copied().unwrap_or(ELSEWHERE)
         }
-        let next = self.stored.len() as i32;
-        alloc::map_room(&mut self.stored, 1, INTERNED)?;
-        self.stored.insert(v, next);
-        Ok(next)
     }
 
-    /// [`Ids::of`] for a value `--ignore-case` reads.
-    fn of_folded(&mut self, v: normal::Folded<'v>) -> Result<i32> {
-        if let Some(&id) = self.folded.get(&v) {
-            return Ok(id);
+    /// The id of entry `k` of `col`'s dictionary, -1 for an absent value.
+    /// `rewritten` is whether the options change what it reads as.
+    #[inline]
+    fn of_entry<const GIVE: bool>(
+        &mut self,
+        col: &'v Col<'_>,
+        k: usize,
+        rewritten: bool,
+        opt: &Options,
+    ) -> i32 {
+        // A null has no bytes.
+        let mut v = col.dict_at(k).bytes;
+        if rewritten {
+            if opt.ignore_case {
+                return self.of_folded::<GIVE>(normal::of(v, opt));
+            }
+            v = normal::trimmed(v, opt);
         }
-        let next = self.folded.len() as i32;
-        alloc::map_room(&mut self.folded, 1, INTERNED)?;
-        self.folded.insert(v, next);
-        Ok(next)
+        match v.is_empty() {
+            true => -1,
+            false => self.of::<GIVE>(v),
+        }
     }
+
+    /// [`Ids::of_entry`] for a value as `--ignore-case` reads it.
+    #[inline(never)]
+    fn of_folded<const GIVE: bool>(&mut self, v: Cow<'v, [u8]>) -> i32 {
+        let v = normal::Folded(v);
+        if v.0.is_empty() {
+            -1
+        } else if GIVE {
+            let next = self.from + self.folded.len() as i32;
+            *self.folded.entry(v).or_insert(next)
+        } else {
+            self.folded.get(&v).copied().unwrap_or(ELSEWHERE)
+        }
+    }
+
+    /// The ids of `col`'s dictionary entries, as [`Ids::of_entry`] has them.
+    fn code<const GIVE: bool>(&mut self, col: &'v Col<'_>, opt: &Options) -> Result<Vec<i32>> {
+        let mut out = alloc::sized(col.c.dict.len(), "one id per dictionary entry")?;
+        let rewritten = col.rewritten(opt);
+        for k in 0..col.c.dict.len() {
+            out.push(self.of_entry::<GIVE>(col, k, rewritten, opt));
+        }
+        Ok(out)
+    }
+}
+
+/// The ids of the entries of `a`'s dictionary and of `b`'s, one for each value
+/// and -1 for an absent one.
+///
+/// The smaller dictionary's values are given theirs, and the larger's are
+/// looked up among them. One that is not there is [`ELSEWHERE`], which is all
+/// that telling a row of one file from one of the other needs. With `every`,
+/// rows of one file are told apart too, so those get ids of their own, in a
+/// table made once the first is gone: neither is larger than the larger
+/// dictionary needs. In one table for both, two files with few values in
+/// common took it past that, to twice the size beside what it was.
+fn shared_ids(
+    a: &Col<'_>,
+    b: &Col<'_>,
+    every: bool,
+    opt: &Options,
+) -> Result<(Vec<i32>, Vec<i32>)> {
+    let swapped = a.c.dict.len() > b.c.dict.len();
+    let (few, many) = if swapped { (b, a) } else { (a, b) };
+    let mut ids = Ids::with_room(few.c.dict.len(), few, 0, opt)?;
+    let of_few = ids.code::<true>(few, opt)?;
+    let mut of_many = ids.code::<false>(many, opt)?;
+    let given = (ids.stored.len() + ids.folded.len()) as i32;
+    drop(ids);
+    if every {
+        let left = of_many.iter().filter(|&&id| id == ELSEWHERE).count();
+        let mut ids = Ids::with_room(left, many, given, opt)?;
+        let rewritten = many.rewritten(opt);
+        for (k, id) in of_many.iter_mut().enumerate() {
+            if *id == ELSEWHERE {
+                *id = ids.of_entry::<true>(many, k, rewritten, opt);
+            }
+        }
+    }
+    Ok(if swapped {
+        (of_many, of_few)
+    } else {
+        (of_few, of_many)
+    })
 }
 
 /// What a refusal to intern two dictionaries names.
@@ -508,44 +591,6 @@ impl Hasher for FoldHasher {
     fn write_u64(&mut self, hash: u64) {
         self.0 = hash;
     }
-}
-
-/// Codes one column's dictionary into `ids`, with -1 for an absent value.
-fn code<'v>(col: &'v Col<'_>, ids: &mut Ids<'v>, opt: &Options) -> Result<Vec<i32>> {
-    let mut out = alloc::sized(col.c.dict.len(), "one id per dictionary entry")?;
-    let rewritten = col.rewritten(opt);
-    if rewritten && opt.ignore_case {
-        code_folded(col, ids, opt, &mut out)?;
-        return Ok(out);
-    }
-    for k in 0..col.c.dict.len() {
-        // A null has no bytes.
-        let mut v = col.dict_at(k).bytes;
-        if rewritten {
-            v = normal::trimmed(v, opt);
-        }
-        out.push(if v.is_empty() { -1 } else { ids.of(v)? });
-    }
-    Ok(out)
-}
-
-/// [`code`] of text under `--ignore-case`.
-#[inline(never)]
-fn code_folded<'v>(
-    col: &'v Col<'_>,
-    ids: &mut Ids<'v>,
-    opt: &Options,
-    out: &mut Vec<i32>,
-) -> Result<()> {
-    for k in 0..col.c.dict.len() {
-        let v = normal::of(col.dict_at(k).bytes, opt);
-        out.push(if v.is_empty() {
-            -1
-        } else {
-            ids.of_folded(normal::Folded(v))?
-        });
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -581,43 +626,61 @@ struct ColumnSizes<'f> {
     b: FileParts<'f>,
     /// How many of a column's changed pairs the report holds at most.
     shown: u64,
+    /// How many threads may read one side of a column at once.
+    ways: usize,
 }
 
-/// What the column at `at` holds once read, and its dictionary's values.
-fn held_at((data, fm, meta, path, _): FileParts<'_>, at: usize) -> (u64, u64) {
-    let held = meta.held.get(at).copied().unwrap_or(0);
-    (held, parquet::dictionary_values(data, fm, at, path))
+/// What the column at `at` holds, read by as many as `ways` threads.
+fn held_at((data, fm, _, path, _): FileParts<'_>, at: usize, ways: usize) -> ColumnHeld {
+    parquet::column_held(data, fm, at, path, ways)
+}
+
+/// What the ids that two dictionaries of a column share take while they are
+/// given ([`shared_ids`]): a table sized for the larger at the most, and an id
+/// for each entry of both and its handle. None where a side has no dictionary.
+fn interning(a: ColumnHeld, b: ColumnHeld) -> u64 {
+    if a.dictionary == 0 || b.dictionary == 0 {
+        return 0;
+    }
+    id_table_bytes(a.dictionary.max(b.dictionary))
+        .saturating_add(a.dictionary.saturating_add(b.dictionary).saturating_mul(12))
 }
 
 /// The room each compared column takes while it is read and compared, beyond
 /// what the run already holds, from the footers alone.
 ///
-/// - Its two sides, twice over: a side read in runs is joined at the end, and
-///   a page's dictionary indices are decoded beside the handles they become.
-/// - The id space its two dictionaries share, when both have one: a table
-///   sized for the larger dictionary, an id per entry of each, and each
-///   entry's handle.
+/// - Its two sides as they are read ([`ColumnHeld::reading`]).
+/// - The id space its two dictionaries share, when both have one
+///   ([`interning`]).
 /// - The pairs the report shows: each pair's position, its two cells' ends
 ///   and its key while the least keys are chosen.
-fn column_costs(s: &ColumnSizes<'_>) -> Result<Vec<u64>> {
+fn column_costs(s: &ColumnSizes<'_>) -> Result<Vec<InFlight>> {
     let (a_slots, b_slots) = (&s.a.4[s.keys..], &s.b.4[s.keys..]);
     let mut costs = alloc::sized(a_slots.len(), "the cost of each compared column")?;
     for (&at_a, &at_b) in a_slots.iter().zip(b_slots) {
-        let ((held_a, dict_a), (held_b, dict_b)) = (held_at(s.a, at_a), held_at(s.b, at_b));
-        let interned = if dict_a > 0 && dict_b > 0 {
-            id_table_bytes(dict_a.max(dict_b)).saturating_add((dict_a + dict_b).saturating_mul(12))
-        } else {
-            0
-        };
-        costs.push(
-            held_a
-                .saturating_add(held_b)
-                .saturating_mul(2)
-                .saturating_add(interned)
+        let (a, b) = (held_at(s.a, at_a, s.ways), held_at(s.b, at_b, s.ways));
+        costs.push(InFlight {
+            cost: a
+                .reading
+                .saturating_add(b.reading)
+                .saturating_add(interning(a, b))
                 .saturating_add(s.shown.saturating_mul(32)),
-        );
+            read: a.read.saturating_add(b.read),
+            text: [a.text, b.text],
+        });
     }
     Ok(costs)
+}
+
+/// What a compared column takes while it is in flight.
+#[derive(Clone, Copy)]
+struct InFlight {
+    /// All it takes but the cells kept of it.
+    cost: u64,
+    /// Its two sides once they are read, of that.
+    read: u64,
+    /// About what a cell of each side takes as text.
+    text: [u64; 2],
 }
 
 /// What the columnar path needs: what it holds whatever columns are in flight
@@ -625,8 +688,13 @@ fn column_costs(s: &ColumnSizes<'_>) -> Result<Vec<u64>> {
 /// footers, before anything is read.
 struct Need {
     /// The lists of the columns ([`columns_held`]), the key columns, their ids
-    /// and index, the matched pairs, the program's own and the threads.
+    /// and the count of each key's rows, the matched pairs, the program's own
+    /// and the threads.
     held: u64,
+    /// The most that is held before the first compared column is read: the key
+    /// columns while they are, their ids while they are given, or the indexes
+    /// of both files, which go once the rows are matched.
+    before: u64,
     /// What the threads take of `held`.
     threads: u64,
     /// The report's rows, made once every column is compared and the columns
@@ -634,6 +702,11 @@ struct Need {
     report: u64,
     /// Each compared column's cost in flight, the costliest first.
     costs: Vec<u64>,
+    /// The same with what they are made of, in the columns' order.
+    each: Vec<InFlight>,
+    /// About what the cells of a row of each file take: the key's text and
+    /// every compared column's, with the end of each.
+    row: [u64; 2],
 }
 
 impl Need {
@@ -644,7 +717,9 @@ impl Need {
             .iter()
             .take(lanes.max(1))
             .fold(0u64, |sum, &c| sum.saturating_add(c));
-        self.held.saturating_add(columns.max(self.report))
+        self.held
+            .saturating_add(columns.max(self.report))
+            .max(self.before)
     }
 
     /// The most columns in flight that `room` holds, up to `most`; one when
@@ -673,39 +748,39 @@ impl Need {
 mod need {
     /// The program's own, whatever the files.
     pub const FIXED: u64 = 3 << 20;
-    /// Each row of either file: its index slot, first row, count and hash,
-    /// and its hash before it is inserted.
-    pub const ROW: u64 = 36;
-    /// Each pair the files may match: both its rows while the ranges gather
-    /// them and again once they are merged.
-    pub const PAIR: u64 = 16;
+    /// Each row of either file: its count, where keys repeat.
+    pub const ROW: u64 = 4;
+    /// Each row of either file while it is indexed, beside its count and the
+    /// slots ([`super::slots_for`]): its hash, and its key's first row.
+    pub const INDEXED: u64 = 12;
+    /// Each pair the files may match: both its rows. They are there twice
+    /// while the ranges' are merged, in less than the indexes took.
+    pub const PAIR: u64 = 8;
     /// Each row the report may show as changed, once the columns are
     /// compared: its key and place, and the lists made of it.
     pub const SHOWN_ROW: u64 = 128;
 }
 
-/// ": give `--memory NM` or more", or `COMPARA_MEMORY=NM` where the budget came
-/// from there, for `bytes` rounded up to a megabyte.
+/// [`room::budget_hint`] of `bytes` rounded up to a megabyte.
 fn budget_hint(bytes: u64, opt: &Options) -> String {
-    let least = bytes.div_ceil(1 << 20).max(1);
-    if opt.memory.is_some() {
-        format!(": give `--memory {least}M` or more")
-    } else {
-        format!(": give `COMPARA_MEMORY={least}M` or more")
-    }
+    room::budget_hint(bytes.div_ceil(1 << 20).max(1), None, opt.memory.is_some())
 }
 
 /// What the report and the export hold of the rows that changed, were added
 /// or were removed, which the footers cannot say: counted against a stated
 /// budget as each column is compared, from the cells it keeps for them.
 ///
-/// The report's lists are made from those cells while the columns still hold
-/// them, so each byte counts [`REPORT_HELD_16`] sixteenths, on top of what the
-/// run holds whatever columns are in flight and the rows the report shows
-/// ([`Need::report`]); an export's added and removed cells count the same.
+/// Two moments are weighed, and the larger is what the run needs. While the
+/// last column is compared, it is in flight beside the cells kept of all of
+/// them, which count at [`KEPT_16`] sixteenths a byte. Then the report's lists
+/// are made from its cells while those are still held, so that they count
+/// [`REPORT_HELD_16`], beside the rows the report shows ([`Need::report`]).
 /// The export's changed cells, every compared column's at each pair that
-/// changed in any, are gathered once every column is compared, and count as
-/// they are, at [`EXPORT_HELD_16`].
+/// changed in any, are gathered once every column is compared, and count at
+/// [`KEPT_16`], as its added and removed rows' do from the first moment.
+///
+/// More columns go at once where the budget holds each beside the cells
+/// already kept ([`ReportRoom::turn`]).
 ///
 /// The columns the export keeps from the first pass are only to save reading
 /// them again: they are let go where the cells need their room, so no run is
@@ -721,9 +796,11 @@ fn budget_hint(bytes: u64, opt: &Options) -> String {
 /// ([`ReportRoom::check`]) names the least budget that holds them.
 struct ReportRoom {
     budget: Option<u64>,
-    /// [`Need::held`] without its threads, [`Need::report`], and the lists of
-    /// an export's added and removed rows.
+    /// [`Need::held`] without its threads, and the lists of an export's added
+    /// and removed rows.
     base: u64,
+    /// [`Need::report`].
+    report: u64,
     threads: usize,
     /// The run's planning estimate, which chooses the arenas a budget gives
     /// ([`memory::thread_need_planned`]).
@@ -734,13 +811,19 @@ struct ReportRoom {
     /// The most text the export's write holds: [`EXPORT_IN_FLIGHT`] with an
     /// export, none without.
     in_flight: u64,
-    /// With an export, the costliest compared column in flight: one at least
-    /// is read again beside the cells already gathered.
+    /// The costliest compared column in flight. With an export one at least is
+    /// read again beside the cells already gathered.
     column: u64,
-    /// The cells the columns keep for the report and an export's added and
-    /// removed rows, and the export's changed cells to come.
+    /// What the columns in flight take together ([`ReportRoom::turn`]), and
+    /// where the next waits for one of them to end.
+    flying: Mutex<u64>,
+    landed: std::sync::Condvar,
+    /// The cells the columns keep for the report, and those the export writes.
     cells: std::sync::atomic::AtomicU64,
     changed: std::sync::atomic::AtomicU64,
+    /// The largest copy that was held of a side of an exported column while it
+    /// was put in the file's order ([`Listed::cells`]).
+    copy: std::sync::atomic::AtomicU64,
     /// The copies of the repeated keys' cells that a tolerance has made. Not
     /// taken off once they are gone: what was turned away beside them must be
     /// refused at the end.
@@ -757,12 +840,48 @@ struct ReportRoom {
 /// 1.15 times its heap limit or more.
 const REPORT_HELD_16: u64 = 42;
 
-/// What a byte of the cells the export gathers at its changed pairs counts,
-/// in sixteenths: the cells, held until the file is written, and a column's
-/// copy into the file's order while it is made.
-const EXPORT_HELD_16: u64 = 20;
+/// What a byte of the cells kept of a column counts at least, in sixteenths:
+/// the cells, held until the report or the file is written, and the room that
+/// a column's take past them while they are written out.
+const KEPT_16: u64 = 20;
+
+/// What a row an export writes takes beside its cells and its key: its place,
+/// and its place in the file's order ([`Listed::bytes`]).
+const LISTED_ROW: u64 = 12;
 
 impl ReportRoom {
+    /// The room of a run that needs `need`, with no cell counted yet and no
+    /// column kept.
+    fn new(need: &Need, threads: usize, plan: u64, opt: &Options) -> Self {
+        let exporting = opt.export_dir.is_some();
+        let none = || std::sync::atomic::AtomicU64::new(0);
+        ReportRoom {
+            budget: None,
+            base: need.held.saturating_sub(need.threads),
+            report: need.report,
+            threads,
+            plan,
+            kept: none(),
+            in_flight: if exporting {
+                EXPORT_IN_FLIGHT as u64
+            } else {
+                0
+            },
+            column: need.costs.first().copied().unwrap_or(0),
+            flying: Mutex::new(0),
+            landed: std::sync::Condvar::new(),
+            cells: none(),
+            changed: none(),
+            copy: none(),
+            copied: none(),
+            what: match (opt.row_lists, exporting) {
+                (true, true) => "the report's and the export's rows",
+                (false, _) => "the export's rows",
+                (true, false) => "the report's rows",
+            },
+        }
+    }
+
     /// What the run needs under `budget` with `cells` and `changed` counted,
     /// and `kept` bytes of the export's columns.
     fn need_at(&self, budget: u64, cells: u64, changed: u64, kept: u64) -> u64 {
@@ -774,12 +893,48 @@ impl ReportRoom {
         } else {
             0
         };
+        let copy = self.copy.load(AtomicOrdering::Relaxed);
+        let both = cells.saturating_add(changed);
+        let told = (self.report)
+            .saturating_add(kept.max(in_flight).max(again))
+            .saturating_add(memory_sixteenths(cells, REPORT_HELD_16))
+            .saturating_add(kept_cells(changed, copy));
+        let last = kept.saturating_add(self.column);
         self.base
             .saturating_add(self.copied.load(AtomicOrdering::Relaxed))
             .saturating_add(threads)
-            .saturating_add(kept.max(in_flight).max(again))
-            .saturating_add(memory_sixteenths(cells, REPORT_HELD_16))
-            .saturating_add(memory_sixteenths(changed, EXPORT_HELD_16))
+            .saturating_add(told.max(last.saturating_add(kept_cells(both, copy))))
+    }
+
+    /// Waits until the budget holds a column that takes `cost` in flight, its
+    /// cells among it, beside those in flight and the cells kept so far, or
+    /// until it is the only one. It is in flight until what this answers is
+    /// dropped.
+    fn turn(&self, cost: u64) -> Turn<'_> {
+        let mut flying = self.flying.lock().unwrap_or_else(|e| e.into_inner());
+        while *flying > 0 && !self.holds(flying.saturating_add(cost)) {
+            flying = (self.landed.wait(flying)).unwrap_or_else(|e| e.into_inner());
+        }
+        let cost = cost.max(1).min(u64::MAX - *flying);
+        *flying += cost;
+        Turn { room: self, cost }
+    }
+
+    /// Whether a stated budget holds columns that take `flying` together,
+    /// beside the cells kept so far.
+    fn holds(&self, flying: u64) -> bool {
+        let Some(budget) = self.budget else {
+            return true;
+        };
+        let [cells, changed, kept, copied] = [&self.cells, &self.changed, &self.kept, &self.copied]
+            .map(|n| n.load(AtomicOrdering::Relaxed));
+        let threads =
+            memory::thread_need_planned(budget, self.plan).saturating_mul(self.threads as u64);
+        let cells = kept_cells(cells.saturating_add(changed), 0);
+        [threads, kept, copied, flying, cells]
+            .iter()
+            .fold(self.base, |sum, &n| sum.saturating_add(n))
+            <= budget
     }
 
     /// Whether the export's columns are kept from the first pass.
@@ -804,9 +959,10 @@ impl ReportRoom {
         self.need_at(budget, cells, changed, 0) <= budget
     }
 
-    /// Counts the cells one more compared column keeps, or the export's
-    /// changed cells of one, and says whether they may be kept: whether all
-    /// that is counted so far fits ([`ReportRoom::fits`]).
+    /// Counts the `cells` one more compared column keeps for the report, and
+    /// those the export writes of one, `changed` or of added and removed rows,
+    /// and says whether they may be kept: whether all that is counted so far
+    /// fits ([`ReportRoom::fits`]).
     fn add(&self, cells: u64, changed: u64, free: impl FnOnce()) -> bool {
         let cells = self
             .cells
@@ -817,6 +973,11 @@ impl ReportRoom {
             .fetch_add(changed, AtomicOrdering::Relaxed)
             .saturating_add(changed);
         self.fits(cells, changed, free)
+    }
+
+    /// Counts a copy of `bytes` there was of one side of an exported column.
+    fn copied_once(&self, bytes: u64) {
+        self.copy.fetch_max(bytes, AtomicOrdering::Relaxed);
     }
 
     /// How many lanes may gather the export's changed cells at once, up to
@@ -846,6 +1007,68 @@ impl ReportRoom {
         lanes.clamp(1, 1 + usize::try_from(more).unwrap_or(usize::MAX - 1))
     }
 
+    /// The least budget, in whole megabytes, that holds `cells` and `changed`.
+    fn least(&self, cells: u64, changed: u64) -> u64 {
+        // A larger budget may give each thread an arena, which it then holds
+        // too: up from the least, to the first budget that holds what it needs
+        // there.
+        let mut least = self.need_at(0, cells, changed, 0).div_ceil(1 << 20) << 20;
+        for _ in 0..4 {
+            let there = self.need_at(least, cells, changed, 0);
+            if there <= least {
+                break;
+            }
+            least = there.div_ceil(1 << 20) << 20;
+        }
+        least
+    }
+
+    /// The budgets, in megabytes, that a refusal before the reading names, for
+    /// [`room::budget_hint`]. What the report and the export hold of the rows
+    /// that differ is known only once they are read, so the budget is one that
+    /// holds every row, as many of them as a report shows and each that an
+    /// export writes, and a smaller one that holds one row in [`room::FEW`].
+    /// Rows are reckoned as long as the pages say ([`Need::row`]).
+    fn named(
+        &self,
+        need: &Need,
+        (a_rows, b_rows): (u64, u64),
+        opt: &Options,
+    ) -> (u64, Option<(u64, String)>) {
+        let least = need.at(1).div_ceil(1 << 20).max(1);
+        let exporting = opt.export_dir.is_some();
+        if !opt.row_lists && !exporting {
+            return (least, None);
+        }
+        // With `rows` of each file different, changed or removed and added.
+        let with = |rows: u64| {
+            let (a, b) = (a_rows.min(rows), b_rows.min(rows));
+            // A file's rows are in two of the report's three lists.
+            let shown = |rows: u64, row: u64| match opt.row_lists {
+                true => rows.min(2 * (opt.max_rows as u64 + 1)).saturating_mul(row),
+                false => 0,
+            };
+            let shown = shown(a, need.row[0]).saturating_add(shown(b, need.row[1]));
+            let file = |rows: u64, row: u64| rows.saturating_mul(row.saturating_add(LISTED_ROW));
+            let written = match exporting {
+                true => file(a, need.row[0]).saturating_add(file(b, need.row[1])),
+                false => 0,
+            };
+            // A copy of the widest column's cells, unless they are long.
+            let texts = need.each.iter().flat_map(|c| c.text);
+            let short = texts.filter(|&text| text < LONG_CELL as u64);
+            let copy = match (exporting, short.max()) {
+                (true, Some(text)) => a.max(b).saturating_mul(text + 8),
+                _ => 0,
+            };
+            self.copy.store(copy, AtomicOrdering::Relaxed);
+            (self.least(shown, written) >> 20).max(least)
+        };
+        let few = with(a_rows.max(b_rows).div_ceil(room::FEW));
+        let pairs = format!("at most 1 row in {} differs", room::FEW);
+        (with(u64::MAX), Some((few, pairs)))
+    }
+
     /// Refuses the run if what every column counted takes it past the
     /// budget, naming the least that holds it.
     fn check(&self, opt: &Options) -> Result<()> {
@@ -859,17 +1082,7 @@ impl ReportRoom {
         if need <= budget {
             return Ok(());
         }
-        // A larger budget may give each thread an arena, which it then holds
-        // too: up from the least, to the first budget that holds what it needs
-        // there.
-        let mut least = self.need_at(0, cells, changed, 0).div_ceil(1 << 20) << 20;
-        for _ in 0..4 {
-            let there = self.need_at(least, cells, changed, 0);
-            if there <= least {
-                break;
-            }
-            least = there.div_ceil(1 << 20) << 20;
-        }
+        let least = self.least(cells, changed);
         let without = self.need_at(budget, 0, 0, 0);
         let human = crate::source::human;
         Err(Error::input(format!(
@@ -881,6 +1094,27 @@ impl ReportRoom {
         ))
         .with_hint(budget_hint(least, opt)))
     }
+}
+
+/// A column in flight ([`ReportRoom::turn`]).
+struct Turn<'a> {
+    room: &'a ReportRoom,
+    cost: u64,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut flying = self.room.flying.lock().unwrap_or_else(|e| e.into_inner());
+        *flying -= self.cost;
+        drop(flying);
+        self.room.landed.notify_all();
+    }
+}
+
+/// What `cells` kept of the columns take, and `copy`, the largest there was
+/// beside them ([`ReportRoom::copy`]).
+fn kept_cells(cells: u64, copy: u64) -> u64 {
+    memory_sixteenths(cells, KEPT_16).max(cells.saturating_add(copy))
 }
 
 /// `sixteenths` sixteenths of `bytes`.
@@ -911,8 +1145,9 @@ fn columns_held(files: [&parquet::Meta<'_>; 2], compared: &[String], exporting: 
     /// tally's and the answer's copy of it, and the header of the added and
     /// removed rows.
     const NAMES: usize = 4;
-    // Its two places, its cost and its turn, its tally, and what it came to.
-    let column = size_of::<([usize; 2], u64, (u64, usize))>()
+    // Its two places, its cost twice and its turn, its tally, and what it came
+    // to.
+    let column = size_of::<([usize; 2], u64, InFlight, (u64, usize))>()
         + (size_of::<ColumnStat>() - size_of::<String>())
         + size_of::<ColOut>()
         + if exporting {
@@ -961,28 +1196,50 @@ fn need_of(
     plan: u64,
 ) -> Result<Need> {
     let (a_rows, b_rows) = rows;
-    let mut keys = 0u64;
+    let both = a_rows.saturating_add(b_rows);
+    // The key columns while they are read, every one at once, and once they
+    // are, with an id a row where two dictionaries share them; the ids are
+    // given a column at a time.
+    let (mut reading, mut keys, mut shared) = (0u64, 0u64, 0u64);
+    let mut key_text = [0u64; 2];
     for (&at_a, &at_b) in s.a.4[..s.keys].iter().zip(&s.b.4[..s.keys]) {
-        let ((held_a, dict_a), (held_b, dict_b)) = (held_at(s.a, at_a), held_at(s.b, at_b));
-        keys = keys.saturating_add(held_a.saturating_add(held_b).saturating_mul(2));
-        if dict_a > 0 && dict_b > 0 {
-            keys = keys
-                .saturating_add(id_table_bytes(dict_a.max(dict_b)))
-                .saturating_add(dict_a.saturating_add(dict_b).saturating_mul(12))
-                .saturating_add(a_rows.saturating_add(b_rows).saturating_mul(4));
+        let (a, b) = (held_at(s.a, at_a, s.ways), held_at(s.b, at_b, s.ways));
+        reading = reading.saturating_add(a.reading).saturating_add(b.reading);
+        keys = keys.saturating_add(a.read).saturating_add(b.read);
+        for (sum, text) in key_text.iter_mut().zip([a.text, b.text]) {
+            *sum = sum.saturating_add(text).saturating_add(8);
+        }
+        let ids = interning(a, b);
+        if ids > 0 {
+            keys = keys.saturating_add(both.saturating_mul(4));
+            shared = shared.max(ids);
         }
     }
-    let mut costs = column_costs(s)?;
+    let index = both
+        .saturating_mul(need::INDEXED)
+        .saturating_add(4 * (slots_for(a_rows) + slots_for(b_rows)));
+    let each = column_costs(s)?;
+    let mut costs = alloc::sized(each.len(), "the cost of each compared column")?;
+    costs.extend(each.iter().map(|c| c.cost));
     costs.sort_unstable_by(|x, y| y.cmp(x));
+    let row = [0, 1].map(|side| {
+        let cells = each.iter().map(|c| c.text[side].saturating_add(8));
+        cells.fold(key_text[side], u64::saturating_add)
+    });
     let mut need = Need {
         held: need::FIXED
             .saturating_add(columns)
             .saturating_add(keys)
-            .saturating_add(a_rows.saturating_add(b_rows).saturating_mul(need::ROW))
+            .saturating_add(both.saturating_mul(need::ROW))
             .saturating_add(a_rows.min(b_rows).saturating_mul(need::PAIR)),
+        before: need::FIXED
+            .saturating_add(columns)
+            .saturating_add(reading.max(keys.saturating_add(shared))),
         threads: 0,
         report: s.shown.saturating_mul(need::SHOWN_ROW),
         costs,
+        each,
+        row,
     };
     let each = match stated {
         Some(budget) => memory::thread_need_planned(budget, plan),
@@ -990,6 +1247,7 @@ fn need_of(
     };
     need.threads = each.saturating_mul(threads as u64);
     need.held = need.held.saturating_add(need.threads);
+    need.before = (need.before.saturating_add(need.threads)).max(need.held.saturating_add(index));
     Ok(need)
 }
 
@@ -1000,27 +1258,17 @@ fn id_table_bytes(n: u64) -> u64 {
     buckets.saturating_mul(size_of::<(&[u8], i32)>() as u64 + 1)
 }
 
-/// How many columns may be in flight at once in `room`, the costs given:
-/// the costliest first, as many as half of `room` holds, and one at least.
+/// How many columns may be in flight at once in `room`, their `costs` given,
+/// the costliest first: as many as half of `room` holds, and one at least.
 /// The other half is left to what the run keeps of each column once it is
 /// compared and to the report made from them.
 fn lanes_in_room(room: u64, costs: &[u64]) -> usize {
-    let mut sorted: Vec<u64> = Vec::new();
-    if sorted.try_reserve_exact(costs.len()).is_err() {
-        return 1;
-    }
-    sorted.extend_from_slice(costs);
-    sorted.sort_unstable_by(|x, y| y.cmp(x));
-    let budget = room / 2;
     let mut taken = 0u64;
-    let fit = sorted
-        .iter()
-        .take_while(|&&c| {
-            taken = taken.saturating_add(c);
-            taken <= budget
-        })
-        .count();
-    fit.max(1)
+    let fit = costs.iter().take_while(|&&cost| {
+        taken = taken.saturating_add(cost);
+        taken <= room / 2
+    });
+    fit.count().max(1)
 }
 
 // ---------------------------------------------------------------------------
@@ -1348,11 +1596,37 @@ struct Index {
     /// Per distinct key, for probing the other side.
     hashes: Vec<u64>,
     rows: i64,
+    /// How many distinct keys there are: `firsts` goes once it is read.
+    unique: i64,
     dup_keys: i64,
     dup_rows: i64,
 }
 
+/// How many slots the index of `rows` rows has: a power of two, about a third
+/// of it empty at least.
+fn slots_for(rows: u64) -> u64 {
+    let least = rows.saturating_mul(3).saturating_add(16).div_ceil(2);
+    least.next_power_of_two().max(1 << 12)
+}
+
 impl Index {
+    /// What it holds but for the count of each key's rows.
+    fn bytes(&self) -> u64 {
+        let rows = list_bytes(self.firsts.capacity(), size_of::<i32>())
+            .saturating_add(list_bytes(self.later.capacity(), size_of::<u64>()));
+        list_bytes(self.slots.capacity(), size_of::<u32>())
+            .saturating_add(list_bytes(self.hashes.capacity(), size_of::<u64>()))
+            .saturating_add(rows)
+    }
+
+    /// Lets go what only the join reads: all but how often each key repeats and
+    /// the rows that do, which [`Repeats::of`] takes.
+    fn joined(&mut self) {
+        self.slots = Vec::new();
+        self.firsts = Vec::new();
+        self.hashes = Vec::new();
+    }
+
     fn set_pos_bits(&mut self, n: usize) {
         let mut bits = 1u32;
         while bits < 32 && (n + 1) > ((1usize << bits) - 1) {
@@ -1391,10 +1665,6 @@ impl Index {
     /// The first row a non-empty slot holds.
     fn row_of(&self, word: u32) -> usize {
         ((word & self.pos_mask) - 1) as usize
-    }
-
-    fn unique(&self) -> i64 {
-        self.firsts.len() as i64
     }
 }
 
@@ -1486,10 +1756,7 @@ fn build_index(as_id: &[bool], s: &KeySide<'_>, opt: &Options, threads: usize) -
     // Sized to about a two-thirds load: linear probing is still short there,
     // and a smaller table is a smaller working set, which is what this phase is
     // actually limited by.
-    let mut cap = 1usize << 12;
-    while cap * 2 < n * 3 + 16 {
-        cap <<= 1;
-    }
+    let cap = slots_for(n as u64) as usize;
     // Written rather than calloc'd, for the reason the CSV engine's `empty_table`
     // gives: a fresh mapping is one shared page of zeroes until something writes
     // to it, and nothing reads this table before the inserts start, so every one
@@ -1499,10 +1766,10 @@ fn build_index(as_id: &[bool], s: &KeySide<'_>, opt: &Options, threads: usize) -
     ix.mask = cap as u64 - 1;
     ix.set_pos_bits(n);
     alloc::grow(&mut ix.firsts, n, "one row per distinct key")?;
-    alloc::grow(&mut ix.hashes, n, "one hash per distinct key")?;
 
     let eq = KeyEq::new(as_id, s, s, opt);
-    for (r, &h) in hs.iter().enumerate() {
+    for r in 0..n {
+        let h = hs[r];
         if let Some(&soon) = hs.get(r + PREFETCH_AHEAD) {
             prefetch_slot(&ix.slots, ix.mask, soon);
         }
@@ -1511,8 +1778,10 @@ fn build_index(as_id: &[bool], s: &KeySide<'_>, opt: &Options, threads: usize) -
             let slot = ix.slots[at];
             if slot == 0 {
                 ix.slots[at] = ix.slot_for(h, r);
+                // The distinct keys' hashes move down over those of the rows
+                // before: there are no more of them than there are rows.
+                hs[ix.firsts.len()] = h;
                 ix.firsts.push(r as i32);
-                ix.hashes.push(h);
                 break;
             }
             if ix.tag_is(slot, h) {
@@ -1535,6 +1804,9 @@ fn build_index(as_id: &[bool], s: &KeySide<'_>, opt: &Options, threads: usize) -
             at = (at + 1) & ix.mask as usize;
         }
     }
+    ix.unique = ix.firsts.len() as i64;
+    hs.truncate(ix.firsts.len());
+    ix.hashes = hs;
     Ok(ix)
 }
 
@@ -1833,6 +2105,9 @@ fn cells_at(
     Ok(cells)
 }
 
+/// The mean length from which [`Listed::cells`] takes a column's cells for long.
+const LONG_CELL: usize = 64;
+
 /// The order of `n` rows by their keys, `keys` a column each: as
 /// [`compare_keys`] orders them, an absent cell after every value, the row's
 /// place breaking ties.
@@ -1971,13 +2246,40 @@ impl Listed {
 
     /// A column's cells at these rows, in the file's order; `row_of` turns
     /// what was found into a row of the column's file.
+    ///
+    /// Short ones are read in the order of the rows and then put in the file's,
+    /// a second copy of them for a moment, which is answered beside them. Read
+    /// in the file's order where the rows are in another, each was a miss or two
+    /// far apart in the column: an export of 200,000 changed rows, 38 cells
+    /// each, took 450 ms this way and 650 that way. Long ones, by a sample of
+    /// them, are read in the file's order, in the room of their lengths: a copy
+    /// is most of what they cost.
     fn cells(
         &self,
         col: &Col<'_>,
         row_of: impl Fn(usize) -> usize,
         opt: &Options,
-    ) -> Result<Cells> {
-        cells_at(col, self.found.iter().map(|&id| row_of(id)), opt, EXPORTED)?.permuted(&self.order)
+    ) -> Result<(Cells, u64)> {
+        let n = self.found.len();
+        let length = |id: usize| match col.at(row_of(id)) {
+            Look {
+                kind: None, bytes, ..
+            } => bytes.len(),
+            _ => 0,
+        };
+        let some = self.found.iter().step_by(n.div_ceil(64).max(1));
+        let looked = some.len();
+        let sampled: usize = some.map(|&id| length(id)).sum();
+        if n > 0 && sampled / LONG_CELL >= looked && !normal::rewrites(opt) {
+            let mut cells = Cells::with_room(n, EXPORTED)?;
+            cells.text = alloc::sized(self.found.iter().map(|&id| length(id)).sum(), EXPORTED)?;
+            for &at in &self.order {
+                cells.push(col.at(row_of(self.found[at as usize])), opt)?;
+            }
+            return Ok((cells, 0));
+        }
+        let cells = cells_at(col, self.found.iter().map(|&id| row_of(id)), opt, EXPORTED)?;
+        Ok((cells.permuted(&self.order)?, cells_bytes(&cells)))
     }
 
     /// Writes the file: each row's key, then `cols` in turn.
@@ -2183,15 +2485,13 @@ struct ColOut {
 }
 
 impl ColOut {
-    /// What the cells kept for the report and the export hold.
+    /// What the cells kept for the report hold.
     fn cells_held(&self) -> u64 {
         let cells = [
             &self.held_a,
             &self.held_b,
             &self.added_vals,
             &self.removed_vals,
-            &self.export_added,
-            &self.export_removed,
         ];
         let held = list_bytes(self.held.capacity(), 8);
         cells
@@ -2397,14 +2697,13 @@ impl Way {
         if a.c.dictionary && b.c.dictionary {
             return Ok(Way::Bytes);
         }
-        Way::of(a, b, opt)
+        Way::of(a, b, false, opt)
     }
 
-    fn of(a: &Col<'_>, b: &Col<'_>, opt: &Options) -> Result<Way> {
+    /// With `within`, two rows of one file are told apart by it too.
+    fn of(a: &Col<'_>, b: &Col<'_>, within: bool, opt: &Options) -> Result<Way> {
         Ok(if a.c.dictionary && b.c.dictionary {
-            let mut ids = Ids::for_dicts(a, b, opt)?;
-            let amap = code(a, &mut ids, opt)?;
-            let bmap = code(b, &mut ids, opt)?;
+            let (amap, bmap) = shared_ids(a, b, within, opt)?;
             Way::Coded { amap, bmap }
         } else if a.c.words.is_some() && b.c.words.is_some() {
             Way::Words
@@ -2735,6 +3034,7 @@ pub(crate) fn compare_staged(
             a: (&a_map, &a_fm, &a_meta, &a_name, &a_slots),
             b: (&b_map, &b_fm, &b_meta, &b_name, &b_slots),
             shown: shown_rows,
+            ways: threads.div_ceil(2),
         },
         (a_rows, b_rows),
         threads,
@@ -2761,7 +3061,16 @@ pub(crate) fn compare_staged(
         // Not a budget for this reader where it does not take the files.
         parquet::encodings_read(&a_fm, &a_slots, &a_name)?;
         parquet::encodings_read(&b_fm, &b_slots, &b_name)?;
-        return Err(over_budget(&need, budget, ""));
+        let room = ReportRoom::new(&need, threads, plan, opt);
+        let (least, smaller) = room.named(&need, (a_rows, b_rows), opt);
+        let hint = match smaller {
+            Some(_) => room::budget_hint(least, smaller, opt.memory.is_some()),
+            None => format!(
+                "{}; where many keys repeat it may be refused again, once they are read",
+                budget_hint(need.at(1), opt)
+            ),
+        };
+        return Err(over_budget(&need, budget, "").with_hint(hint));
     }
     // As many columns at once as the budget holds (what the machine has free
     // when none is stated), one at least.
@@ -2889,8 +3198,7 @@ pub(crate) fn compare_staged(
         *coded = true;
         let (a_map_j, b_map_j) = {
             let (a, b) = (&a_keys.col[j], &b_keys.col[j]);
-            let mut ids = Ids::for_dicts(a, b, opt)?;
-            (code(a, &mut ids, opt)?, code(b, &mut ids, opt)?)
+            shared_ids(a, b, true, opt)?
         };
         let apply = |col: &Col<'_>, m: &[i32]| -> Result<Vec<i32>> {
             let mut out = alloc::sized(col.c.index.len(), "one key id per row")?;
@@ -2932,6 +3240,8 @@ pub(crate) fn compare_staged(
         pa: Vec<i32>,
         pb: Vec<i32>,
         held: Vec<i32>,
+        /// The most that choosing them held of their keys.
+        keys: u64,
         total: i64,
         /// Every unmatched row, not only the first `cap + 1`, for the export.
         all: Vec<i32>,
@@ -2981,11 +3291,16 @@ pub(crate) fn compare_staged(
     // the first rows it meets, which nothing reads.
     let a_key = |r: &i32, out: &mut Vec<u8>| encode_key(&a_keys, key_size, *r as usize, opt, out);
     let b_key = |r: &i32, out: &mut Vec<u8>| encode_key(&b_keys, key_size, *r as usize, opt, out);
+    // Under a stated budget no more of the lists choose at once than are
+    // counted below, however many threads there are.
+    let gate = stated.map(|_| Gate::new(CHOOSING_AT_ONCE));
+    let least_of = |what| {
+        let list = || Least::gated(cap.saturating_add(1), what, gate.as_ref());
+        opt.row_lists.then(list)
+    };
     let a_range = |p: usize| -> Result<Part> {
         let mut out = Part::default();
-        let mut least = opt
-            .row_lists
-            .then(|| Least::new(cap.saturating_add(1), REMOVED_LIST));
+        let mut least = least_of(REMOVED_LIST);
         let mut key = a_key;
         let lo = ai.firsts.len() * p / a_ways;
         let hi = ai.firsts.len() * (p + 1) / a_ways;
@@ -3015,15 +3330,13 @@ pub(crate) fn compare_staged(
             out.pb.push(mate);
         }
         if let Some(least) = least {
-            out.held = least.finish(&mut key)?;
+            (out.held, out.keys) = least.finish_counted(&mut key)?;
         }
         Ok(out)
     };
     let b_range = |p: usize| -> Result<Part> {
         let mut out = Part::default();
-        let mut least = opt
-            .row_lists
-            .then(|| Least::new(cap.saturating_add(1), ADDED_LIST));
+        let mut least = least_of(ADDED_LIST);
         let mut key = b_key;
         let lo = bi.firsts.len() * p / b_ways;
         let hi = bi.firsts.len() * (p + 1) / b_ways;
@@ -3047,7 +3360,7 @@ pub(crate) fn compare_staged(
             }
         }
         if let Some(least) = least {
-            out.held = least.finish(&mut key)?;
+            (out.held, out.keys) = least.finish_counted(&mut key)?;
         }
         Ok(out)
     };
@@ -3076,6 +3389,20 @@ pub(crate) fn compare_staged(
         )
     });
     let (a_parts, b_parts) = (a_parts?, b_parts?);
+    // The indexes with the rows of the keys that repeat, and the lists of the
+    // rows that match none, which only the join tells.
+    let (mut need, mut lanes) = (need, lanes);
+    let rows = |list: &Vec<i32>| list_bytes(list.capacity(), size_of::<i32>());
+    let parts = || a_parts.iter().chain(&b_parts);
+    let listed_rows = (parts().map(|p| rows(&p.held) + rows(&p.all))).sum::<u64>();
+    let choosing = most_at_once(parts().map(|p| p.keys), CHOOSING_AT_ONCE.min(threads));
+    need.before = (need.held)
+        .saturating_add(ai.bytes().saturating_add(bi.bytes()))
+        .saturating_add(listed_rows.saturating_add(choosing))
+        .max(need.before);
+    // Every column is read beside what is left of the indexes from here on.
+    ai.joined();
+    bi.joined();
 
     phases.mark("match sweep (par)");
 
@@ -3118,7 +3445,7 @@ pub(crate) fn compare_staged(
     // which is what `row_lists` being false means: the count is exact either
     // way, and nothing will print the sample.
     if b_ways == 0 {
-        added.total = bi.unique() - pair_a.len() as i64;
+        added.total = bi.unique - pair_a.len() as i64;
     }
 
     // The added and removed rows an export lists are known from the join, so
@@ -3142,7 +3469,6 @@ pub(crate) fn compare_staged(
     // pairs here, those that differ come back behind the others, as the pair
     // each shows, once every column is read.
     let repeats = Repeats::of(&mut ai, &mut bi, &mut pair_a, &mut pair_b)?;
-    let (mut need, mut lanes) = (need, lanes);
     // Within a tolerance the groups' rows are paired off from a copy of them.
     let within = opt.tolerance > 0.0 && repeats.is_some();
     if let Some(repeats) = &repeats {
@@ -3154,17 +3480,17 @@ pub(crate) fn compare_staged(
             .held
             .saturating_add(repeats.bytes())
             .saturating_add(column.saturating_mul(nc as u64));
-        if let Some(budget) = stated {
-            if need.at(1) > budget {
-                return Err(over_budget(
-                    &need,
-                    budget,
-                    ", the rows of the repeated keys",
-                ));
-            }
-            lanes = need.lanes_in(budget, threads);
-        }
         phases.mark("repeated keys");
+    }
+    if let Some(budget) = stated {
+        if need.at(1) > budget {
+            let and = match repeats {
+                Some(_) => ", the rows of the repeated keys",
+                None => ", the rows that match none",
+            };
+            return Err(over_budget(&need, budget, and));
+        }
+        lanes = need.lanes_in(budget, threads);
     }
     let floor = need.at(1);
     let npairs = pair_a.len();
@@ -3199,22 +3525,7 @@ pub(crate) fn compare_staged(
     // depends on the draw; one column always goes, as one did when the room
     // was short of everything.
     let lanes = match memory::headroom() {
-        Some(room) => {
-            let cap_rows = if opt.row_lists {
-                npairs.min(cap.saturating_add(1)) as u64
-            } else {
-                0
-            };
-            lanes.min(lanes_in_room(
-                room,
-                &column_costs(&ColumnSizes {
-                    keys: key_size,
-                    a: (&a_map, &a_fm, &a_meta, &a_name, &a_slots),
-                    b: (&b_map, &b_fm, &b_meta, &b_name, &b_slots),
-                    shown: cap_rows,
-                })?,
-            ))
-        }
+        Some(room) => lanes.min(lanes_in_room(room, &need.costs)),
         None => lanes,
     };
     let fit = lanes.clamp(1, nc.max(1));
@@ -3255,9 +3566,7 @@ pub(crate) fn compare_staged(
     // when the memory budget leaves room for it with margin; otherwise the
     // export falls back to the second read.
     let own = alloc::block(size_of::<(Col<'_>, Col<'_>)>()) as u64;
-    let stash_bytes: u64 = (0..nc)
-        .map(|c| a_meta.held[a_slots[c]] + b_meta.held[b_slots[c]] + own)
-        .sum();
+    let stash_bytes: u64 = need.each.iter().map(|c| c.read.saturating_add(own)).sum();
     let stash = exporting
         && memory::available(opt.memory).saturating_sub(floor) >= stash_bytes + stash_bytes / 4;
     // A place for each column's two sides, where they are kept.
@@ -3307,34 +3616,17 @@ pub(crate) fn compare_staged(
     // Each thread is counted as the budget has the arenas chosen from the
     // planning estimate, so the count is the same on every machine and in a
     // library call.
-    let report_room = ReportRoom {
-        budget: stated.filter(|_| opt.row_lists || exporting),
-        base: need
-            .held
-            .saturating_sub(need.threads)
-            .saturating_add(need.report)
-            .saturating_add(match &export_lists {
-                Some((added, removed)) => added.bytes().saturating_add(removed.bytes()),
-                None => 0,
-            }),
-        threads,
-        plan,
-        kept: std::sync::atomic::AtomicU64::new(if stash { stash_bytes } else { 0 }),
-        in_flight: if exporting {
-            EXPORT_IN_FLIGHT as u64
-        } else {
-            0
-        },
-        column: need.costs.first().copied().unwrap_or(0),
-        cells: std::sync::atomic::AtomicU64::new(0),
-        changed: std::sync::atomic::AtomicU64::new(0),
-        copied: std::sync::atomic::AtomicU64::new(0),
-        what: match (opt.row_lists, exporting) {
-            (true, true) => "the report's and the export's rows",
-            (false, _) => "the export's rows",
-            (true, false) => "the report's rows",
-        },
+    let lists = match &export_lists {
+        Some((added, removed)) => added.bytes().saturating_add(removed.bytes()),
+        None => 0,
     };
+    let mut report_room = ReportRoom::new(&need, threads, plan, opt);
+    report_room.budget = stated.filter(|_| opt.row_lists || exporting);
+    report_room.base = report_room.base.saturating_add(lists);
+    if stash {
+        *report_room.kept.get_mut() = stash_bytes;
+    }
+    let report_room = report_room;
     // The columns the export keeps are let go.
     let let_go = || {
         for slot in &stashed {
@@ -3347,15 +3639,39 @@ pub(crate) fn compare_staged(
     // each column's own was a bit a pair for every column of a wide table.
     let any = Mutex::new(alloc::filled(0u64, words, "one bit per pair")?);
     let phase_start = std::time::Instant::now();
+    // What each column takes in flight, beside the columns kept: the cells kept
+    // of it too, by how many rows the report and the export have of them.
+    let listed_rows = |found: &Listed| found.found.len() as u64;
+    let written = export_lists.as_ref();
+    let written = written.map_or((0, 0), |(added, removed)| {
+        (listed_rows(added), listed_rows(removed))
+    });
+    let shown = if opt.row_lists {
+        npairs.min(cap.saturating_add(1))
+    } else {
+        0
+    } as u64;
+    let of_a = (shown + removed_held.len() as u64).saturating_add(written.1);
+    let of_b = (shown + added_held.len() as u64).saturating_add(written.0);
+    let cost = |c: usize| {
+        let of = &need.each[c];
+        let [a, b] = of.text.map(|text| text.saturating_add(8));
+        let (a, b) = (of_a.saturating_mul(a), of_b.saturating_mul(b));
+        let copy = if exporting { a.max(b) } else { 0 };
+        let cells = kept_cells(a.saturating_add(b), copy);
+        let read = if report_room.keeps() { of.read } else { 0 };
+        (of.cost.saturating_sub(read)).saturating_add(cells)
+    };
     // One column, read and compared.
     let column = |c: usize| -> Result<ColOut> {
+        let _turn = report_room.turn(cost(c));
         {
             let mut out = ColOut::default();
             let began = std::time::Instant::now();
             let (a_col, b_col) = read_pair(c)?;
             let read_done = std::time::Instant::now();
 
-            let way = Way::of(&a_col, &b_col, opt)?;
+            let way = Way::of(&a_col, &b_col, repeats.is_some() && !within, opt)?;
             let pairs = Pairs {
                 xs: pa,
                 ys: pb,
@@ -3402,10 +3718,15 @@ pub(crate) fn compare_staged(
             let removed_rows = removed_held.iter().map(|&r| r as usize);
             out.removed_vals = cells_at(&a_col, removed_rows, opt, REPORT_CELL)?;
             if let Some((added_list, removed_list)) = &export_lists {
-                out.export_added = added_list.cells(&b_col, |r| r, opt)?;
-                out.export_removed = removed_list.cells(&a_col, |r| r, opt)?;
+                let ((added, once), (removed, twice)) = (
+                    added_list.cells(&b_col, |r| r, opt)?,
+                    removed_list.cells(&a_col, |r| r, opt)?,
+                );
+                (out.export_added, out.export_removed) = (added, removed);
+                report_room.copied_once(once.max(twice));
             }
-            let fits = report_room.add(out.cells_held(), 0, let_go);
+            let exported = cells_bytes(&out.export_added) + cells_bytes(&out.export_removed);
+            let fits = report_room.add(out.cells_held(), exported, let_go);
             if gathering {
                 let ((a, long_a), (b, long_b)) = (a_col.written_most(opt), b_col.written_most(opt));
                 (out.written, out.longest) = (a + b, long_a.max(long_b));
@@ -3489,6 +3810,7 @@ pub(crate) fn compare_staged(
         };
         let told: Vec<Mutex<ColOut>> = listed(nc, cols.into_iter().map(Mutex::new))?;
         let again = |c: usize| -> Result<ColOut> {
+            let _turn = report_room.turn(cost(c));
             let mut out = std::mem::take(&mut *told[c].lock().unwrap_or_else(|e| e.into_inner()));
             let before = out.cells_held();
             let mut compare = |a: &Col<'_>, b: &Col<'_>, xs: &[i32], ys: &[i32]| -> Result<()> {
@@ -3619,8 +3941,9 @@ pub(crate) fn compare_staged(
                 Some(pair) => pair,
                 None => read_pair(c)?,
             };
-            let a = changed_list.cells(&a_col, |p| pa[p] as usize, opt)?;
-            let b = changed_list.cells(&b_col, |p| pb[p] as usize, opt)?;
+            let (a, once) = changed_list.cells(&a_col, |p| pa[p] as usize, opt)?;
+            let (b, twice) = changed_list.cells(&b_col, |p| pb[p] as usize, opt)?;
+            report_room.copied_once(once.max(twice));
             // Past the budget the rest is counted and not kept, and the run
             // refused with a budget that holds it all.
             let cells = cells_bytes(&a).saturating_add(cells_bytes(&b));
@@ -3799,13 +4122,9 @@ pub(crate) fn compare_staged(
 
     let dup_section = |s: &KeySide<'_>, ix: &Index| -> Result<Section> {
         let mut all: Vec<(Vec<Val>, i64)> = Vec::new();
-        if !ix.extra.is_empty() {
-            for &r in &ix.firsts {
-                if ix.extra[r as usize] > 0 {
-                    let row = (key_values(s, r, 0)?, 1 + ix.extra[r as usize] as i64);
-                    alloc::push(&mut all, row, "the duplicated keys the report shows")?;
-                }
-            }
+        for (r, &more) in ix.extra.iter().enumerate().filter(|(_, more)| **more > 0) {
+            let row = (key_values(s, r as i32, 0)?, 1 + more as i64);
+            alloc::push(&mut all, row, "the duplicated keys the report shows")?;
         }
         let order = alloc::stable_order(&all, "the duplicated keys the report shows", |x, y| {
             y.1.cmp(&x.1)
@@ -3841,8 +4160,8 @@ pub(crate) fn compare_staged(
     let counts = Counts {
         a_rows: ai.rows,
         b_rows: bi.rows,
-        a_keys: ai.unique(),
-        b_keys: bi.unique(),
+        a_keys: ai.unique,
+        b_keys: bi.unique,
         matched: matched as i64,
         unchanged: matched as i64 - changed_total,
         changed: changed_total,
@@ -3868,12 +4187,12 @@ mod tests {
     #[test]
     fn the_costliest_columns_go_at_once_while_half_the_room_holds_them() {
         // Taken costliest first, whatever order they are listed in.
-        assert_eq!(lanes_in_room(100, &[10, 40, 5, 20]), 1);
-        assert_eq!(lanes_in_room(120, &[10, 40, 5, 20]), 2);
-        assert_eq!(lanes_in_room(140, &[10, 40, 5, 20]), 3);
-        assert_eq!(lanes_in_room(1000, &[10, 40, 5, 20]), 4);
+        assert_eq!(lanes_in_room(100, &[40, 20, 10, 5]), 1);
+        assert_eq!(lanes_in_room(120, &[40, 20, 10, 5]), 2);
+        assert_eq!(lanes_in_room(140, &[40, 20, 10, 5]), 3);
+        assert_eq!(lanes_in_room(1000, &[40, 20, 10, 5]), 4);
         // One goes whatever the room: refusing is the allocation's to do.
-        assert_eq!(lanes_in_room(0, &[10, 40]), 1);
+        assert_eq!(lanes_in_room(0, &[40, 10]), 1);
         assert_eq!(lanes_in_room(10, &[]), 1);
         assert_eq!(lanes_in_room(u64::MAX, &[u64::MAX, u64::MAX]), 1);
     }
@@ -3882,9 +4201,12 @@ mod tests {
     fn the_need_counts_the_costliest_columns_in_flight_or_the_report() {
         let need = Need {
             held: 100,
+            before: 0,
             threads: 0,
             report: 30,
             costs: vec![40, 20, 10, 5],
+            each: Vec::new(),
+            row: [0; 2],
         };
         assert_eq!(need.at(1), 140);
         assert_eq!(need.at(2), 160);
@@ -3894,12 +4216,21 @@ mod tests {
         assert_eq!(need.at(0), 140);
         let report = Need {
             held: 100,
+            before: 0,
             threads: 0,
             report: 70,
             costs: vec![40, 20],
+            each: Vec::new(),
+            row: [0; 2],
         };
         assert_eq!(report.at(1), 170);
         assert_eq!(report.at(2), 170);
+        // Or what was there before a column was read, where that is the most.
+        let before = Need {
+            before: 200,
+            ..report
+        };
+        assert_eq!(before.at(1), 200);
         // As many columns as the room holds, up to the most asked, one always.
         assert_eq!(need.lanes_in(160, 8), 2);
         assert_eq!(need.lanes_in(1000, 3), 3);
@@ -3925,6 +4256,28 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A room with nothing in it.
+    fn bare() -> ReportRoom {
+        let none = || std::sync::atomic::AtomicU64::new(0);
+        ReportRoom {
+            budget: None,
+            base: 0,
+            report: 0,
+            threads: 0,
+            plan: 0,
+            kept: none(),
+            in_flight: 0,
+            column: 0,
+            flying: Mutex::new(0),
+            landed: Default::default(),
+            cells: none(),
+            changed: none(),
+            copy: none(),
+            copied: none(),
+            what: "the report's rows",
+        }
+    }
+
     /// Each thread counts an arena of its own only under a budget at least
     /// twice the planning estimate, where the command line gives it one;
     /// under any smaller budget, one shared, however far the budget is past
@@ -3937,13 +4290,8 @@ mod tests {
             base: 150 << 20,
             threads: 16,
             plan,
-            kept: std::sync::atomic::AtomicU64::new(0),
-            in_flight: 0,
-            column: 0,
-            cells: std::sync::atomic::AtomicU64::new(0),
-            changed: std::sync::atomic::AtomicU64::new(0),
-            copied: std::sync::atomic::AtomicU64::new(0),
             what: "the export's rows",
+            ..bare()
         };
         let threads = |budget: u64| room.need_at(budget, 0, 0, 0) - (150 << 20);
         for budget in [0, 200 << 20, 240 << 20, 2 * plan - 1] {
@@ -3967,13 +4315,8 @@ mod tests {
             // Planned at 14 MB, so a budget of 28 MB or more gives the thread
             // an arena of its own.
             plan: 14 << 20,
-            kept: std::sync::atomic::AtomicU64::new(0),
-            in_flight: 0,
-            column: 0,
-            cells: std::sync::atomic::AtomicU64::new(0),
-            changed: std::sync::atomic::AtomicU64::new(0),
-            copied: std::sync::atomic::AtomicU64::new(0),
             what: "the report's rows",
+            ..bare()
         };
         // No budget stated: nothing is weighed.
         let free = room(None);
@@ -4000,6 +4343,55 @@ mod tests {
             other.add(cells, 0, || ());
         }
         assert_eq!(other.check(&opt).unwrap_err().to_string(), said);
+    }
+
+    /// What a run needs is the more of two moments: a column in flight beside
+    /// the cells kept, or the report made of them. Under a stated budget a
+    /// column waits for the room it takes, unless it is the only one.
+    #[test]
+    fn columns_go_at_once_where_the_budget_holds_them_beside_the_cells_kept() {
+        let room = |budget: Option<u64>| ReportRoom {
+            budget: budget.map(|mb| mb << 20),
+            base: 10 << 20,
+            report: 2 << 20,
+            plan: 1 << 30,
+            column: 16 << 20,
+            what: "the report's rows",
+            ..bare()
+        };
+        let need = |cells: u64, changed: u64| room(None).need_at(0, cells << 20, changed << 20, 0);
+        assert_eq!(need(0, 0), 26 << 20);
+        // 1.25 times 4 MB beside the column; 2.625 times 16 MB beside the rows.
+        assert_eq!(need(4, 0), 31 << 20);
+        assert_eq!(need(16, 0), 54 << 20);
+        // The export's are gathered beside a column read again and the rows.
+        assert_eq!(need(0, 8), 38 << 20);
+
+        let tight = room(Some(60));
+        let one = tight.turn(16 << 20);
+        let two = tight.turn(16 << 20);
+        assert!(tight.holds((32 + 18) << 20) && !tight.holds((32 + 19) << 20));
+        drop(two);
+        tight.add(16 << 20, 0, || ());
+        // 20 MB of cells now: a second one would take 62 MB.
+        assert!(!tight.holds(32 << 20));
+        let went = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _turn = tight.turn(16 << 20);
+                went.store(true, AtomicOrdering::Relaxed);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(!went.load(AtomicOrdering::Relaxed), "it did not wait");
+            drop(one);
+        });
+        assert!(went.load(AtomicOrdering::Relaxed));
+        assert_eq!(*tight.flying.lock().unwrap(), 0);
+        // Alone it goes, however little room there is; and none waits without
+        // a budget.
+        drop(room(Some(1)).turn(u64::MAX));
+        let free = room(None);
+        let _turns = [free.turn(1 << 40), free.turn(u64::MAX), free.turn(1 << 40)];
     }
 
     /// A cell of any bytes is written as [`text_of`] reads it, normalised, and
@@ -4055,25 +4447,24 @@ mod tests {
         let room = |kept: u64| ReportRoom {
             budget: Some(budget),
             base: 10 << 20,
-            threads: 0,
             plan: 1 << 40,
             kept: std::sync::atomic::AtomicU64::new(kept),
             in_flight: EXPORT_IN_FLIGHT as u64,
             column: 2 << 20,
-            cells: std::sync::atomic::AtomicU64::new(0),
-            changed: std::sync::atomic::AtomicU64::new(0),
-            copied: std::sync::atomic::AtomicU64::new(0),
             what: "the export's rows",
+            ..bare()
         };
-        // None kept: a column read again, or blocks as large as the cells they
-        // are written from, and no more than are in flight at once.
+        // None kept: the last column compared, one read again, or blocks as
+        // large as the cells they are written from, and no more than are in
+        // flight at once.
         let none = |changed: u64| room(0).need_at(budget, 0, changed, 0) - (10 << 20);
-        assert_eq!(none(0), 0);
+        assert_eq!(none(0), 2 << 20);
         assert_eq!(none(1 << 20), (20 << 20) / 16 + (2 << 20));
         assert_eq!(none(64 << 20), (80 << 20) + EXPORT_IN_FLIGHT as u64);
-        // Kept, they are gone by the write, and their room holds the blocks.
+        // Kept, they are there beside a column in flight, and gone by the
+        // write, where their room holds the blocks.
         let kept = room(32 << 20);
-        assert_eq!(kept.need_at(budget, 0, 32 << 20, 32 << 20), 82 << 20);
+        assert_eq!(kept.need_at(budget, 0, 32 << 20, 32 << 20), 84 << 20);
         let gone = std::cell::Cell::new(0);
         let let_go = || gone.set(gone.get() + 1);
         assert!(kept.add(0, 32 << 20, let_go) && kept.keeps());
@@ -4103,17 +4494,12 @@ mod tests {
         let room = |budget: Option<u64>| ReportRoom {
             budget,
             base: 10 << 20,
-            threads: 0,
             plan: 1 << 40,
-            kept: std::sync::atomic::AtomicU64::new(0),
-            in_flight: 0,
             column: 6 << 20,
-            cells: std::sync::atomic::AtomicU64::new(0),
-            changed: std::sync::atomic::AtomicU64::new(0),
-            copied: std::sync::atomic::AtomicU64::new(0),
             what: "the export's rows",
+            ..bare()
         };
-        assert_eq!(room(None).need_at(0, 0, 0, 0), 10 << 20);
+        assert_eq!(room(None).need_at(0, 0, 0, 0), (10 + 6) << 20);
         assert_eq!(room(None).need_at(0, 0, 16 << 20, 0), (10 + 20 + 6) << 20);
         // Four columns of 4 MB of cells: 36 MB with one lane, and 10 MB, the
         // column and its cells, for each one more.
@@ -4131,6 +4517,73 @@ mod tests {
         }
         assert_eq!(lanes(Some(900 << 20), 3), 3);
         assert_eq!(lanes(None, 8), 8);
+    }
+
+    /// Two entries have one id exactly where their values are one, by what
+    /// `--trim` and `--ignore-case` leave of them: of two files always, and of
+    /// one file with `every`. Both dictionaries have entries that repeat, as
+    /// the chunks of a column do.
+    #[test]
+    fn two_dictionaries_ids_tell_their_values_apart() {
+        let dictionary = |values: &[String]| {
+            let mut c = parquet::Column {
+                dictionary: true,
+                dict: Vec::new(),
+                index: Vec::new(),
+                values: Vec::new(),
+                owned: b"-".to_vec(),
+                words: None,
+            };
+            for v in values {
+                c.dict
+                    .push(parquet::Slice::at(c.owned.len() as u64, v.len() as u32));
+                c.owned.extend_from_slice(v.as_bytes());
+            }
+            Col::new(c, &[], None)
+        };
+        let values = |n: usize, from: usize, of: usize| -> Vec<String> {
+            let value = |i: usize| match (from + i * 7) % of {
+                0 => String::new(),
+                v if i % 3 == 0 => format!(" Straße {v}"),
+                v => format!("STRASSE {v}").replace("SS", if i % 2 == 0 { "ß" } else { "SS" }),
+            };
+            (0..n).map(value).collect()
+        };
+        for (trim, ignore_case) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut opt = Options::with_key(["k"]);
+            (opt.trim, opt.ignore_case) = (trim, ignore_case);
+            let read = |v: &String| match ignore_case {
+                true => normal::of(v.as_bytes(), &opt).to_ascii_lowercase(),
+                false => normal::of(v.as_bytes(), &opt).to_vec(),
+            };
+            for (a, b) in [
+                (values(40, 0, 23), values(90, 11, 60)),
+                (values(90, 11, 60), values(40, 0, 23)),
+                (values(50, 0, 31), values(50, 0, 31)),
+                (values(0, 0, 1), values(9, 0, 5)),
+            ] {
+                let (a_col, b_col) = (dictionary(&a), dictionary(&b));
+                for every in [false, true] {
+                    let (of_a, of_b) = shared_ids(&a_col, &b_col, every, &opt).expect("ids");
+                    let all = |values: &[String], ids: &[i32]| -> Vec<(Vec<u8>, i32)> {
+                        values.iter().map(&read).zip(ids.iter().copied()).collect()
+                    };
+                    let (a, b) = (all(&a, &of_a), all(&b, &of_b));
+                    let told = |xs: &[(Vec<u8>, i32)], ys: &[(Vec<u8>, i32)]| {
+                        for (x, y) in xs.iter().flat_map(|x| ys.iter().map(move |y| (x, y))) {
+                            assert_eq!(x.0 == y.0, x.1 == y.1, "{x:?} {y:?}, {every}");
+                        }
+                    };
+                    told(&a, &b);
+                    for one in [&a, &b] {
+                        if every {
+                            told(one, one);
+                        }
+                        assert!(one.iter().all(|(v, id)| v.is_empty() == (*id == -1)));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

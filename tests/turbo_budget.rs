@@ -326,6 +326,79 @@ fn a_parquet_pair_holds_the_budget_it_answers_under() {
     );
 }
 
+/// The budget `auto` names for two Parquet files is near what it holds of
+/// them. It was half as much again and more: the expanded pages of a column
+/// counted twice, a page of gzip or zstd was there twice while it was
+/// expanded, and the key indexes were kept while the columns were read. A
+/// report and an export are refused naming what every row they may hold would
+/// take, and less where few rows differ. Two dictionaries with no value in
+/// common took a table of both, twice the size of the one that was counted.
+#[test]
+fn a_parquet_pair_is_named_a_budget_near_what_it_holds() {
+    use compara::gendata::parquet::{Compression, Writer};
+    let scratch = Scratch::new("near");
+    let rows = 60_000;
+    let pair = |apart: bool| {
+        ['a', 'b'].map(|last| {
+            let path = scratch.path(&format!("near-{apart}-{last}.parquet"));
+            let mut parquet = Writer::create(
+                path.as_ref(),
+                &["id", "t", "u", "v"],
+                Compression::Zstd,
+                1 << 20,
+            )
+            .expect("a writer")
+            .with_dictionary_limit(if apart { rows } else { 0 });
+            let from = if apart && last == 'b' { rows } else { 0 };
+            for r in 0..rows {
+                let id = format!("key-{:012}", r * 7_919 % rows);
+                let [t, u] = [7, 11].map(|by| format!("{:0100}", (from + r) * by));
+                let v = format!("{r}{}", if r % 200 == 3 { last } else { 'v' });
+                parquet
+                    .write_row([id.as_str(), &t, &u, &v].into_iter())
+                    .expect("a row");
+            }
+            parquet.finish().expect("the footer");
+            path
+        })
+    };
+    let (few, apart) = (pair(false), pair(true));
+    let (page, files) = (scratch.path("report.html"), scratch.path("export"));
+    let mut wrong = Vec::new();
+    for (pair, output) in [
+        (&few, &[][..]),
+        (&few, &["-o", &page]),
+        (&few, &["--export-dir", &files]),
+        (&apart, &[]),
+    ] {
+        for threads in ["1", "4"] {
+            let case = format!("{}, {output:?}, t{threads}", pair[0]);
+            let args = [output, &["--engine", "auto", "--threads", threads]].concat();
+            let args: Vec<String> = args.into_iter().map(String::from).collect();
+            let said = refused(&case, pair, &args, None, 2, &mut wrong).expect("a refusal");
+            let first = named(&said).expect("a budget");
+            // Where it holds rows the second, for few that differ.
+            let memory = match output {
+                [] => Some(first),
+                _ => said.split(", or ").nth(1).and_then(named),
+            };
+            let memory = memory.unwrap_or_else(|| panic!("{case}: {said}"));
+            assert!(first >= memory, "{case}: {said}");
+            let args = [&args[..], &["--memory".into(), format!("{memory}M")]].concat();
+            let runs = (0..3).map(|_| watched(compare(pair, &args, None)));
+            let held = runs.map(|(code, said, held)| {
+                assert_eq!(code, 1, "{case} at {memory}M: {said}");
+                held
+            });
+            let held = held.min().expect("three runs");
+            if held > memory * 1024 || memory * 1024 > held * 7 / 5 {
+                wrong.push(format!("{case}: named {memory}M, held {held} KB"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// `rows` as CSV at `path`, and as Parquet, plain pages, beside it.
 fn both_formats(path: &str, rows: &[(usize, String)], last: char) -> [String; 2] {
     use compara::gendata::parquet::{Compression, Writer};

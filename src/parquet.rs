@@ -29,7 +29,7 @@ use std::mem::MaybeUninit;
 use std::ops::Range;
 
 use crate::alloc;
-use crate::engine::turbo::codec::{Codec, decompress};
+use crate::engine::turbo::codec::{Codec, decompress_into};
 use crate::engine::turbo::parquet::{Own, owned};
 use crate::error::{Error, Result};
 use crate::parallel;
@@ -210,14 +210,10 @@ pub struct Meta<'f> {
     pub names: &'f [String],
     pub rows: i64,
     pub row_groups: usize,
-    /// About how many bytes [`read_column`] holds for each column while it is
-    /// in memory: a word or a handle per row, and for a compressed column read
-    /// as handles the expanded pages they point into.
-    pub held: Vec<u64>,
     /// What the footer says each column's pages expand to, every row group
     /// together: the bytes a read of it decodes, so a measure of its work.
     pub expanded: Vec<u64>,
-    /// What the lists read from the footer hold, these two among them: an
+    /// What the lists read from the footer hold, this one among them: an
     /// entry or a few for each column, and one for each in every row group.
     pub listed: u64,
 }
@@ -2059,9 +2055,9 @@ pub(crate) fn encodings_read(fm: &FileMeta, slots: &[usize], path: &str) -> Resu
     Ok(())
 }
 
-/// Appends a compressed page to `out`, expanded. Snappy is decoded in place by
-/// [`snappy_append`]; gzip, zstd and LZ4 go through the `turbo` reader's
-/// decoders, which hold a page to the size its header gives.
+/// Appends a compressed page to `out`, expanded where it stays: snappy by
+/// [`snappy_append`], and gzip, zstd and LZ4 by the `turbo` reader's decoders,
+/// which hold a page to the size its header gives.
 fn expand_append(
     codec: Codec,
     stored: &[u8],
@@ -2093,11 +2089,10 @@ fn expand_append(
         }
         return Ok(());
     }
-    let page =
-        decompress(codec, stored, expected).map_err(|e| Error::new(format!("{e}: {path}")))?;
-    alloc::room(out, page.len(), "the uncompressed column")?;
-    out.extend_from_slice(&page);
-    Ok(())
+    let from = out.len();
+    alloc::room(out, expected, "the uncompressed column")?;
+    out.resize(from + expected, 0);
+    decompress_into(codec, stored, &mut out[from..]).map_err(|e| Error::new(format!("{e}: {path}")))
 }
 
 /// An uncompressed page, read where it is stored. It must be as long as its
@@ -2596,15 +2591,12 @@ fn fixed_slices(
 /// Builds the column table from an already-parsed footer.
 pub(crate) fn read_meta(fm: &FileMeta) -> Result<Meta<'_>> {
     let columns = 0..fm.names.len();
-    let mut held = alloc::sized(columns.len(), LISTED)?;
-    held.extend(columns.clone().map(|c| held_by(fm, c)));
     let mut expanded = alloc::sized(columns.len(), LISTED)?;
     expanded.extend(columns.map(|c| expanded_by(fm, c)));
     Ok(Meta {
         names: &fm.names,
         rows: fm.rows,
         row_groups: fm.groups.len(),
-        held,
         expanded,
         listed: listed_by(fm),
     })
@@ -2612,9 +2604,8 @@ pub(crate) fn read_meta(fm: &FileMeta) -> Result<Meta<'_>> {
 
 /// [`Meta::listed`].
 fn listed_by(fm: &FileMeta) -> u64 {
-    // `names`, `optional`, `type_length` and `types`, then `held` and
-    // `expanded`.
-    let column = size_of::<(String, bool, usize, i64)>() + 2 * size_of::<u64>();
+    // `names`, `optional`, `type_length` and `types`, then `expanded`.
+    let column = size_of::<(String, bool, usize, i64)>() + size_of::<u64>();
     let names = fm.names.iter().map(|n| column + alloc::block(n.len()));
     let groups = fm.groups.iter().map(|g| {
         size_of::<RowGroupMeta>() + alloc::block(g.columns.len() * size_of::<ChunkMeta>())
@@ -2629,21 +2620,195 @@ fn sliced(fm: &FileMeta, which: usize, ty: i64) -> bool {
     ty == TYPE_BYTE_ARRAY || fm.type_length[which] > size_of::<u64>()
 }
 
-/// [`Meta::held`] of column `which`.
-fn held_by(fm: &FileMeta, which: usize) -> u64 {
-    let owned = if expands(fm, which) {
-        fm.groups
-            .iter()
-            .filter_map(|g| g.columns.get(which))
-            .filter(|m| sliced(fm, which, m.ty))
-            .map(|m| m.total_uncompressed_size.max(0) as u64)
-            .fold(0u64, u64::saturating_add)
-    } else {
-        0
+/// What a column takes in memory ([`column_held`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ColumnHeld {
+    /// Once it is read.
+    pub(crate) read: u64,
+    /// At most while it is.
+    pub(crate) reading: u64,
+    /// The values of its dictionary pages, every row group together: what
+    /// [`Column::dict`] has. None for a column read as words, whatever its
+    /// pages.
+    pub(crate) dictionary: u64,
+    /// About what one of its values takes as text.
+    pub(crate) text: u64,
+}
+
+/// About what [`read_column`] holds for column `which`, read `ways` ways at
+/// most.
+///
+/// Read, it is a word or a handle a row, a handle for each value of its
+/// dictionaries, and its expanded pages, which are expanded once, where they
+/// stay ([`owned_by`]). While it is, each way holds of a page the definition
+/// levels, the dictionary's indices and the values, 16 bytes a value, and of
+/// a column of words the page expanded and the dictionary's words. The
+/// handles that several ways found are then joined, twice there for a moment,
+/// and those of a column whose writer left its dictionary partway are made
+/// beside its indices; words are written where they stay.
+///
+/// The footer says neither how long a page is nor what a dictionary holds, so
+/// each chunk's first page headers are read: a header or two and no more,
+/// from the mapping. A page is taken to be as long as its chunk's first, and
+/// no shorter than [`PAGE_LEAST`]: of a chunk no longer than that, only the
+/// header of a dictionary whose values stay is read, as a table of thousands
+/// of columns has as many chunks. What is not read counts as the whole chunk.
+pub(crate) fn column_held(
+    data: &[u8],
+    fm: &FileMeta,
+    which: usize,
+    path: &str,
+    ways: usize,
+) -> ColumnHeld {
+    let handle = size_of::<Slice>() as u64;
+    let rows = fm.rows.max(0) as u64;
+    let chunks = || fm.groups.iter().filter_map(|g| g.columns.get(which));
+    let (mut handles, mut dictionary, mut entries) = (false, 0u64, 0u64);
+    // The most of any chunk: a page's values, and what the pages held whole
+    // take, the dictionary's words among them.
+    let (mut page, mut whole) = (0u64, 0u64);
+    for c in chunks() {
+        let every = c.num_values.max(0) as u64;
+        let sliced = sliced(fm, which, c.ty);
+        let first = first_pages(data, c, sliced, path);
+        handles |= sliced;
+        dictionary = dictionary.saturating_add(first.dictionary);
+        entries = entries.saturating_add(first.entries);
+        page = page.max(first.values.max(PAGE_LEAST).min(every));
+        whole = whole.max(
+            (first.expanded.min(c.total_uncompressed_size.max(0) as u64))
+                .saturating_add(first.dictionary.saturating_mul(size_of::<u64>() as u64)),
+        );
+    }
+    let ways = ways.clamp(1, fm.groups.len().max(1)) as u64;
+    let words = rows.saturating_mul(size_of::<u64>() as u64);
+    let pages = page.saturating_mul(16).saturating_mul(ways);
+    // An entry of a dictionary, or a value of the pages; a word is as many
+    // characters as its type may take, a number seldom more than twenty.
+    let word = |c: &ChunkMeta| match c.ty {
+        TYPE_BOOLEAN => 5,
+        TYPE_INT32 => 11,
+        _ => 20,
     };
-    (fm.rows.max(0) as u64)
-        .saturating_mul(8)
-        .saturating_add(owned)
+    let text = match (handles, dictionary) {
+        (false, _) => chunks().map(word).max().unwrap_or(0),
+        (true, 0) => expanded_by(fm, which).div_ceil(rows.max(1)),
+        (true, values) => entries.div_ceil(values),
+    };
+    if handles {
+        let found = words.saturating_add(dictionary.saturating_mul(handle));
+        let read = found.saturating_add(owned_by(fm, which));
+        let joined = if ways > 1 { found } else { 0 };
+        // The indices of a column whose writer left its dictionary partway,
+        // while the handles are made of them.
+        let left = match dictionary {
+            0 => 0,
+            _ => (rows.saturating_mul(4)).saturating_add(pages / 2),
+        };
+        ColumnHeld {
+            read,
+            reading: read.saturating_add(pages.max(joined).max(left)),
+            dictionary,
+            text,
+        }
+    } else {
+        // And a bit a row, where one is null.
+        let read = words.saturating_add(rows.div_ceil(64) * 8);
+        ColumnHeld {
+            read,
+            reading: read
+                .saturating_add(pages)
+                .saturating_add(whole.saturating_mul(ways)),
+            dictionary: 0,
+            text,
+        }
+    }
+}
+
+/// The fewest values [`column_held`] takes a page to have: a page of plain
+/// values holds about a megabyte of them, and one of a dictionary's indices as
+/// many rows as a writer cares to put in it.
+const PAGE_LEAST: u64 = 1 << 17;
+
+/// What the first pages of a chunk say of it ([`first_pages`]).
+struct FirstPages {
+    /// The values of its dictionary page and the bytes they take, 0 without
+    /// one.
+    dictionary: u64,
+    entries: u64,
+    /// The values of its first data page.
+    values: u64,
+    /// What the larger of the two expands to; 0 where neither is compressed.
+    expanded: u64,
+}
+
+/// The first page headers of chunk `c`, whose values are handles where it is
+/// `sliced`: a dictionary page's where it has one, and its first data page's.
+fn first_pages(data: &[u8], c: &ChunkMeta, sliced: bool, path: &str) -> FirstPages {
+    let every = c.num_values.max(0) as u64;
+    let head = |at: usize| read_page_head(data, at, path).ok();
+    let values = |h: &PageHead| (h.num_values.max(0) as u64).min(every);
+    let expanded = |h: &PageHead| match c.codec {
+        CODEC_UNCOMPRESSED => 0,
+        _ => h.uncompressed.max(0) as u64,
+    };
+    // Where `read_column` starts: some writers leave the offset of the
+    // dictionary page unset and write it first all the same.
+    let at = if c.dictionary_page_offset > 0 {
+        c.dictionary_page_offset
+    } else {
+        c.data_page_offset
+    };
+    let unread = |dictionary, entries| FirstPages {
+        dictionary,
+        entries,
+        values: every,
+        expanded: match c.codec {
+            CODEC_UNCOMPRESSED => 0,
+            _ => u64::MAX,
+        },
+    };
+    let short = every <= PAGE_LEAST;
+    if short && !sliced {
+        return unread(every, 0);
+    }
+    let Some(first) = usize::try_from(at).ok().and_then(head) else {
+        return unread(every, 0);
+    };
+    if first.ty != PAGE_DICTIONARY {
+        return FirstPages {
+            dictionary: 0,
+            entries: 0,
+            values: values(&first),
+            expanded: expanded(&first),
+        };
+    }
+    let next = (first.after).saturating_add(usize::try_from(first.compressed).unwrap_or(0));
+    let entries = first.uncompressed.max(0) as u64;
+    let data_page = if short { None } else { head(next) };
+    match data_page {
+        Some(h) => FirstPages {
+            dictionary: values(&first),
+            entries,
+            values: values(&h),
+            expanded: expanded(&first).max(expanded(&h)),
+        },
+        None => unread(values(&first), entries),
+    }
+}
+
+/// What the expanded pages of column `which` that its values point into come
+/// to ([`Column::owned`]).
+fn owned_by(fm: &FileMeta, which: usize) -> u64 {
+    if !expands(fm, which) {
+        return 0;
+    }
+    fm.groups
+        .iter()
+        .filter_map(|g| g.columns.get(which))
+        .filter(|m| sliced(fm, which, m.ty))
+        .map(|m| m.total_uncompressed_size.max(0) as u64)
+        .fold(0u64, u64::saturating_add)
 }
 
 /// [`Meta::expanded`] of column `which`.
@@ -2663,37 +2828,6 @@ fn expands(fm: &FileMeta, which: usize) -> bool {
         .iter()
         .filter_map(|g| g.columns.get(which))
         .any(|c| c.codec != CODEC_UNCOMPRESSED)
-}
-
-/// How many values the dictionary pages of column `which` hold, every row
-/// group together; 0 for a column stored without them, or one that is not
-/// [`sliced`], which is read as words whatever its pages. The footer does
-/// not say, so each chunk's first page header is read: a header and no more,
-/// from the mapping. A header that cannot be read counts as every value of
-/// its chunk, the most its dictionary could hold.
-pub(crate) fn dictionary_values(data: &[u8], fm: &FileMeta, which: usize, path: &str) -> u64 {
-    fm.groups
-        .iter()
-        .filter_map(|g| g.columns.get(which))
-        .map(|c| {
-            if !sliced(fm, which, c.ty) {
-                return 0;
-            }
-            // Where `read_column` starts: some writers leave the offset of
-            // the dictionary page unset and write it first all the same.
-            let at = if c.dictionary_page_offset > 0 {
-                c.dictionary_page_offset
-            } else {
-                c.data_page_offset
-            };
-            let every = c.num_values.max(0) as u64;
-            match usize::try_from(at).map(|at| read_page_head(data, at, path)) {
-                Ok(Ok(h)) if h.ty == PAGE_DICTIONARY => (h.num_values.max(0) as u64).min(every),
-                Ok(Ok(_)) => 0,
-                _ => every,
-            }
-        })
-        .fold(0u64, u64::saturating_add)
 }
 
 /// Reads one column across every row group. `which` indexes into [`Meta::names`];
@@ -2908,20 +3042,12 @@ impl Arena for Region<'_> {
         if expected > room {
             return Ok(false);
         }
-        let page =
-            decompress(codec, stored, expected).map_err(|e| Error::new(format!("{e}: {path}")))?;
-        if page.len() > room {
-            return Ok(false);
-        }
-        // Safety: `page.len()` bytes fit from `self.len`, checked above.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                page.as_ptr(),
-                self.buf.as_mut_ptr().add(self.len).cast(),
-                page.len(),
-            );
-        }
-        self.len += page.len();
+        let page = &mut self.buf[self.len..][..expected];
+        page.fill(MaybeUninit::new(0));
+        // Safety: every byte of it was written just above.
+        let page = unsafe { &mut *(std::ptr::from_mut(page) as *mut [u8]) };
+        decompress_into(codec, stored, page).map_err(|e| Error::new(format!("{e}: {path}")))?;
+        self.len += expected;
         Ok(true)
     }
     fn bytes(&self, from: usize, to: usize) -> &[u8] {
@@ -3164,12 +3290,12 @@ fn byte_run<A: Arena>(
                         index = Vec::new();
                         dictionary = false;
                     }
-                    got.clear();
                     let base = page_base + vat as u64;
-                    slices(&body[vat..], base, real as i32, &mut got).map_err(said)?;
                     if real == n_vals {
-                        values.extend_from_slice(&got);
+                        slices(&body[vat..], base, real as i32, &mut values).map_err(said)?;
                     } else {
+                        got.clear();
+                        slices(&body[vat..], base, real as i32, &mut got).map_err(said)?;
                         let mut k = 0usize;
                         for i in 0..n_vals {
                             values.push(if here(i) {
@@ -4183,7 +4309,8 @@ pub fn is_parquet(path: &std::path::Path) -> bool {
 pub struct Figures {
     pub rows: u64,
     pub columns: u64,
-    /// What [`read_column`] holds for every column together ([`Meta::held`]).
+    /// About what [`read_column`] holds for every column together: a word or a
+    /// handle a row, and the expanded pages the handles point into.
     pub held: u64,
     /// What every column's pages expand to together ([`Meta::expanded`]).
     pub expanded: u64,
@@ -4237,10 +4364,11 @@ pub fn figures(path: &std::path::Path) -> Option<Figures> {
     let over = |of: fn(&FileMeta, usize) -> u64| {
         (0..fm.names.len()).fold(0u64, |sum, c| sum.saturating_add(of(&fm, c)))
     };
+    let words = |fm: &FileMeta, _: usize| (fm.rows.max(0) as u64).saturating_mul(8);
     Some(Figures {
         rows: fm.rows.max(0) as u64,
         columns: fm.names.len() as u64,
-        held: over(held_by),
+        held: over(words).saturating_add(over(owned_by)),
         expanded: over(expanded_by),
     })
 }
@@ -4853,7 +4981,6 @@ mod tests {
         for (files, data) in joined() {
             let name = files.join(" + ");
             let fm = read_file_meta(&data, &name).unwrap();
-            let held = read_meta(&fm).unwrap().held;
             for which in 0..fm.names.len() {
                 let what = format!("{name} {}", fm.names[which]);
                 let want: Vec<_> = files
@@ -4866,8 +4993,8 @@ mod tests {
                     .collect();
                 let col = read_column(&data, &fm, which, &name, 1).unwrap();
                 assert_eq!(cells(&data, &col), want, "{what}");
-                let rows = fm.rows as u64 * 8;
-                assert!(rows + col.owned.len() as u64 <= held[which], "{what}");
+                let held = column_held(&data, &fm, which, &name, 1);
+                assert!(room(&col) <= held.read, "{what}");
 
                 let mut small = read_file_meta(&data, &name).unwrap();
                 for g in small.groups.iter_mut() {
@@ -4990,6 +5117,14 @@ mod tests {
         assert!(split >= want, "only {split} columns were read in runs");
     }
 
+    /// What `col` holds.
+    fn room(col: &Column) -> u64 {
+        let words = col.words.as_ref();
+        let words = words.map_or(0, |w| 8 * (w.values.len() + w.nulls.len()));
+        let handles = 8 * (col.dict.len() + col.values.len()) + 4 * col.index.len();
+        (words + handles + col.owned.len()) as u64
+    }
+
     #[test]
     fn the_dictionary_values_counted_are_the_ones_a_read_finds() {
         let mut counted = 0;
@@ -5010,7 +5145,8 @@ mod tests {
                 {
                     continue;
                 }
-                let got = dictionary_values(&data, &fm, which, &name);
+                let held = column_held(&data, &fm, which, &name, 1);
+                let got = held.dictionary;
                 if fm
                     .groups
                     .iter()
@@ -5022,6 +5158,7 @@ mod tests {
                 let Ok(col) = read_column(&data, &fm, which, &name, 1) else {
                     continue;
                 };
+                assert!(room(&col) <= held.read, "{name} {}", fm.names[which]);
                 if col.dictionary {
                     assert_eq!(got, col.dict.len() as u64, "{name} {}", fm.names[which]);
                     counted += 1;
