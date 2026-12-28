@@ -56,6 +56,7 @@ All notable changes to this project are documented here. The format follows
 - `turbo` takes less time on Parquet columns of numbers, decimals, dates and times, and
   so does an export of them: each value was made a string of its own before it was
   written.
+- `turbo` takes less time on Parquet files of thousands of columns.
 - A column's name is held fewer times, and an export's header is written from the names
   where they are. Files of thousands of columns or of long names take less memory, and
   a smaller budget (`--memory`) answers for them.

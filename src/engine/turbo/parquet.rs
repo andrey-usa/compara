@@ -808,11 +808,19 @@ impl Reader {
             // Under a budget the first column's hold the file's before them.
             // Grown a column at a time the arena doubled, so its last growth
             // could ask for as much again as it held, and could not refuse.
+            // With waves to come it takes an eighth more, where there is room:
+            // in one of thousands of columns every step may move all of it.
             let moved = arena.is_empty() && !columns.is_empty();
             if moved {
                 arena = std::mem::take(&mut columns[0].arena);
             }
             let more = columns.iter().map(|c| c.arena.len()).sum();
+            let ahead = arena.len() / 8;
+            if !rest.is_empty() && more < ahead && arena.capacity() - arena.len() < more {
+                let len = arena.len();
+                let had = || arena.try_reserve_exact(ahead).is_ok();
+                crate::memory::beside_promises(len + ahead, had);
+            }
             alloc::grow(&mut arena, more, "the decoded values of a Parquet file")?;
 
             // The offset is the low bits of the word, so moving a column's bytes
@@ -847,9 +855,7 @@ impl Reader {
             }
         }
         // What the last column's text left of the room taken for it goes back.
-        if room.is_some() {
-            arena.shrink_to_fit();
-        }
+        arena.shrink_to_fit();
         Ok((fields, arena))
     }
 }
@@ -2121,6 +2127,16 @@ fn plain(
     let mut out = alloc::sized(count, "the values of a Parquet page")?;
     let mut at = 0usize;
     let short = || Error::new("a plain-encoded Parquet page ends mid-value");
+    // Under a budget room is taken for the whole column ([`Arena::ahead`]).
+    // Without one a page's text, all of it but the length before each value,
+    // is taken at once: grown value by value it was moved, or not, some six
+    // times in a page of 50.
+    if arena.limit.is_none()
+        && matches!(info.physical, Physical::ByteArray)
+        && matches!(info.render, Render::Text)
+    {
+        arena.room(data.len().saturating_sub(count.saturating_mul(4)))?;
+    }
     for i in 0..count {
         match info.physical {
             Physical::Boolean => {
