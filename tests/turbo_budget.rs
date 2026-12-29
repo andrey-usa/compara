@@ -319,6 +319,128 @@ fn a_key_on_very_many_rows_holds_the_budget_it_answers_under() {
     );
 }
 
+/// `path`'s pages dropped from the page cache, so that the next run reads it
+/// from disk. False where they stay: a file system in memory has no disk.
+#[cfg(target_os = "linux")]
+fn evict(path: &str) -> bool {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::open(path).expect("the file");
+    file.sync_all().expect("written out");
+    let c = std::ffi::CString::new(path).expect("a path");
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // Safety: `c` is a valid C string and `stat` is written by the call;
+    // posix_fadvise takes an open descriptor and only drops clean pages.
+    unsafe {
+        libc::statfs(c.as_ptr(), stat.as_mut_ptr()) == 0
+            && stat.assume_init().f_type != libc::TMPFS_MAGIC
+            && libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) == 0
+    }
+}
+
+/// A large pair on disk is joined inside A's sweep, which holds more than the
+/// join after it. The budgets that answered the pair in the page cache were
+/// refused from disk (18 MB for two keys on 150,000 rows, 21 named), and those
+/// that answered were held at up to 1.6 MB more, a report's pair with no key
+/// repeated among them.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pair_on_disk_is_answered_as_in_the_page_cache_within_its_budget() {
+    let scratch = Scratch::new("cold");
+    let rows = 150_000;
+    let pair = |name: &str, key: fn(usize) -> usize, every: usize| {
+        scratch.pair(name, |last| {
+            let mut text = String::from("id,v,w\n");
+            for row in 0..rows {
+                let row = row * if last == 'a' { 7_919 } else { 104_729 } % rows;
+                let end = if row % every == 0 { last } else { 'c' };
+                text.push_str(&format!("{},{row:030},{end}\n", key(row)));
+            }
+            text
+        })
+    };
+    let pairs = [
+        ("one", pair("one", |row| (row / 25_000).min(1), 3)),
+        ("fifties", pair("fifties", |row| row / 50, 3)),
+        ("distinct", pair("distinct", |row| row, 1)),
+        // What its report lists is most of what it holds, and in no count
+        // until it is joined.
+        (
+            "long",
+            scratch.pair("long", |last| {
+                let mut text = String::from("id,v,w\n");
+                for row in 0..15_000 {
+                    text.push_str(&format!("{row},{last}{row:0600},c\n"));
+                }
+                text
+            }),
+        ),
+    ];
+    let report = scratch.path("r.html");
+    let mut wrong = Vec::new();
+    for (name, pair) in &pairs {
+        if !pair.iter().all(|path| evict(path)) {
+            eprintln!("skipped: the files stay in memory here");
+            return;
+        }
+        for extra in [&[][..], &["-o", &report]] {
+            let run = |memory: u64, cold: bool| {
+                let budget = format!("{memory}M");
+                let args = [&["--threads", "4", "--memory", &budget], extra].concat();
+                let args: Vec<String> = args.into_iter().map(String::from).collect();
+                let mut compara = compare(pair, &args, None);
+                compara
+                    .env("COMPARA_COLD_FLOOR", if cold { "0" } else { "1000000000" })
+                    .env("COMPARA_STREAM_CHUNK", "1000000")
+                    .env("COMPARA_PHASES", "1");
+                if cold {
+                    assert!(
+                        pair.iter().all(|path| evict(path)),
+                        "{name} stays in memory"
+                    );
+                }
+                watched(compara)
+            };
+            let case = format!("{name} {extra:?}");
+            let least = (2..60)
+                .find(|&memory| run(memory, false).0 == 1)
+                .unwrap_or_else(|| panic!("{case}: no budget answers"));
+            let (code, said, _) = run(least - 1, true);
+            if code != 2 {
+                wrong.push(format!("{case}: {}M from disk: {code}, {said}", least - 1));
+            }
+            let (mut inside, mut after) = (0, 0);
+            for memory in (least..80).step_by(2) {
+                let (code, said, mut held) = run(memory, true);
+                if code != 1 {
+                    wrong.push(format!("{case}: {memory}M from disk: {code}, {said}"));
+                }
+                for _ in 0..4 {
+                    if held > memory * 1024 {
+                        held = held.min(run(memory, true).2);
+                    }
+                }
+                if held > memory * 1024 {
+                    wrong.push(format!("{case}: --memory {memory}M, held {held} KB"));
+                }
+                inside += u32::from(said.contains("fused join"));
+                after += u32::from(said.contains("joined after it instead"));
+                if inside == 2 {
+                    break;
+                }
+            }
+            if inside == 0 {
+                wrong.push(format!("{case}: never joined inside the sweep"));
+            }
+            if *name == "long" && !extra.is_empty() && after == 0 {
+                wrong.push(format!(
+                    "{case}: never joined after a sweep over its budget"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "from disk:\n{}", wrong.join("\n"));
+}
+
 /// Wide tables: their columns' names are most of what is held.
 #[test]
 fn a_wide_table_holds_the_budget_it_answers_under() {

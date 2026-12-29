@@ -29,6 +29,9 @@ pub struct Error {
     /// that isn't there, two columns of one name): the user's to fix, said
     /// as it is, not as an engine failing.
     input: bool,
+    /// Set when a stated budget (`--memory`) is what the comparison does not
+    /// fit: a way that holds less may still answer.
+    over_budget: bool,
     /// How a write found no room ([`crate::source::no_room`]), where one did
     /// and the message is the system's: what was being written, and where, is
     /// for the caller that knows it to say.
@@ -45,6 +48,7 @@ impl Error {
             unsupported: false,
             out_of_memory: false,
             input: false,
+            over_budget: false,
             no_room: None,
             hint: String::new(),
         }
@@ -110,6 +114,7 @@ impl Error {
             unsupported: false,
             out_of_memory: true,
             input: false,
+            over_budget: false,
             no_room: None,
             hint: String::new(),
         }
@@ -128,6 +133,20 @@ impl Error {
     /// How a write found no room, if one did. See [`Error::no_room`].
     pub(crate) fn no_room(&self) -> Option<std::io::ErrorKind> {
         self.no_room
+    }
+
+    /// The same error, as a refusal of the budget someone stated. See
+    /// [`Error::over_budget`].
+    pub(crate) fn of_budget(self) -> Self {
+        Error {
+            over_budget: true,
+            ..self
+        }
+    }
+
+    /// Whether a stated budget is what the comparison does not fit.
+    pub(crate) fn is_over_budget(&self) -> bool {
+        self.over_budget
     }
 
     /// Whether the inputs or the options are what is wrong.

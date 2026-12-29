@@ -46,6 +46,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write;
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -936,6 +937,22 @@ fn rows_about(text: &[u8], delimiter: u8) -> u64 {
 
 /// [`rows_about`] from `count` windows of `size` bytes.
 fn rows_in_windows(text: &[u8], delimiter: u8, count: usize, size: usize) -> u64 {
+    let (mut rows, mut read) = (0u64, 0u64);
+    for (of_window, bytes) in window_rows(text, delimiter, count, size) {
+        rows += of_window;
+        read += bytes;
+    }
+    (rows as u128 * text.len() as u128 / read.max(1) as u128).min(u64::MAX as u128) as u64
+}
+
+/// The rows of each of [`rows_in_windows`]'s windows, and the bytes they were
+/// counted in.
+fn window_rows(
+    text: &[u8],
+    delimiter: u8,
+    count: usize,
+    size: usize,
+) -> impl Iterator<Item = (u64, u64)> {
     let windows = windows_of(text.len(), count, size);
     let end = if windows
         .iter()
@@ -945,26 +962,20 @@ fn rows_in_windows(text: &[u8], delimiter: u8, count: usize, size: usize) -> u64
     } else {
         b'\r'
     };
-    let (mut rows, mut read) = (0u64, 0u64);
-    for (lo, hi) in windows {
+    windows.into_iter().filter_map(move |(lo, hi)| {
         // A window without a quote is outside a field throughout: each line
         // end is a row's, counted a word at a time rather than a byte.
         if !text[lo..hi].contains(&b'"') {
-            rows += count_byte(text, lo, hi, end) as u64;
-            read += (hi - lo) as u64;
-            continue;
+            return Some((count_byte(text, lo, hi, end) as u64, (hi - lo) as u64));
         }
         let from = if lo == 0 {
-            Some(0)
+            0
         } else {
-            settled_after(text, lo, hi, delimiter)
+            settled_after(text, lo, hi, delimiter)?
         };
-        if let Some(from) = from {
-            rows += row_ends(text, from, hi, delimiter, end) as u64;
-            read += (hi - from) as u64;
-        }
-    }
-    (rows as u128 * text.len() as u128 / read.max(1) as u128).min(u64::MAX as u128) as u64
+        let rows = row_ends(text, from, hi, delimiter, end) as u64;
+        Some((rows, (hi - from) as u64))
+    })
 }
 
 /// `count` windows of `size` bytes spread evenly over `len` bytes, or the
@@ -1901,9 +1912,18 @@ impl RowIndex {
     /// before, what this run joined is dropped unread, and what it marked in
     /// B is taken back (`RowSink::undo`).
     ///
-    /// Under a heap limit, `fits` refuses on the count as in `build`, once
-    /// the last chunk is in; asked first about the estimate, it is not
+    /// Under a heap limit or a stated budget, `fits` refuses on the count as
+    /// in `build`, once the last chunk is in; asked first about the estimate,
+    /// and under a budget about lists that would grow past it, it is not
     /// acted on, but the index is left to `build`, which counts first.
+    ///
+    /// Under a budget no more than [`chunks_out`] chunks are swept and not yet
+    /// inserted, what [`fused_lists`] counts before the reading. The picks of
+    /// those inserted and the rows that repeat a key are counted here as they
+    /// come, in the room the budget leaves the repeated keys ([`DupRoom`]):
+    /// past it, an error of the budget has the ordinary join answer
+    /// ([`compare_joined`]). The join a test forced goes on, to name the
+    /// budget it needs.
     #[allow(clippy::too_many_arguments)]
     fn build_streamed(
         side: &Side,
@@ -1947,28 +1967,52 @@ impl RowIndex {
         };
         let next = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
+        let budgeted = crate::memory::stated(opt.memory).is_some();
+        let out = budgeted.then(|| Gate::new(chunks_out(threads)));
+        let room = side.dups.as_deref();
+        let before = room.map_or(0, |room| room.held.load(Ordering::Relaxed));
+        let counted = room.filter(|_| !fused_forced());
+        let past = || Error::input("the swept rows' lists are past the budget").of_budget();
         // A chunk, and whether it ended where the next one was guessed to
         // start: if not, the next started inside a row (`sweep_checked`).
         type Swept = Result<(Chunk, bool, Option<Part>)>;
-        let (send, swept) = std::sync::mpsc::channel::<(usize, Swept)>();
-        let work = |send: std::sync::mpsc::Sender<(usize, Swept)>| {
+        // Each with its turn, given back once the chunk is inserted.
+        type Sent<'g> = (usize, Swept, Option<least::Turn<'g>>);
+        let (send, swept) = std::sync::mpsc::channel::<Sent>();
+        let work = |send: std::sync::mpsc::Sender<_>| {
             while !stop.load(Ordering::Relaxed) {
+                // The turn before the number: the lowest chunk not inserted
+                // has one, or every turn is free.
+                let turn = out.as_ref().map(Gate::enter);
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 if i >= parts {
                     break;
                 }
                 let (begin, end) = (guess(i), guess(i + 1).max(guess(i)));
                 // One chunk, on this worker: `sweep_chunks` runs a single
-                // pair of bounds on the calling thread.
-                let one = sweep_chunks(side, keys, whole, &[begin, end], key_size, opt, sink)
-                    .and_then(|mut one| one.pop().expect("one result for one chunk"));
+                // pair of bounds on the calling thread. A panic is sent as this
+                // chunk's error: with the chunk only missing, those after it
+                // would hold every turn and the insertion wait for it for ever.
+                let one = catch_unwind(AssertUnwindSafe(|| {
+                    #[cfg(test)]
+                    stream_tests::panic_at(&data[begin..end]);
+                    sweep_chunks(side, keys, whole, &[begin, end], key_size, opt, sink)
+                        .and_then(|mut one| one.pop().expect("one result for one chunk"))
+                }))
+                .unwrap_or_else(|_| Err(Error::new("a comparison worker panicked")));
                 let one = one.map(|(rows, at, part)| (rows, at == end, part));
-                if send.send((i, one)).is_err() {
+                if send.send((i, one, turn)).is_err() {
                     break;
                 }
             }
         };
         let built = std::thread::scope(|scope| -> Result<Option<(Self, Vec<SweptPart>)>> {
+            // Dropped with this closure, and the turns of what is still in it:
+            // a worker that waits for one would keep the scope from its end.
+            let swept = swept;
             let work = &work;
             let mut started = 0;
             // The whole budget sweeps; this thread inserts, and mostly waits
@@ -1988,7 +2032,8 @@ impl RowIndex {
                 stop.store(true, Ordering::Relaxed);
                 out
             };
-            let mut held: Vec<Option<Swept>> = (0..parts).map(|_| None).collect();
+            let mut held: Vec<Option<(Swept, Option<least::Turn>)>> =
+                (0..parts).map(|_| None).collect();
             let (mut arrived, mut inserted, mut held_rows) = (0, 0, 0usize);
             let mut idx: Option<RowIndex> = None;
             let mut fparts = Vec::new();
@@ -1998,14 +2043,14 @@ impl RowIndex {
                 (Err(e), _) | (_, Err(e)) => return stopped(Err(e)),
             };
             while inserted < parts {
-                let Ok((i, one)) = swept.recv() else {
+                let Ok((i, one, turn)) = swept.recv() else {
                     // Every worker gone with chunks unswept: a worker panicked.
                     return stopped(Err(Error::new("a comparison worker panicked")));
                 };
                 if let Ok((chunk, _, _)) = &one {
                     held_rows += chunk.at.len();
                 }
-                held[i] = Some(one);
+                held[i] = Some((one, turn));
                 arrived += 1;
                 if arrived == parts
                     && let Some(hook) = after_sweep
@@ -2013,7 +2058,7 @@ impl RowIndex {
                     hook(held_rows);
                 }
                 while inserted < parts
-                    && let Some(one) = held[inserted].take()
+                    && let Some((one, _turn)) = held[inserted].take()
                 {
                     let (chunk, ended_right, fpart) = match one {
                         Ok(swept) => swept,
@@ -2031,6 +2076,8 @@ impl RowIndex {
                             let rows = (chunk.at.len() as u128 * (data.len() - from) as u128
                                 / swept.max(1) as u128)
                                 as usize;
+                            // Or a budget's plan, from windows of the whole.
+                            let rows = side.planned.map_or(rows, |most| rows.min(most as usize));
                             if fits.is_some_and(|fits| fits(rows).is_err()) {
                                 return stopped(Ok(None));
                             }
@@ -2043,8 +2090,20 @@ impl RowIndex {
                             )?)
                         }
                     };
+                    // Past the first chunk's estimate the lists double. Under a
+                    // stated budget they do so only where it holds them so, or
+                    // `build` counts the rows and makes them once.
+                    if budgeted
+                        && let (Some(fits), Some(grown)) = (fits, idx.grown_for(chunk.at.len()))
+                        && fits(grown).is_err()
+                    {
+                        return stopped(Ok(None));
+                    }
                     let base = idx.row_at.len();
+                    let mut picked = 0;
+                    let later = idx.later.capacity();
                     if let Some(mut part) = fpart {
+                        picked = part.picked();
                         for pick in part.changed.iter_mut().chain(part.removed.iter_mut()) {
                             pick.row += base as i32;
                         }
@@ -2062,6 +2121,15 @@ impl RowIndex {
                         return stopped(Err(e));
                     }
                     inserted += 1;
+                    // The last chunks' picks are the ones counted before the
+                    // reading.
+                    if inserted + chunks_out(threads) > parts {
+                        picked = 0;
+                    }
+                    let later = (idx.later.capacity() - later) * size_of::<u64>();
+                    if counted.is_some_and(|room| !room.hold(picked + later as u64)) {
+                        return stopped(Err(past()));
+                    }
                 }
             }
             let Some(mut idx) = idx else {
@@ -2084,6 +2152,19 @@ impl RowIndex {
             // worker has finished with the scope.
             (None, Some(sink)) => sink.undo(),
             (None, None) => {}
+        }
+        if let (None, Some(room)) = (&built, room) {
+            room.held.store(before, Ordering::Relaxed);
+            // It holds every part's picks at once, and counts no row that
+            // repeats a key.
+            let rows = side.planned.unwrap_or(0);
+            let mut whole = rows.saturating_mul(size_of::<u64>() as u64);
+            if sink.is_some() {
+                whole = whole.saturating_add(picks_most(rows, threads as u64, opt));
+            }
+            if counted.is_some_and(|room| !room.hold(whole)) {
+                return Err(past());
+            }
         }
         Ok(built)
     }
@@ -2124,6 +2205,26 @@ impl RowIndex {
             dups: DupKeys::new(key_size),
             keep_dup_keys,
             proofs: 0,
+        })
+    }
+
+    /// The rows whose index takes what this one holds while it grows for
+    /// `more` rows, each a key of its own at the most: its lists doubled, or
+    /// its table with the one twice as large made from it. `None` where both
+    /// have room.
+    fn grown_for(&self, more: usize) -> Option<usize> {
+        let lists = self.row_hash.capacity();
+        let total = self.row_hash.len().saturating_add(more);
+        let keys = self.first_row.len().saturating_add(more);
+        let grows = total > lists;
+        let rehashes = keys.saturating_mul(3) > self.table.len().saturating_mul(2);
+        (grows || rehashes).then(|| {
+            let lists = if grows {
+                total.max(lists.saturating_mul(2))
+            } else {
+                lists
+            };
+            lists.max(if rehashes { self.table.len() } else { 0 })
         })
     }
 
@@ -4337,6 +4438,12 @@ const ROW_SCRATCH: &str = "a joined row's fields";
 const TALLIES: &str = crate::alloc::COLUMN_TALLIES;
 
 impl Part {
+    /// The bytes the part's picks take, and what is beside them.
+    fn picked(&self) -> u64 {
+        let picks = (self.changed.capacity() + self.removed.capacity()) * size_of::<Pick>();
+        picks as u64 + self.changed_keys.held() + self.removed_keys.held()
+    }
+
     fn blank(nc: usize) -> Result<Part> {
         Ok(Part {
             matched: 0,
@@ -6082,6 +6189,7 @@ fn fused_join<'x>(
     threads: usize,
     b_later: Vec<u64>,
     names: u64,
+    fits: Option<&(dyn Fn(usize) -> Result<()> + Sync)>,
 ) -> Result<FusedJoin<'x>> {
     let key_size = opt.key.len();
     let (ctx, seen) = join_setup(a, b, bi, opt, nc, false)?;
@@ -6102,7 +6210,7 @@ fn fused_join<'x>(
         }),
     };
     let (mut ai, mut parts) =
-        RowIndex::build_trailing(a, key_size, opt, threads, "A ", Some(&sink), None, None)?;
+        RowIndex::build_trailing(a, key_size, opt, threads, "A ", Some(&sink), None, fits)?;
     for swept in &mut parts {
         swept.part.refusal()?;
     }
@@ -6120,9 +6228,13 @@ fn fused_join<'x>(
     } else {
         Repeats::default()
     };
+    // What the sweep's parts hold beside the groups' lists.
+    let picked = parts.iter().map(|swept| swept.part.picked());
     let beside = Beside {
         // `again` is made in the room the reading took, counted beside it.
-        held: names.saturating_add((passed.capacity() * size_of::<i32>()) as u64),
+        held: names
+            .saturating_add((passed.capacity() * size_of::<i32>()) as u64)
+            .saturating_add(picked.sum()),
         kept: ctx.keep_picks,
         ..Beside::default()
     };
@@ -6768,6 +6880,7 @@ fn compare_fused(
     a.slab.set_json_text(json_text);
     (a.dups, b.dups) = (dup_room.clone(), dup_room);
     [a.path, b.path] = paths.map(Path::to_path_buf);
+    [a.planned, b.planned] = [0, 1].map(|at: usize| plan.texts[at].as_ref().map(|text| text.rows));
     // Past memory, each file's pages are let go of once read
     // (`Slab::release_as_read`). A pair that fits and is only on disk keeps
     // them: the join reads B's rows again, and a released page is a fault
@@ -6784,6 +6897,21 @@ fn compare_fused(
     )
     .then(|| fits_estimated(heap, b.slab.data().len() as u64, a.slab.data(), a_delimiter))
     .flatten();
+    // Under a stated budget each file's rows are weighed against what its
+    // index was planned for, as on the ordinary join.
+    let names_of = [&a, &b].map(|side| side.path.display().to_string());
+    let widths = [&a, &b].map(|side| Offsets::width(side.slab.data().len() as u64));
+    let planned = |at: usize, rows: usize| -> Result<()> {
+        let room = plan.texts[at].as_ref();
+        room.map_or(Ok(()), |room| room.check(&names_of[at], rows, widths[at]))
+    };
+    let fits_b = |rows: usize| {
+        fits.as_ref()
+            .map_or(Ok(()), |fits| fits(rows))
+            .and(planned(1, rows))
+    };
+    let fits_a = |rows: usize| planned(0, rows);
+    let asked = |at: usize| plan.texts[at].is_some();
     // While B's rows are inserted, on one thread, nothing reads the disk: A's
     // sweep cannot start until B's index is whole. So the reads A's sweep will
     // begin with are started then, by a thread that only asks for them.
@@ -6808,8 +6936,8 @@ fn compare_fused(
             "B ",
             None,
             Some(&start),
-            fits.as_ref()
-                .map(|f| f as &(dyn Fn(usize) -> Result<()> + Sync)),
+            (fits.is_some() || asked(1))
+                .then_some(&fits_b as &(dyn Fn(usize) -> Result<()> + Sync)),
         );
         // A's sweep starts now and reads for itself; the read-ahead stops at
         // its next step rather than queue reads the sweep is already making.
@@ -6820,7 +6948,8 @@ fn compare_fused(
     // the join still holds B's index.
     let b_dups = std::mem::take(&mut bi.dups);
     let b_later = std::mem::take(&mut bi.later);
-    let mut fused = fused_join(&a, &b, &bi, opt, nc, total, b_later, names)?;
+    let fits_a = asked(0).then_some(&fits_a as &(dyn Fn(usize) -> Result<()> + Sync));
+    let mut fused = fused_join(&a, &b, &bi, opt, nc, total, b_later, names, fits_a)?;
 
     let mut phases = Phases::new("");
     let kept_16 = if fused.kept.is_some() {
@@ -7883,7 +8012,8 @@ impl TextRoom {
             human(most),
             human(self.budget)
         ))
-        .with_hint(budget_hint(least, self.flag)))
+        .with_hint(budget_hint(least, self.flag))
+        .of_budget())
     }
 }
 
@@ -8442,18 +8572,20 @@ struct TextPlan {
 /// ([`room::Base::retained`]), and an export's block of rows comes on top.
 ///
 /// The fused join holds more: what the reading took and gave back while it
-/// makes its picks, and its copies of report rows a share of the budget
-/// ([`KEPT_SHARE`]). It is chosen for the page cache or the memory the
-/// machine has free, which a stated budget does not count, so a pair the
-/// budget holds only on the ordinary join is joined there, and a refusal
-/// weighs the ordinary join alone: the same files, budget and threads are
+/// makes its picks, its copies of report rows a share of the budget
+/// ([`KEPT_SHARE`]), and lists of its own ([`fused_lists`]). It is chosen for
+/// the page cache or the memory the machine has free, which a stated budget
+/// does not count, so a pair that the budget may hold only on the ordinary
+/// join is joined there, a refusal weighs the ordinary join alone, and what no
+/// count gives before the join (the text of the rows that differ) sends the
+/// pair there too ([`compare_joined`]): the same files, budget and threads are
 /// answered or refused the same whatever the machine holds.
 /// `COMPARA_FUSED_JOIN` asks for the fused join whatever it holds, and is
 /// weighed as that.
 ///
-/// On the ordinary join each file's rows are counted once swept, before its
-/// index takes its memory ([`TextRoom::check`]), so a sample that gave too
-/// few is refused there rather than held past the budget.
+/// Each file's rows are counted once swept, before its index takes its memory
+/// or more of it ([`TextRoom::check`]), so a sample that gave too few is
+/// refused there rather than held past the budget.
 fn plan_text(
     inputs: [&Input; 2],
     wanted: &[&String],
@@ -8509,11 +8641,14 @@ fn plan_text(
     let others = threads.saturating_sub(2);
     // The fused join's own: what it holds of the reading, and with a report
     // its copies of rows.
-    let fused_base = base.and(room::RETAINED_ROW.saturating_mul(rows));
+    let mut fused_base = base.and(room::RETAINED_ROW.saturating_mul(rows));
     let kept = if opt.row_lists { 16 / KEPT_SHARE } else { 0 };
-    let fused = fused
-        && (fused_forced()
-            || room::ReportRoom::floor_need(opt, fused_base, others, kept) <= budget);
+    let mut fused = fused;
+    if fused && !fused_forced() {
+        let rows = planned.map(|side| side.map_or(0, |(rows, _)| rows));
+        fused_base = base.and(fused_lists(inputs, rows, wanted, opt)?);
+        fused = room::ReportRoom::floor_need(opt, fused_base, others, kept) <= budget;
+    }
     let (base, kept) = if fused { (fused_base, kept) } else { (base, 0) };
     // The rows a report and an export hold ([`unread_rows`]), which no count
     // before the join gives. The refusal's named budgets hold those; the
@@ -8558,6 +8693,111 @@ fn plan_text(
     Ok((TextPlan { texts, dups }, fused))
 }
 
+/// How many chunks of a file a stated budget has swept and not yet inserted at
+/// once, at the most ([`RowIndex::build_streamed`]).
+fn chunks_out(threads: usize) -> usize {
+    threads.max(1).saturating_mul(2)
+}
+
+/// The most the pick lists of `parts` parts of a sweep hold that joined `rows`
+/// rows, whatever is in them: every row a pick, with where it is beside it
+/// ([`PickKeys::at`]), in lists that double up to the most they hold.
+fn picks_most(rows: u64, parts: u64, opt: &Options) -> u64 {
+    if !opt.row_lists {
+        return 0;
+    }
+    let full = held_picks(opt.max_rows, false) as u64;
+    let each = (size_of::<Pick>() + size_of::<usize>()) as u64;
+    rows.min(parts.saturating_mul(full))
+        .saturating_mul(2 * each)
+}
+
+/// The most the join inside A's sweep holds at once of lists of its own that no
+/// later count has, beside the indexes, for files planned for `rows` rows:
+/// those of the chunks swept and not yet inserted ([`chunks_out`]), their
+/// offsets, hashes and checks, a sixteenth more than they take
+/// ([`chunk_rows_room`]), and with a report their picks ([`picks_most`]) and
+/// the keys of the lists that choose at once ([`Gate`]); or after the sweep,
+/// those of the one list made of them all, or what is kept of the room that
+/// all of it took and gave back ([`room::RETAINED_ROW`]).
+///
+/// A joins each row as though it were its key's first, so with 3,000 rows
+/// that differ among 150,000 of 50 keys nearly all were picks: 8 MB of a
+/// budget of 22 that no count had.
+fn fused_lists(
+    inputs: [&Input; 2],
+    rows: [u64; 2],
+    wanted: &[&String],
+    opt: &Options,
+) -> Result<u64> {
+    const SWEPT: u64 = (size_of::<u64>() + size_of::<u32>() + size_of::<u8>()) as u64;
+    let threads = opt.thread_budget();
+    // The rows of a chunk and the chunks out at once, by the window with the
+    // most rows, and what a row takes. A file swept whole is out whole, a chunk
+    // a thread, and the rows that repeat a key are counted here
+    // ([`RowIndex::later`]).
+    let out = |at: usize| {
+        let row = SWEPT + SWEPT.div_ceil(16);
+        let whole = (
+            rows[at].div_ceil(threads as u64),
+            threads as u64,
+            row + size_of::<u64>() as u64,
+        );
+        let Input::Text {
+            slab,
+            delimiter,
+            from,
+            ..
+        } = inputs[at]
+        else {
+            return whole;
+        };
+        let text = slab.data().get(*from..).unwrap_or_default();
+        let chunk = stream_chunk();
+        if slab.dialect() != Dialect::Csv || text.len() <= chunk {
+            return whole;
+        }
+        let each = window_rows(text, *delimiter, BUDGET_WINDOWS, BUDGET_WINDOW)
+            .map(|(rows, read)| (rows + 1).saturating_mul(chunk as u64) / read.max(1))
+            .max();
+        let chunks = text.len().div_ceil(chunk).min(chunks_out(threads));
+        (each.unwrap_or(whole.0).min(rows[at]), chunks as u64, row)
+    };
+    let listed = |at: usize, (each, chunks, row): (u64, u64, u64)| {
+        let rows = rows[at].min(each.saturating_mul(chunks));
+        (rows, rows.saturating_mul(row))
+    };
+    let (_, b_held) = listed(1, out(1));
+    let of_a @ (each, chunks, _) = out(0);
+    let (a_rows, mut held) = listed(0, of_a);
+    if opt.row_lists {
+        let cells = sample_rows(
+            inputs[0],
+            &wanted[..opt.key.len()],
+            BUDGET_WINDOWS,
+            BUDGET_WINDOW,
+            0,
+        )?;
+        let key = cells.map_or(0, |of| of.cells);
+        let want = opt.max_rows.saturating_add(1);
+        let choosing = least::most_choosing(want, rows[0], key);
+        // A list chooses once it is full.
+        let fill = each >= least::held_most(want) as u64;
+        let at_once = if fill {
+            chunks.min(CHOOSING_AT_ONCE as u64)
+        } else {
+            0
+        };
+        held = held
+            .saturating_add(picks_most(a_rows, chunks, opt))
+            .saturating_add(choosing.saturating_mul(at_once))
+            .max(choosing);
+    }
+    // B's sweep, before A has an index.
+    let retained = room::RETAINED_ROW.saturating_mul(rows[0].saturating_add(rows[1]));
+    Ok(held.max(b_held).max(retained))
+}
+
 /// What the text sweep holds a thread past the key indexes and the thread's
 /// stack, at most a quarter of the indexes: the chunks' lists of offsets,
 /// hashes and checks, which grow by doubling, and what the one arena they
@@ -8592,6 +8832,19 @@ pub(crate) fn compare_staged(
     want_packed: bool,
     stage: &mut Stage,
 ) -> Result<EngineResult> {
+    compare_joined(a_path, b_path, opt, want_packed, stage, true)
+}
+
+/// [`compare_staged`], by the join inside A's sweep (the fused join) only if
+/// it `may_fuse`.
+fn compare_joined(
+    a_path: &Path,
+    b_path: &Path,
+    opt: &Options,
+    want_packed: bool,
+    stage: &mut Stage,
+    may_fuse: bool,
+) -> Result<EngineResult> {
     let total = opt.thread_budget();
     let a_input = Input::open(a_path, opt)?;
     let b_input = Input::open(b_path, opt)?;
@@ -8608,7 +8861,7 @@ pub(crate) fn compare_staged(
     // The fused join gives each file the whole budget in turn; the ordinary
     // join reads the two at once, half each.
     let past_memory = fused_active(a_input.text_bytes(), b_input.text_bytes(), opt, total);
-    let fused = past_memory || on_disk(&a_input, &b_input, opt, total);
+    let fused = may_fuse && (past_memory || on_disk(&a_input, &b_input, opt, total));
     // Two text files are weighed against a stated budget here, which may
     // keep them on the ordinary join ([`plan_text`]).
     let names = names_held([&a_input, &b_input], &resolved.compared);
@@ -8638,7 +8891,7 @@ pub(crate) fn compare_staged(
                 a_path.display()
             )));
         }
-        return compare_fused(
+        let joined = compare_fused(
             a_input,
             b_input,
             [a_path, b_path],
@@ -8654,6 +8907,22 @@ pub(crate) fn compare_staged(
             dup_room,
             names,
         );
+        // This join holds more than the ordinary one, and was picked for what
+        // the page cache or the machine's memory holds. So where a stated
+        // budget does not hold it, the ordinary join answers or refuses, as it
+        // does with the same files in the page cache. The join a test forced
+        // says its own refusal.
+        return match joined {
+            Err(e) if e.is_over_budget() && !fused_forced() => {
+                drop((e, plan));
+                crate::memory::release_free();
+                if std::env::var_os("COMPARA_PHASES").is_some() {
+                    crate::tell!("over the budget inside the sweep: joined after it instead");
+                }
+                compare_joined(a_path, b_path, opt, want_packed, stage, false)
+            }
+            joined => joined,
+        };
     }
 
     // The two files share nothing until the join, so they are read at the same
@@ -10072,6 +10341,17 @@ mod stream_tests {
         (dir, input.project(&[&id, &v], 1, 3, None).unwrap())
     }
 
+    /// A field whose chunk [`panic_at`] panics on.
+    const PANICS: &str = "a sweep that panics";
+
+    /// Stands for a fault in the sweep of the chunk that has [`PANICS`].
+    pub(super) fn panic_at(chunk: &[u8]) {
+        let found = chunk
+            .windows(PANICS.len())
+            .any(|at| at == PANICS.as_bytes());
+        assert!(!found, "{PANICS}, for a test");
+    }
+
     /// What the join and the duplicate sections read of an index.
     fn same_index(streamed: &RowIndex, built: &RowIndex) {
         assert_eq!(streamed.rows, built.rows);
@@ -10125,6 +10405,34 @@ mod stream_tests {
             same_index(&streamed, &built);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A worker that panics on an early chunk ends the build with an error,
+    /// with a budget and without: under one the chunks after it hold every
+    /// turn, and the insertion waited for the missing one for ever.
+    #[test]
+    fn a_panic_in_the_sweep_is_an_error_not_a_hang() {
+        let mut text = String::from("id,v\n");
+        for i in 0..20_000u32 {
+            let v = if i == 200 { PANICS } else { "y" };
+            text.push_str(&format!("{i},{v}\n"));
+        }
+        for memory in [Some(1 << 30), None] {
+            let (dir, side) = side_of(&text, &format!("panics-{}", memory.is_some()));
+            let mut opt = Options::with_key(["id"]);
+            opt.memory = memory;
+            let (send, ended) = std::sync::mpsc::channel();
+            // Left behind if it hangs: joined, it would hang the test too.
+            std::thread::spawn(move || {
+                let built = RowIndex::build_streamed(&side, 1, &opt, 3, "", None, None, None, 1000);
+                let _ = send.send(built.map(|_| ()).map_err(|e| e.to_string()));
+            });
+            let ended = ended
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("the build ends");
+            assert_eq!(ended, Err("a comparison worker panicked".to_string()));
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     /// The first chunk's rows are long and the rest short, so the estimate

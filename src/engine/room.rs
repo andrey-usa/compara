@@ -533,7 +533,8 @@ impl ReportRoom {
              more than the {} budget",
             crate::source::human(budget)
         ))
-        .with_hint(budget_hint(least, smaller, opt.memory.is_some())))
+        .with_hint(budget_hint(least, smaller, opt.memory.is_some()))
+        .of_budget())
     }
 
     /// The budgets, in megabytes, a refusal before the reading names, for
@@ -700,7 +701,7 @@ impl ReportRoom {
                 human(without)
             ),
         };
-        Err(Error::input(said).with_hint(hint))
+        Err(Error::input(said).with_hint(hint).of_budget())
     }
 }
 
