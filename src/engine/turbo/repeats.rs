@@ -178,7 +178,7 @@ impl Weighed {
         };
         floor(bytes).or_else(|refused| {
             let rows = repeats.longest();
-            let mut lists = (rows * LISTED) as u64;
+            let mut lists = (rows * size_of::<u32>()) as u64 + groups::hashed_bytes(rows);
             if !carries(ctx) {
                 lists += groups::matching_bytes(rows);
             }

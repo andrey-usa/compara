@@ -189,8 +189,9 @@ pub(crate) fn pair_off(
     from: usize,
     mut left: impl FnMut(bool, usize) -> Result<()>,
 ) -> Result<bool> {
-    let held = (HASHED * (a.len() + b.len() - 2 * from)) as u64;
-    rows.holds(held)?;
+    let n = a.len() + b.len() - 2 * from;
+    let held = (HASHED * n) as u64;
+    rows.holds(hashed_bytes(n))?;
     let ha = hashed(rows, true, a, from)?;
     let hb = hashed(rows, false, b, from)?;
     let mut proved = true;
@@ -309,6 +310,18 @@ struct Matching {
 /// ([`hashed`]).
 pub(crate) const HASHED: usize = size_of::<u64>();
 
+/// What a class of a few rows takes to be paired, counted before any is met.
+/// Two rows that differ and share half a hash make one, and whether two do goes
+/// by the run's own keys ([`crate::keyhash::keys`]): counted as it comes, the
+/// same files under the same budget would be told another figure in each run.
+const MET_BY_CHANCE: u64 = Matching::bytes(8, 8);
+
+/// What [`pair_off`] takes of `n` rows in both files together that their hashes
+/// tell apart.
+pub(crate) fn hashed_bytes(n: usize) -> u64 {
+    (HASHED * n) as u64 + MET_BY_CHANCE
+}
+
 /// The most that rows which are not told apart by their hashes take to be
 /// paired, `n` of them in both files together.
 pub(crate) fn matching_bytes(n: usize) -> u64 {
@@ -318,7 +331,7 @@ pub(crate) fn matching_bytes(n: usize) -> u64 {
 impl Matching {
     /// What one of `n` rows and `m` takes: each row placed, its mate, B's next
     /// free ones, and the lists of [`Matching::augment`].
-    fn bytes(n: usize, m: usize) -> u64 {
+    const fn bytes(n: usize, m: usize) -> u64 {
         ((n + m) * (size_of::<Placed>() + 8) + m * 8) as u64
     }
 
@@ -535,7 +548,11 @@ mod tests {
         tolerance: f64,
         /// What a hash is cut to: 1 has every row in one class.
         hashes: u64,
+        /// Two values whose rows have one hash, though they differ.
+        shared: Option<[i64; 2]>,
         asked: u64,
+        /// The most bytes told of at once.
+        held: u64,
     }
 
     impl Table {
@@ -545,7 +562,9 @@ mod tests {
                 b,
                 tolerance,
                 hashes: u64::MAX,
+                shared: None,
                 asked: 0,
+                held: 0,
             }
         }
 
@@ -581,7 +600,7 @@ mod tests {
 
         fn hash(&mut self, of_a: bool, row: u32) -> u64 {
             let row = &(if of_a { &self.a } else { &self.b })[row as usize];
-            if self.tolerance > 0.0 {
+            if self.tolerance > 0.0 || self.shared.is_some_and(|two| two.contains(&row[0])) {
                 return 7;
             }
             let hash = row.iter().fold(17u64, |h, &v| {
@@ -603,6 +622,11 @@ mod tests {
         fn numbers(&mut self, of_a: bool, row: u32, out: &mut Vec<Option<f64>>) -> Result<()> {
             let rows = if of_a { &self.a } else { &self.b };
             out.extend(rows[row as usize].iter().map(|&v| Some(v as f64)));
+            Ok(())
+        }
+
+        fn holds(&mut self, bytes: u64) -> Result<()> {
+            self.held = self.held.max(bytes);
             Ok(())
         }
     }
@@ -719,6 +743,24 @@ mod tests {
                 assert!(table.asked <= 4 * n as u64, "{} for {n}", table.asked);
             }
         }
+    }
+
+    /// The bytes counted go by the rows and not by which of them happen to
+    /// share a hash, as that is another two in each run.
+    #[test]
+    fn rows_that_share_a_hash_by_chance_change_no_count() {
+        let n: i64 = 100;
+        let up: Vec<i64> = (0..n).collect();
+        let down: Vec<i64> = (0..n).rev().collect();
+        let counted = |shared: Option<[i64; 2]>| {
+            let mut table = Table::new(one(&up), one(&down), 0.0);
+            table.shared = shared;
+            assert_eq!(table.settle(), Settled::Same);
+            table.held
+        };
+        let apart = counted(None);
+        assert!(apart >= (2 * n) as u64 * HASHED as u64, "{apart}");
+        assert_eq!(counted(Some([10, 60])), apart);
     }
 
     /// Past the limit the answer is that there is none, not a guess. Each row
