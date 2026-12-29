@@ -220,8 +220,11 @@ pub(super) fn settle(
         weighed.base = weighed.base.and(repeats.held());
         weighed.swept = weighed.swept.map(|swept| swept.and(repeats.held()));
         // What a report or an export lists is weighed next, with
-        // [`Groups::most`] beside it, and names a budget for them all.
-        if more && !ctx.keep_picks {
+        // [`Groups::most`] beside it, and names a budget for them all. The
+        // join inside A's sweep that was picked for the machine is weighed
+        // here too: past the budget the ordinary join takes over, and the
+        // run would have held more than it was given before that.
+        if more && (!ctx.keep_picks || (ai.swept && !super::fused_forced())) {
             weighed.weigh(ctx, &repeats, small)?;
         }
     }
