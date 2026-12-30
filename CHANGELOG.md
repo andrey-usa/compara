@@ -40,6 +40,8 @@ All notable changes to this project are documented here. The format follows
 
 - `--fail-on-columns` makes the exit code 4 when a column is in one file only, unless
   `-i` names it or `-c` names the columns to compare. A note was all that said so.
+- npm has compara again, from 0.12.0 on: `npm install -g compara` or `npx compara`, with
+  a build for each system in a package of its own and provenance. It had 0.5.3 before.
 - `compara-gen-data --repeat-keys` writes a pair in which one key in ten has two
   rows in each file.
 - `compara-gen-data --columns N` writes a pair of 20 or more columns.
