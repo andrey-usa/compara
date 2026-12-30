@@ -500,17 +500,18 @@ pub fn push<T>(v: &mut Vec<T>, value: T, what: &str) -> Result<()> {
 /// or a Delta table is a name and a path or two for each.
 pub(crate) const FILES: &str = "the list of the files";
 
-/// Room for `bytes`, or `None` with nothing said and the reserve kept, for a
-/// caller that can wait for it: [`refuse`] gives the reserve up.
-pub(crate) fn tried(bytes: usize) -> Option<Vec<u8>> {
+/// Room for `n` values, or `None` with nothing said and the reserve kept, for a
+/// caller that can wait or do without: [`refuse`] gives the reserve up.
+pub(crate) fn tried<T>(n: usize) -> Option<Vec<T>> {
     let mut room = Vec::new();
-    crate::memory::beside_promises(bytes, || room.try_reserve_exact(bytes).is_ok()).then_some(room)
+    let bytes = n.saturating_mul(size_of::<T>());
+    crate::memory::beside_promises(bytes, || room.try_reserve_exact(n).is_ok()).then_some(room)
 }
 
 /// Whether `bytes` are to be had: asked for, and given back.
 fn there(bytes: usize) -> bool {
     // An allocation nothing looks at may be compiled away.
-    std::hint::black_box(&tried(bytes)).is_some()
+    std::hint::black_box(&tried::<u8>(bytes)).is_some()
 }
 
 /// Refuses `what` where `bytes` are not to be had for it now, before the work

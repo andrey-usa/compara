@@ -452,6 +452,24 @@ fn fused_later_duplicates_subtract_exactly() {
     );
 }
 
+/// A row may leave its empty last cell out, or have an empty one more: it is the same
+/// row then, though its line is another, in whichever file it stands.
+#[test]
+fn fused_repeated_rows_may_leave_out_an_empty_last_cell() {
+    let fx = Fixture::rows(1);
+    fs::write(fx.path("full.csv"), "id,v,w\n1,a,\n1,b,\n2,c,3\n").unwrap();
+    for ragged in ["1,b\n1,a\n2,c,3\n", "1,b,,\n1,a,\n2,c,3\n"] {
+        fs::write(fx.path("ragged.csv"), format!("id,v,w\n{ragged}")).unwrap();
+        for pair in [["full.csv", "ragged.csv"], ["ragged.csv", "full.csv"]] {
+            let args = ["compare", pair[0], pair[1], "-k", "id", "--summary"];
+            for fused in [false, true] {
+                let (code, out, err) = run(&fx.0, &args, fused);
+                assert_eq!(code, 0, "{pair:?}, fused {fused}, {ragged:?}: {out}{err}");
+            }
+        }
+    }
+}
+
 #[test]
 fn fused_quoted_splits_reset_cleanly() {
     let fx = Fixture::with_quotes();

@@ -337,7 +337,7 @@ fn near<'a, 'm>(
         (names + 1, text + 2 * crate::alloc::block(name.len()))
     });
     let room = crate::alloc::map_room(&mut first, names, LOOKUP).is_ok()
-        && crate::alloc::tried(text).is_some();
+        && crate::alloc::tried::<u8>(text).is_some();
     if !room {
         return String::new(); // The message says what is wrong without it.
     }

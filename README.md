@@ -21,12 +21,14 @@ A 3 rows | B 3 rows | matched 2 (changed 1) | added 1 | removed 1 | duplicate ke
 [![CI](https://github.com/andrey-usa/compara/actions/workflows/ci.yml/badge.svg)](https://github.com/andrey-usa/compara/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/compara.svg)](https://crates.io/crates/compara)
 [![PyPI](https://img.shields.io/pypi/v/compara.svg)](https://pypi.org/project/compara/)
+[![npm](https://img.shields.io/npm/v/compara.svg)](https://www.npmjs.com/package/compara)
 
 ## Install
 
 | Channel | Command |
 |---|---|
 | pip / uv | `pip install compara` · `uv tool install compara` |
+| npm | `npm install -g compara` · `npx compara` |
 | Homebrew | `brew install andrey-usa/tap/compara` |
 | Scoop | `scoop bucket add andrey-usa https://github.com/andrey-usa/scoop-bucket` then `scoop install compara` |
 | Cargo | `cargo install --locked compara` |

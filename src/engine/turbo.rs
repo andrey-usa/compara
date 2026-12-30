@@ -61,9 +61,9 @@ use stops::{CsvText, Stops};
 pub(crate) use text::refuse_non_text;
 pub(crate) use text::{DELIMITERS, detect_delimiter, json_framed};
 use text::{
-    KeyBudget, LaterKeys, Names, RowParser, Runs, csv_header, guard_span, json_array_row_starts,
-    json_header, json_later_keys, json_row_indent, json_rows_match, json_rows_match_at,
-    shared_tail, sniff_dialect,
+    KeyBudget, LaterKeys, Names, RowParser, Runs, bare_span, csv_header, guard_span,
+    json_array_row_starts, json_header, json_later_keys, json_row_indent, json_rows_match,
+    json_rows_match_at, shared_tail, sniff_dialect,
 };
 
 use crate::alloc;
@@ -774,6 +774,23 @@ struct Region {
     unproven: bool,
 }
 
+/// Starts the fetch of `list[at]` from memory, if there is one, without waiting
+/// for it.
+#[inline]
+fn fetch<T>(list: &[T], at: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(soon) = list.get(at) {
+        // Safety: the address is that of an element, and a prefetch has no
+        // architectural effect in any case.
+        unsafe {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(soon).cast());
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (list, at);
+}
+
 /// Starts the fetch of `part[slot]`, as `RowIndex::prefetch` does for a whole
 /// table.
 #[inline]
@@ -1374,6 +1391,9 @@ struct Chunk {
     check: Vec<u8>,
     /// Its rows of fewer or more fields than the header.
     uneven: Uneven,
+    /// Whether any is so, one whose fields past the header's last are all empty
+    /// too, which `uneven` leaves out.
+    ragged: bool,
 }
 
 impl Chunk {
@@ -1503,6 +1523,31 @@ impl Offsets {
         }
     }
 
+    /// Where row `row` begins and ends, as [`row_end`] has it, with one look at
+    /// the width.
+    #[inline]
+    fn span(&self, row: usize, size: usize) -> (usize, usize) {
+        let (from, to) = match self {
+            Offsets::Narrow(v) => (u64::from(v[row]), v.get(row + 1).map(|&to| u64::from(to))),
+            Offsets::Wide(v) => (v[row], v.get(row + 1).copied()),
+            Offsets::Mid(_) => {
+                let next = (row + 1 < self.len()).then(|| self.get(row + 1));
+                (self.get(row), next)
+            }
+        };
+        (from as usize, to.map_or(size, |to| to as usize))
+    }
+
+    /// Starts the fetch of row `row`'s offset ([`fetch`]).
+    #[inline]
+    fn fetch(&self, row: usize) {
+        match self {
+            Offsets::Narrow(v) => fetch(v, row),
+            Offsets::Mid(v) => fetch(v, row * 5),
+            Offsets::Wide(v) => fetch(v, row),
+        }
+    }
+
     /// Appends `at`, which must fit the width (the caller chose the width from
     /// the same file the offsets come from).
     #[cfg(test)]
@@ -1582,6 +1627,8 @@ struct RowIndex {
     rows: i64,
     /// The rows of fewer or more fields than the header.
     uneven: Uneven,
+    /// Whether any is so ([`Chunk::ragged`]).
+    ragged: bool,
     dup_keys: i64,
     dup_rows: i64,
     /// Rows that repeated an already-seen key, in file order, each under its
@@ -1725,6 +1772,7 @@ impl RowIndex {
         let total: usize = chunks.iter().map(|c| c.at.len()).sum();
         let mut uneven = Uneven::default();
         chunks.iter().for_each(|c| uneven.add(c.uneven));
+        let ragged = chunks.iter().any(|c| c.ragged);
         // Sized once for the rows about to be inserted, at about a two-thirds
         // load. Starting at four thousand and doubling meant twelve rehashes at
         // ten million rows, each one a full random-access pass over a table
@@ -1806,6 +1854,7 @@ impl RowIndex {
             occurrences: Vec::new(),
             rows: 0,
             uneven,
+            ragged,
             dup_keys: 0,
             dup_rows: 0,
             later: Vec::new(),
@@ -2197,6 +2246,7 @@ impl RowIndex {
             occurrences: alloc::sized(room, "one count per distinct key")?,
             rows: 0,
             uneven: Uneven::default(),
+            ragged: false,
             dup_keys: 0,
             dup_rows: 0,
             later: Vec::new(),
@@ -2260,6 +2310,7 @@ impl RowIndex {
         self.row_hash.extend_from_slice(&chunk.hash);
         self.row_check.extend_from_slice(&chunk.check);
         self.uneven.add(chunk.uneven);
+        self.ragged |= chunk.ragged;
         drop(chunk);
         for row in base..total {
             if let Some(&soon) = self.row_hash.get(row + PREFETCH_AHEAD) {
@@ -3256,6 +3307,7 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
             hash: alloc::sized(room, "one hash per row")?,
             check: alloc::sized(room, "one hash check per row")?,
             uneven: Uneven::default(),
+            ragged: false,
         };
         // The fused join's counts live in the worker that joined them: no
         // lock, no sharing, just returned with the chunk.
@@ -3291,7 +3343,7 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
             }
             let (next, over) = keys.parse_as::<true>(widest, data, pos, data.len(), &mut fields);
             if over != 0 {
-                uneven_row(&mut stops, keys, pos..next, over, opt, &mut chunk.uneven)?;
+                uneven_row(&mut stops, keys, pos..next, over, opt, &mut chunk)?;
             }
             // A field cannot be longer than the row that holds it, so only a row
             // over the cap can hide an over-long column the key parser did not
@@ -3381,14 +3433,15 @@ fn uneven_row(
     row: std::ops::Range<usize>,
     over: isize,
     opt: &Options,
-    uneven: &mut Uneven,
+    chunk: &mut Chunk,
 ) -> Result<()> {
+    chunk.ragged = true;
     stops.row(row.clone())?;
     let side = stops.side;
     let data = side.slab.data();
     let extra = over > 0 && keys.extra_holds(&data[row.clone()], over.unsigned_abs());
     let line = || crate::source::line_of(data, row.start);
-    uneven.row(over, extra, opt, &side.path, line)
+    chunk.uneven.row(over, extra, opt, &side.path, line)
 }
 
 /// Hashes every row of an already-materialised columnar file. There is nothing
@@ -3409,6 +3462,7 @@ fn sweep_columnar(
             hash: alloc::sized(hi - lo, "one hash per row")?,
             check: alloc::sized(hi - lo, "one hash check per row")?,
             uneven: Uneven::default(),
+            ragged: false,
         };
         let mut fields = alloc::filled(ABSENT, side.width, ROW_SCRATCH)?;
         for row in lo..hi {
@@ -9264,6 +9318,9 @@ mod offset_tests {
             assert_eq!(offsets.get(0), 0);
             assert_eq!(offsets.get(1), 1);
             assert_eq!(offsets.get(2), top, "width {width}");
+            let spans = [0, 1, 2].map(|row| offsets.span(row, usize::MAX));
+            let top = top as usize;
+            assert_eq!(spans, [(0, 1), (1, top), (top, usize::MAX)]);
         }
     }
 

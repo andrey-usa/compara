@@ -2685,16 +2685,123 @@ pub(super) fn guard_span(
     delimiter: u8,
     commas: usize,
 ) -> Option<usize> {
+    span_of::<false>(data, lo, hi, delimiter, commas)
+}
+
+/// The same span of a row whose cells are the bytes between its delimiters and
+/// nothing else, less the carriage return that a line may end in: two such rows
+/// have the same first `commas` cells exactly when these bytes are the same.
+///
+/// `None` where a cell may be written in two ways, which only a parse can tell:
+/// a quote, or a carriage return before the last byte (the parse drops one at
+/// the end of any cell). And where the row ends early.
+#[inline(always)]
+pub(super) fn bare_span(
+    data: &[u8],
+    lo: usize,
+    hi: usize,
+    delimiter: u8,
+    commas: usize,
+) -> Option<usize> {
+    span_of::<true>(data, lo, hi, delimiter, commas)
+}
+
+/// [`bare_span`] or [`guard_span`], by the widest scan the CPU has.
+#[inline(always)]
+fn span_of<const BARE: bool>(
+    data: &[u8],
+    lo: usize,
+    hi: usize,
+    delimiter: u8,
+    commas: usize,
+) -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     if let Some(w) = Wide512::detect() {
         // Safety: `w` proves the CPU has AVX-512BW.
-        return unsafe { guard_span_wide512(w, data, lo, hi, delimiter, commas) };
+        return unsafe { guard_span_wide512::<BARE>(w, data, lo, hi, delimiter, commas) };
     }
     match Wide::detect() {
         // Safety: `w` proves the CPU has AVX2, or NEON on aarch64.
-        Some(w) => unsafe { guard_span_wide(w, data, lo, hi, delimiter, commas) },
+        Some(w) => unsafe { guard_span_wide::<BARE>(w, data, lo, hi, delimiter, commas) },
+        None if BARE => bare_span_with(Swar, data, lo, hi, delimiter, commas),
         None => guard_span_with(Swar, data, lo, hi, delimiter, commas),
     }
+}
+
+#[inline(always)]
+fn bare_span_with<S: Scan>(
+    scan: S,
+    data: &[u8],
+    lo: usize,
+    hi: usize,
+    delimiter: u8,
+    commas: usize,
+) -> Option<usize> {
+    if commas == 0 {
+        return None;
+    }
+    let (mut at, mut need) = (lo, commas);
+    // Where the one carriage return is that may be the last byte.
+    let mut returned = None;
+    let whole = |end: usize, returned: Option<usize>| match returned {
+        None => Some(end - lo),
+        Some(at) => (at + 1 == end).then_some(at - lo),
+    };
+    while S::WIDE && at < hi && at + S::STEP <= data.len() {
+        let room = hi - at;
+        let valid = if room >= S::STEP {
+            u64::MAX >> (64 - S::STEP)
+        } else {
+            (1u64 << room) - 1
+        };
+        let delims = scan.hits(data, at, delimiter, delimiter) & valid;
+        let stops = scan.hits(data, at, b'\n', b'"') & valid;
+        let before = (stops & stops.wrapping_neg()).wrapping_sub(1);
+        let counted = delims & before;
+        let seen = counted.count_ones() as usize;
+        let end = if seen >= need {
+            Some(nth_bit(counted, need))
+        } else if stops != 0 {
+            let stop = stops.trailing_zeros() as usize;
+            if data[at + stop] != b'\n' || need - seen != 1 {
+                return None;
+            }
+            Some(stop)
+        } else {
+            None
+        };
+        let inside = end.map_or(u64::MAX, |bit| (1u64 << bit) - 1);
+        let returns = scan.hits(data, at, b'\r', b'\r') & valid & inside;
+        if returns != 0 {
+            if returned.is_some() || returns & (returns - 1) != 0 {
+                return None;
+            }
+            returned = Some(at + returns.trailing_zeros() as usize);
+        }
+        if let Some(bit) = end {
+            return whole(at + bit, returned);
+        }
+        need -= seen;
+        at += S::STEP;
+    }
+    // The last bytes of the file, or a CPU without the registers.
+    while at < hi {
+        match data[at] {
+            b'"' => return None,
+            b'\n' => return if need == 1 { whole(at, returned) } else { None },
+            b'\r' if returned.is_some() => return None,
+            b'\r' => returned = Some(at),
+            byte if byte == delimiter => {
+                need -= 1;
+                if need == 0 {
+                    return whole(at, returned);
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    None
 }
 
 /// [`guard_span_with`], compiled for AVX2 in a baseline x86-64 build, and for NEON on aarch64.
@@ -2710,8 +2817,8 @@ pub(super) fn guard_span(
 )]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 // Safety: `w: Wide` proves the CPU has AVX2, BMI1 and POPCNT on x86-64, or NEON on aarch64, which this fn's `target_feature`
-// enables; the body is the safe `guard_span_with`, so the feature is the only requirement.
-unsafe fn guard_span_wide(
+// enables; the bodies are the safe `guard_span_with` and `bare_span_with`, so the feature is the only requirement.
+unsafe fn guard_span_wide<const BARE: bool>(
     w: Wide,
     data: &[u8],
     lo: usize,
@@ -2719,6 +2826,9 @@ unsafe fn guard_span_wide(
     delimiter: u8,
     commas: usize,
 ) -> Option<usize> {
+    if BARE {
+        return bare_span_with(w, data, lo, hi, delimiter, commas);
+    }
     guard_span_with(w, data, lo, hi, delimiter, commas)
 }
 
@@ -2732,8 +2842,8 @@ unsafe fn guard_span_wide(
     target_feature(enable = "avx512bw,popcnt,bmi1")
 )]
 // Safety: `w: Wide512` proves the CPU has AVX-512BW, BMI1 and POPCNT, which this fn's `target_feature`
-// enables; the body is the safe `guard_span_with`, so the feature is the only requirement.
-unsafe fn guard_span_wide512(
+// enables; the bodies are the safe `guard_span_with` and `bare_span_with`, so the feature is the only requirement.
+unsafe fn guard_span_wide512<const BARE: bool>(
     w: Wide512,
     data: &[u8],
     lo: usize,
@@ -2741,6 +2851,9 @@ unsafe fn guard_span_wide512(
     delimiter: u8,
     commas: usize,
 ) -> Option<usize> {
+    if BARE {
+        return bare_span_with(w, data, lo, hi, delimiter, commas);
+    }
     guard_span_with(w, data, lo, hi, delimiter, commas)
 }
 
@@ -2798,6 +2911,27 @@ fn guard_span_with<S: Scan>(
 pub(super) struct Runs {
     seg: Vec<usize>,
     gap: Vec<usize>,
+}
+
+impl RowParser {
+    /// A slot of each column up to the last wanted one, in the file's order;
+    /// nothing for one that no slot wants, and for JSON.
+    pub(super) fn slots_in_order(&self) -> impl Iterator<Item = u32> + '_ {
+        let columns = match self {
+            RowParser::Csv {
+                last_needed,
+                slots_for,
+                ..
+            } => &slots_for[..=*last_needed],
+            RowParser::Json { .. } => &[],
+        };
+        columns.iter().filter_map(|slots| slots.first().copied())
+    }
+
+    /// Whether the last wanted column is the last one a CSV's header has.
+    pub(super) fn wants_last(&self) -> bool {
+        matches!(self, RowParser::Csv { last_needed, width, .. } if last_needed + 1 == *width)
+    }
 }
 
 impl Runs {
@@ -4959,7 +5093,8 @@ mod tests {
             for delimiter in *b",\t" {
                 let walk = guard_span_with(Swar, &data, lo, hi, delimiter, commas);
                 // Safety: `w` proves AVX2.
-                let counted = unsafe { guard_span_wide(w, &data, lo, hi, delimiter, commas) };
+                let counted =
+                    unsafe { guard_span_wide::<false>(w, &data, lo, hi, delimiter, commas) };
                 assert_eq!(
                     counted,
                     walk,
@@ -4970,7 +5105,7 @@ mod tests {
                 if let Some(w) = Wide512::detect() {
                     // Safety: `w` proves AVX-512BW.
                     let counted =
-                        unsafe { guard_span_wide512(w, &data, lo, hi, delimiter, commas) };
+                        unsafe { guard_span_wide512::<false>(w, &data, lo, hi, delimiter, commas) };
                     assert_eq!(
                         counted,
                         walk,
@@ -4980,6 +5115,85 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Two rows that [`bare_span`] answers for have the same cells, as the field
+    /// walk splits them, exactly when their spans are the same bytes; and every
+    /// scan gives one answer.
+    #[test]
+    fn bare_spans_are_the_same_exactly_when_the_cells_are() {
+        let mut seed = 0x6a09_e667_f3bc_c909u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut alike, mut apart, mut none) = (0, 0, 0);
+        for round in 0..rounds(40_000) {
+            // Short cells of few letters, so that many rows are the same ones;
+            // in every third round long ones, for more than one register.
+            let columns = (next() % 4) as usize + 1;
+            let mut row = |data: &mut Vec<u8>| {
+                let lo = data.len();
+                for column in 0..columns {
+                    if column > 0 {
+                        data.push(b',');
+                    }
+                    if round % 3 == 0 {
+                        data.extend(std::iter::repeat_n(b'x', (next() % 2) as usize * 40));
+                    }
+                    for _ in 0..next() % 3 {
+                        data.push(b"aaaaab\r\""[(next() % 8) as usize]);
+                    }
+                }
+                data.extend_from_slice(
+                    [&b"\n"[..], b"\r\n", b"\r\r\n", b",a\n"][(next() % 4) as usize],
+                );
+                lo..data.len()
+            };
+            let mut data = Vec::new();
+            let rows = [row(&mut data), row(&mut data)];
+            // The last row may end with the file.
+            let cut = usize::from(next() % 4 == 0);
+            data.truncate(data.len() - cut);
+            let data = Guarded::ending(&data);
+            let commas = (next() % columns as u64) as usize + 1;
+            let told = rows.map(|row| {
+                let (lo, hi) = (row.start, row.end.min(data.len()));
+                let span = bare_span_with(Swar, &data, lo, hi, b',', commas);
+                assert_eq!(bare_span(&data, lo, hi, b',', commas), span);
+                if let Some(w) = Wide::detect() {
+                    // Safety: `w` proves AVX2, or NEON on aarch64.
+                    let wide = unsafe { guard_span_wide::<true>(w, &data, lo, hi, b',', commas) };
+                    assert_eq!(wide, span);
+                }
+                let text = &data[lo..hi];
+                let mut line = text.strip_suffix(b"\n").unwrap_or(text);
+                let cells: Vec<Vec<u8>> = (0..commas)
+                    .map(|_| {
+                        let to = line.iter().position(|&b| b == b',').unwrap_or(line.len());
+                        let len = super::super::field::len_of(plain_field(line, 0, to));
+                        let cell = line[..len].to_vec();
+                        line = &line[(to + 1).min(line.len())..];
+                        cell
+                    })
+                    .collect();
+                assert!(span.is_none_or(|len| !text[..len].contains(&b'"')));
+                (span.map(|len| text[..len].to_vec()), cells)
+            });
+            let [(Some(a), x), (Some(b), y)] = &told else {
+                none += 1;
+                continue;
+            };
+            assert_eq!(a == b, x == y, "{:?}", String::from_utf8_lossy(&data));
+            *(if a == b { &mut alike } else { &mut apart }) += 1;
+        }
+        let few = rounds(40_000) / 50;
+        assert!(
+            alike > few && apart > few && none > few,
+            "{alike} {apart} {none}"
+        );
     }
 
     /// Well-formed quoted rows -- doubled quotes, delimiters and newlines inside
