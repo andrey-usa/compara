@@ -126,22 +126,6 @@ impl Slab {
         })
     }
 
-    /// Asks for `len` bytes at `from` to be read in, and returns without
-    /// waiting for them. A hint only: bytes already in memory, and bytes not
-    /// mapped from a file, make it a no-op.
-    pub(super) fn will_need(&self, from: usize, len: usize) {
-        #[cfg(unix)]
-        if let Bytes::Mapped { map, .. } = &self.bytes {
-            let from = (from + self.start).min(map.len());
-            let len = len.min(map.len() - from);
-            if len > 0 {
-                let _ = map.advise_range(memmap2::Advice::WillNeed, from, len);
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = (from, len);
-    }
-
     /// How many of `samples` pages, spread evenly over the mapped file, are in
     /// the page cache now (mincore), and how many were asked about: whether a
     /// pass over the file will wait on the disk. `None` for bytes not mapped

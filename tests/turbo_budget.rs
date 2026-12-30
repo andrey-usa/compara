@@ -75,8 +75,7 @@ fn compare([a, b]: &[String; 2], args: &[String], env: Option<&str>) -> Command 
         .args(args)
         .env("COMPARA_CONTAIN", "0")
         .env_remove("COMPARA_MEMORY")
-        .env_remove("COMPARA_FUSED_JOIN")
-        .env_remove("COMPARA_PARALLEL_INSERT");
+        .env_remove("COMPARA_FUSED_JOIN");
     if let Some(set) = env {
         compara.env(set, "1");
     }
@@ -127,11 +126,31 @@ fn named(said: &str) -> Option<u64> {
     said[at..].split('M').next()?.parse().ok()
 }
 
-/// What a refusal under `memory` megabytes said, or nothing where the pair is
-/// answered, with a line in `over` if that held more.
+/// The least that the runs over a budget held, in kilobytes, where that is a
+/// fault: `first` is what one run held, `run` makes another.
 ///
 /// `VmPeak` may have seen as much mapped before a block is moved, a moment one
-/// run in 25 or so shows, so what a run holds is the least of a few.
+/// run in 25 or so shows: a run over the budget is not yet a fault. Nor is a
+/// run within it a proof, where the threads' turns decide what is held at
+/// once. So three runs are looked at, and where one is over, twelve more vote:
+/// five of them over are a fault. Moments alone come to that about once in
+/// 100,000 budgets; a fault in half of the runs is found 7 times in 10 at each
+/// budget it passes, and one in every run always.
+fn overrun(memory: u64, first: u64, run: impl Fn() -> u64) -> Option<u64> {
+    const LOOKS: usize = 3;
+    const VOTES: usize = 12;
+    const FAULT: usize = 5;
+    let passes = |held: &u64| *held > memory * 1024;
+    if !passes(&first) && !(1..LOOKS).any(|_| passes(&run())) {
+        return None;
+    }
+    let votes = std::iter::repeat_with(run).take(VOTES).filter(passes);
+    let over: Vec<u64> = votes.take(FAULT).collect();
+    (over.len() == FAULT).then(|| over.into_iter().min().expect("five"))
+}
+
+/// What a refusal under `memory` megabytes said, or nothing where the pair is
+/// answered, with a line in `over` if that held more.
 fn refused(
     case: &str,
     pair: &[String; 2],
@@ -141,17 +160,13 @@ fn refused(
     over: &mut Vec<String>,
 ) -> Option<String> {
     let args = [args, &["--memory".into(), format!("{memory}M")]].concat();
-    let (code, said, mut held) = watched(compare(pair, &args, env));
+    let run = || watched(compare(pair, &args, env));
+    let (code, said, first) = run();
     if code == 2 {
         return Some(said);
     }
     assert!(code == 0 || code == 1, "{case} at {memory}M: {said}");
-    for _ in 0..4 {
-        if held > memory * 1024 {
-            held = held.min(watched(compare(pair, &args, env)).2);
-        }
-    }
-    if held > memory * 1024 {
+    if let Some(held) = overrun(memory, first, || run().2) {
         over.push(format!("{case}: --memory {memory}M, held {held} KB"));
     }
     None
@@ -186,8 +201,8 @@ fn shown(path: &str) -> [Value; 6] {
 }
 
 /// Every key repeats, long keys, short ones and keys of an absent cell, more
-/// of them than the report lists: on the ordinary join, on the one inside the
-/// sweep and with the parallel insertion.
+/// of them than the report lists: on the ordinary join and on the one inside
+/// the sweep.
 #[test]
 fn a_report_of_repeated_keys_holds_the_budget_it_answers_under() {
     let scratch = Scratch::new("dups");
@@ -214,12 +229,7 @@ fn a_report_of_repeated_keys_holds_the_budget_it_answers_under() {
         let want = shown(&free);
         let listed = want[4]["rows"].as_array().expect("rows").len();
         assert_eq!(listed, 50_000.min(keys + 1));
-        for (threads, env) in [
-            ("1", None),
-            ("4", None),
-            ("4", Some("COMPARA_FUSED_JOIN")),
-            ("4", Some("COMPARA_PARALLEL_INSERT")),
-        ] {
+        for (threads, env) in [("1", None), ("4", None), ("4", Some("COMPARA_FUSED_JOIN"))] {
             let case = format!("{keys} keys of {length} bytes, t{threads} {env:?}");
             over.extend(climbed(&case, &pair, &args(threads, &report), env));
             assert!(shown(&report) == want, "{case}: another report");
@@ -266,7 +276,7 @@ fn a_key_on_very_many_rows_holds_the_budget_it_answers_under() {
     let few = pair("few", |row| row.max(100));
     let report = scratch.path("r.html");
     let near = ["--tolerance", "0.5"];
-    let (fused, insert) = (Some("COMPARA_FUSED_JOIN"), Some("COMPARA_PARALLEL_INSERT"));
+    let fused = Some("COMPARA_FUSED_JOIN");
     let mut over = Vec::new();
     // The last two: how often a budget is refused, from 4 MB on, and the most the
     // last one named may be.
@@ -274,7 +284,6 @@ fn a_key_on_very_many_rows_holds_the_budget_it_answers_under() {
         ("one", "auto", "1", None, &[][..], 2, 17),
         ("one", "auto", "4", None, &[], 2, 19),
         ("one", "auto", "4", fused, &[], 2, 21),
-        ("one", "auto", "4", insert, &[], 2, 17),
         ("one", "sortmerge", "1", None, &[], 2, 31),
         ("one", "sortmerge", "4", None, &[], 2, 32),
         ("one", "sortmerge", "4", None, &near, 2, 41),
@@ -410,16 +419,11 @@ fn a_pair_on_disk_is_answered_as_in_the_page_cache_within_its_budget() {
             }
             let (mut inside, mut after) = (0, 0);
             for memory in (least..80).step_by(2) {
-                let (code, said, mut held) = run(memory, true);
+                let (code, said, first) = run(memory, true);
                 if code != 1 {
                     wrong.push(format!("{case}: {memory}M from disk: {code}, {said}"));
                 }
-                for _ in 0..4 {
-                    if held > memory * 1024 {
-                        held = held.min(run(memory, true).2);
-                    }
-                }
-                if held > memory * 1024 {
+                if let Some(held) = overrun(memory, first, || run(memory, true).2) {
                     wrong.push(format!("{case}: --memory {memory}M, held {held} KB"));
                 }
                 inside += u32::from(said.contains("fused join"));

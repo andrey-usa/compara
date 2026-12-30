@@ -67,7 +67,7 @@ VARIES = (
     (re.compile(r'"seconds": [\d.]+'), r'"seconds": [\d.]+'),
 )
 # Read by the program, and nothing a user sets: its tests' and its developers' own.
-INSIDE = re.compile(r"COMPARA_(?:TEST_|FUZZ_|PHASES|PRINT_PEAK_RSS|UPLOAD_|STREAM_CHUNK|SORTMERGE_|PARALLEL_INSERT|"
+INSIDE = re.compile(r"COMPARA_(?:TEST_|FUZZ_|PHASES|PRINT_PEAK_RSS|UPLOAD_|STREAM_CHUNK|SORTMERGE_|"
                     r"NARROW_HASH|HASH_SEED|FUSED_JOIN|FETCH_PART|CONTAIN|COLD_FLOOR|BACKTRACE)")
 
 

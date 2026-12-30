@@ -118,6 +118,9 @@ All notable changes to this project are documented here. The format follows
   `turbo` names, and `auto` for a Parquet file against a CSV or JSON one, at the
   length the least and the greatest that the footer tells have. They counted at the
   longest their type allows.
+- `COMPARA_PARALLEL_INSERT` is no longer read. It built the key index on every thread,
+  which took longer than the one thread of the default, and could hold up to 1.8 MB more
+  than `--memory` where keys repeat very often.
 
 ### Fixed
 
