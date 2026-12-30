@@ -54,6 +54,36 @@ impl Repeats {
         self.a.iter().map(|&later| parts(later).1)
     }
 
+    /// Whether both lists may be held once more while they are sorted: under a
+    /// budget they are not, so that none has to count it, nor near a heap limit.
+    fn spare(&self, opt: &Options) -> bool {
+        let far = |room: u64| room / 8 >= self.held();
+        crate::memory::stated(opt.memory).is_none() && crate::memory::headroom().is_none_or(far)
+    }
+
+    /// Puts both lists in order on `threads` threads: in place, or where there is
+    /// room to `spare` by a copy of each, in less time.
+    fn sort(&mut self, threads: usize, spare: bool) {
+        let lists = std::sync::Mutex::new([&mut self.a, &mut self.b].into_iter());
+        let parts = on_threads(threads.min(2), || {
+            let mut parts = Vec::new();
+            while let Some(list) = next_of(&lists) {
+                match spare.then(|| counted(list)).flatten() {
+                    Some(sorted) => *list = sorted,
+                    None => parts.extend(by_key(list)),
+                }
+            }
+            parts
+        });
+        let parts = std::sync::Mutex::new(parts.into_iter());
+        on_threads::<()>(threads, || {
+            while let Some(part) = next_of(&parts) {
+                part.sort_unstable();
+            }
+            Vec::new()
+        });
+    }
+
     fn held(&self) -> u64 {
         ((self.a.capacity() + self.b.capacity()) * size_of::<u64>()) as u64
     }
@@ -69,6 +99,104 @@ impl Repeats {
     }
 }
 
+/// What `queue` gives next, to one of the threads that empty it.
+fn next_of<T>(queue: &std::sync::Mutex<impl Iterator<Item = T>>) -> Option<T> {
+    queue
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .next()
+}
+
+/// The rows past which a list is parted before it is sorted ([`by_key`]).
+const PARTED: usize = 1 << 14;
+
+/// The parts of a list that is parted: few enough that a pass over it writes to
+/// no more places than a CPU's nearest cache and its page table hold.
+const PARTS: usize = 256;
+
+/// The rows of `list` in order, in a list of their own: counted by blocks of
+/// keys, then each written once, to its block. The insertion noted them in file
+/// order, so where a block is one key nothing is left to sort. `None` for a list
+/// that is short or in order, or where there is no room.
+fn counted(list: &[u64]) -> Option<Vec<u64>> {
+    if list.len() < PARTED || list.is_sorted() {
+        return None;
+    }
+    let most = list.iter().fold(0, |most, &later| most.max(parts(later).0));
+    // About four rows a block or more.
+    let shift = (most / (list.len() / 4) + 1)
+        .next_power_of_two()
+        .trailing_zeros();
+    let block = |later: u64| parts(later).0 >> shift;
+    let blocks = (most >> shift) + 1;
+    let mut next: Vec<u32> = alloc::tried(blocks + 1)?;
+    next.resize(blocks + 1, 0);
+    let mut out: Vec<u64> = alloc::tried(list.len())?;
+    out.resize(list.len(), 0);
+    list.iter().for_each(|&later| next[block(later) + 1] += 1);
+    let mut at = 0;
+    for next in &mut next {
+        at += *next;
+        *next = at;
+    }
+    for &later in list {
+        let to = &mut next[block(later)];
+        out[*to as usize] = later;
+        *to += 1;
+    }
+    let mut from = 0;
+    for &end in &next[..blocks] {
+        out[from..end as usize].sort_unstable();
+        from = end as usize;
+    }
+    Some(out)
+}
+
+/// Moves the rows of `list` so that each part has the keys between those of the
+/// parts beside it, and gives the parts that are still to be sorted: none of a
+/// list in order. One pass, in place, where a sort of it all makes one for each
+/// doubling of its length, on one thread.
+fn by_key(list: &mut [u64]) -> Vec<&mut [u64]> {
+    if list.is_sorted() {
+        return Vec::new();
+    }
+    if list.len() < PARTED {
+        return vec![list];
+    }
+    let most = list.iter().fold(0, |most, &later| most.max(parts(later).0));
+    let shift = (usize::BITS - most.leading_zeros()).saturating_sub(PARTS.trailing_zeros());
+    let part = |later: u64| (parts(later).0 >> shift) % PARTS;
+    let mut ends = [0; PARTS];
+    list.iter().for_each(|&later| ends[part(later)] += 1);
+    let mut next = [0; PARTS];
+    let mut at = 0;
+    for (next, end) in next.iter_mut().zip(&mut ends) {
+        *next = at;
+        at += *end;
+        *end = at;
+    }
+    for i in 0..PARTS {
+        while next[i] < ends[i] {
+            let mut later = list[next[i]];
+            // To its place, and on with the row that was there.
+            while part(later) != i {
+                let to = &mut next[part(later)];
+                std::mem::swap(&mut later, &mut list[*to]);
+                *to += 1;
+            }
+            list[next[i]] = later;
+            next[i] += 1;
+        }
+    }
+    let (mut rest, mut from) = (list, 0);
+    let parts = ends.iter().map(|&end| {
+        let (part, after) = std::mem::take(&mut rest).split_at_mut(end - from);
+        (rest, from) = (after, end);
+        part
+    });
+    parts.filter(|part| part.len() > 1).collect()
+}
+
 /// The rows in `list`, which is in order, that repeat the key at `key`.
 fn run_of(list: &[u64], key: usize) -> &[u64] {
     let from = list.partition_point(|&later| parts(later).0 < key);
@@ -79,6 +207,88 @@ fn run_of(list: &[u64], key: usize) -> &[u64] {
 fn run_at(list: &[u64], key: usize) -> &[u64] {
     let rows = list.iter().take_while(|&&later| parts(later).0 <= key);
     &list[..rows.count()]
+}
+
+/// Where in a list, which is in order, the rows of each block of keys begin: a
+/// key's rows are found without a search of the whole list, each step of which
+/// is a miss to memory. A search is left inside a block, so that one key's many
+/// rows beside others cost no more than that.
+struct Blocks {
+    /// A place a block, and the list's end after the last.
+    from: Vec<u32>,
+    /// A block is `1 << shift` keys.
+    shift: u32,
+}
+
+impl Blocks {
+    /// The most that the places of a list of `rows` take ([`Blocks::of`]).
+    fn bytes(rows: usize) -> u64 {
+        (((rows / 4).max(1) + 1) * size_of::<u32>()) as u64
+    }
+
+    fn of(list: &[u64]) -> Result<Blocks> {
+        let keys = list.last().map_or(0, |&later| parts(later).0 + 1);
+        // At most a quarter as many blocks as rows: a byte a row.
+        let shift = keys.div_ceil((list.len() / 4).max(1)).next_power_of_two();
+        let shift = shift.trailing_zeros();
+        let blocks = keys.div_ceil(1 << shift);
+        let mut from = alloc::sized(blocks + 1, groups::ROWS)?;
+        for (at, &later) in list.iter().enumerate() {
+            while from.len() <= parts(later).0 >> shift {
+                from.push(at as u32);
+            }
+        }
+        from.resize(blocks + 1, list.len() as u32);
+        Ok(Blocks { from, shift })
+    }
+
+    /// Starts the fetch of where the rows of the key at `key` begin.
+    fn fetch(&self, key: usize) {
+        fetch(&self.from, key >> self.shift);
+    }
+
+    /// Starts the fetch of those rows in `list`.
+    fn fetch_rows(&self, list: &[u64], key: usize) {
+        if let Some(&from) = self.from.get(key >> self.shift) {
+            fetch(list, from as usize);
+        }
+    }
+
+    /// The rows of `list`, which this was made of, that repeat the key at `key`.
+    fn run_of<'l>(&self, list: &'l [u64], key: usize) -> &'l [u64] {
+        let block = key >> self.shift;
+        match self.from.get(block..block + 2) {
+            Some(&[from, to]) => run_of(&list[from as usize..to as usize], key),
+            _ => &[],
+        }
+    }
+}
+
+/// The keys of B, by position, that A's repeated keys have led to: a bit each.
+/// Set by the tasks of A's list, and read once those have ended.
+struct Met(Vec<AtomicU64>);
+
+impl Met {
+    /// What the bits of so many keys take.
+    fn bytes(keys: usize) -> u64 {
+        (keys.div_ceil(64) * size_of::<u64>()) as u64
+    }
+
+    fn of(keys: usize) -> Result<Met> {
+        let words = keys.div_ceil(64);
+        let mut bits = alloc::sized(words, groups::ROWS)?;
+        bits.resize_with(words, AtomicU64::default);
+        Ok(Met(bits))
+    }
+
+    fn mark(&self, key: usize) {
+        self.0[key >> 6].fetch_or(1 << (key & 63), Ordering::Relaxed);
+    }
+
+    fn has(&self, key: usize) -> bool {
+        let word = self.0.get(key >> 6);
+        word.is_some_and(|word| word.load(Ordering::Relaxed) >> (key & 63) & 1 == 1)
+    }
 }
 
 /// What the keys came to that are in both files and more than once in one.
@@ -114,6 +324,33 @@ impl Groups {
             Some(run)
         })
     }
+}
+
+/// The rows of `run`, which repeat the key that row `first` has, but for those
+/// that follow the one before them in the file: they come with it.
+fn strewn(first: i32, run: &[u64]) -> impl Iterator<Item = u32> {
+    let mut before = first;
+    run.iter().filter_map(move |&later| {
+        let row = parts(later).1;
+        let follows = row == before + 1;
+        before = row;
+        (!follows).then_some(row as u32)
+    })
+}
+
+/// The keys a task looks up at once, and the rows of their files past which it
+/// takes no more: what they lead to is spread over both files, so each step is a
+/// miss to memory, and those of all of them overlap. Few enough that what was
+/// fetched for the first is still in the nearest cache for the last.
+const AHEAD: usize = 32;
+
+/// A repeated key of the file whose list a task reads, before it is looked up.
+struct Ahead<'l> {
+    first: i32,
+    /// Its other rows there.
+    run: &'l [u64],
+    /// Where the other file's keys may have it.
+    there: Option<usize>,
 }
 
 /// The rows that repeat a key which one task looks at, at the least.
@@ -208,17 +445,23 @@ pub(super) fn settle(
     if repeats.a.is_empty() && repeats.b.is_empty() {
         return Ok(Groups::default());
     }
-    repeats.a.sort_unstable();
-    repeats.b.sort_unstable();
+    repeats.sort(threads, repeats.spare(ctx.opt));
+    // Nothing leads from one file to the other's repeats where either has none.
+    let both = !repeats.a.is_empty() && !repeats.b.is_empty();
+    let keys = if both { ctx.bi.first_row.len() } else { 0 };
+    // The two lists, and what leads from A's to B's.
+    let mut held = repeats.held();
+    if both {
+        held += Met::bytes(keys) + Blocks::bytes(repeats.b.len());
+    }
     if crate::memory::stated(ctx.opt.memory).is_some() {
         // Of the groups that are not weighed one by one, one a thread.
         let small = (repeats.longest().min(LARGE) * LISTED * threads) as u64;
         // Beside what the allocator may have kept alone, a few rows that repeat
         // a key would refuse a budget that was named, and holds.
-        let more = weighed.swept.is_some()
-            || repeats.held().saturating_add(small) > weighed.base.held / 16;
-        weighed.base = weighed.base.and(repeats.held());
-        weighed.swept = weighed.swept.map(|swept| swept.and(repeats.held()));
+        let more = weighed.swept.is_some() || held.saturating_add(small) > weighed.base.held / 16;
+        weighed.base = weighed.base.and(held);
+        weighed.swept = weighed.swept.map(|swept| swept.and(held));
         // What a report or an export lists is weighed next, with
         // [`Groups::most`] beside it, and names a budget for them all. The
         // join inside A's sweep that was picked for the machine is weighed
@@ -229,27 +472,25 @@ pub(super) fn settle(
         }
     }
     let kinds = kinds(ctx)?;
+    let bare = Bare::of(ctx, ai, &kinds)?;
     let sizes = [&repeats.a, &repeats.b].map(|list| task_of(list.len()));
     let tasks = [(&repeats.a, sizes[0]), (&repeats.b, sizes[1])];
     let tasks = tasks.map(|(list, size)| list.len().div_ceil(size));
     let alone = std::sync::Mutex::new(());
-    let one = |task: usize| -> Result<Settled> {
-        let (of_a, at, size) = match task.checked_sub(tasks[0]) {
-            None => (true, task * sizes[0], sizes[0]),
-            Some(task) => (false, task * sizes[1], sizes[1]),
-        };
+    let met = Met::of(keys)?;
+    let blocks = Blocks::of(if both { &repeats.b } else { &[] })?;
+    let one = |of_a: bool, task: usize| -> Result<Settled> {
+        let size = sizes[usize::from(!of_a)];
+        let at = task * size;
         let mut rows = GroupRows {
             ctx,
             ai,
             kinds: &kinds,
+            bare: bare.as_ref(),
             scratch: RowScratch::new(ctx.width, ctx.runs.as_ref().map_or(0, Runs::len))?,
             at: [None; 2],
             spans_of: None,
             met: None,
-            keys: [
-                alloc::filled(ABSENT, ctx.key_size, ROW_SCRATCH)?,
-                alloc::filled(ABSENT, ctx.key_size, ROW_SCRATCH)?,
-            ],
             weighed: &weighed,
             repeats: &repeats,
             beside: 0,
@@ -261,90 +502,112 @@ pub(super) fn settle(
             most: [0; 2],
         };
         let own = if of_a { &repeats.a } else { &repeats.b };
+        let (index, other) = if of_a { (ai, ctx.bi) } else { (ctx.bi, ai) };
         let (mut group_a, mut group_b) = (Vec::new(), Vec::new());
         let mut from = at;
         // A key's rows are its first one's task.
         if let Some(before) = at.checked_sub(1) {
             from += run_at(&own[at..], parts(own[before]).0).len();
         }
-        while from < own.len().min(at + size) {
-            let key = parts(own[from]).0;
-            let run = run_at(&own[from..], key);
-            from += run.len();
-            let first = if of_a { ai } else { ctx.bi }.first_row[key];
-            let Some(mut mate) = rows.likely(of_a, first) else {
-                continue;
-            };
-            let run_there = |mate: i32| -> &[u64] {
-                let (index, list) = if of_a {
-                    (ctx.bi, &repeats.b)
-                } else {
-                    (ai, &repeats.a)
-                };
-                let found = index.first_row.binary_search(&mate);
-                found.map_or(&[], |key| run_of(list, key))
-            };
-            let mut other = run_there(mate);
-            // A's repeats have led to it.
-            if !of_a && !other.is_empty() && rows.one_key(mate, first) {
-                continue;
-            }
-            if !rows.confirmed(of_a, first, mate) {
-                match rows.other_of(of_a, first) {
-                    Some(row) => mate = row,
-                    None => continue,
-                }
-                other = run_there(mate);
-                if !of_a && !other.is_empty() {
+        let end = own.len().min(at + size);
+        let mut ahead: Vec<Ahead> = alloc::sized(AHEAD, groups::ROWS)?;
+        loop {
+            ahead.clear();
+            let mut listed = 0;
+            while from < end && ahead.len() < AHEAD && listed < 2 * AHEAD {
+                let key = parts(own[from]).0;
+                let run = run_at(&own[from..], key);
+                from += run.len();
+                // A's rows of it have led here.
+                if !of_a && met.has(key) {
                     continue;
                 }
+                listed += 1 + run.len();
+                ahead.push(Ahead {
+                    first: index.first_row[key],
+                    run,
+                    there: None,
+                });
             }
-            let ((first_a, run_a), (first_b, run_b)) = if of_a {
-                ((first, run), (mate, other))
-            } else {
-                ((mate, other), (first, run))
-            };
-            let large = run_a.len() + run_b.len() >= LARGE;
-            let _alone = (large && crate::memory::stated(ctx.opt.memory).is_some()).then(|| {
-                alone
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            });
-            for (group, first, run) in [
-                (&mut group_a, first_a, run_a),
-                (&mut group_b, first_b, run_b),
-            ] {
-                group.clear();
-                alloc::grow(group, 1 + run.len(), groups::ROWS)?;
-                group.push(first as u32);
-                group.extend(run.iter().map(|&later| parts(later).1 as u32));
+            if ahead.is_empty() {
+                break;
             }
-            rows.beside = ((group_a.capacity() + group_b.capacity()) * size_of::<u32>()) as u64;
-            rows.most = rows.beside;
-            settle_one(&mut rows, &group_a, &group_b, seen, &mut out)?;
-            out.most[usize::from(large)] = out.most[usize::from(large)].max(rows.most);
-            if large {
-                (group_a, group_b) = (Vec::new(), Vec::new());
+            rows.fetch(of_a, &mut ahead, &blocks);
+            for &Ahead { first, run, there } in &ahead {
+                // Its hash is not in the other file.
+                if there.is_none() {
+                    continue;
+                }
+                let Some((mut mate, mut there)) = rows.likely(of_a, first) else {
+                    continue;
+                };
+                if !rows.confirmed(of_a, first, mate) {
+                    match rows.other_of(of_a, first) {
+                        Some(row) => mate = row,
+                        None => continue,
+                    }
+                    there = other.first_row.partition_point(|&row| row < mate);
+                }
+                let ((first_a, run_a), (first_b, run_b)) = if of_a {
+                    let run_b = blocks.run_of(&repeats.b, there);
+                    if !run_b.is_empty() {
+                        met.mark(there);
+                    }
+                    ((first, run), (mate, run_b))
+                } else {
+                    // A key that A has more than once has led here.
+                    ((mate, &[][..]), (first, run))
+                };
+                let large = run_a.len() + run_b.len() >= LARGE;
+                let _alone =
+                    (large && crate::memory::stated(ctx.opt.memory).is_some()).then(|| {
+                        alone
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    });
+                for (group, first, run) in [
+                    (&mut group_a, first_a, run_a),
+                    (&mut group_b, first_b, run_b),
+                ] {
+                    group.clear();
+                    alloc::grow(group, 1 + run.len(), groups::ROWS)?;
+                    group.push(first as u32);
+                    group.extend(run.iter().map(|&later| parts(later).1 as u32));
+                }
+                rows.beside = ((group_a.capacity() + group_b.capacity()) * size_of::<u32>()) as u64;
+                rows.most = rows.beside;
+                settle_one(&mut rows, &group_a, &group_b, seen, &mut out)?;
+                out.most[usize::from(large)] = out.most[usize::from(large)].max(rows.most);
+                if large {
+                    (group_a, group_b) = (Vec::new(), Vec::new());
+                }
             }
         }
         settle_picks(ctx, &mut out.part)?;
         Ok(out)
     };
-    let next = AtomicUsize::new(0);
     // A place for each task's outcome, asked for before the threads begin: a
     // list that one of them grew could not be refused.
     let mut done: Vec<std::sync::OnceLock<Result<Settled>>> =
         alloc::sized(tasks[0] + tasks[1], groups::ROWS)?;
     done.resize_with(tasks[0] + tasks[1], Default::default);
-    on_threads::<()>(threads, || {
-        loop {
-            let task = next.fetch_add(1, Ordering::Relaxed);
-            let Some(place) = done.get(task) else {
-                return Vec::new();
-            };
-            let _ = place.set(one(task));
+    let (of_a, of_b) = done.split_at(tasks[0]);
+    // B's once all of A's have ended: most often they leave it nothing.
+    for (is_a, places) in [(true, of_a), (false, of_b)] {
+        let next = AtomicUsize::new(0);
+        if places.is_empty() {
+            continue;
         }
-    });
+        on_threads::<()>(threads, || {
+            loop {
+                let task = next.fetch_add(1, Ordering::Relaxed);
+                let Some(place) = places.get(task) else {
+                    return Vec::new();
+                };
+                let _ = place.set(one(is_a, task));
+            }
+        });
+    }
 
     let mut groups = Groups::default();
     let mut most = [0; 2];
@@ -357,7 +620,7 @@ pub(super) fn settle(
     }
     groups.firsts.sort_unstable();
     let firsts = (groups.firsts.capacity() * size_of::<i32>()) as u64;
-    groups.most = repeats.held() + firsts + most[0] * threads as u64 + most[1];
+    groups.most = held + firsts + most[0] * threads as u64 + most[1];
     Ok(groups)
 }
 
@@ -424,20 +687,121 @@ fn kinds(ctx: &JoinCtx) -> Result<Vec<[bool; 2]>> {
     Ok(kinds)
 }
 
+/// How the rows of two CSV files of one shape are told apart by their bytes: a
+/// row that [`bare_span`] answers for is its bytes, and another is hashed as if it
+/// had been written so.
+struct Bare {
+    delimiter: u8,
+    /// The columns up to the last wanted one, and the slot of each.
+    slots: Vec<u32>,
+    /// Whether those are all of them, in every row of both files: then a line
+    /// without a quote is its row's cells. Its one carriage return is at its end: the sweep
+    /// refuses any other ([`Stops`]).
+    lines: bool,
+}
+
+/// A row's bytes without the line ends after them: its own, and those of empty
+/// lines before the next row.
+fn without_end(line: &[u8]) -> &[u8] {
+    match line {
+        // Nearly always one newline.
+        [row @ .., b'\n'] if !matches!(row.last(), Some(b'\n' | b'\r')) => row,
+        _ => {
+            let row = line.iter().rposition(|byte| !matches!(byte, b'\n' | b'\r'));
+            &line[..row.map_or(0, |last| last + 1)]
+        }
+    }
+}
+
+/// The hash of a line that is its row's cells, as [`Bare::hash`] makes it:
+/// `None` for one with a quote.
+fn line_hash(line: &[u8]) -> Option<u64> {
+    let keys = keyhash::keys();
+    let (words, tail) = line.as_chunks::<8>();
+    let (mut h, mut quotes) = (keys.start, 0);
+    for word in words {
+        let word = u64::from_le_bytes(*word);
+        quotes |= quotes_of(word);
+        h = keyhash::word(h, word, keys.mul);
+    }
+    if !tail.is_empty() {
+        let word = keyhash::tail_word(line, tail.len());
+        quotes |= quotes_of(word);
+        h = keyhash::word(h, word, keys.mul);
+    }
+    (quotes == 0).then(|| keyhash::word(h, line.len() as u64, keys.mul))
+}
+
+/// Not 0 where one of the eight bytes of `word` is a quote.
+fn quotes_of(word: u64) -> u64 {
+    const EACH: u64 = u64::from_ne_bytes([1; 8]);
+    let apart = word ^ (EACH * b'"' as u64);
+    apart.wrapping_sub(EACH) & !apart & (EACH << 7)
+}
+
+impl Bare {
+    /// `None` where a cell is not compared as it is written, or a column that is
+    /// not compared lies among them.
+    fn of(ctx: &JoinCtx, ai: &RowIndex, kinds: &[[bool; 2]]) -> Result<Option<Bare>> {
+        let typed = kinds.iter().any(|kind| kind.contains(&true));
+        let parsers = (ctx.a.parser(), ctx.b.parser());
+        let (Some((delimiter, columns)), (Some(a), Some(b))) = (ctx.guard, parsers) else {
+            return Ok(None);
+        };
+        if !ctx.plain || typed || ctx.runs.is_some() {
+            return Ok(None);
+        }
+        let mut slots = alloc::sized(columns, STORED)?;
+        slots.extend(a.slots_in_order());
+        // Of both files: one may have a column more, after those of the other.
+        let lines = a.wants_last() && b.wants_last() && !ai.ragged && !ctx.bi.ragged;
+        Ok((slots.len() == columns).then_some(Bare {
+            delimiter,
+            slots,
+            lines,
+        }))
+    }
+
+    /// The hash of the bytes a row has where [`bare_span`] answers for it, of its
+    /// fields: each cell's value, a delimiter between two.
+    fn hash(&self, slab: &Slab, fields: &[Field]) -> u64 {
+        let keys = keyhash::keys();
+        let (mut h, mut word, mut len) = (keys.start, 0u64, 0u64);
+        let mut push = |byte: u8| {
+            word |= u64::from(byte) << (8 * (len % 8));
+            len += 1;
+            if len % 8 == 0 {
+                h = keyhash::word(h, word, keys.mul);
+                word = 0;
+            }
+        };
+        for (i, &slot) in self.slots.iter().enumerate() {
+            if i > 0 {
+                push(self.delimiter);
+            }
+            slab.logical(fields[slot as usize]).for_each(&mut push);
+        }
+        if len % 8 != 0 {
+            h = keyhash::word(h, word, keys.mul);
+        }
+        keyhash::word(h, len, keys.mul)
+    }
+}
+
 /// The two files' rows, read as the join reads them.
 struct GroupRows<'c> {
     ctx: &'c JoinCtx<'c>,
     ai: &'c RowIndex,
     kinds: &'c [[bool; 2]],
+    bare: Option<&'c Bare>,
     /// The fields of a row of A's and one of B's, and which rows those are.
     scratch: RowScratch,
     at: [Option<u32>; 2],
     /// The row of A whose spans `scratch` has ([`Runs::of_row`]).
     spans_of: Option<u32>,
-    /// The two rows last shown to be the same as they were found.
-    met: Option<(u32, u32)>,
-    /// The key fields of a row of each file, for [`GroupRows::one_key`].
-    keys: [Vec<Field>; 2],
+    /// The two rows last looked at as they were found, and whether they are the
+    /// same, where their bytes told that.
+    met: Option<((u32, u32), bool)>,
     weighed: &'c Weighed,
     repeats: &'c Repeats,
     /// What the group's lists of rows take, beside those [`groups`] makes.
@@ -451,7 +815,7 @@ fn carries(ctx: &JoinCtx) -> bool {
     ctx.opt.tolerance <= 0.0 && !ctx.a.slab.json_text() && !ctx.by_row()
 }
 
-impl GroupRows<'_> {
+impl<'c> GroupRows<'c> {
     /// Reads row `row` of A or of B into `scratch`, unless it is there, and
     /// says where it is.
     fn read(&mut self, of_a: bool, row: u32) -> u64 {
@@ -469,15 +833,62 @@ impl GroupRows<'_> {
         from
     }
 
+    /// A row's line in a text file, without its end.
+    fn line(&self, of_a: bool, row: u32) -> &'c [u8] {
+        let (side, index) = if of_a {
+            (self.ctx.a, self.ai)
+        } else {
+            (self.ctx.b, self.ctx.bi)
+        };
+        let data = side.slab.data();
+        let (from, end) = index.row_at.span(row as usize, data.len());
+        without_end(&data[from..end])
+    }
+
+    /// The bytes that a row of A or of B is told by, where they are its cells.
+    fn bytes(&self, of_a: bool, row: u32) -> Option<&'c [u8]> {
+        let bare = self.bare?;
+        let (side, index) = if of_a {
+            (self.ctx.a, self.ai)
+        } else {
+            (self.ctx.b, self.ctx.bi)
+        };
+        let data = side.slab.data();
+        let (from, end) = index.row_at.span(row as usize, data.len());
+        let len = bare_span(data, from, end, bare.delimiter, bare.slots.len())?;
+        Some(&data[from..from + len])
+    }
+
+    /// Whether the two rows are the same, where their bytes tell that either way.
+    fn told(&self, a: u32, b: u32) -> Option<bool> {
+        let ctx = self.ctx;
+        ctx.guard?;
+        // One shape, so one line is one row, whatever is in it.
+        let lines = (self.line(true, a), self.line(false, b));
+        if lines.0 == lines.1 {
+            return Some(true);
+        }
+        let quoted = |line: &[u8]| line.contains(&b'"');
+        if self.bare?.lines && !quoted(lines.0) && !quoted(lines.1) {
+            return Some(false);
+        }
+        let bytes = self.bytes(true, a)?;
+        if ctx
+            .bi
+            .row_matches(ctx.b, b as i32, bytes, self.bare?.delimiter)
+        {
+            return Some(true);
+        }
+        Some(self.bytes(false, b)? == bytes)
+    }
+
     /// Whether the two rows' bytes alone show that they agree, as the join asks
     /// before it reads a cell ([`join_row`]). `false` says nothing of them.
     fn proved(&mut self, a: u32, b: u32) -> bool {
         let ctx = self.ctx;
         let (of_a, of_b) = (ctx.a.slab.data(), ctx.b.slab.data());
-        let span = |index: &RowIndex, row: u32, data: &[u8]| {
-            let from = index.row_at.get(row as usize) as usize;
-            (from, row_end(index, row as i32, data.len()))
-        };
+        let span =
+            |index: &RowIndex, row: u32, data: &[u8]| index.row_at.span(row as usize, data.len());
         if let Some((delimiter, commas)) = ctx.guard {
             let (from, end) = span(self.ai, a, of_a);
             let Some(runs) = &ctx.runs else {
@@ -501,9 +912,101 @@ impl GroupRows<'_> {
         json_rows_match_at(parser, of_a, from, end, of_b, lo, hi)
     }
 
+    /// Starts to fetch what `keys` of A or of B lead to in both files, a step of
+    /// all of them at a time, and looks where the other file may have each. What
+    /// a fetch is asked for here is read, and told, by the compare alone.
+    fn fetch(&self, of_a: bool, keys: &mut [Ahead], blocks: &Blocks) {
+        let (own, other) = if of_a {
+            (self.ai, self.ctx.bi)
+        } else {
+            (self.ctx.bi, self.ai)
+        };
+        let list = &self.repeats.b;
+        for key in &*keys {
+            other.prefetch(own.row_hash[key.first as usize]);
+        }
+        for key in &mut *keys {
+            let hash = own.row_hash[key.first as usize];
+            let mut slot = other.slot(hash);
+            while other.table[slot] != EMPTY_SLOT && !other.tag_is(other.table[slot], hash) {
+                slot = other.next(slot);
+            }
+            if other.table[slot] != EMPTY_SLOT {
+                let there = other.pos_of(other.table[slot]);
+                key.there = Some(there);
+                fetch(&other.first_row, there);
+                if of_a {
+                    blocks.fetch(there);
+                }
+            }
+        }
+        let few = |run: &[u64]| run.len() < groups::SOON;
+        for key in &*keys {
+            let Some(there) = key.there else { continue };
+            let mate = other.first_row[there] as usize;
+            fetch(&other.row_hash, mate);
+            fetch(&other.row_check, mate);
+            other.row_at.fetch(mate);
+            if of_a {
+                blocks.fetch_rows(list, there);
+            }
+            if few(key.run) {
+                for row in strewn(key.first, key.run) {
+                    own.row_at.fetch(row as usize);
+                }
+            }
+        }
+        for key in &*keys {
+            let Some(there) = key.there else { continue };
+            self.fetch_row(of_a, key.first as u32);
+            self.fetch_row(!of_a, other.first_row[there] as u32);
+            if few(key.run) {
+                for row in strewn(key.first, key.run) {
+                    self.fetch_row(of_a, row);
+                }
+            }
+            if of_a {
+                let run = blocks.run_of(list, there);
+                if few(run) {
+                    for row in strewn(other.first_row[there], run) {
+                        other.row_at.fetch(row as usize);
+                    }
+                }
+            }
+        }
+        if of_a {
+            for there in keys.iter().filter_map(|key| key.there) {
+                let run = blocks.run_of(list, there);
+                if few(run) {
+                    for row in strewn(other.first_row[there], run) {
+                        self.fetch_row(false, row);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Starts the fetch of a row's bytes: of where it begins, and of where it
+    /// ends or the line after.
+    fn fetch_row(&self, of_a: bool, row: u32) {
+        let (side, index) = if of_a {
+            (self.ctx.a, self.ai)
+        } else {
+            (self.ctx.b, self.ctx.bi)
+        };
+        if matches!(side.rows, Rows::Text { .. }) {
+            let data = side.slab.data();
+            let (from, end) = index.row_at.span(row as usize, data.len());
+            let last = end.saturating_sub(1);
+            fetch(data, from);
+            fetch(data, last.min(from + 64));
+        }
+    }
+
     /// The other file's first row with the hash of the key of `first`, a row of
-    /// A or of B: nearly always one of that key ([`GroupRows::confirmed`]).
-    fn likely(&self, of_a: bool, first: i32) -> Option<i32> {
+    /// A or of B, and that key's position: nearly always the same key
+    /// ([`GroupRows::confirmed`]).
+    fn likely(&self, of_a: bool, first: i32) -> Option<(i32, usize)> {
         let (own, other) = if of_a {
             (self.ai, self.ctx.bi)
         } else {
@@ -520,9 +1023,10 @@ impl GroupRows<'_> {
                 return None;
             }
             if other.tag_is(word, hash) {
-                let row = other.first_row[other.pos_of(word)];
+                let key = other.pos_of(word);
+                let row = other.first_row[key];
                 if other.row_hash[row as usize] == hash && other.row_check[row as usize] == check {
-                    return Some(row);
+                    return Some((row, key));
                 }
             }
             slot = other.next(slot);
@@ -555,28 +1059,29 @@ impl GroupRows<'_> {
         found.map(|(row, _)| row)
     }
 
-    /// Whether A's row `a` and B's `b` have one key, reading no more of them.
-    fn one_key(&mut self, a: i32, b: i32) -> bool {
-        let ctx = self.ctx;
-        let [mine, theirs] = &mut self.keys;
-        self.ai.keys_of(ctx.a, a, ctx.key_size, mine);
-        ctx.bi.keys_of(ctx.b, b, ctx.key_size, theirs);
-        let mut fields = mine.iter().zip(&*theirs);
-        fields.all(|(&x, &y)| same(&ctx.a.slab, x, &ctx.b.slab, y, ctx.opt))
-    }
-
     /// Whether `first` and `mate`, [`GroupRows::likely`]'s row, have one key.
     /// By their bytes where those are alike, and then the two rows are the
     /// same; else by the fields, which telling the rows apart reads anyway.
     fn confirmed(&mut self, of_a: bool, first: i32, mate: i32) -> bool {
         let (a, b) = if of_a { (first, mate) } else { (mate, first) };
-        if self.proved(a as u32, b as u32) {
-            self.met = Some((a as u32, b as u32));
+        let rows = (a as u32, b as u32);
+        let told = self.told(rows.0, rows.1);
+        let told = told.or_else(|| self.proved(rows.0, rows.1).then_some(true));
+        self.met = told.map(|same| (rows, same));
+        if told == Some(true) {
             return true;
         }
-        self.read(true, a as u32);
-        self.read(false, b as u32);
         let ctx = self.ctx;
+        if self.bare.is_some() {
+            // The rows are told apart by their bytes: only the keys are read.
+            self.at = [None; 2];
+            let RowScratch { fa, fb, .. } = &mut self.scratch;
+            self.ai.keys_of(ctx.a, a, ctx.key_size, fa);
+            ctx.bi.keys_of(ctx.b, b, ctx.key_size, fb);
+        } else {
+            self.read(true, a as u32);
+            self.read(false, b as u32);
+        }
         let keys = self.scratch.fa.iter().zip(&self.scratch.fb);
         let mut keys = keys.take(ctx.key_size);
         keys.all(|(&x, &y)| same(&ctx.a.slab, x, &ctx.b.slab, y, ctx.opt))
@@ -602,9 +1107,24 @@ fn number(slab: &Slab, f: Field, opt: &Options) -> Option<f64> {
 }
 
 impl groups::Rows for GroupRows<'_> {
+    /// Where each row starts first, then its bytes.
+    fn soon(&mut self, of_a: bool, rows: &[u32]) {
+        let index = if of_a { self.ai } else { self.ctx.bi };
+        for &row in rows {
+            index.row_at.fetch(row as usize);
+        }
+        for &row in rows {
+            self.fetch_row(of_a, row);
+        }
+    }
+
     fn same(&mut self, a: u32, b: u32) -> bool {
+        let met = self.met.filter(|&(rows, _)| rows == (a, b));
+        if let Some(same) = met.map(|(_, same)| same).or_else(|| self.told(a, b)) {
+            return same;
+        }
         // Two rows that are read already are told by their fields.
-        if self.met == Some((a, b)) || self.at != [Some(a), Some(b)] && self.proved(a, b) {
+        if self.at != [Some(a), Some(b)] && self.proved(a, b) {
             return true;
         }
         let (from, mate) = (self.read(true, a), self.read(false, b));
@@ -624,7 +1144,24 @@ impl groups::Rows for GroupRows<'_> {
     /// Each cell by the reading that joins it with the most others: whichever
     /// makes two cells equal, they hash alike.
     fn hash(&mut self, of_a: bool, row: u32) -> u64 {
+        let lines = self.bare.is_some_and(|bare| bare.lines);
+        if let Some(hash) = lines.then(|| line_hash(self.line(of_a, row))).flatten() {
+            return hash;
+        }
+        if let Some(bytes) = self.bytes(of_a, row) {
+            let keys = keyhash::keys();
+            let h = hash_bytes(bytes, keys.start, keys.mul);
+            return keyhash::word(h, bytes.len() as u64, keys.mul);
+        }
         self.read(of_a, row);
+        if let Some(bare) = self.bare {
+            let (side, fields) = if of_a {
+                (self.ctx.a, &self.scratch.fa)
+            } else {
+                (self.ctx.b, &self.scratch.fb)
+            };
+            return bare.hash(&side.slab, fields);
+        }
         let opt = self.ctx.opt;
         let keys = keyhash::keys();
         let normalise = normal::rewrites(opt);
@@ -678,5 +1215,105 @@ impl groups::Rows for GroupRows<'_> {
             return Ok(());
         }
         self.weighed.weigh(self.ctx, self.repeats, bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn random(mut seed: u64) -> impl FnMut(usize) -> usize {
+        move |below| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        }
+    }
+
+    /// A list sorted in parts is the list a plain sort makes, whether its keys
+    /// are many or few, one has most of the rows, or it is in order already.
+    #[test]
+    fn a_list_sorted_in_parts_is_sorted() {
+        let mut below = random(0x9E37_79B9_7F4A_7C15);
+        let lens = [0, 1, 2, 100, PARTED - 1, PARTED, 3 * PARTED + 7];
+        let keys = [
+            1,
+            2,
+            PARTS - 1,
+            PARTS,
+            PARTS + 1,
+            100_000,
+            i32::MAX as usize,
+        ];
+        for (len, keys) in lens.iter().flat_map(|&n| keys.map(|k| (n, k))) {
+            if cfg!(miri) && len > PARTED {
+                continue;
+            }
+            let mut list = |skewed: bool| -> Vec<u64> {
+                (0..len)
+                    .map(|row| {
+                        let key = below(keys);
+                        let key = if skewed && row % 8 > 0 { keys / 2 } else { key };
+                        word(key, row as i32)
+                    })
+                    .collect()
+            };
+            let lists = [list(false), list(true)];
+            let sorted = lists.clone().map(|mut list| {
+                list.sort_unstable();
+                list
+            });
+            for (threads, spare) in [(1, false), (4, false), (1, true), (4, true)] {
+                let [a, b] = lists.clone();
+                let mut repeats = Repeats { a, b };
+                // The second time in order already.
+                for _ in 0..2 {
+                    repeats.sort(threads, spare);
+                    assert!(repeats.a == sorted[0], "{len} rows of {keys} keys");
+                    assert!(repeats.b == sorted[1], "{len} rows of {keys} keys, skewed");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_loses_all_its_ends_and_nothing_else() {
+        // Every line of five bytes and fewer of a cell's byte and the two ends.
+        for len in 0..=5u32 {
+            for n in 0..3usize.pow(len) {
+                let line: Vec<u8> = (0..len).map(|i| b"a\r\n"[n / 3usize.pow(i) % 3]).collect();
+                let mut want = &line[..];
+                while let [row @ .., b'\n' | b'\r'] = want {
+                    want = row;
+                }
+                assert_eq!(without_end(&line), want, "{line:?}");
+            }
+        }
+    }
+
+    /// A line has a hash where it has no quote, and that is the one its bytes
+    /// have as a row's cells.
+    #[test]
+    fn a_line_has_a_hash_unless_it_has_a_quote() {
+        let mut below = random(0x6A09_E667_F3BC_C909);
+        let keys = keyhash::keys();
+        for case in 0..if cfg!(miri) { 300 } else { 30_000 } {
+            // The bytes beside a quote's in value too, and those with the top bit.
+            let mut line: Vec<u8> = (0..below(40))
+                .map(|_| b"!#,a\xA2\xFF\0 "[below(8)])
+                .collect();
+            let want = keyhash::word(
+                hash_bytes(&line, keys.start, keys.mul),
+                line.len() as u64,
+                keys.mul,
+            );
+            assert_eq!(line_hash(&line), Some(want), "{line:?}");
+            if !line.is_empty() && case % 2 == 0 {
+                let at = below(line.len());
+                line[at] = b'"';
+                assert_eq!(line_hash(&line), None, "{line:?}");
+            }
+        }
     }
 }

@@ -38,12 +38,22 @@ pub(crate) trait Rows {
     /// tolerance applies to, into `out`, which is empty.
     fn numbers(&mut self, of_a: bool, row: u32, out: &mut Vec<Option<f64>>) -> Result<()>;
 
+    /// Told of rows of a long group that are read next, at most [`SOON`] of A or
+    /// of B, for an engine that can start to fetch them all before it reads the
+    /// first.
+    fn soon(&mut self, _of_a: bool, _rows: &[u32]) {}
+
     /// Told before the group's own lists take `bytes` in all, for an engine
     /// that counts them: an error stops there.
     fn holds(&mut self, _bytes: u64) -> Result<()> {
         Ok(())
     }
 }
+
+/// The rows of a file that [`Rows::soon`] is told of at once: more than a CPU
+/// waits for at once, few enough to stay in its nearest cache. A list no longer
+/// than this is not told of: its engine knows its rows when it lists them.
+pub(crate) const SOON: usize = 32;
 
 /// What became of a group. Rows are given by their place in the lists asked of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,11 +128,20 @@ pub(crate) fn settle(rows: &mut impl Rows, a: &[u32], b: &[u32]) -> Result<Settl
 
 fn settle_within(each: u64, rows: &mut impl Rows, a: &[u32], b: &[u32]) -> Result<Settled> {
     // Most groups are the same rows in the same order, and end here.
-    let equal = a
-        .iter()
-        .zip(b)
-        .take_while(|&(&x, &y)| rows.same(x, y))
-        .count();
+    let mut equal = 0;
+    for (x, y) in a.chunks(SOON).zip(b.chunks(SOON)) {
+        for (of_a, list, next) in [(true, a, x), (false, b, y)] {
+            if list.len() > SOON {
+                rows.soon(of_a, next);
+            }
+        }
+        let pairs = x.iter().zip(y);
+        let same = pairs.take_while(|&(&x, &y)| rows.same(x, y)).count();
+        equal += same;
+        if same < SOON {
+            break;
+        }
+    }
     if equal == a.len() && equal == b.len() {
         return Ok(Settled::Same);
     }
@@ -221,9 +240,14 @@ pub(crate) fn pair_off(
 /// enough: two rows that differ and share it are told apart as any are.
 fn hashed(rows: &mut impl Rows, of_a: bool, list: &[u32], from: usize) -> Result<Vec<u64>> {
     let mut out = alloc::sized(list.len() - from, ROWS)?;
-    for (at, &row) in list.iter().enumerate().skip(from) {
-        let hash = rows.hash(of_a, row);
-        out.push((hash ^ (hash << 32)) >> 32 << 32 | at as u64);
+    for next in list[from..].chunks(SOON) {
+        if list.len() > SOON {
+            rows.soon(of_a, next);
+        }
+        for &row in next {
+            let (hash, at) = (rows.hash(of_a, row), from + out.len());
+            out.push((hash ^ (hash << 32)) >> 32 << 32 | at as u64);
+        }
     }
     out.sort_unstable();
     Ok(out)
@@ -649,6 +673,22 @@ mod tests {
 
     fn one(values: &[i64]) -> Vec<Vec<i64>> {
         values.iter().map(|&v| vec![v]).collect()
+    }
+
+    /// The rows of a long group are met in chunks: one that differs is found in
+    /// each place of each chunk, whatever equal rows come after it.
+    #[test]
+    fn a_long_group_in_order_differs_by_one_row_anywhere() {
+        for n in [SOON, SOON + 1, 3 * SOON + 4] {
+            let a: Vec<i64> = (0..n as i64).collect();
+            assert_eq!(Table::new(one(&a), one(&a), 0.0).settle(), Settled::Same);
+            for at in 0..n {
+                let mut b = a.clone();
+                b[at] = -1;
+                let settled = Table::new(one(&a), one(&b), 0.0).settle();
+                assert_ne!(settled, Settled::Same, "row {at} of {n}");
+            }
+        }
     }
 
     /// Every answer against every pairing tried, over groups of up to 6 rows a

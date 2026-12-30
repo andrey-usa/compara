@@ -88,6 +88,8 @@ def make(rng, path_a, path_b, delimiter, fold):
     # Against a type a text is read by its value, however that is spelt.
     respelt = typed[0] != typed[1] and few is not DAYS and not fold and rng.random() < 0.5
     header = {"p": 'p "1"\nand more'} if rng.random() < 0.1 else {}
+    # Now and then one file has a column that the other has not, most often last.
+    alone = rng.choice([path_a, path_b]) if rng.random() < 0.3 else None
     for path, rows, own in ((path_a, a, typed[0]), (path_b, b, typed[1])):
         cells = []
         for at, row in enumerate(rows):
@@ -99,9 +101,13 @@ def make(rng, path_a, path_b, delimiter, fold):
             cells.append(cell)
         if path is path_b and rng.random() < 0.3:
             order = rng.sample(order, len(order))
-        rows = [[cell[n] for n in order] for cell in cells]
-        types = [few if own and n in compared else None for n in order]
-        write(rng, path, [header.get(n, n) for n in order], types, rows, delimiter)
+        held = list(order)
+        if path is alone:
+            held.insert(rng.choice([len(held), len(held), rng.randint(0, len(held))]), "alone")
+            cells = [cell | {"alone": rng.choice(["", "x", "y"])} for cell in cells]
+        rows = [[cell[n] for n in held] for cell in cells]
+        types = [few if own and n in compared else None for n in held]
+        write(rng, path, [header.get(n, n) for n in held], types, rows, delimiter)
     return keys, noise, respelt, names, a, b
 
 
