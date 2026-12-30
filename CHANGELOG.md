@@ -54,9 +54,12 @@ All notable changes to this project are documented here. The format follows
 - In the report, a key whose rows are the same but for their number says that one
   file has more rows with it.
 - Files in which many keys repeat take longer, since all their rows are compared.
-  With 200,000 rows a side and one key in ten on two rows, `auto` takes 10% more
-  instructions on CSV and 17% more on Parquet
-  ([run 52136870873](https://github.com/andrey-usa/compara/actions/runs/52136870873)).
+  With 200,000 rows a side and one key in ten on two rows, `auto` takes 4.5% more
+  instructions on CSV and 10% more on Parquet
+  ([run 52681491236](https://github.com/andrey-usa/compara/actions/runs/52681491236)).
+  Where nearly every key repeats, a CSV pair takes 1.2 to 1.7 times as long as in 0.12.0
+  on four threads, up to twice as long on one thread or where values are quoted, and up
+  to 94 MB more memory (3M rows a file, a local measurement).
 - Of the objects under a prefix, or matching a pattern, the ends are no longer all held
   in memory at once, 64 KB of each. They go to the temporary file as they come, and a
   prefix it has no room for is refused before most of them are fetched.
