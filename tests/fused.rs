@@ -665,7 +665,6 @@ fn run_with(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String, St
         .current_dir(dir)
         .args(args)
         .env_remove("COMPARA_FUSED_JOIN")
-        .env_remove("COMPARA_PARALLEL_INSERT")
         .env_remove("COMPARA_NARROW_HASH")
         .env_remove("COMPARA_MEMORY")
         .env_remove("COMPARA_PHASES")
@@ -840,58 +839,46 @@ fn the_insertion_trailing_the_sweep_gives_the_ordinary_answer() {
 }
 
 #[test]
-fn the_parallel_insertion_builds_the_serial_index() {
-    // Forced at a size the threshold would leave serial, on four threads,
-    // through both the ordinary join and the one inside the sweep: the counts,
-    // the duplicate sections, and every row of the report must be the serial
-    // insertion's, repeated keys and all.
-    for fx in [Fixture::with_duplicates(), Fixture::with_early_repeats()] {
-        for fused in [false, true] {
-            let fused_env = if fused { "1" } else { "0" };
-            let args = [
-                "compare",
-                "a.csv",
-                "b.csv",
-                "-k",
-                "id",
-                "--threads",
-                "4",
-                "--max-rows",
-                "1000",
-                "--no-compress",
-                "-o",
-                "report.html",
-            ];
-            let (code, out, err) = run_with(&fx.0, &args, &[("COMPARA_FUSED_JOIN", fused_env)]);
-            assert!(code == 0 || code == 1, "serial run failed: {err}");
-            let serial = report_payload(&fx.path("report.html"));
-            // Narrowed, different keys share a hash: the parallel insertion
-            // takes such a match for a repeat until it proves it, finds it is
-            // not, and leaves the index to the serial insertion, which tells
-            // the keys apart -- as the join after it must.
-            for narrow in ["", "10"] {
-                let (pcode, pout, perr) = run_with(
-                    &fx.0,
-                    &args,
-                    &[
-                        ("COMPARA_FUSED_JOIN", fused_env),
-                        ("COMPARA_PARALLEL_INSERT", "1"),
-                        ("COMPARA_NARROW_HASH", narrow),
-                    ],
-                );
-                assert_eq!(
-                    pcode, code,
-                    "parallel, fused={fused} narrow={narrow:?}: {perr}"
-                );
-                assert_eq!(
-                    counts(&pout),
-                    counts(&out),
-                    "fused={fused} narrow={narrow:?}"
-                );
+fn keys_that_share_a_hash_are_told_apart() {
+    // Narrowed to so few bits, a hash is shared by five to ten keys that
+    // differ, which whole hashes do about never: the insertion, the probe and
+    // the groups of repeated rows must read the keys, in the ordinary join and
+    // in the one inside the sweep. The counts, the duplicate sections and
+    // every row of the report are those of whole hashes. Fewer bits for the
+    // larger pair show no more and take minutes: every probe walks past them.
+    for (fx, bits) in [
+        (Fixture::with_duplicates(), "10"),
+        (Fixture::with_early_repeats(), "16"),
+    ] {
+        for fused in ["0", "1"] {
+            for threads in ["1", "4"] {
+                let args = [
+                    "compare",
+                    "a.csv",
+                    "b.csv",
+                    "-k",
+                    "id",
+                    "--threads",
+                    threads,
+                    "--max-rows",
+                    "1000",
+                    "--no-compress",
+                    "-o",
+                    "report.html",
+                ];
+                let join = ("COMPARA_FUSED_JOIN", fused);
+                let (code, out, err) = run_with(&fx.0, &args, &[join]);
+                assert!(code == 0 || code == 1, "whole hashes: {err}");
+                let whole = report_payload(&fx.path("report.html"));
+                let narrow = [join, ("COMPARA_NARROW_HASH", bits)];
+                let (ncode, nout, nerr) = run_with(&fx.0, &args, &narrow);
+                let case = format!("fused={fused}, --threads {threads}");
+                assert_eq!(ncode, code, "{case}: {nerr}");
+                assert_eq!(counts(&nout), counts(&out), "{case}");
                 assert_eq!(
                     report_payload(&fx.path("report.html")),
-                    serial,
-                    "the parallel insertion's report differs, fused={fused} narrow={narrow:?}"
+                    whole,
+                    "another report, {case}"
                 );
             }
         }
@@ -979,51 +966,6 @@ fn a_memory_flag_that_is_not_a_size_is_refused() {
         assert_eq!(code, 2, "--memory {bad} was accepted");
         assert!(err.contains("--memory"), "--memory {bad}: {err}");
     }
-}
-
-#[test]
-fn parallel_insert_off_switch_forces_serial_index_insert() {
-    let fx = Fixture::new();
-    let args = [
-        "compare",
-        "a.csv",
-        "b.csv",
-        "-k",
-        "account_id,txn_id",
-        "--summary",
-        "--threads",
-        "4",
-    ];
-
-    let (code_on, out_on, err_on) = run_with(
-        &fx.0,
-        &args,
-        &[("COMPARA_PHASES", "1"), ("COMPARA_PARALLEL_INSERT", "1")],
-    );
-    assert!(
-        code_on == 0 || code_on == 1,
-        "parallel insert run failed: {err_on}"
-    );
-    // The parallel insertion gives way to the serial one when two keys share a
-    // stored hash (32 bits, keyed per run), so it is either kept or abandoned;
-    // the switch is what decides that it is tried at all.
-    assert!(
-        err_on.contains("index insert (parallel)")
-            || err_on.contains("index insert (parallel, abandoned)"),
-        "COMPARA_PARALLEL_INSERT=1 did not try parallel index insert:\n{err_on}"
-    );
-
-    let (code_off, out_off, err_off) = run_with(
-        &fx.0,
-        &args,
-        &[("COMPARA_PHASES", "1"), ("COMPARA_PARALLEL_INSERT", "0")],
-    );
-    assert_eq!(code_off, code_on, "serial insert run failed: {err_off}");
-    assert!(
-        err_off.contains("index insert (serial)") && !err_off.contains("index insert (parallel"),
-        "COMPARA_PARALLEL_INSERT=0 did not take serial index insert:\n{err_off}"
-    );
-    assert_eq!(counts(&out_on), counts(&out_off));
 }
 
 /// The fused join joins A's rows as the sweep reads their text, and a Parquet

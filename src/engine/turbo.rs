@@ -567,48 +567,6 @@ fn hash_field(
     keyhash::word(h, len, mul)
 }
 
-/// Each occupied slot's row becomes its key's position: the marks in `words`
-/// before the row, which is `before` for the whole words and a popcount for the
-/// rest.
-///
-/// That is one popcount per key, ten million of them at 10M rows, and a baseline
-/// x86-64 build has no POPCNT instruction: `count_ones` becomes a dozen
-/// instructions instead of one. So, as the row parse does for AVX2, the loop is
-/// compiled a second time for POPCNT and chosen once per call where the CPU has
-/// it -- every x86-64 CPU since 2008 does. A build for such a CPU compiles the
-/// one loop.
-fn rows_to_positions(part: &mut [u32], pos_mask: u32, words: &[u64], before: &[u32]) {
-    #[cfg(all(target_arch = "x86_64", not(target_feature = "popcnt")))]
-    if std::arch::is_x86_feature_detected!("popcnt") {
-        // Safety: the CPU has POPCNT, which is all the copy assumes.
-        return unsafe { rows_to_positions_popcnt(part, pos_mask, words, before) };
-    }
-    rows_to_positions_with(part, pos_mask, words, before)
-}
-
-/// [`rows_to_positions_with`] compiled for POPCNT.
-///
-/// # Safety
-/// The CPU has POPCNT.
-#[cfg(all(target_arch = "x86_64", not(target_feature = "popcnt")))]
-#[target_feature(enable = "popcnt")]
-unsafe fn rows_to_positions_popcnt(part: &mut [u32], pos_mask: u32, words: &[u64], before: &[u32]) {
-    rows_to_positions_with(part, pos_mask, words, before)
-}
-
-#[inline(always)]
-fn rows_to_positions_with(part: &mut [u32], pos_mask: u32, words: &[u64], before: &[u32]) {
-    for word in part.iter_mut() {
-        if *word != EMPTY_SLOT {
-            let row = ((*word & pos_mask) - 1) as usize;
-            let w = row >> 6;
-            let below = words[w] & ((1u64 << (row & 63)) - 1);
-            let position = (before[w] + below.count_ones()) as usize;
-            *word = (*word & !pos_mask) | (position as u32 + 1);
-        }
-    }
-}
-
 /// [`key_hash`] for the common case, read straight off the mapped bytes: no
 /// normalising option and no test hook, which the sweep asks once rather than
 /// once a row. The same number by the same steps; `None` for an escaped key,
@@ -740,40 +698,6 @@ fn row_end(ix: &RowIndex, row: i32, size: usize) -> usize {
     }
 }
 
-/// The fewest slots a region of a parallel insertion is given.
-const MIN_REGION: usize = 64;
-
-/// Whether the key index is built on every thread (`RowIndex::insert_parallel`).
-/// Serial insertion measured faster than parallel (0.948x wall, -14% CPU at
-/// 4 threads on 10M rows, CI A/B median of 7), so it is the default;
-/// `COMPARA_PARALLEL_INSERT` set and not "0" opts back into the parallel
-/// insertion.
-fn parallel_insert(threads: usize) -> bool {
-    if threads < 2 {
-        return false;
-    }
-    std::env::var("COMPARA_PARALLEL_INSERT")
-        .map(|v| !v.is_empty() && v != "0")
-        .unwrap_or(false)
-}
-
-/// One region's outcome in a parallel insertion: repeated keys' counts and
-/// values by their first row, the rows that repeated a key each under that
-/// row ([`repeats::word`]), and whether the region filled past what its probe
-/// can be trusted to end in.
-#[derive(Default)]
-struct Region {
-    counts: HashMap<i32, u32>,
-    dups: DupKeys,
-    later: Vec<u64>,
-    dup_keys: i64,
-    dup_rows: i64,
-    overfull: bool,
-    /// A pair of rows whose hashes matched turned out to hold different keys:
-    /// the region took one for the other, so its insertion is not the answer.
-    unproven: bool,
-}
-
 /// Starts the fetch of `list[at]` from memory, if there is one, without waiting
 /// for it.
 #[inline]
@@ -789,24 +713,6 @@ fn fetch<T>(list: &[T], at: usize) {
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (list, at);
-}
-
-/// Starts the fetch of `part[slot]`, as `RowIndex::prefetch` does for a whole
-/// table.
-#[inline]
-fn prefetch_slot(part: &[u32], slot: usize) {
-    // Checked where tests run with debug assertions: a prefetch shows
-    // nothing a test could see.
-    debug_assert!(slot < part.len());
-    #[cfg(target_arch = "x86_64")]
-    // Safety: the caller masks `slot` into `part`, and a prefetch has no
-    // architectural effect in any case.
-    unsafe {
-        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-        _mm_prefetch::<_MM_HINT_T0>(part.as_ptr().add(slot) as *const i8);
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = (part, slot);
 }
 
 /// Appends `parts` to `out`, in order, copying each on a thread of its own
@@ -1617,10 +1523,6 @@ struct RowIndex {
     pos_bits: u32,
     pos_mask: u32,
     mask: usize,
-    /// The slots a probe walks before it wraps: the whole table, or for an
-    /// index whose insertion ran in parallel, the region of the table its
-    /// key's home slot is in (`insert_parallel`).
-    region_mask: usize,
     /// The row that first carried each distinct key, in first-appearance order.
     first_row: Vec<i32>,
     occurrences: Vec<u32>,
@@ -1681,9 +1583,7 @@ impl RowIndex {
     fn fit_keys(&mut self) {
         if !self.later.is_empty() {
             let keys = (self.first_row.capacity() + self.occurrences.capacity()) * 4;
-            // The parallel insertion has left what its lists of them took.
-            let later = self.most.max((self.later.capacity() * 8) as u64);
-            self.most = (self.of_rows() + keys) as u64 + later;
+            self.most = (self.of_rows() + keys + self.later.capacity() * 8) as u64;
             crate::rowstore::fit(&mut self.first_row);
             crate::rowstore::fit(&mut self.occurrences);
         }
@@ -1726,10 +1626,10 @@ impl RowIndex {
     /// row depends on nothing but where it starts, while the table depends on the
     /// order rows arrive — first occurrence of a key wins, and the duplicate
     /// counts follow from that. Handing rows to threads as they come would make
-    /// the answer depend on thread scheduling; when the parallel insertion is
-    /// opted into, the insertion is split by key instead (`insert_parallel`), each thread taking
-    /// every row of its own keys in file order, which leaves the answer the
-    /// serial one.
+    /// the answer depend on thread scheduling. An insertion split by key, each
+    /// thread taking every row of its own keys in file order, had the serial
+    /// answer and was slower: this one takes 0.948 of its time and 14% less CPU
+    /// (4 threads, 10M rows, CI A/B median of 7).
     #[allow(clippy::too_many_arguments)]
     fn build(
         side: &Side,
@@ -1849,7 +1749,6 @@ impl RowIndex {
             pos_bits,
             pos_mask,
             mask: cap - 1,
-            region_mask: cap - 1,
             first_row: Vec::new(),
             occurrences: Vec::new(),
             rows: 0,
@@ -1867,33 +1766,11 @@ impl RowIndex {
         // The file has been read and what is left is the insertion. `after_sweep`
         // starts reading the next file ahead, which fills memory with its
         // pages; so it waits until this index has the memory it will write --
-        // the lists and the table above, and for the parallel insertion its
-        // key arrays too -- or every page the insertion touched would first
-        // have to be taken back from that reading. Called before them, B's
-        // insertion at 150M rows took 11.1s where it takes 5.9s alone.
-        let parallel = parallel_insert(threads);
-        let arrays = if parallel {
-            Some((
-                alloc::filled(0i32, total, "one row per distinct key")?,
-                alloc::filled(1u32, total, "one count per distinct key")?,
-            ))
-        } else {
-            None
-        };
+        // the lists and the table above -- or every page the insertion touched
+        // would first have to be taken back from that reading. Called before
+        // them, B's insertion at 150M rows took 11.1s where it takes 5.9s alone.
         if let Some(hook) = after_sweep {
             hook(total);
-        }
-        if let Some(arrays) = arrays {
-            if idx.insert_parallel(side, key_size, opt, threads, arrays)? {
-                idx.fit_keys();
-                side.slab.release_all();
-                phases.mark("index insert (parallel)");
-                return Ok((idx, fparts));
-            }
-            // Equal stored hashes over different keys, or a region filled past
-            // its probe: the serial insertion below has the answer. Marked, so
-            // the phases tell a parallel run that fell back from a serial one.
-            phases.mark("index insert (parallel, abandoned)");
         }
         idx.first_row = alloc::sized(total, "one row per distinct key")?;
         idx.occurrences = alloc::sized(total, "one count per distinct key")?;
@@ -1926,20 +1803,17 @@ impl RowIndex {
         after_sweep: Option<&(dyn Fn(usize) + Sync)>,
         fits: Option<&(dyn Fn(usize) -> Result<()> + Sync)>,
     ) -> Result<(Self, Vec<SweptPart>)> {
-        // The parallel insertion is opted into whole.
-        if !parallel_insert(threads)
-            && let Some(built) = Self::build_streamed(
-                side,
-                key_size,
-                opt,
-                threads,
-                tag,
-                sink,
-                after_sweep,
-                fits,
-                stream_chunk(),
-            )?
-        {
+        if let Some(built) = Self::build_streamed(
+            side,
+            key_size,
+            opt,
+            threads,
+            tag,
+            sink,
+            after_sweep,
+            fits,
+            stream_chunk(),
+        )? {
             return Ok(built);
         }
         Self::build(side, key_size, opt, threads, tag, sink, after_sweep, fits)
@@ -2241,7 +2115,6 @@ impl RowIndex {
             pos_bits,
             pos_mask: pos_mask_of(pos_bits),
             mask: cap - 1,
-            region_mask: cap - 1,
             first_row: alloc::sized(room, "one row per distinct key")?,
             occurrences: alloc::sized(room, "one count per distinct key")?,
             rows: 0,
@@ -2400,307 +2273,6 @@ impl RowIndex {
         }
     }
 
-    /// Indexes every row on `threads` threads, each owning one region of the
-    /// table: a key's region is fixed by its home slot, so each thread sees
-    /// all the rows of its own keys, in file order, and the first occurrence
-    /// still wins -- the answer is the serial insertion's, `first_row` and
-    /// `occurrences` included. Only the probe changes: it wraps at the end of
-    /// its region (`next`).
-    ///
-    /// During the insertion a slot holds its key's first row rather than a
-    /// position in `first_row`, so the threads need no list of their own; the
-    /// rows that start a key are marked in a bitmap, and once every thread is
-    /// done a key's position is how many marks come before its row -- which
-    /// gives `first_row` in file order, and each slot its position.
-    ///
-    /// Returns `false`, the table emptied again, if a region filled past nine
-    /// tenths: the keys' hashes are not spread, and the serial insertion,
-    /// which can grow the table, takes over.
-    fn insert_parallel(
-        &mut self,
-        side: &Side,
-        key_size: usize,
-        opt: &Options,
-        threads: usize,
-        (mut first_row, mut occurrences): (Vec<i32>, Vec<u32>),
-    ) -> Result<bool> {
-        let total = self.row_hash.len();
-        let cap = self.table.len();
-        let mut regions = 1usize;
-        while regions * 2 <= threads && cap / (regions * 2) >= MIN_REGION {
-            regions *= 2;
-        }
-        if regions < 2 {
-            return Ok(false);
-        }
-        let size = cap / regions;
-        let shift = size.trailing_zeros();
-        let firsts: Vec<AtomicU64> = std::iter::repeat_with(|| AtomicU64::new(0))
-            .take(total.div_ceil(64))
-            .collect();
-
-        let mut table = std::mem::take(&mut self.table);
-        let outs = {
-            let parts: Vec<std::sync::Mutex<Option<&mut [u32]>>> = table
-                .chunks_mut(size)
-                .map(|c| std::sync::Mutex::new(Some(c)))
-                .collect();
-            let this = &*self;
-            let firsts = &firsts;
-            in_parallel(regions, |r| {
-                let part = parts[r]
-                    .lock()
-                    .ok()
-                    .and_then(|mut p| p.take())
-                    .ok_or_else(|| Error::new("an index region taken twice"))?;
-                this.insert_region(side, key_size, opt, r, regions, shift, part, firsts)
-            })?
-        };
-        let mut regions_out = Vec::with_capacity(outs.len());
-        for out in outs {
-            regions_out.push(out?);
-        }
-        if regions_out.iter().any(|r| r.overfull || r.unproven) {
-            table.fill(EMPTY_SLOT);
-            self.table = table;
-            return Ok(false);
-        }
-
-        // A key's position: the marks before its first row.
-        let words: Vec<u64> = firsts.into_iter().map(AtomicU64::into_inner).collect();
-        let mut before: Vec<u32> = alloc::sized(words.len() + 1, "the key positions")?;
-        let mut keys = 0u32;
-        for w in &words {
-            before.push(keys);
-            keys += w.count_ones();
-        }
-        before.push(keys);
-        let position = |row: usize| -> usize {
-            let w = row >> 6;
-            let below = words[w] & ((1u64 << (row & 63)) - 1);
-            (before[w] + below.count_ones()) as usize
-        };
-
-        // `first_row` in file order: each thread fills the positions of a run
-        // of bitmap words, which are a run of positions.
-        // `first_row` and `occurrences` came in one per row, written; there is a
-        // key per row at most.
-        first_row.truncate(keys as usize);
-        occurrences.truncate(keys as usize);
-        {
-            let ways = threads.max(1);
-            let mut rest: &mut [i32] = &mut first_row;
-            let mut runs = Vec::with_capacity(ways);
-            let mut lo = 0usize;
-            for t in 0..ways {
-                let hi = words.len() * (t + 1) / ways;
-                let len = (before[hi] - before[lo]) as usize;
-                let (run, tail) = rest.split_at_mut(len);
-                runs.push(std::sync::Mutex::new(Some((lo, hi, run))));
-                rest = tail;
-                lo = hi;
-            }
-            let words = &words;
-            let done = in_parallel(ways, |t| {
-                let (lo, hi, run) = runs[t]
-                    .lock()
-                    .ok()
-                    .and_then(|mut r| r.take())
-                    .ok_or_else(|| Error::new("a run of keys taken twice"))?;
-                let mut at = 0usize;
-                for (w, &bits) in words[lo..hi].iter().enumerate() {
-                    let mut bits = bits;
-                    while bits != 0 {
-                        let bit = bits.trailing_zeros() as usize;
-                        run[at] = (((lo + w) << 6) | bit) as i32;
-                        at += 1;
-                        bits &= bits - 1;
-                    }
-                }
-                Ok(())
-            })?;
-            for d in done {
-                d?;
-            }
-        }
-
-        // Each slot's row becomes its key's position.
-        {
-            let pos_mask = self.pos_mask;
-            let ways = threads.max(1);
-            let span = cap.div_ceil(ways);
-            let parts: Vec<std::sync::Mutex<Option<&mut [u32]>>> = table
-                .chunks_mut(span)
-                .map(|c| std::sync::Mutex::new(Some(c)))
-                .collect();
-            let done = in_parallel(parts.len(), |t| {
-                let part = parts[t]
-                    .lock()
-                    .ok()
-                    .and_then(|mut p| p.take())
-                    .ok_or_else(|| Error::new("an index region taken twice"))?;
-                rows_to_positions(part, pos_mask, &words, &before);
-                Ok(())
-            })?;
-            for d in done {
-                d?;
-            }
-        }
-
-        // Made once, beside the regions' own, which doubled as they filled.
-        // Counted by the rows alone: how these are spread over the regions,
-        // and which region comes first, is another matter on every run.
-        let rows: usize = regions_out.iter().map(|r| r.later.len()).sum();
-        let mut later: Vec<u64> = alloc::sized(rows, groups::ROWS)?;
-        let most = 3 * rows;
-        for region in regions_out {
-            for (row, n) in region.counts {
-                occurrences[position(row as usize)] = n;
-            }
-            for (i, &row) in region.dups.at.iter().enumerate() {
-                let cells = (0..key_size).map(|c| region.dups.values.cell(i, c));
-                let room = side.dups.as_deref();
-                self.dups.push(position(row as usize) as u32, cells, room)?;
-            }
-            self.dup_keys += region.dup_keys;
-            self.dup_rows += region.dup_rows;
-            later.extend(region.later.into_iter().map(|later| {
-                let (first, row) = repeats::parts(later);
-                repeats::word(position(first), row)
-            }));
-        }
-
-        self.table = table;
-        self.region_mask = size - 1;
-        self.first_row = first_row;
-        self.occurrences = occurrences;
-        self.later = later;
-        self.most = (most * 8) as u64;
-        self.rows = total as i64;
-        Ok(true)
-    }
-
-    /// One region's share of `insert_parallel`: every row whose key's home
-    /// slot is in region `r` (of `regions`, each `1 << shift` slots), in file
-    /// order, into `part`, that region's slots. A slot holds its key's first
-    /// row; `firsts` marks those rows.
-    #[allow(clippy::too_many_arguments)]
-    fn insert_region(
-        &self,
-        side: &Side,
-        key_size: usize,
-        opt: &Options,
-        r: usize,
-        regions: usize,
-        shift: u32,
-        part: &mut [u32],
-        firsts: &[AtomicU64],
-    ) -> Result<Region> {
-        let mut out = Region {
-            dups: DupKeys::new(key_size),
-            ..Region::default()
-        };
-        let region_mask = part.len() - 1;
-        let full = part.len() / 10 * 9;
-        let mut keys = 0usize;
-        let mut probe = alloc::filled(ABSENT, side.width, ROW_SCRATCH)?;
-        let mut mine = alloc::filled(ABSENT, side.width, ROW_SCRATCH)?;
-        // Rows whose hash matched an earlier key's in full, each with that
-        // key's first row, and the first rows whose key has just repeated.
-        // Proving a match reads both rows' keys from the file, and a repeated
-        // key is anywhere in it -- past memory, a read from the disk each. So
-        // their pages are asked for when the match is found and the keys
-        // compared after the loop, when those reads have long finished,
-        // rather than the region waiting on each in turn: with the next
-        // file's read-ahead queued on the disk, 7,500 such waits took B's
-        // insertion at 150M rows from 4.6s to 10.2s.
-        let mut repeated: Vec<usize> = Vec::new();
-        // Only one row in `regions` is this region's, so look that much
-        // further ahead for the next line to fetch.
-        let ahead = PREFETCH_AHEAD * regions;
-        for row in 0..self.row_hash.len() {
-            let hash = self.row_hash[row];
-            let home = self.slot(hash);
-            if let Some(&soon) = self.row_hash.get(row + ahead) {
-                let s = self.slot(soon);
-                if s >> shift == r {
-                    prefetch_slot(part, s & region_mask);
-                }
-            }
-            if home >> shift != r {
-                continue;
-            }
-            let mut slot = home & region_mask;
-            loop {
-                let word = part[slot];
-                if word == EMPTY_SLOT {
-                    part[slot] = self.slot_for(hash, row);
-                    firsts[row >> 6].fetch_or(1 << (row & 63), Ordering::Relaxed);
-                    keys += 1;
-                    if keys > full {
-                        out.overfull = true;
-                        return Ok(out);
-                    }
-                    break;
-                }
-                if self.tag_is(word, hash) {
-                    let candidate = self.pos_of(word);
-                    if self.row_hash[candidate] == hash
-                        && self.row_check[candidate] == self.row_check[row]
-                    {
-                        // Taken as the same key now, proved below.
-                        side.slab.will_need(self.row_at.get(row) as usize, PAGE);
-                        side.slab
-                            .will_need(self.row_at.get(candidate) as usize, PAGE);
-                        let later = repeats::word(candidate, row as i32);
-                        alloc::push(&mut out.later, later, groups::ROWS)?;
-                        let n = out.counts.entry(candidate as i32).or_insert(1);
-                        *n += 1;
-                        if *n == 2 {
-                            out.dup_keys += 1;
-                            out.dup_rows += 1; // the first occurrence counts once the key repeats
-                            if self.keep_dup_keys {
-                                alloc::push(&mut repeated, candidate, "a repeated key")?;
-                            }
-                        }
-                        out.dup_rows += 1;
-                        break;
-                    }
-                }
-                slot = (slot + 1) & region_mask;
-            }
-        }
-
-        // Equal stored hashes over different keys: common now that the
-        // stored hash is 32 bits, and then the serial insertion, which
-        // proves each match before it takes it, has the answer.
-        for &later in &out.later {
-            let (candidate, row) = repeats::parts(later);
-            side.keys_at(self.row_at.get(row as usize), key_size, &mut mine);
-            side.keys_at(self.row_at.get(candidate), key_size, &mut probe);
-            if !(0..key_size).all(|i| same(&side.slab, probe[i], &side.slab, mine[i], opt)) {
-                out.unproven = true;
-                return Ok(out);
-            }
-        }
-        for candidate in repeated {
-            side.keys_at(self.row_at.get(candidate), key_size, &mut probe);
-            // Weighed once they are the index's (`insert_parallel`).
-            let row = &mut out.dups.row;
-            row.clear();
-            if row
-                .push_row(&side.slab, &probe[..key_size], opt, DUP_VALUES)
-                .is_ok()
-            {
-                let row = std::mem::take(row);
-                out.dups
-                    .push(candidate as u32, row.cells(0, key_size), None)?;
-                out.dups.row = row;
-            }
-        }
-        Ok(out)
-    }
-
     fn fields_of(&self, side: &Side, row: i32, out: &mut [Field]) {
         side.fields_at(self.row_at.get(row as usize), out);
     }
@@ -2716,11 +2288,11 @@ impl RowIndex {
         (hash as usize) & self.mask
     }
 
-    /// The slot a probe tries after `slot`: the next one, wrapping at the end
-    /// of `slot`'s region rather than the table's. One region is the table.
+    /// The slot a probe tries after `slot`: the next one, wrapping at the
+    /// table's end.
     #[inline]
     fn next(&self, slot: usize) -> usize {
-        (slot & !self.region_mask) | ((slot + 1) & self.region_mask)
+        (slot + 1) & self.mask
     }
 
     /// Starts the fetch of the slot `hash` will land in, without waiting for it.
@@ -2756,7 +2328,6 @@ impl RowIndex {
     fn retable(&mut self, size: usize) -> Result<()> {
         self.table = empty_table(size)?;
         self.mask = size - 1;
-        self.region_mask = self.mask;
         for key in 0..self.first_row.len() {
             let row = self.first_row[key];
             let hash = self.row_hash[row as usize];

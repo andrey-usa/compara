@@ -13,5 +13,5 @@
 # counts only against a base without it, so once a release ships the change the
 # line does nothing, and may go.
 
-repeated CSV | 4.5% | every row of a repeated key is compared, where only its first was: 40,000 rows more of 440,000
-repeated Parquet | 16.8% | the same, and the rows of a group are told apart a column at a time
+repeated CSV | 4.2% | every row of a repeated key is compared, where only its first was: 40,000 rows more of 440,000
+repeated Parquet | 10.3% | the same, and the rows of a group are told apart a column at a time
