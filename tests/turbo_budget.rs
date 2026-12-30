@@ -248,13 +248,14 @@ fn a_report_of_repeated_keys_holds_the_budget_it_answers_under() {
 ///
 /// A refusal before the files are read says that repeated keys may take more,
 /// and the next names a budget that holds them all, with a report too; where a
-/// few rows repeat a key, the first budget named answers. `sortmerge` holds no
-/// more than its budget where it refuses it, too.
+/// few rows repeat a key, or all on fifty rows with a report, the first budget
+/// named answers. No engine holds more than its budget where it refuses it, either.
 ///
 /// With a report, what the files' lists of repeated rows had taken while they
 /// were indexed was in no count: every key on fifty rows was answered at up to
 /// 14.6 MB under a budget of 14, in half of the runs, as the two files' lists
-/// were or were not there at once.
+/// were or were not there at once. Counted for the refusal alone, they were still
+/// held before it: every key on two rows was refused at 14 MB with more held.
 #[test]
 fn a_key_on_very_many_rows_holds_the_budget_it_answers_under() {
     let scratch = Scratch::new("group");
@@ -273,6 +274,7 @@ fn a_key_on_very_many_rows_holds_the_budget_it_answers_under() {
     };
     let one = pair("one", |row| (row / 25_000).min(1));
     let fifties = pair("fifties", |row| row / 50);
+    let twos = pair("twos", |row| row / 2);
     let few = pair("few", |row| row.max(100));
     let report = scratch.path("r.html");
     let near = ["--tolerance", "0.5"];
@@ -281,16 +283,20 @@ fn a_key_on_very_many_rows_holds_the_budget_it_answers_under() {
     // The last two: how often a budget is refused, from 4 MB on, and the most the
     // last one named may be.
     for (keys, engine, threads, env, extra, refused, most) in [
-        ("one", "auto", "1", None, &[][..], 2, 17),
-        ("one", "auto", "4", None, &[], 2, 19),
+        ("one", "auto", "1", None, &[][..], 2, 15),
+        ("one", "auto", "4", None, &[], 2, 17),
         ("one", "auto", "4", fused, &[], 2, 21),
         ("one", "sortmerge", "1", None, &[], 2, 31),
         ("one", "sortmerge", "4", None, &[], 2, 32),
         ("one", "sortmerge", "4", None, &near, 2, 41),
-        ("fifties", "auto", "1", None, &[], 2, 16),
-        ("fifties", "auto", "4", None, &[], 2, 18),
-        ("fifties", "auto", "1", None, &["-o", &report], 2, 16),
-        ("fifties", "auto", "4", None, &["-o", &report], 2, 18),
+        ("fifties", "auto", "1", None, &[], 2, 14),
+        ("fifties", "auto", "4", None, &[], 2, 16),
+        ("fifties", "auto", "1", None, &["-o", &report], 1, 15),
+        ("fifties", "auto", "4", None, &["-o", &report], 1, 17),
+        ("twos", "auto", "1", None, &[], 2, 13),
+        ("twos", "auto", "4", None, &[], 2, 15),
+        ("twos", "auto", "1", None, &["-o", &report], 2, 28),
+        ("twos", "auto", "4", None, &["-o", &report], 2, 30),
         ("few", "auto", "1", None, &[], 1, 13),
         ("few", "auto", "4", None, &[], 1, 14),
         ("few", "sortmerge", "4", None, &[], 1, 14),
@@ -301,6 +307,7 @@ fn a_key_on_very_many_rows_holds_the_budget_it_answers_under() {
         let files = match keys {
             "one" => &one,
             "few" => &few,
+            "twos" => &twos,
             _ => &fifties,
         };
         over.extend(climbed(&case, files, &args, env));
@@ -311,7 +318,7 @@ fn a_key_on_very_many_rows_holds_the_budget_it_answers_under() {
             assert_eq!(code, 2, "{case} at {memory}M: {said}");
             let warned = said.contains("where many keys repeat");
             assert_eq!(warned, early, "{case} at {memory}M: {said}");
-            if engine == "sortmerge" && held > memory * 1024 {
+            if let Some(held) = overrun(memory, held, || watched(compare(files, &args, env)).2) {
                 over.push(format!("{case}: refused at {memory}M, held {held} KB"));
             }
             memory = named(&said).unwrap_or_else(|| panic!("{case}: {said}"));
