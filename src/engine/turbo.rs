@@ -1504,6 +1504,11 @@ impl PartialEq for Offsets {
     }
 }
 
+/// The most words that [`RowIndex::later`] grows by where it takes its room from
+/// the lists of keys: half a megabyte, and a file of 10M rows of few keys grows
+/// it some 170 times, each a move of the pages' addresses and not of the pages.
+const LATER_STEP: usize = 64 << 10;
+
 /// An open-addressing index over one file's rows, keyed on the composite key.
 ///
 /// Everything is a primitive array: where each row is, its key hash, and a table
@@ -1537,6 +1542,10 @@ struct RowIndex {
     /// key's position ([`repeats::word`]): compared with the key's other rows
     /// as a group ([`Repeats`]), which takes them out of here.
     later: Vec<u64>,
+    /// Whether `later` takes its room from the lists of keys as it grows
+    /// ([`RowIndex::more_later`]): under a stated budget, which counts a place a
+    /// row in those and nothing for it, once every row is counted.
+    shares: bool,
     /// The most bytes its lists had room for at once, where rows repeat a key:
     /// 0 where none does ([`RowIndex::fit_keys`]).
     most: u64,
@@ -1579,7 +1588,7 @@ impl RowIndex {
 
     /// Gives back the room of the lists of keys, a place a row, that the rows
     /// that repeat a key left unused: the groups' own lists are made next.
-    /// `later` was made beside all of it, which is the most the index holds.
+    /// `later` was made beside what they still had, the most the index holds.
     fn fit_keys(&mut self) {
         if !self.later.is_empty() {
             let keys = (self.first_row.capacity() + self.occurrences.capacity()) * 4;
@@ -1587,6 +1596,28 @@ impl RowIndex {
             crate::rowstore::fit(&mut self.first_row);
             crate::rowstore::fit(&mut self.occurrences);
         }
+    }
+
+    /// Room for one more row that repeats a key, or a few. Such a row leaves its
+    /// places in the two lists of keys unused, as many bytes as its word takes:
+    /// where the index `shares`, they are given back before the word's are
+    /// taken, so that the three lists have at most [`LATER_STEP`] words more
+    /// than a place a row. It doubled beside them: with 1.5M keys on two rows
+    /// a file, 16 MB in each that a budget did not count.
+    #[cold]
+    #[inline(never)]
+    fn more_later(&mut self) -> Result<()> {
+        if !self.shares {
+            return alloc::room(&mut self.later, 1, groups::ROWS);
+        }
+        let noted = self.later.len();
+        // No more keys than rows not noted here, this one with them.
+        let keys = self.row_hash.len() - noted - 1;
+        self.first_row.shrink_to(keys);
+        self.occurrences.shrink_to(keys);
+        let few = noted.clamp(4, LATER_STEP / 8);
+        let step = (noted / 16).clamp(few, LATER_STEP);
+        alloc::grow(&mut self.later, step, groups::ROWS)
     }
 
     /// Packs a slot: the top `32 - pos_bits` bits of the hash above the
@@ -1757,6 +1788,7 @@ impl RowIndex {
             dup_keys: 0,
             dup_rows: 0,
             later: Vec::new(),
+            shares: crate::memory::stated(opt.memory).is_some(),
             most: 0,
             swept: sink.is_some(),
             dups: DupKeys::new(key_size),
@@ -2123,6 +2155,7 @@ impl RowIndex {
             dup_keys: 0,
             dup_rows: 0,
             later: Vec::new(),
+            shares: false,
             most: 0,
             swept,
             dups: DupKeys::new(key_size),
@@ -2263,8 +2296,10 @@ impl RowIndex {
                             }
                         }
                         self.dup_rows += 1;
-                        let later = repeats::word(key, row);
-                        alloc::push(&mut self.later, later, groups::ROWS)?;
+                        if self.later.len() == self.later.capacity() {
+                            self.more_later()?;
+                        }
+                        self.later.push(repeats::word(key, row));
                         return Ok(());
                     }
                 }
@@ -9950,6 +9985,39 @@ mod dup_tests {
         assert_eq!(want.rows, got.rows);
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// Under a stated budget the rows that repeat a key take their room from
+    /// the lists of keys, on two rows a key, on fifty and on all: the index is
+    /// the one made without a budget, and its lists never had more than a place
+    /// a row and one step.
+    #[test]
+    fn rows_that_repeat_a_key_take_the_room_the_keys_leave() {
+        const ROWS: usize = 200_000;
+        for keys in [ROWS / 2, ROWS / 50, 1] {
+            let mut text = String::from("id,v\n");
+            for i in 0..ROWS {
+                text.push_str(&format!("{},x\n", i * 7_919 % keys));
+            }
+            let (dir, side) = stream_tests::side_of(&text, "shares");
+            let mut opt = Options::with_key(["id"]);
+            let build = |opt: &Options| {
+                let (index, _) = RowIndex::build(&side, 1, opt, 1, "", None, None, None).unwrap();
+                index
+            };
+            let free = build(&opt);
+            opt.memory = Some(1 << 30);
+            let held = build(&opt);
+            stream_tests::same_index(&held, &free);
+            assert_eq!(held.later, free.later);
+            let noted = ROWS - keys;
+            assert_eq!(held.later.len(), noted);
+            let step = (noted / 16).max(LATER_STEP / 8);
+            let most = (held.of_rows() + (ROWS + step) * 8) as u64;
+            assert!(held.most <= most, "{keys} keys: {} of {most}", held.most);
+            assert!(free.most > most, "{keys} keys: {} without", free.most);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -9981,7 +10049,7 @@ mod stream_tests {
     }
 
     /// What the join and the duplicate sections read of an index.
-    fn same_index(streamed: &RowIndex, built: &RowIndex) {
+    pub(super) fn same_index(streamed: &RowIndex, built: &RowIndex) {
         assert_eq!(streamed.rows, built.rows);
         assert_eq!(streamed.row_at, built.row_at);
         assert_eq!(streamed.row_hash, built.row_hash);
