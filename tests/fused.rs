@@ -839,6 +839,85 @@ fn the_insertion_trailing_the_sweep_gives_the_ordinary_answer() {
 }
 
 #[test]
+fn rows_left_to_the_groups_of_repeated_keys_give_the_ordinary_answer() {
+    // Where many of B's rows repeat a key the sweep of A does not join the rows
+    // of such a key: they are compared as groups after it. The counts and every
+    // row of the report are the ordinary join's, wherever the key repeats, with
+    // the lists cut inside a chunk, and with hashes that keys share: a row is
+    // left out by its key and not by its hash.
+    let row = |i: usize, keys: usize, side: usize| {
+        let key = i * 7_919 % keys;
+        let cell = i * (31 + side) % 11;
+        // A key that its first bytes do not show: quoted, or past them.
+        match key % 5 {
+            0 => format!("\"k,{key}\",{cell}\n"),
+            1 => format!("{}{key},{cell}\n", "long".repeat(18)),
+            _ => format!("k{key},{cell}\n"),
+        }
+    };
+    let fx = Fixture::new();
+    let write = |name: &str, keys: usize, side: usize, but: usize| {
+        let mut text = String::from("id,v\n");
+        // Every `but`th key on its first row alone.
+        let kept = |i: &usize| *i < keys || !(i * 7_919 % keys).is_multiple_of(but);
+        let rows = (0..6_000).filter(kept);
+        rows.for_each(|i| text.push_str(&row(i, keys, side)));
+        fs::write(fx.path(name), text).expect("a file");
+    };
+    // Keys of A and of B, on 6,000 rows each: many rows a key in both, in B
+    // alone, in A alone; in a quarter of B's, so that most rows are joined; and
+    // in A for keys that B has once, beside others that B repeats: a part's
+    // list then holds rows to be dropped, and is made again without them.
+    for (in_a, in_b, but) in [
+        (120, 100, 6_000),
+        (6_000, 300, 6_000),
+        (300, 6_000, 6_000),
+        (6_000, 4_500, 6_000),
+        (3_000, 3_000, 2),
+        (1_000, 1_000, 3),
+    ] {
+        write("a.csv", in_a, 0, 6_000);
+        write("b.csv", in_b, 1, but);
+        for (threads, max_rows, narrow) in [
+            ("1", "50000", None),
+            ("4", "50000", Some("10")),
+            ("4", "20", None),
+            ("4", "20", Some("12")),
+        ] {
+            let args = [
+                "compare",
+                "a.csv",
+                "b.csv",
+                "-k",
+                "id",
+                "--threads",
+                threads,
+                "--max-rows",
+                max_rows,
+                "--no-compress",
+                "-o",
+                "report.html",
+            ];
+            let case =
+                format!("{in_a}, {in_b} by {but} keys, --threads {threads}, {max_rows} {narrow:?}");
+            let (code, out, err) = run_with(&fx.0, &args, &[]);
+            assert_eq!(code, 1, "{case}: {err}");
+            let ordinary = report_payload(&fx.path("report.html"));
+            let mut env = vec![
+                ("COMPARA_FUSED_JOIN", "1"),
+                ("COMPARA_STREAM_CHUNK", "9000"),
+            ];
+            env.extend(narrow.map(|bits| ("COMPARA_NARROW_HASH", bits)));
+            let (fcode, fout, ferr) = run_with(&fx.0, &args, &env);
+            assert_eq!(fcode, code, "{case}: {ferr}");
+            assert_eq!(counts(&fout), counts(&out), "{case}");
+            let fused = report_payload(&fx.path("report.html"));
+            assert_eq!(fused, ordinary, "another report, {case}");
+        }
+    }
+}
+
+#[test]
 fn keys_that_share_a_hash_are_told_apart() {
     // Narrowed to so few bits, a hash is shared by five to ten keys that
     // differ, which whole hashes do about never: the insertion, the probe and

@@ -49,9 +49,10 @@ impl Repeats {
         })
     }
 
-    /// A's rows.
-    pub(super) fn in_a(&self) -> impl ExactSizeIterator<Item = i32> {
-        self.a.iter().map(|&later| parts(later).1)
+    /// What [`Groups::taken_back`] takes at the most, but for the groups' first
+    /// rows.
+    pub(super) fn taken_back(&self) -> u64 {
+        (self.a.len() * size_of::<i32>()) as u64
     }
 
     /// Whether both lists may be held once more while they are sorted: under a
@@ -301,6 +302,9 @@ pub(super) struct Groups {
     /// The most bytes held at once while they were compared, counted from
     /// what the groups take: the same on every run.
     pub(super) most: u64,
+    /// The rows of A that the fused sweep joined and that are in a group, or
+    /// repeat a key that B has not, in file order: their counts are taken back.
+    pub(super) taken_back: Vec<i32>,
 }
 
 impl Groups {
@@ -424,16 +428,21 @@ impl Weighed {
     }
 }
 
-/// What a task made: its part, A's first rows, and the most bytes that one of
-/// its groups took, the smaller ones and the [`LARGE`] ones apart.
+/// What a task made: its part, A's first rows, those of them whose key is on
+/// one row of B, and the most bytes that one of its groups took, the smaller
+/// ones and the [`LARGE`] ones apart.
 struct Settled {
     part: Part,
     firsts: Vec<i32>,
+    once_in_b: Vec<i32>,
     most: [u64; 2],
 }
 
 /// Compares the rows of every key that is in both files and more than once in
 /// one of them. `ai` is A's index, which the fused join's context has not.
+///
+/// `swept` is some after the fused sweep, which joined A's rows already: whether
+/// it left out those whose key B repeats ([`super::Repeated`]).
 pub(super) fn settle(
     ctx: &JoinCtx,
     ai: &RowIndex,
@@ -441,6 +450,7 @@ pub(super) fn settle(
     mut repeats: Repeats,
     threads: usize,
     mut weighed: Weighed,
+    swept: Option<bool>,
 ) -> Result<Groups> {
     if repeats.a.is_empty() && repeats.b.is_empty() {
         return Ok(Groups::default());
@@ -449,8 +459,10 @@ pub(super) fn settle(
     // Nothing leads from one file to the other's repeats where either has none.
     let both = !repeats.a.is_empty() && !repeats.b.is_empty();
     let keys = if both { ctx.bi.first_row.len() } else { 0 };
+    let left_out = swept == Some(true);
+    let a_keys = if left_out { ai.first_row.len() } else { 0 };
     // The two lists, and what leads from A's to B's.
-    let mut held = repeats.held();
+    let mut held = repeats.held() + Met::bytes(a_keys);
     if both {
         held += Met::bytes(keys) + Blocks::bytes(repeats.b.len());
     }
@@ -478,6 +490,8 @@ pub(super) fn settle(
     let tasks = tasks.map(|(list, size)| list.len().div_ceil(size));
     let alone = std::sync::Mutex::new(());
     let met = Met::of(keys)?;
+    // A's keys that B repeats too: the sweep left their rows out.
+    let outside = Met::of(a_keys)?;
     let blocks = Blocks::of(if both { &repeats.b } else { &[] })?;
     let one = |of_a: bool, task: usize| -> Result<Settled> {
         let size = sizes[usize::from(!of_a)];
@@ -499,6 +513,7 @@ pub(super) fn settle(
         let mut out = Settled {
             part: Part::blank(ctx.nc)?,
             firsts: Vec::new(),
+            once_in_b: Vec::new(),
             most: [0; 2],
         };
         let own = if of_a { &repeats.a } else { &repeats.b };
@@ -552,6 +567,11 @@ pub(super) fn settle(
                     let run_b = blocks.run_of(&repeats.b, there);
                     if !run_b.is_empty() {
                         met.mark(there);
+                    }
+                    if left_out && !run_b.is_empty() {
+                        outside.mark(parts(run[0]).0);
+                    } else if left_out {
+                        alloc::push(&mut out.once_in_b, first, groups::ROWS)?;
                     }
                     ((first, run), (mate, run_b))
                 } else {
@@ -610,17 +630,30 @@ pub(super) fn settle(
     }
 
     let mut groups = Groups::default();
+    let mut once_in_b = Vec::new();
     let mut most = [0; 2];
     for settled in done.into_iter().filter_map(|place| place.into_inner()) {
         let settled = settled?;
         most = [0, 1].map(|i| settled.most[i].max(most[i]));
         alloc::grow(&mut groups.firsts, settled.firsts.len(), groups::ROWS)?;
         groups.firsts.extend(settled.firsts);
+        alloc::grow(&mut once_in_b, settled.once_in_b.len(), groups::ROWS)?;
+        once_in_b.extend(settled.once_in_b);
         alloc::push(&mut groups.parts, settled.part, groups::ROWS)?;
     }
     groups.firsts.sort_unstable();
     let firsts = (groups.firsts.capacity() * size_of::<i32>()) as u64;
     groups.most = held + firsts + most[0] * threads as u64 + most[1];
+    if swept.is_some() {
+        let firsts = if left_out { &once_in_b } else { &groups.firsts };
+        let joined = |&&later: &&u64| !outside.has(parts(later).0);
+        let rows = repeats.a.iter().filter(joined).count() + firsts.len();
+        let mut back = alloc::sized(rows, groups::ROWS)?;
+        back.extend(repeats.a.iter().filter(joined).map(|&later| parts(later).1));
+        back.extend(firsts);
+        back.sort_unstable();
+        groups.taken_back = back;
+    }
     Ok(groups)
 }
 
