@@ -37,6 +37,8 @@ pub(crate) struct ReportRoom {
     join: u64,
     /// The threads that decode rows for the lists ([`Base::decoding`]).
     decoding: u64,
+    /// What is made before the lists or after them ([`Base::unmade`]).
+    unmade: [u64; 2],
     /// The planning estimate the arenas are chosen on ([`Base::plan`]).
     plan: u64,
     /// The threads the run may start, each counted as the budget has the
@@ -145,6 +147,11 @@ pub(crate) struct Base {
     /// the longest row takes there counts beside the lists
     /// ([`ReportRoom::decoded`]). 0 for an engine that does not.
     pub decoding: u64,
+    /// What making `turbo`'s sections of repeated keys takes where the budget
+    /// did not hold them before the join: once the lists are filled, beside
+    /// them; and before there are any. The run makes them after the lists, and
+    /// under a budget that holds the second before them, so the less counts.
+    pub unmade: [u64; 2],
     /// The planning estimate of the run ([`crate::memory::need_of`]) from
     /// the inputs as read, which the budget weighs to choose the arenas, as
     /// the command line chooses them before the inputs are read: each thread
@@ -161,6 +168,7 @@ impl Base {
             retained: RETAINED_ROW.saturating_mul(rows),
             join: 0,
             decoding: 0,
+            unmade: [0; 2],
             plan: 0,
         }
     }
@@ -316,6 +324,7 @@ impl ReportRoom {
             retained: base.retained,
             join: base.join,
             decoding: base.decoding,
+            unmade: base.unmade,
             plan: base.plan,
             threads: opt.thread_budget() as u64,
             keep_16: keep_16.min(8),
@@ -375,9 +384,10 @@ impl ReportRoom {
         // Bytes held at their own size (an export's changed keys) are held
         // beside the room the allocator kept, not in it: within 1% of the
         // peak of a Parquet export when they were counted in it.
-        let lists = writer
-            .saturating_add(self.taken(lists[0], lists[1]))
-            .saturating_add(self.decoded());
+        let lists = writer.saturating_add(self.taken(lists[0], lists[1]));
+        let [after, before] = self.unmade;
+        let unmade = lists.saturating_add(after).min(before);
+        let lists = lists.saturating_add(self.decoded()).max(unmade);
         self.fixed_at(budget)
             .saturating_add(lists.max(self.retained).max(self.join))
             .saturating_add(fixed)
@@ -466,6 +476,7 @@ impl ReportRoom {
             retained: base.retained,
             join: base.join,
             decoding: base.decoding,
+            unmade: base.unmade,
             plan: base.plan,
             threads,
             keep_16: keep_16.min(8),
