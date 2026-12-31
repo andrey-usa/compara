@@ -5035,6 +5035,9 @@ struct Beside {
     /// compared ([`Groups::most`]), and what their keys held while a fused
     /// sweep made its picks.
     making: u64,
+    /// What making the sections takes, where they were not made before the join
+    /// ([`DupSections::unmade`]).
+    unmade: [u64; 2],
     indexing: u64,
     /// The most the run held while the files were indexed, all of it, where
     /// rows repeat a key ([`Beside::indexed`]).
@@ -5330,7 +5333,8 @@ fn join_tail(
     // A join the same lists are made again after counts them twice.
     let times = if beside.again { 2 } else { 1 };
     let held = beside.held.saturating_add(own * times);
-    let base = report_base([(a, ai), (b, bi)], opt, exporting, held);
+    let mut base = report_base([(a, ai), (b, bi)], opt, exporting, held);
+    base.unmade = beside.unmade;
     let indexed = beside.indexed.saturating_sub(base.held);
     let room = ReportRoom::of(
         opt,
@@ -6876,6 +6880,7 @@ fn compare_fused(
     let beside = Beside {
         held,
         making: dups.making.max(fused.grouping),
+        unmade: dups.unmade,
         indexing: dups.indexing,
         kept: fused.kept.is_some(),
         again: false,
@@ -7162,20 +7167,26 @@ impl DupKeys {
 /// Both files' sections of repeated keys, and what a stated budget counts for
 /// them.
 struct DupSections {
-    /// `None` where the budget does not hold them: the join still counts what
-    /// it lists, and its refusal names a budget for all of it.
+    /// `None` where the budget does not hold them beside the indexes as they
+    /// were built: they are made after the join, which has given the lists of
+    /// repeated rows back, or was refused and named a budget for all of it.
     made: Option<[Section; 2]>,
     /// What the sections hold, to the end of the run.
     held: u64,
     /// The most held while they were made, beside that.
     making: u64,
+    /// Where they are not made, the most held while they are: after the join,
+    /// beside its lists, and before it, as it was weighed ([`Base::unmade`]).
+    ///
+    /// [`Base::unmade`]: room::Base::unmade
+    unmade: [u64; 2],
     /// What the keys held while the files were indexed, beside that.
     indexing: u64,
 }
 
 impl DupSections {
-    /// The sections, made now if they were not: the join was refused then,
-    /// which counts what they were weighed by and more.
+    /// The sections, made now if they were not, in the room the join counted
+    /// for that ([`DupSections::unmade`]).
     fn sections(self, sides: [(&Side, &RowIndex); 2], opt: &Options) -> Result<[Section; 2]> {
         if let Some(made) = self.made {
             return Ok(made);
@@ -7201,6 +7212,7 @@ fn duplicate_sections(
             made: Some([empty_section(opt), empty_section(opt)]),
             held: 0,
             making: 0,
+            unmade: [0; 2],
             indexing: 0,
         });
     }
@@ -7212,6 +7224,8 @@ fn duplicate_sections(
     let first = packed[0] + packed[1] + order[0] + made[0];
     let then = packed[1] + order[1] + sections;
     let making = first.max(then).saturating_sub(sections);
+    // After the join each file's keys are read anew, once the other's are gone.
+    let mut unmade = [(packed[0] + order[0]).max(packed[1] + order[1]), making];
     let fits = crate::memory::stated(opt.memory).is_none_or(|budget| {
         let exporting = opt.export_dir.is_some();
         let base = report_base(
@@ -7220,6 +7234,7 @@ fn duplicate_sections(
             exporting,
             held.saturating_add(sections),
         );
+        unmade[1] = making.max(base.retained).max(room::REPORT_WRITER);
         let threads = opt.thread_budget() as u64;
         ReportRoom::floor_need(opt, base.joined(making), threads, kept_16) <= budget
     });
@@ -7232,7 +7247,8 @@ fn duplicate_sections(
             None
         },
         held: sections,
-        making,
+        making: if fits { making } else { 0 },
+        unmade: if fits { [0; 2] } else { unmade },
         indexing: (packed[0] + packed[1]).saturating_sub(sections),
     })
 }
@@ -8911,6 +8927,7 @@ fn compare_joined(
     let indexed = Beside::indexed([(&a, &ai), (&b, &bi)], opt, names.saturating_add(packed));
     let dups = duplicate_sections([(&a, &ai), (&b, &bi)], keys, opt, names, 0)?;
     phases.mark("duplicate sections");
+    let weighed = ai.held().saturating_add(bi.held());
     // `occurrences` is read only by the duplicate sections above: the join
     // counts distinct keys from `first_row.len()`, so both arrays go now
     // rather than riding through the join and the report.
@@ -8920,6 +8937,10 @@ fn compare_joined(
     }
     let b_later = std::mem::take(&mut bi.later);
     let repeats = Repeats::of(&mut ai, b_later);
+    // They were weighed beside the lists of repeated rows, which the join does
+    // not count with the indexes: 12 MB with 1.5M such rows.
+    let given = weighed.saturating_sub(ai.held().saturating_add(bi.held()));
+    let unmade = [dups.unmade[0], dups.unmade[1].saturating_add(given)];
     let joined = join(
         &a,
         &ai,
@@ -8932,6 +8953,7 @@ fn compare_joined(
         Beside {
             held: names.saturating_add(dups.held),
             making: dups.making,
+            unmade,
             indexed,
             ..Beside::default()
         },

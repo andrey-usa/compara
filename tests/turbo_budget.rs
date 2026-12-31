@@ -335,6 +335,41 @@ fn a_key_on_very_many_rows_holds_the_budget_it_answers_under() {
     );
 }
 
+/// Each key on two rows of A and on one of B, with a report: the sections of
+/// repeated keys do not fit beside the list of A's repeated rows, and are made
+/// after the join, which has given that list back. They were in no count there:
+/// this pair was answered at 46.2 MB under a budget of 43.
+#[test]
+fn repeated_keys_listed_after_the_join_hold_the_budget_it_answers_under() {
+    let scratch = Scratch::new("late");
+    let keys = 300_000_usize;
+    let pair = scratch.pair("late", |last| {
+        let (rows, step) = if last == 'a' {
+            (2 * keys, 7_919)
+        } else {
+            (keys, 104_729)
+        };
+        let mut text = String::from("id,v,w\n");
+        for row in 0..rows {
+            let row = row * step % rows;
+            let key = row / (rows / keys);
+            text.push_str(&format!("{key},{row:030},{last}\n"));
+        }
+        text
+    });
+    let report = scratch.path("r.html");
+    let mut over = Vec::new();
+    for threads in ["1", "4"] {
+        let args = ["--threads", threads, "-o", &report].map(String::from);
+        over.extend(climbed(&format!("t{threads}"), &pair, &args, None));
+    }
+    assert!(
+        over.is_empty(),
+        "answered over budget:\n{}",
+        over.join("\n")
+    );
+}
+
 /// `path`'s pages dropped from the page cache, so that the next run reads it
 /// from disk. False where they stay: a file system in memory has no disk.
 #[cfg(target_os = "linux")]
