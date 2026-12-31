@@ -268,6 +268,15 @@ impl Side {
         }
     }
 
+    /// How the first bytes of a row of each file show that the two have one key
+    /// ([`text::same_start`]), where the files' columns allow it.
+    fn start_as(&self, other: &Side) -> Option<(u8, usize)> {
+        match (&self.rows, &other.rows) {
+            (Rows::Text { keys, .. }, Rows::Text { keys: theirs, .. }) => keys.starts_as(theirs),
+            _ => None,
+        }
+    }
+
     /// The key columns of that row, and nothing else.
     ///
     /// The whole row is eighteen more fields than a key comparison reads, and a
@@ -1546,6 +1555,8 @@ struct RowIndex {
     /// ([`RowIndex::more_later`]): under a stated budget, which counts a place a
     /// row in those and nothing for it, once every row is counted.
     shares: bool,
+    /// How the first bytes of two of its rows show one key ([`Side::start_as`]).
+    start: Option<(u8, usize)>,
     /// The most bytes its lists had room for at once, where rows repeat a key:
     /// 0 where none does ([`RowIndex::fit_keys`]).
     most: u64,
@@ -1789,6 +1800,7 @@ impl RowIndex {
             dup_rows: 0,
             later: Vec::new(),
             shares: crate::memory::stated(opt.memory).is_some(),
+            start: side.start_as(side),
             most: 0,
             swept: sink.is_some(),
             dups: DupKeys::new(key_size),
@@ -1809,12 +1821,7 @@ impl RowIndex {
         idx.rows = total as i64;
         let mut probe = alloc::filled(ABSENT, side.width, ROW_SCRATCH)?;
         let mut mine = alloc::filled(ABSENT, side.width, ROW_SCRATCH)?;
-        for row in 0..total {
-            if let Some(&soon) = idx.row_hash.get(row + PREFETCH_AHEAD) {
-                idx.prefetch(soon);
-            }
-            idx.insert(side, row as i32, key_size, opt, &mut probe, &mut mine)?;
-        }
+        idx.insert_rows(side, 0..total, key_size, opt, &mut probe, &mut mine)?;
         idx.fit_keys();
         side.slab.release_all();
         phases.mark("index insert (serial)");
@@ -2042,6 +2049,7 @@ impl RowIndex {
                                 key_size,
                                 sink.is_some(),
                                 opt.row_lists,
+                                side.start_as(side),
                             )?)
                         }
                     };
@@ -2133,6 +2141,7 @@ impl RowIndex {
         key_size: usize,
         swept: bool,
         keep_dup_keys: bool,
+        start: Option<(u8, usize)>,
     ) -> Result<Self> {
         let cap = table_slots(rows);
         let pos_bits = pos_bits_for(rows)?;
@@ -2156,6 +2165,7 @@ impl RowIndex {
             dup_rows: 0,
             later: Vec::new(),
             shares: false,
+            start,
             most: 0,
             swept,
             dups: DupKeys::new(key_size),
@@ -2218,11 +2228,33 @@ impl RowIndex {
         self.uneven.add(chunk.uneven);
         self.ragged |= chunk.ragged;
         drop(chunk);
-        for row in base..total {
-            if let Some(&soon) = self.row_hash.get(row + PREFETCH_AHEAD) {
-                self.prefetch(soon);
+        self.insert_rows(side, base..total, key_size, opt, probe, mine)
+    }
+
+    /// Inserts `rows`, whose hashes are in place already, in file order.
+    fn insert_rows(
+        &mut self,
+        side: &Side,
+        rows: std::ops::Range<usize>,
+        key_size: usize,
+        opt: &Options,
+        probe: &mut [Field],
+        mine: &mut [Field],
+    ) -> Result<()> {
+        let mut from = rows.start;
+        while from < rows.end {
+            let some = from..rows.end.min(from + ASKED);
+            // Where many rows repeat a key, each reads its key's first row.
+            if self.later.len() > from / REPEATED_SHARE {
+                self.fetch_mates(side, self.row_hash[some.clone()].iter().copied());
             }
-            self.insert(side, row as i32, key_size, opt, probe, mine)?;
+            from = some.end;
+            for row in some {
+                if let Some(&soon) = self.row_hash.get(row + PREFETCH_AHEAD) {
+                    self.prefetch(soon);
+                }
+                self.insert(side, row as i32, key_size, opt, probe, mine)?;
+            }
         }
         Ok(())
     }
@@ -2241,11 +2273,9 @@ impl RowIndex {
         probe: &mut [Field],
         mine: &mut [Field],
     ) -> Result<()> {
-        let at = self.row_at.get(row as usize);
         let hash = self.row_hash[row as usize];
 
         let mut slot = self.slot(hash);
-        let mut mine_parsed = false;
         loop {
             debug_assert!(slot < self.table.len());
             // Safety: `slot` and `next` mask into the table, whose length is
@@ -2272,40 +2302,69 @@ impl RowIndex {
                 let candidate = self.first_row[key];
                 if self.row_hash[candidate as usize] == hash
                     && self.row_check[candidate as usize] == self.row_check[row as usize]
+                    && self.note_repeat(side, row, key, key_size, opt, probe, mine)?
                 {
-                    self.proofs += 1;
-                    if self.proofs.is_multiple_of(PROOF_RELEASE) {
-                        side.slab.release_all();
-                    }
-                    // This row's fields are re-parsed rather than carried over from
-                    // the sweep because the sweep produced ten million of them and
-                    // this branch wants one.
-                    if !mine_parsed {
-                        side.keys_at(at, key_size, mine);
-                        mine_parsed = true;
-                    }
-                    self.keys_of(side, candidate, key_size, probe);
-                    if (0..key_size).all(|i| same(&side.slab, probe[i], &side.slab, mine[i], opt)) {
-                        self.occurrences[key] += 1;
-                        if self.occurrences[key] == 2 {
-                            self.dup_keys += 1;
-                            self.dup_rows += 1; // the first occurrence counts once the key repeats
-                            if self.keep_dup_keys {
-                                self.dups
-                                    .decode(side, key as u32, &probe[..key_size], opt)?;
-                            }
-                        }
-                        self.dup_rows += 1;
-                        if self.later.len() == self.later.capacity() {
-                            self.more_later()?;
-                        }
-                        self.later.push(repeats::word(key, row));
-                        return Ok(());
-                    }
+                    return Ok(());
                 }
             }
             slot = self.next(slot);
         }
+    }
+
+    /// Notes `row` as one that repeats the key at position `key`, whose hash it
+    /// has, if it has that key too. Out of line: with this inside the insertion,
+    /// a pair of 200,000 rows without a repeated key took 1.8% more instructions
+    /// (callgrind, one thread).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn note_repeat(
+        &mut self,
+        side: &Side,
+        row: i32,
+        key: usize,
+        key_size: usize,
+        opt: &Options,
+        probe: &mut [Field],
+        mine: &mut [Field],
+    ) -> Result<bool> {
+        self.proofs += 1;
+        if self.proofs.is_multiple_of(PROOF_RELEASE) {
+            side.slab.release_all();
+        }
+        let at = self.row_at.get(row as usize);
+        let first = self.row_at.get(self.first_row[key] as usize);
+        let data = side.slab.data();
+        let alike = self.start.is_some_and(|(delimiter, columns)| {
+            let (x, y) = ((data, at as usize), (data, first as usize));
+            text::same_start(x, y, delimiter, columns)
+        });
+        if !alike || (self.keep_dup_keys && self.occurrences[key] == 1) {
+            side.keys_at(first, key_size, probe);
+        }
+        if !alike {
+            // This row's fields are re-parsed rather than carried over from
+            // the sweep because the sweep produced ten million of them and
+            // this wants one.
+            side.keys_at(at, key_size, mine);
+            if !(0..key_size).all(|i| same(&side.slab, probe[i], &side.slab, mine[i], opt)) {
+                return Ok(false);
+            }
+        }
+        self.occurrences[key] += 1;
+        if self.occurrences[key] == 2 {
+            self.dup_keys += 1;
+            self.dup_rows += 1; // the first occurrence counts once the key repeats
+            if self.keep_dup_keys {
+                self.dups
+                    .decode(side, key as u32, &probe[..key_size], opt)?;
+            }
+        }
+        self.dup_rows += 1;
+        if self.later.len() == self.later.capacity() {
+            self.more_later()?;
+        }
+        self.later.push(repeats::word(key, row));
+        Ok(true)
     }
 
     fn fields_of(&self, side: &Side, row: i32, out: &mut [Field]) {
@@ -2351,6 +2410,38 @@ impl RowIndex {
         }
         #[cfg(not(target_arch = "x86_64"))]
         let _ = hash;
+    }
+
+    /// Starts to fetch what up to [`ASKED`] rows with `hashes` lead to in this
+    /// index of `side`, the first row of a key each and that row's bytes, a step
+    /// of all of them at a time: each step is a miss to memory, and so they
+    /// overlap. The slots are asked for before ([`RowIndex::prefetch`]). Only
+    /// fetched: what is there is read, and told, by the lookup that follows.
+    fn fetch_mates(&self, side: &Side, hashes: impl Iterator<Item = u32>) {
+        let mut mates = [None; ASKED];
+        for (hash, mate) in hashes.zip(&mut mates) {
+            let mut slot = self.slot(hash);
+            while self.table[slot] != EMPTY_SLOT && !self.tag_is(self.table[slot], hash) {
+                slot = self.next(slot);
+            }
+            if self.table[slot] != EMPTY_SLOT {
+                let key = self.pos_of(self.table[slot]);
+                fetch(&self.first_row, key);
+                fetch(&self.occurrences, key);
+                *mate = Some(key);
+            }
+        }
+        for mate in mates.iter_mut().flatten() {
+            *mate = self.first_row[*mate] as usize;
+            fetch(&self.row_hash, *mate);
+            fetch(&self.row_check, *mate);
+            self.row_at.fetch(*mate);
+        }
+        if matches!(side.rows, Rows::Text { .. }) {
+            for &mate in mates.iter().flatten() {
+                fetch(side.slab.data(), self.row_at.get(mate) as usize);
+            }
+        }
     }
 
     /// Only reached if the row count was underestimated: `build` sizes the table
@@ -2531,6 +2622,104 @@ struct RowSink<'a> {
     keep_rows: bool,
     /// The room those copies may take, all the parts together.
     kept_room: std::sync::Arc<KeptRoom>,
+    /// B's keys that are on more than one row, whose rows of A are left to
+    /// their groups; `None` where B has too few of them to ask.
+    repeated: Option<Repeated<'a>>,
+}
+
+/// The keys that B, which is indexed before A is swept, has on more than one
+/// row. A row of A with such a key is compared as one of a group
+/// ([`repeats::settle`]) whatever else A holds, so the sweep does not join it:
+/// joined there as its key's only row, it was joined once more to be taken
+/// back, and where most keys repeat that was most of the run.
+#[derive(Clone, Copy)]
+struct Repeated<'a> {
+    bi: &'a RowIndex,
+    /// How the first bytes of a row of each file show one key
+    /// ([`text::same_start`]), where the two files' columns allow it.
+    start: Option<(u8, usize)>,
+}
+
+/// The least share of B's rows that repeat a key, one in this many, for the
+/// sweep to ask [`Repeated`] of A's rows: each asks a lookup of its own, which
+/// has to cost less than the joins it saves.
+const REPEATED_SHARE: usize = 16;
+
+/// A row of A that waits to be asked of [`Repeated`], with those after it.
+struct Waiting {
+    from: u64,
+    end: u64,
+    hash: u32,
+    check: u8,
+}
+
+/// The rows of A that a sweep asks of [`Repeated`] at once: what each leads to
+/// in B is a chain of misses to memory, and those of all of them overlap.
+const ASKED: usize = 32;
+
+/// A sweep worker's own join state.
+struct SinkWorker {
+    part: Part,
+    scratch: RowScratch,
+    /// The chunk's last rows, not joined yet: fewer than [`ASKED`], and none
+    /// where B's repeated keys are not asked for.
+    waiting: Vec<Waiting>,
+}
+
+impl<'a> Repeated<'a> {
+    /// `later` rows of B repeat a key of an earlier one.
+    fn of(a: &Side, b: &Side, bi: &'a RowIndex, later: usize) -> Option<Repeated<'a>> {
+        if later == 0 || later < bi.row_hash.len() / REPEATED_SHARE {
+            return None;
+        }
+        let start = a.start_as(b);
+        Some(Repeated { bi, start })
+    }
+
+    /// Whether the key of A's row at `from` is one of them. By the key itself,
+    /// not by its hash alone: a row left out of the sweep is in a group, or it
+    /// is in no count.
+    fn has(
+        &self,
+        ctx: &JoinCtx,
+        scratch: &mut RowScratch,
+        from: usize,
+        hash: u32,
+        check: u8,
+    ) -> bool {
+        let bi = self.bi;
+        let mut slot = bi.slot(hash);
+        loop {
+            let word = bi.table[slot];
+            if word == EMPTY_SLOT {
+                return false;
+            }
+            if bi.tag_is(word, hash) {
+                let key = bi.pos_of(word);
+                let row = bi.first_row[key];
+                if bi.occurrences[key] > 1
+                    && bi.row_hash[row as usize] == hash
+                    && bi.row_check[row as usize] == check
+                {
+                    let mate = (ctx.b.slab.data(), bi.row_at.get(row as usize) as usize);
+                    let alike = |(delimiter, columns)| {
+                        text::same_start((ctx.a.slab.data(), from), mate, delimiter, columns)
+                    };
+                    if self.start.is_some_and(alike) {
+                        return true;
+                    }
+                    let RowScratch { fa, fb, .. } = scratch;
+                    ctx.a.keys_at(from as u64, ctx.key_size, fa);
+                    bi.keys_of(ctx.b, row, ctx.key_size, fb);
+                    let mut keys = fa.iter().zip(fb.iter()).take(ctx.key_size);
+                    if keys.all(|(&x, &y)| same(&ctx.a.slab, x, &ctx.b.slab, y, ctx.opt)) {
+                        return true;
+                    }
+                }
+            }
+            slot = bi.next(slot);
+        }
+    }
 }
 
 impl RowSink<'_> {
@@ -2554,42 +2743,72 @@ impl RowSink<'_> {
     }
 
     /// A worker's own join state: its part's counts and its row scratch.
-    fn worker(&self) -> Result<(Part, RowScratch)> {
+    fn worker(&self) -> Result<SinkWorker> {
         let runs_len = self.ctx.runs.as_ref().map_or(0, Runs::len);
         let mut part = Part::blank(self.nc)?;
         part.kept.on = self.keep_rows;
         part.kept.room = Some(std::sync::Arc::clone(&self.kept_room));
-        Ok((part, RowScratch::new(self.ctx.width, runs_len)?))
+        let asked = if self.repeated.is_some() { ASKED } else { 0 };
+        Ok(SinkWorker {
+            part,
+            scratch: RowScratch::new(self.ctx.width, runs_len)?,
+            waiting: alloc::sized(asked, groups::ROWS)?,
+        })
+    }
+
+    /// Joins the rows that wait, the last of them the chunk's row `last`, but
+    /// for those whose key B repeats.
+    fn join_waiting(&self, worker: &mut SinkWorker, last: usize) {
+        let Some(repeated) = &self.repeated else {
+            return;
+        };
+        let SinkWorker {
+            part,
+            scratch,
+            waiting,
+        } = worker;
+        let hashes = waiting.iter().map(|row| row.hash);
+        repeated.bi.fetch_mates(self.ctx.b, hashes);
+        let first = last + 1 - waiting.len();
+        for (i, row) in waiting.drain(..).enumerate() {
+            if !repeated.has(self.ctx, scratch, row.from as usize, row.hash, row.check) {
+                self.join(part, scratch, first + i, row);
+            }
+        }
     }
 
     /// Joins one row into the worker's own part: its index in its chunk
     /// (the pick id until `build` makes it the file's, and the proof backoff's
     /// counter), its byte range, key hash, and the next row's hash for the
     /// lookup prefetch (`None` at a chunk's end).
-    #[allow(clippy::too_many_arguments)]
-    fn row(
-        &self,
-        part: &mut Part,
-        scratch: &mut RowScratch,
-        j: usize,
-        from: u64,
-        end: u64,
-        hash: u32,
-        check: u8,
-        next_hash: Option<u32>,
-    ) {
+    ///
+    /// Where B's repeated keys are asked for, the row waits for those after it
+    /// ([`RowSink::join_waiting`]).
+    fn row(&self, worker: &mut SinkWorker, j: usize, row: Waiting, next_hash: Option<u32>) {
         if let Some(next) = next_hash {
             self.ctx.bi.prefetch(next);
         }
+        if self.repeated.is_some() {
+            worker.waiting.push(row);
+            if worker.waiting.len() == ASKED || next_hash.is_none() {
+                self.join_waiting(worker, j);
+            }
+            return;
+        }
+        self.join(&mut worker.part, &mut worker.scratch, j, row);
+    }
+
+    #[inline]
+    fn join(&self, part: &mut Part, scratch: &mut RowScratch, j: usize, row: Waiting) {
         let mate = join_row(
             self.ctx,
             part,
             scratch,
             j as i32,
-            from as usize,
-            end as usize,
-            hash,
-            check,
+            row.from as usize,
+            row.end as usize,
+            row.hash,
+            row.check,
             j,
             self.seen,
         );
@@ -2978,20 +3197,17 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
             // The row before this one ends where this one starts, and its
             // pages are still hot: the fused join takes it now, rather than
             // re-reading it after the sweep.
-            if let (Some(s), Some((part, scratch))) = (sink, fused.as_mut())
+            if let (Some(s), Some(worker)) = (sink, fused.as_mut())
                 && chunk.at.len() >= 2
             {
                 let j = chunk.at.len() - 2;
-                s.row(
-                    part,
-                    scratch,
-                    j,
-                    chunk.at[j],
-                    pos as u64,
-                    chunk.hash[j],
-                    chunk.check[j],
-                    Some(chunk.hash[j + 1]),
-                );
+                let row = Waiting {
+                    from: chunk.at[j],
+                    end: pos as u64,
+                    hash: chunk.hash[j],
+                    check: chunk.check[j],
+                };
+                s.row(worker, j, row, Some(chunk.hash[j + 1]));
             }
             if next <= pos {
                 break; // no progress: a malformed tail rather than an endless loop
@@ -3004,27 +3220,24 @@ fn sweep_chunks_as<const JSON_TEXT: bool>(
             pos = next;
         }
         // The chunk's last row ends where the sweep stopped.
-        if let (Some(s), Some((part, scratch))) = (sink, fused.as_mut())
-            && let Some(&lo) = chunk.at.last()
+        if let (Some(s), Some(worker)) = (sink, fused.as_mut())
+            && let Some(&from) = chunk.at.last()
         {
             let j = chunk.at.len() - 1;
-            s.row(
-                part,
-                scratch,
-                j,
-                lo,
-                pos as u64,
-                chunk.hash[j],
-                chunk.check[j],
-                None,
-            );
+            let row = Waiting {
+                from,
+                end: pos as u64,
+                hash: chunk.hash[j],
+                check: chunk.check[j],
+            };
+            s.row(worker, j, row, None);
         }
-        if let (Some(s), Some((_, scratch))) = (sink, fused.as_mut()) {
-            settle_b(s.ctx, scratch);
+        if let (Some(s), Some(worker)) = (sink, fused.as_mut()) {
+            settle_b(s.ctx, &mut worker.scratch);
         }
         stops.finish(pos);
         let pos = if pos == last { data.len() } else { pos };
-        Ok((chunk, pos, fused.map(|(part, _)| part)))
+        Ok((chunk, pos, fused.map(|worker| worker.part)))
     })
 }
 
@@ -4740,7 +4953,7 @@ fn join(
     // 0.41 s at four, on a 2M-row NDJSON pair.
     let seen = if ctx.keep_picks { seen } else { Vec::new() };
     let weighed = beside.weighed([(a, ai), (b, bi)], opt, exporting, &seen);
-    let mut groups = repeats::settle(&ctx, ai, &seen, repeats, threads, weighed)?;
+    let mut groups = repeats::settle(&ctx, ai, &seen, repeats, threads, weighed, None)?;
     beside.making = beside.making.max(groups.most);
     let grouped = std::mem::take(&mut groups.parts);
 
@@ -5852,9 +6065,8 @@ fn fused_join<'x>(
     fits: Option<&(dyn Fn(usize) -> Result<()> + Sync)>,
 ) -> Result<FusedJoin<'x>> {
     let key_size = opt.key.len();
-    let (ctx, seen) = join_setup(a, b, bi, opt, nc, false)?;
-    let width = ctx.width;
-    let runs_len = ctx.runs.as_ref().map_or(0, Runs::len);
+    let (mut ctx, seen) = join_setup(a, b, bi, opt, nc, false)?;
+    let repeated = Repeated::of(a, b, bi, b_later.len());
 
     // The report's rows are copied as they are joined, while their pages are
     // in memory, rather than read back from disk afterwards. A Parquet file's
@@ -5868,6 +6080,7 @@ fn fused_join<'x>(
             left: AtomicUsize::new(kept_room(opt)),
             budget: crate::memory::stated(opt.memory),
         }),
+        repeated,
     };
     let (mut ai, mut parts) =
         RowIndex::build_trailing(a, key_size, opt, threads, "A ", Some(&sink), None, fits)?;
@@ -5875,14 +6088,13 @@ fn fused_join<'x>(
         swept.part.refusal()?;
     }
 
-    // The sweep joined every row as its key's only one. Those of the keys in
-    // both files that are not are compared as groups, and joined again to be
-    // taken back, as are the rows of A that repeat a key B has not. Marking the
-    // same rows of B seen again changes nothing.
+    // The sweep joined every row as its key's only one, but for those of the
+    // keys that B repeats ([`Repeated`]). The keys in both files that are on
+    // more rows in either are compared as groups, and their rows that the sweep
+    // did join are joined again to be taken back, as are the rows of A that
+    // repeat a key B has not. Marking the same rows of B seen again changes
+    // nothing.
     let repeats = Repeats::of(&mut ai, b_later);
-    let mut passed: Vec<i32> = Vec::new();
-    alloc::grow(&mut passed, repeats.in_a().len(), groups::ROWS)?;
-    passed.extend(repeats.in_a());
     let again = if fused_forced() {
         repeats.copied()?
     } else {
@@ -5893,43 +6105,27 @@ fn fused_join<'x>(
     let beside = Beside {
         // `again` is made in the room the reading took, counted beside it.
         held: names
-            .saturating_add((passed.capacity() * size_of::<i32>()) as u64)
+            .saturating_add(repeats.taken_back())
             .saturating_add(picked.sum()),
         kept: ctx.keep_picks,
         ..Beside::default()
     };
     let weighed = beside.weighed([(a, &ai), (b, bi)], opt, false, &seen);
-    let groups = repeats::settle(&ctx, &ai, &seen, repeats, threads, weighed)?;
-    alloc::grow(&mut passed, groups.firsts.len(), groups::ROWS)?;
-    passed.extend(&groups.firsts);
-    passed.sort_unstable();
-    let mut neg = Part::blank(nc)?;
-    {
-        let mut scratch = RowScratch::new(width, runs_len)?;
-        let data_len = a.slab.data().len();
-        for (k, &row) in passed.iter().enumerate() {
-            join_row(
-                &ctx,
-                &mut neg,
-                &mut scratch,
-                -1,
-                ai.row_at.get(row as usize) as usize,
-                row_end(&ai, row, data_len),
-                ai.row_hash[row as usize],
-                ai.row_check[row as usize],
-                k,
-                &seen,
-            );
-        }
-    }
-    // `neg` is only counts: its picks are of rows numbered -1 and never read,
-    // so a list of them that could not grow is no loss.
-    neg.refused = None;
+    let left_out = repeated.is_some();
+    let mut groups = repeats::settle(&ctx, &ai, &seen, repeats, threads, weighed, Some(left_out))?;
+    let passed = std::mem::take(&mut groups.taken_back);
+    // Only counts are taken back: the picks of `passed` rows are dropped by
+    // [`fused_picks`], so none are listed here.
+    let keep_picks = std::mem::replace(&mut ctx.keep_picks, false);
+    let taken = take_back(&ctx, &ai, &passed, threads, &seen)?;
+    ctx.keep_picks = keep_picks;
     let mut totals = Part::blank(nc)?;
     for swept in &parts {
         totals.add(&swept.part);
     }
-    totals.sub(&neg);
+    for neg in &taken {
+        totals.sub(neg);
+    }
     for part in &groups.parts {
         totals.add(part);
     }
@@ -5944,7 +6140,7 @@ fn fused_join<'x>(
             .map_or(threads, |gate| gate.width().min(threads)),
     );
     if ctx.keep_picks {
-        let picks = |list| fused_picks(&ctx, &ai, &seen, &parts, &passed, &groups, list);
+        let picks = |list| fused_picks(&ctx, &ai, &seen, &parts, &passed, repeated, &groups, list);
         totals.changed = picks(PickList::Changed)?;
         totals.removed = picks(PickList::Removed)?;
     }
@@ -5963,6 +6159,57 @@ fn fused_join<'x>(
         repeats: again,
     })
 }
+
+/// The counts of A's `passed` rows, a part a thread: joined as the sweep joined
+/// them, each as its key's only one.
+fn take_back(
+    ctx: &JoinCtx,
+    ai: &RowIndex,
+    passed: &[i32],
+    threads: usize,
+    seen: &[AtomicU64],
+) -> Result<Vec<Part>> {
+    if passed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let data_len = ctx.a.slab.data().len();
+    let runs_len = ctx.runs.as_ref().map_or(0, Runs::len);
+    let next = AtomicUsize::new(0);
+    let work = || -> Result<Part> {
+        let mut part = Part::blank(ctx.nc)?;
+        let mut scratch = RowScratch::new(ctx.width, runs_len)?;
+        let tasks = || {
+            passed
+                .chunks(BACK)
+                .nth(next.fetch_add(1, Ordering::Relaxed))
+        };
+        while let Some(rows) = tasks() {
+            for (k, &row) in rows.iter().enumerate() {
+                if let Some(&ahead) = rows.get(k + PREFETCH_AHEAD) {
+                    ctx.bi.prefetch(ai.row_hash[ahead as usize]);
+                }
+                join_row(
+                    ctx,
+                    &mut part,
+                    &mut scratch,
+                    -1,
+                    ai.row_at.get(row as usize) as usize,
+                    row_end(ai, row, data_len),
+                    ai.row_hash[row as usize],
+                    ai.row_check[row as usize],
+                    k,
+                    seen,
+                );
+            }
+        }
+        Ok(part)
+    };
+    let threads = threads.min(passed.len().div_ceil(BACK));
+    on_threads(threads, || vec![work()]).into_iter().collect()
+}
+
+/// The rows a thread takes back at a time.
+const BACK: usize = 1 << 12;
 
 /// What a refused copy of a report row's fields says it was for: a field a
 /// column, kept for a moment per row the report shows.
@@ -6374,12 +6621,14 @@ impl PickList {
 /// places they held may belong to rows the part turned away, so that part's
 /// rows are joined again without them -- a part of A read twice, against all
 /// of it.
+#[allow(clippy::too_many_arguments)]
 fn fused_picks(
     ctx: &JoinCtx,
     ai: &RowIndex,
     seen: &[AtomicU64],
     parts: &[SweptPart],
     passed: &[i32],
+    repeated: Option<Repeated>,
     groups: &Groups,
     list: PickList,
 ) -> Result<Vec<Pick>> {
@@ -6416,7 +6665,10 @@ fn fused_picks(
         let mut part = Part::blank(ctx.nc)?;
         let mut scratch = RowScratch::new(ctx.width, runs_len)?;
         for row in swept.rows.clone() {
-            if repeat(row) {
+            let from = ai.row_at.get(row) as usize;
+            let (hash, check) = (ai.row_hash[row], ai.row_check[row]);
+            let left_out = |r: Repeated| r.has(ctx, &mut scratch, from, hash, check);
+            if repeat(row) || repeated.is_some_and(left_out) {
                 continue;
             }
             join_row(
@@ -6424,10 +6676,10 @@ fn fused_picks(
                 &mut part,
                 &mut scratch,
                 row as i32,
-                ai.row_at.get(row) as usize,
+                from,
                 row_end(ai, row as i32, data_len),
-                ai.row_hash[row],
-                ai.row_check[row],
+                hash,
+                check,
                 row - swept.rows.start,
                 seen,
             );

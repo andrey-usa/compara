@@ -2416,6 +2416,63 @@ fn end_of_row_walked<const COUNT: bool, S: Scan>(
     (end, fields)
 }
 
+/// Whether the rows at `x` of `a` and at `y` of `b` are the same bytes to the end
+/// of their first `columns` columns: then those columns are the same in both,
+/// and neither row needs a parse to say so. `false` is no answer: the bytes
+/// differ, or the columns' end was not found ([`columns_end`]).
+pub(super) fn same_start(
+    (a, x): (&[u8], usize),
+    (b, y): (&[u8], usize),
+    delimiter: u8,
+    columns: usize,
+) -> bool {
+    let (Some(a), Some(b)) = (a.get(x..), b.get(y..)) else {
+        return false;
+    };
+    columns_end(a, delimiter, columns).is_some_and(|end| b.get(..end) == Some(&a[..end]))
+}
+
+/// Where the row at the start of `row` has passed the delimiter that ends its
+/// first `columns` columns, or somewhat later: of a row that ends before, in
+/// one after it. `None` where a quote is anywhere but around a whole column,
+/// or a column is longer than a few words, or too near the file's end to be
+/// read a word at a time: the parser reads those.
+fn columns_end(row: &[u8], delimiter: u8, columns: usize) -> Option<usize> {
+    /// The words of a column looked at.
+    const WORDS: usize = 8;
+    const EACH: u64 = u64::from_le_bytes([1; 8]);
+    const TOP: u64 = EACH << 7;
+    // The top bit of each byte of `word` that is `byte`, and of no byte before
+    // the first that is.
+    let first = |word: u64, byte: u8| {
+        let apart = word ^ (EACH * u64::from(byte));
+        apart.wrapping_sub(EACH) & !apart & TOP
+    };
+    let mut end = 0;
+    for _ in 0..columns {
+        let quoted = *row.get(end)? == b'"';
+        end += usize::from(quoted);
+        let words = row[end..].as_chunks::<8>().0;
+        let mut stop = None;
+        for (at, word) in words.iter().take(WORDS).enumerate() {
+            let word = u64::from_le_bytes(*word);
+            let ends = if quoted { 0 } else { first(word, delimiter) };
+            let found = first(word, b'"') | ends;
+            if found != 0 {
+                stop = Some(end + at * 8 + found.trailing_zeros() as usize / 8);
+                break;
+            }
+        }
+        // Its closing quote, or the delimiter.
+        end = stop? + usize::from(quoted);
+        if *row.get(end)? != delimiter {
+            return None;
+        }
+        end += 1;
+    }
+    Some(end)
+}
+
 /// Splits rows into fields, projecting straight to the columns asked for.
 ///
 /// The CSV form is addressed by column number: once the last needed column has
@@ -3443,6 +3500,34 @@ impl RowParser {
             Widest::Wide(w) => unsafe { self.parse_wide::<COUNT>(w, data, start, end, out) },
             Widest::Swar => self.parse_with::<COUNT, _>(Swar, data, start, end, out),
         }
+    }
+
+    /// Whether rows of `self` and of `other` whose first bytes are the same up to
+    /// the end of a column have the same fields here: the delimiter that ends
+    /// one, and how many columns that is. `None` for JSON, and where the two
+    /// keep the columns read elsewhere.
+    pub(super) fn starts_as(&self, other: &RowParser) -> Option<(u8, usize)> {
+        let (
+            RowParser::Csv {
+                delimiter,
+                last_needed,
+                slots_for,
+                ..
+            },
+            RowParser::Csv {
+                delimiter: theirs,
+                last_needed: last,
+                slots_for: slots,
+                ..
+            },
+        ) = (self, other)
+        else {
+            return None;
+        };
+        let columns = last_needed + 1;
+        let alike = delimiter == theirs && last_needed == last;
+        (alike && slots_for.get(..columns)? == slots.get(..columns)?)
+            .then_some((*delimiter, columns))
     }
 
     /// [`RowParser::parse_with`], compiled for AVX2 in a baseline x86-64 build, and for NEON on aarch64, so
@@ -4548,6 +4633,80 @@ fn end_of_array_row<S: Scan>(scan: S, data: &[u8], pos: usize, end: usize, open:
 mod tests {
     use super::super::slab::Slab;
     use super::*;
+
+    /// Two rows that [`same_start`] calls one key have one by the parser, on
+    /// rows of a few letters, delimiters, quotes and line ends at every place
+    /// in a word; and rows of whole cells, quoted or not, it does call so.
+    #[test]
+    fn rows_whose_first_bytes_are_the_same_have_the_same_first_columns() {
+        use super::super::field::{is_real, len_of, offset_of};
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 33) as usize % n
+        };
+        let mut alike = [0; 2];
+        for round in 0..80_000 {
+            let columns = 1 + random(3);
+            let keep = (0..3).map(|c| (c < columns).then_some(c)).collect();
+            let parser = RowParser::csv(b',', keep, 4).unwrap();
+            assert_eq!(parser.starts_as(&parser), Some((b',', columns)));
+            let whole = round % 2 == 0;
+            let cells = ["", "ab", "a longer cell", "\"\"", "\"a,b\"", "\"a\nb, c\""];
+            let row = if whole {
+                let cells: Vec<&str> = (0..3).map(|_| cells[random(6)]).collect();
+                cells.join(",").into_bytes()
+            } else {
+                let bytes = b"aaab,,\"\"\n";
+                let row = (0..random(40)).map(|_| bytes[random(bytes.len())]);
+                row.collect::<Vec<u8>>()
+            };
+            // The second row is the first, but for a byte in most rounds.
+            let mut other = row.clone();
+            if !row.is_empty() && random(3) > 0 {
+                other[random(row.len())] = b"ab,\"\n"[random(5)];
+            }
+            let text = |row: &[u8], before: usize| {
+                let mut text = vec![b'z'; before];
+                text.extend_from_slice(row);
+                text.extend_from_slice(b",x,x,x\nabcdefgh\n");
+                text
+            };
+            let (x, y) = (random(9), random(9));
+            let (a, b) = (text(&row, x), text(&other, y));
+            let fields = |data: &[u8], at: usize| {
+                let mut out = [ABSENT; 3];
+                parser.parse(data, at, data.len(), &mut out);
+                out.map(|f| is_real(f).then(|| (offset_of(f).wrapping_sub(at), len_of(f))))
+            };
+            let said = same_start((&a, x), (&b, y), b',', columns);
+            if said {
+                let (ours, theirs) = (fields(&a, x), fields(&b, y));
+                assert_eq!(ours, theirs, "{row:?} {other:?}");
+                for (from, len) in ours.into_iter().flatten() {
+                    assert_eq!(a[x + from..][..len], b[y + from..][..len]);
+                }
+            } else if whole {
+                assert_ne!(row, other, "whole cells alike, not seen so");
+            }
+            alike[usize::from(said)] += 1;
+        }
+        assert!(alike[0] > 9_000 && alike[1] > 9_000, "{alike:?}");
+        // Keys past the words it looks at, and a row at the end of its file.
+        let long = [&[b'a'; 70][..], b",x\n"].concat();
+        assert!(!same_start((&long, 0), (&long, 0), b',', 1));
+        assert!(!same_start((b"a,b\n", 0), (b"a,b\n", 0), b',', 1));
+        // Columns read elsewhere, and another delimiter.
+        let two = |from: [usize; 2], delimiter| {
+            RowParser::csv(delimiter, from.map(Some).to_vec(), 4).unwrap()
+        };
+        let first = two([0, 1], b',');
+        assert_eq!(first.starts_as(&two([1, 0], b',')), None);
+        assert_eq!(first.starts_as(&two([0, 2], b',')), None);
+        assert_eq!(first.starts_as(&two([0, 1], b';')), None);
+    }
     use crate::guarded::{Guarded, rounds};
 
     /// The counted JSON proof agrees with the member walk: rows that differ in
