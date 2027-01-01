@@ -308,7 +308,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-audit
       # The advisories deny.toml lists, for the reasons it gives.
