@@ -505,6 +505,42 @@ fn a_wide_table_holds_the_budget_it_answers_under() {
     );
 }
 
+/// A JSON file whose every row names a column of its own, a long one: each
+/// thread that walked a piece of the file copied the names it met, in a heap
+/// that kept their room once they were gone. On 2 to 12 threads 24 names of
+/// 1 MB were answered at 135 to 171 MB under budgets of 125 to 165. A name the
+/// file escapes is copied there still, and counted: on 4 threads 24 were
+/// answered at 86 MB under 81.
+#[test]
+fn names_that_come_late_hold_the_budget_on_any_number_of_threads() {
+    let scratch = Scratch::new("names-late");
+    let mut over = Vec::new();
+    for (how, first) in [("plain", "k"), ("escaped", "\\u006b")] {
+        let pair = scratch.pair(how, |last| {
+            let rest = "k".repeat(400_000);
+            let row = |r: usize| format!("{{\"id\":{r},\"{first}{rest}{r}\":\"{last}\"}}\n");
+            (0..48).map(row).collect()
+        });
+        for threads in ["1", "2", "3", "4", "12"] {
+            let case = format!("{how}, t{threads}");
+            let args = ["--threads", threads].map(String::from);
+            // The names alone are 18.3 MB a copy. A file whose names pass their
+            // part of the budget is refused before they are all read: none is
+            // named.
+            let mut memory = 56;
+            while let Some(said) = refused(&case, &pair, &args, None, memory, &mut over) {
+                memory = named(&said).unwrap_or(memory + 1);
+                assert!(memory < 150, "{case}: {said}");
+            }
+        }
+    }
+    assert!(
+        over.is_empty(),
+        "answered over budget:\n{}",
+        over.join("\n")
+    );
+}
+
 /// `auto` on two Parquet files, with nothing written, a report and an export:
 /// thousands of columns, where what a column takes whatever its rows is most
 /// of what is held, and rows that change in one column of many, which an
