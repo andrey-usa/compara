@@ -718,8 +718,8 @@ fn cmd_compare(argv: &[String]) -> Result<u8> {
         // The report written to `out` as it is made, no whole page held.
         let write_to = |out: &mut dyn Write| match packed.as_ref() {
             Some(p) => {
-                let sections = p.sections(&result.dup_a, &result.dup_b);
-                let head = p.head(&result.meta);
+                let sections = p.sections(&result);
+                let head = compara::report::PayloadHead::of(&result);
                 compara::report::write_packed(&head, &sections, compress, out)
             }
             None => compara::report::write(&result, compress, out),

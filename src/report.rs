@@ -14,6 +14,8 @@ use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 use std::io::{self, Write};
 use std::sync::{Condvar, Mutex, MutexGuard, RwLock};
 
+use serde::Serialize;
+
 use crate::contract::{ColumnStat, CompareResult, Counts, Meta, Section};
 use crate::error::{Error, Result};
 use crate::options::Options;
@@ -253,18 +255,31 @@ pub trait PackedRow {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    /// The columns the section's rows are headed by.
-    fn cols(&self) -> &[String];
     /// Whether the list held more rows than the report shows.
     fn truncated(&self) -> bool;
     /// One row, as the JSON the cells would give.
     fn write_row(&self, i: usize, out: &mut Checked<'_>) -> std::io::Result<()>;
 }
 
+/// The columns a packed section's rows are headed by: the key's, then those
+/// of `columns`. Written from the names where they are: a name can be
+/// megabytes long.
+#[derive(Clone, Copy)]
+pub struct RowHeader<'a> {
+    pub key: &'a [String],
+    pub columns: &'a [ColumnStat],
+}
+
+impl Serialize for RowHeader<'_> {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> std::result::Result<S::Ok, S::Error> {
+        to.collect_seq(self.key.iter().chain(self.columns.iter().map(|c| &c.name)))
+    }
+}
+
 /// One section of the report: decoded into cells, or still packed.
 pub enum Rows<'a> {
     Cells(&'a Section),
-    Packed(&'a (dyn PackedRow + 'a)),
+    Packed(&'a (dyn PackedRow + 'a), RowHeader<'a>),
 }
 
 /// The report's five lists, as rows that may still be packed.
@@ -283,6 +298,17 @@ pub struct PayloadHead<'a> {
     pub meta: &'a Meta,
     pub counts: &'a Counts,
     pub columns: &'a [ColumnStat],
+}
+
+impl<'a> PayloadHead<'a> {
+    /// Of `result`.
+    pub fn of(result: &'a CompareResult) -> Self {
+        PayloadHead {
+            meta: &result.meta,
+            counts: &result.counts,
+            columns: &result.columns,
+        }
+    }
 }
 
 /// The payload as JSON, the sections last.
@@ -337,14 +363,18 @@ fn payload_json_packed(
 
 /// One section: `"name":{"cols":[...],"rows":[...],"truncated":bool}`.
 fn write_section(out: &mut Checked<'_>, name: &str, rows: &Rows<'_>) -> std::io::Result<()> {
-    let (cols, truncated): (&[String], bool) = match rows {
-        Rows::Cells(s) => (&s.cols, s.truncated),
-        Rows::Packed(p) => (p.cols(), p.truncated()),
+    let truncated = match rows {
+        Rows::Cells(s) => s.truncated,
+        Rows::Packed(p, _) => p.truncated(),
     };
     out.write_all(b",\"")?;
     out.write_all(name.as_bytes())?;
     out.write_all(b"\":{\"cols\":")?;
-    serde_json::to_writer(&mut *out, cols).map_err(std::io::Error::other)?;
+    match rows {
+        Rows::Cells(s) => serde_json::to_writer(&mut *out, &s.cols),
+        Rows::Packed(_, header) => serde_json::to_writer(&mut *out, header),
+    }
+    .map_err(std::io::Error::other)?;
     out.write_all(b",\"rows\":[")?;
     match rows {
         Rows::Cells(s) => {
@@ -355,7 +385,7 @@ fn write_section(out: &mut Checked<'_>, name: &str, rows: &Rows<'_>) -> std::io:
                 serde_json::to_writer(&mut *out, row).map_err(std::io::Error::other)?;
             }
         }
-        Rows::Packed(p) => {
+        Rows::Packed(p, _) => {
             for i in 0..p.len() {
                 if i > 0 {
                     out.write_all(b",")?;

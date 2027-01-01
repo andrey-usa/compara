@@ -55,14 +55,14 @@ pub fn sections(
 /// cells for a caller that reads them.
 pub fn packed_result(
     meta: EngineMeta,
-    packed: PackedReport,
+    mut packed: PackedReport,
     dup_a: Section,
     dup_b: Section,
     opt: &Options,
     want_packed: bool,
 ) -> Result<EngineResult> {
     let counts = packed.counts;
-    let columns = crate::alloc::column_stats(&packed.columns)?;
+    let columns = std::mem::take(&mut packed.columns);
     if want_packed {
         // The sections stay empty, so no cell is decoded for a report that
         // never reads them; `--json` reads the counts alone.
@@ -78,7 +78,7 @@ pub fn packed_result(
             packed: Some(packed),
         });
     }
-    let (changed, added, removed) = packed.into_sections()?;
+    let (changed, added, removed) = packed.into_sections(&meta.key, &meta.compared)?;
     Ok(EngineResult {
         meta,
         counts,

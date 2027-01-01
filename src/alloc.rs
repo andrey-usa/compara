@@ -787,19 +787,6 @@ pub fn column_stat(
     })
 }
 
-/// Copies of the columns' tallies, the names copied as [`names`] copies
-/// them.
-pub fn column_stats(
-    list: &[crate::contract::ColumnStat],
-) -> Result<Vec<crate::contract::ColumnStat>> {
-    let names = names(list.iter().map(|c| &c.name))?;
-    let mut out = sized(list.len(), COLUMN_TALLIES)?;
-    for (c, name) in list.iter().zip(names) {
-        out.push(crate::contract::ColumnStat { name, ..*c });
-    }
-    Ok(out)
-}
-
 /// [`string`] for a value that may be absent.
 pub fn val(v: Option<&str>, what: &str) -> Result<crate::contract::Val> {
     match v {

@@ -67,7 +67,7 @@ use text::{
 };
 
 use crate::alloc;
-use crate::columns::{Resolved, Typed, resolve};
+use crate::columns::{Resolved, Typed, names_listed, resolve};
 use crate::contract::{Cell, Counts, EngineResult, Section, Uneven, Val};
 use crate::engine::Stage;
 use crate::engine::in_order::{Most, by_row, made_in_order};
@@ -140,13 +140,13 @@ const JOIN_CHUNK: usize = 1 << 16;
 // ---------------------------------------------------------------------------
 
 /// How a file's rows are addressed.
-enum Rows {
+enum Rows<'n> {
     /// Text: a row is an offset into the mapping, re-parsed on demand. The index
     /// stores where a row starts rather than its fields, because an offset is
     /// eight bytes where the fields would be twenty times that, and re-parsing is
     /// cheap because the parser stops at the last needed column.
     Text {
-        parser: RowParser,
+        parser: RowParser<'n>,
         /// The same parser configured with the key columns alone, for the sweep.
         ///
         /// The sweep reads every row of the file and wants two things from each:
@@ -155,7 +155,7 @@ enum Rows {
         /// was most of what it cost -- a parser stops at the last column it was
         /// asked for, and asking for less makes the rest of the row a plain scan
         /// for the newline rather than a field-by-field walk.
-        keys: RowParser,
+        keys: RowParser<'n>,
         from: usize,
         /// The delimiter, where the key columns are the row's first fields,
         /// in order ([`RowParser::leading_fields`]).
@@ -167,9 +167,9 @@ enum Rows {
 }
 
 /// One file: the bytes its fields point into, and how to get a row's fields.
-struct Side {
+struct Side<'n> {
     slab: Slab,
-    rows: Rows,
+    rows: Rows<'n>,
     width: usize,
     stored: Stored,
     /// What both files' repeated keys may hold while the files are indexed,
@@ -233,7 +233,7 @@ impl Stored {
 /// What a refused list of the columns' types says it was for.
 const STORED: &str = "one type per column";
 
-impl Side {
+impl Side<'_> {
     /// The bytes this side holds of its file: a Parquet file's fields and
     /// decoded values, a spooled or decompressed text's bytes; nothing of a
     /// mapped text file.
@@ -261,7 +261,7 @@ impl Side {
     }
 
     /// The row parser, when rows are text and there is one.
-    fn parser(&self) -> Option<&RowParser> {
+    fn parser(&self) -> Option<&RowParser<'_>> {
         match &self.rows {
             Rows::Text { parser, .. } => Some(parser),
             Rows::Columnar { .. } => None,
@@ -993,10 +993,8 @@ fn sample_rows(
     };
     let place = crate::columns::places(header, wanted.iter().copied())?;
     let parser = if json {
-        let mut names = alloc::sized(wanted.len(), alloc::COLUMN_NAMES)?;
-        for (name, at) in wanted.iter().zip(&place) {
-            names.push(at.map(|_| alloc::name(name)).transpose()?);
-        }
+        let mut names = alloc::sized(wanted.len(), alloc::COLUMN_LOOKUP)?;
+        names.extend((wanted.iter().zip(&place)).map(|(n, at)| at.map(|_| n.as_str())));
         RowParser::json(names, wanted.len(), json_framed(data))?
     } else {
         RowParser::csv(*delimiter, place, header.len())?
@@ -4110,11 +4108,11 @@ fn ways_for(keys: usize) -> usize {
 /// counts land in. Built once per join and shared by every part; the fused join
 /// builds one too, so both paths join a row with the same code.
 struct JoinCtx<'a> {
-    a: &'a Side,
+    a: &'a Side<'a>,
     /// A's index, where the join runs after it is built: a pick's row is
     /// then found through it. `None` in the fused sweep, which builds it.
     ai: Option<&'a RowIndex>,
-    b: &'a Side,
+    b: &'a Side<'a>,
     bi: &'a RowIndex,
     opt: &'a Options,
     key_size: usize,
@@ -4823,8 +4821,8 @@ fn keep_skipped(ctx: &JoinCtx, out: &mut Part, mate: i32) {
 /// Everything both join paths build once: the row-join context and B's
 /// seen bitmap.
 fn join_setup<'a>(
-    a: &'a Side,
-    b: &'a Side,
+    a: &'a Side<'a>,
+    b: &'a Side<'a>,
     bi: &'a RowIndex,
     opt: &'a Options,
     nc: usize,
@@ -5465,13 +5463,11 @@ fn join_tail(
         changed_dup_keys,
     };
 
-    PackedReport::new(
+    Ok(PackedReport::new(
         counts,
         columns,
         [changed_rows, added_rows, removed_rows],
-        &opt.key,
-        compared,
-    )
+    ))
 }
 
 /// What the run holds besides the report's and export's lists once both
@@ -5604,9 +5600,9 @@ fn put_in_key_order(mut lists: [&mut RowList; 3], key_size: usize, threads: usiz
 
 /// What the changed-row export reads its rows through.
 struct ExportSides<'x> {
-    a: &'x Side,
+    a: &'x Side<'x>,
     ai: &'x RowIndex,
-    b: &'x Side,
+    b: &'x Side<'x>,
     bi: &'x RowIndex,
     /// The sweep's copies of rows, read before the files where they decode.
     kept: Option<&'x KeptRows>,
@@ -6058,8 +6054,8 @@ fn fused_held(seen: &[AtomicU64]) -> u64 {
 /// the parts come back with the chunks and are folded.
 #[allow(clippy::too_many_arguments)]
 fn fused_join<'x>(
-    a: &'x Side,
-    b: &'x Side,
+    a: &'x Side<'x>,
+    b: &'x Side<'x>,
     bi: &'x RowIndex,
     opt: &'x Options,
     nc: usize,
@@ -7329,8 +7325,12 @@ enum Input {
         /// The objects of a JSON file, counted when its keys were read; 0 for
         /// CSV, whose rows nothing has counted yet.
         objects: usize,
-        /// The pieces of a JSON file walked at once for its keys; 0 for CSV.
-        walks: usize,
+        /// What the walks of a JSON file's pieces for its keys held at once
+        /// ([`LaterKeys::held`]); 0 for CSV.
+        walked: u64,
+        /// The names those walks copied, in heaps of their own
+        /// ([`FoundKeys::copied`]); 0 for CSV.
+        copied: u64,
         /// No object of a JSON file names a member twice, so its key-only
         /// parse may stop at the keys (`RowParser::names_unique`). Read with
         /// its keys; false for CSV, where it means nothing.
@@ -7350,14 +7350,15 @@ enum Input {
 /// the runs are taken in file order, so the names come out in the order a
 /// reader of the file would meet them, whatever the thread count. The threads
 /// share one budget for the names they hold, so the memory a file's names may
-/// take is the same on one core as on sixty-four. Answers the runs walked at
-/// once too, each of which holds lookups of the names ([`opening_held`]).
+/// take is the same on one core as on sixty-four. Answers the names, the rows and
+/// whether a member repeats, and what the walks held at once
+/// ([`opening_held`]).
 fn json_keys_after_the_first(
     slab: &Slab,
     first: &[String],
     rows: usize,
     opt: &Options,
-) -> Result<(LaterKeys, usize)> {
+) -> Result<FoundKeys> {
     let data = slab.data();
     let array = json_framed(data);
     let budget = || {
@@ -7368,13 +7369,13 @@ fn json_keys_after_the_first(
     };
     if rows != usize::MAX {
         let walked = json_later_keys(slab, 0, data.len(), array, first, rows, &budget())?;
-        return Ok((walked, 1));
+        return FoundKeys::of([Ok(walked)], first);
     }
     let bounds = chunk_bounds(data, 0, opt.thread_budget(), Dialect::Json, true)?;
     let whole = || json_later_keys(slab, 0, data.len(), array, first, usize::MAX, &budget());
     let walks = bounds.len().saturating_sub(1).max(1);
     if walks == 1 {
-        return Ok((whole()?, 1));
+        return FoundKeys::of([whole()], first);
     }
     let shared = budget().for_pieces();
     let found = in_parallel(walks, |i| {
@@ -7399,6 +7400,8 @@ fn json_keys_after_the_first(
     // let go and the file walked again as one piece, each name held and
     // charged once. Either way the answer is the one a single thread gives.
     if shared.spent() {
+        let held = walks_held(&found, first);
+        let copied = walks_copied(&found);
         let mut once = Names::new();
         let mut total = 0usize;
         let mut failed = false;
@@ -7421,30 +7424,74 @@ fn json_keys_after_the_first(
             return Err(shared.refusal());
         }
         drop(once);
-        return Ok((whole()?, walks));
+        let mut found = FoundKeys::of([whole()], first)?;
+        found.walked = found.walked.max(held);
+        found.copied = copied;
+        return Ok(found);
     }
-    // Each name moves from its piece into the list, or is dropped there as one
-    // an earlier piece had: never copied.
-    let mut later = Names::new();
-    let mut objects = 0usize;
-    let mut repeats = false;
-    // A piece that failed fails the read: its columns would otherwise be
-    // missing from the comparison without a word.
-    for piece in found {
-        let walked = piece?;
-        objects += walked.rows;
-        // Pieces start at rows, so an object's names are all in one piece.
-        repeats |= walked.repeats;
-        for name in walked.names {
-            later.add(name)?;
+    FoundKeys::of(found, first)
+}
+
+/// What the key walks of a JSON file found in its rows
+/// ([`json_keys_after_the_first`]).
+struct FoundKeys {
+    /// The names the first object does not have, each once.
+    names: Vec<String>,
+    /// The file's objects.
+    rows: usize,
+    /// Some object names a member twice.
+    repeats: bool,
+    /// The bytes the walks held at once ([`LaterKeys::held`]).
+    walked: u64,
+    /// The bytes of the names that walks on threads of their own copied
+    /// ([`LaterKeys::copied`]): their heaps keep that room once the names go.
+    copied: u64,
+}
+
+impl FoundKeys {
+    /// What `pieces`, walks of a file's pieces in its order, found together,
+    /// `first` the first object's names. Each name is copied here, once: a
+    /// piece has it where the file does, or its copy where the file escapes it.
+    fn of<'s>(
+        pieces: impl AsRef<[Result<LaterKeys<'s>>]> + IntoIterator<Item = Result<LaterKeys<'s>>>,
+        first: &[String],
+    ) -> Result<FoundKeys> {
+        let walked = walks_held(pieces.as_ref(), first);
+        let copied = walks_copied(pieces.as_ref());
+        let (mut later, mut rows, mut repeats) = (Names::new(), 0usize, false);
+        // A piece that failed fails the read: its columns would otherwise be
+        // missing from the comparison without a word.
+        for piece in pieces {
+            let piece = piece?;
+            rows += piece.rows;
+            // Pieces start at rows, so an object's names are all in one piece.
+            repeats |= piece.repeats;
+            for name in piece.names {
+                later.add(name)?;
+            }
         }
+        Ok(FoundKeys {
+            names: later.list,
+            rows,
+            repeats,
+            walked,
+            copied,
+        })
     }
-    let found = LaterKeys {
-        names: later.list,
-        rows: objects,
-        repeats,
-    };
-    Ok((found, walks))
+}
+
+/// What walks made at once held ([`LaterKeys::held`]), those that did not fail.
+fn walks_held(pieces: &[Result<LaterKeys<'_>>], first: &[String]) -> u64 {
+    (pieces.iter().flatten()).fold(0, |sum, piece| sum.saturating_add(piece.held(first)))
+}
+
+/// What walks made at once copied ([`LaterKeys::copied`]); nothing for one
+/// alone, which runs on the thread that holds the names after it.
+fn walks_copied(pieces: &[Result<LaterKeys<'_>>]) -> u64 {
+    if pieces.len() < 2 {
+        return 0;
+    }
+    (pieces.iter().flatten()).fold(0, |sum, piece| sum.saturating_add(piece.copied()))
 }
 
 /// The cells a JSON file's comparison may touch whatever the file's size.
@@ -7535,21 +7582,22 @@ impl Input {
         slab.set_dialect(dialect);
         if dialect == Dialect::Json {
             let mut header = json_header(&slab, path)?;
-            let (found, walks) =
-                json_keys_after_the_first(&slab, &header, rows, opt).map_err(|e| {
-                    // A file that is not what it is read as is the input's
-                    // fault, and is said so, not as an engine that failed; a
-                    // name with no room stays a refusal for want of memory.
-                    if e.is_input() || e.is_out_of_memory() {
-                        e.context(format!("{}: ", path.display()))
-                    } else {
-                        Error::new(format!("{}: {e}", path.display()))
-                    }
-                })?;
-            let LaterKeys {
+            let found = json_keys_after_the_first(&slab, &header, rows, opt).map_err(|e| {
+                // A file that is not what it is read as is the input's
+                // fault, and is said so, not as an engine that failed; a
+                // name with no room stays a refusal for want of memory.
+                if e.is_input() || e.is_out_of_memory() {
+                    e.context(format!("{}: ", path.display()))
+                } else {
+                    Error::new(format!("{}: {e}", path.display()))
+                }
+            })?;
+            let FoundKeys {
                 names: later,
                 rows: objects,
                 repeats,
+                walked,
+                copied,
             } = found;
             alloc::grow(&mut header, later.len(), alloc::COLUMN_NAMES)?;
             header.extend(later);
@@ -7565,7 +7613,8 @@ impl Input {
                 from: 0,
                 header,
                 objects,
-                walks,
+                walked,
+                copied,
                 names_unique: !repeats,
             });
         }
@@ -7581,7 +7630,8 @@ impl Input {
             from,
             header,
             objects: 0,
-            walks: 0,
+            walked: 0,
+            copied: 0,
             names_unique: false,
         })
     }
@@ -7610,13 +7660,13 @@ impl Input {
 
     /// Reads the file into the join's representation, keeping only `wanted`.
     /// `room` bounds what a Parquet file's decode may hold ([`Room`]).
-    fn project(
+    fn project<'n>(
         self,
-        wanted: &[&String],
+        wanted: &[&'n String],
         key_size: usize,
         threads: usize,
         room: Option<&Room>,
-    ) -> Result<Side> {
+    ) -> Result<Side<'n>> {
         let width = wanted.len();
         match self {
             Input::Text {
@@ -7633,16 +7683,13 @@ impl Input {
                 let place = crate::columns::places(&header, wanted.iter().copied())?;
                 let json = slab.dialect() == Dialect::Json;
                 let array = json && json_framed(slab.data());
-                let build = |names: &[&String]| -> Result<RowParser> {
+                let build = |names: &[&'n String]| -> Result<RowParser<'n>> {
                     let place = &place[..names.len()];
                     if json {
-                        // The parser looks its columns up by name, so it
-                        // holds a copy of each, taken with a check: a key is
-                        // as long as its file allows.
-                        let mut wanted = alloc::sized(names.len(), alloc::COLUMN_NAMES)?;
-                        for (n, at) in names.iter().zip(place) {
-                            wanted.push(at.map(|_| alloc::name(n)).transpose()?);
-                        }
+                        let mut wanted = alloc::sized(names.len(), alloc::COLUMN_LOOKUP)?;
+                        wanted.extend(
+                            (names.iter().zip(place)).map(|(n, at)| at.map(|_| n.as_str())),
+                        );
                         Ok(RowParser::json(wanted, key_size, array)?.names_unique(names_unique))
                     } else {
                         let mut source = alloc::sized(names.len(), alloc::COLUMN_LOOKUP)?;
@@ -7995,44 +8042,53 @@ fn text_rows_likely(input: &Input, rows: u64, windows: usize, size: usize) -> u6
 
 /// What the names of the files' columns hold, counted from the names.
 ///
-/// A name is held in its file's header and in the lists made of it, and what
-/// is looked up by it takes a word or more a column. Measured under one arena
-/// on pairs of one row, of 5,000 to 40,000 columns and names of 6 to 3,000
-/// bytes, at 1 and 4 threads, with nothing written, a report and an export: a
-/// column of both files took 3.8 to 4.3 copies of its name in CSV and Parquet
-/// and up to 5.0 in newline-delimited JSON, whose parser looks its columns up
-/// by name, and 230 to 440 B more. Counted are two copies for each file and one
-/// where it is compared.
-fn names_held(inputs: [&Input; 2], compared: &[String]) -> u64 {
-    let block = |name: &String| alloc::block(name.len()).max(32) as u64;
-    let each = |names: &[String], copies: u64, more: u64| {
+/// A name is held in its file's header and in the list of the compared columns
+/// or of those only its file has, and once the headers are gone in that list
+/// and the columns' tallies; what is looked up by it takes a word or more a
+/// column. Measured on pairs of one row, of 5,000 columns with names of 1,000
+/// and of 3,000 bytes, at 1, 4 and 16 threads, with nothing written and a
+/// report: a column of both files took 3.0 copies of its name in CSV, JSON and
+/// Parquet, its names in one object or a hundred to each. Names of 12 bytes in
+/// 20,000 and 40,000 columns took 0.5 to 0.9 of what is counted here with the
+/// rest of the run.
+///
+/// A name a JSON file escapes may be copied by a walk, in the heap of a thread
+/// that is gone ([`FoundKeys::copied`]): the tallies' names do not go where
+/// the headers' were, and what one file's walks let go is there for the
+/// other's. So the larger file's are counted once more.
+fn names_held(inputs: [&Input; 2], resolved: Option<&Resolved>) -> u64 {
+    let each = |names: &[String], more: u64| {
         names.iter().fold(0u64, |sum, name| {
-            sum.saturating_add(copies * block(name) + more)
+            sum.saturating_add(alloc::block(name.len()).max(32) as u64 + more)
         })
     };
-    inputs.iter().fold(each(compared, 1, 145), |sum, input| {
+    let listed = resolved.map_or(0, |of| {
+        let apart = names_listed(&of.only_in_a).saturating_add(names_listed(&of.only_in_b));
+        each(&of.compared, 145).saturating_add(apart)
+    });
+    let copied = inputs.map(|input| match input {
+        Input::Text { copied, .. } => *copied,
+        Input::Parquet { .. } => 0,
+    });
+    let listed = listed.saturating_add(copied[0].max(copied[1]));
+    inputs.iter().fold(listed, |sum, input| {
         let more = match input {
             Input::Text { .. } => 110,
             Input::Parquet { .. } => 210,
         };
-        sum.saturating_add(each(input.header(), 2, more))
+        sum.saturating_add(each(input.header(), more))
     })
 }
 
 /// What opening the files held: their headers' names, and for a JSON file what
-/// each thread walking a piece of it for its keys made of them
-/// ([`LaterKeys::held`]), as many at once as there are pieces. All but the
-/// names is given back before a row is read.
+/// the walks of its pieces made to find them ([`LaterKeys::held`]), which is
+/// given back before the other file is opened or a row is read.
 fn opening_held(inputs: [&Input; 2]) -> u64 {
     let walked = inputs.map(|input| match input {
-        Input::Text { walks, header, .. } => {
-            (*walks as u64).saturating_mul(LaterKeys::held(header))
-        }
+        Input::Text { walked, .. } => *walked,
         Input::Parquet { .. } => 0,
     });
-    // Half of what `names_held` counts of a header: one copy of its names.
-    let names = names_held(inputs, &[]) / 2;
-    names.saturating_add(walked[0].max(walked[1]))
+    names_held(inputs, None).saturating_add(walked[0].max(walked[1]))
 }
 
 /// The largest page that is expanded for a plan under any budget
@@ -8792,7 +8848,7 @@ fn compare_joined(
     let fused = may_fuse && (past_memory || on_disk(&a_input, &b_input, opt, total));
     // Two text files are weighed against a stated budget here, which may
     // keep them on the ordinary join ([`plan_text`]).
-    let names = names_held([&a_input, &b_input], &resolved.compared);
+    let names = names_held([&a_input, &b_input], Some(&resolved));
     let (text, fused) = plan_text([&a_input, &b_input], &wanted, opt, fused, names)?;
     let past_memory = past_memory && fused;
     let per_file = if fused { total } else { (total / 2).max(1) };
@@ -8870,7 +8926,7 @@ fn compare_joined(
                    tag: &'static str,
                    side_at: usize,
                    path: &Path|
-     -> Result<(Side, RowIndex)> {
+     -> Result<(Side<'_>, RowIndex)> {
         let mut side =
             input.project(&wanted, key_size, plan.lanes, plan.rooms[side_at].as_ref())?;
         side.slab.set_json_text(json_text);
@@ -8900,7 +8956,7 @@ fn compare_joined(
         Ok((side, index))
     };
     let b_held = parallel::Once::new(b_input);
-    let read_b = || -> Result<(Side, RowIndex)> {
+    let read_b = || -> Result<(Side<'_>, RowIndex)> {
         let input = b_held
             .take()
             .ok_or_else(|| Error::new("the B side was read twice"))?;
@@ -8962,11 +9018,12 @@ fn compare_joined(
     let [dup_a, dup_b] = dups.sections([(&a, &ai), (&b, &bi)], opt)?;
 
     phases.mark("join");
-    let mut meta = resolved.meta(&opt.key, a_cols, b_cols)?;
-    (meta.a_uneven, meta.b_uneven) = (ai.uneven, bi.uneven);
+    let uneven = (ai.uneven, bi.uneven);
     // The rows the report shows are copied out: the files and their indexes
     // go here, before the report or the cells are made from the copies.
     drop((a, ai, b, bi));
+    let mut meta = resolved.meta(&opt.key, a_cols, b_cols)?;
+    (meta.a_uneven, meta.b_uneven) = uneven;
     let out = packed_result(meta, joined, dup_a, dup_b, opt, want_packed);
     phases.mark("assemble");
     out
@@ -9084,12 +9141,8 @@ pub fn head(path: &Path, want: usize, opt: &Options) -> Result<(Vec<String>, Vec
         } => {
             let width = header.len();
             let parser = if slab.dialect() == Dialect::Json {
-                // The parser looks its columns up by name, and holds a copy
-                // of each.
-                let mut names = alloc::sized(width, alloc::COLUMN_NAMES)?;
-                for name in &header {
-                    names.push(Some(alloc::name(name)?));
-                }
+                let mut names = alloc::sized(width, alloc::COLUMN_LOOKUP)?;
+                names.extend(header.iter().map(|name| Some(name.as_str())));
                 RowParser::json(names, 0, json_framed(slab.data()))?.names_unique(names_unique)
             } else {
                 let mut places = alloc::sized(width, alloc::COLUMN_LOOKUP)?;
@@ -10299,7 +10352,7 @@ mod stream_tests {
     use super::*;
 
     /// `text` written to a file of its own, opened and projected on `id`.
-    pub(super) fn side_of(text: &str, name: &str) -> (std::path::PathBuf, Side) {
+    pub(super) fn side_of(text: &str, name: &str) -> (std::path::PathBuf, Side<'static>) {
         let dir =
             std::env::temp_dir().join(format!("compara-stream-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -10307,8 +10360,10 @@ mod stream_tests {
         std::fs::write(&path, text).unwrap();
         let opt = Options::with_key(["id"]);
         let input = Input::open(&path, &opt).unwrap();
-        let (id, v) = ("id".to_string(), "v".to_string());
-        (dir, input.project(&[&id, &v], 1, 3, None).unwrap())
+        static NAMES: std::sync::LazyLock<[String; 2]> =
+            std::sync::LazyLock::new(|| ["id", "v"].map(String::from));
+        let [id, v] = &*NAMES;
+        (dir, input.project(&[id, v], 1, 3, None).unwrap())
     }
 
     /// A field whose chunk [`panic_at`] panics on.

@@ -8,7 +8,7 @@ use compara::contract::{CellDiff, CompareResult};
 use compara::engine::{compare, compare_packed};
 use compara::options::{Engine, Options};
 use compara::render;
-use compara::report::render_packed;
+use compara::report::{PayloadHead, render_packed};
 
 /// Each test gets its own directory: they run in parallel and each cleans up
 /// after itself, so a shared one would be deleted out from under a sibling.
@@ -187,8 +187,8 @@ fn a_packed_report_is_the_report_of_its_cells() {
     for compress in [false, true] {
         let want = render(&cells, compress).expect("render");
         let got = render_packed(
-            &packed.head(&result.meta),
-            packed.sections(&result.dup_a, &result.dup_b),
+            &PayloadHead::of(&result),
+            packed.sections(&result),
             compress,
         )
         .expect("render_packed");
@@ -202,12 +202,8 @@ fn a_packed_report_is_the_report_of_its_cells() {
         );
     }
     let (_, body) = payload(
-        &render_packed(
-            &packed.head(&result.meta),
-            packed.sections(&result.dup_a, &result.dup_b),
-            false,
-        )
-        .expect("render_packed"),
+        &render_packed(&PayloadHead::of(&result), packed.sections(&result), false)
+            .expect("render_packed"),
     );
     let parsed: serde_json::Value =
         serde_json::from_str(&body).expect("the payload is one JSON object");
@@ -310,8 +306,8 @@ fn a_packed_report_past_the_cap_is_the_report_of_its_cells() {
             for compress in [false, true] {
                 let want = render(&cells, compress).expect("render");
                 let got = render_packed(
-                    &packed.head(&result.meta),
-                    packed.sections(&result.dup_a, &result.dup_b),
+                    &PayloadHead::of(&result),
+                    packed.sections(&result),
                     compress,
                 )
                 .expect("render_packed");

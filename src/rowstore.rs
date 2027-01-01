@@ -1347,7 +1347,7 @@ impl Join<'_> {
     ///
     /// No row is kept when the caller asked for none (`row_lists`): only a
     /// report shows them.
-    pub fn into_packed(self, opt: &Options, compared: &[String]) -> Result<PackedReport> {
+    pub fn into_packed(self, opt: &Options) -> Result<PackedReport> {
         let (a, b) = (self.a, self.b);
         let key_size = a.key_size;
         let cap = opt.max_rows;
@@ -1401,13 +1401,8 @@ impl Join<'_> {
         if let Some(room) = room {
             room.check()?;
         }
-        PackedReport::new(
-            self.counts,
-            self.columns,
-            [changed, added, removed],
-            &opt.key,
-            compared,
-        )
+        let lists = [changed, added, removed];
+        Ok(PackedReport::new(self.counts, self.columns, lists))
     }
 }
 
