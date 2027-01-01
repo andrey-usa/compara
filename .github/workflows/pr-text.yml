@@ -73,9 +73,14 @@ jobs:
               for role, email in (("author", author), ("committer", committer)):
                   if email not in allowed:
                       problems.append(f"commit {short}: {role} {email} is not the maintainer's identity")
-              # GitHub's own trailer on a squash-merged dependency bump.
+              # Trailers GitHub itself appends, not a tool's: Dependabot's
+              # on a squash-merged dependency bump, and the maintainer's
+              # own, added when the branch was updated before the merge.
               message = re.sub(
-                  r"(?im)^co-authored-by:\s*dependabot\[bot\]\s*<49699333\+dependabot\[bot\]@users\.noreply\.github\.com>\s*$",
+                  r"(?im)^(co-authored-by|signed-off-by):\s*[^<\n]*<"
+                  r"(49699333\+dependabot\[bot\]@users\.noreply\.github\.com"
+                  r"|support@github\.com"
+                  r"|62624421\+andrey-usa@users\.noreply\.github\.com)>\s*$",
                   "",
                   message,
               )
