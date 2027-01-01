@@ -6020,6 +6020,10 @@ fn cold_floor() -> u64 {
 }
 
 /// Whether `COMPARA_FUSED_JOIN` is set, and not to "0".
+///
+/// For tests, at a few threads: its check makes the lists again beside the
+/// first. With a report at 16 threads 6 runs in 190 held more than `--memory`,
+/// by up to 4 MB; of the fused join picked without it, 0 in 120.
 fn fused_forced() -> bool {
     std::env::var("COMPARA_FUSED_JOIN")
         .map(|v| !v.is_empty() && v != "0")
