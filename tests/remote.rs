@@ -7,7 +7,10 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::Duration;
+
+mod child;
 
 fn id() -> u32 {
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -264,28 +267,17 @@ fn compare_within(
     if let Some(bytes) = stdin {
         child.stdin.take().unwrap().write_all(bytes).unwrap();
     }
-    let mut killed = None;
-    if let Some(limit) = limit {
-        let started = std::time::Instant::now();
-        // The pipes are drained by wait_with_output after; a comparison's
-        // stdout and stderr are a few lines, well inside a pipe's buffer.
-        while child.try_wait().unwrap().is_none() {
-            if started.elapsed() > limit {
-                let _ = child.kill();
-                killed = Some(limit);
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+    let ended = match limit {
+        Some(limit) => child::within(child, limit),
+        None => Ok(child.wait_with_output().unwrap()),
+    };
+    let (code, out) = match ended {
+        Ok(out) => (out.status.code().unwrap_or(-1), out),
+        Err(mut out) => {
+            let said = format!("\n(killed: no exit within {:?})", limit.unwrap());
+            out.stderr.extend(said.bytes());
+            (-2, out)
         }
-    }
-    let mut out = child.wait_with_output().unwrap();
-    let code = match killed {
-        Some(limit) => {
-            out.stderr
-                .extend(format!("\n(killed: no exit within {limit:?})").bytes());
-            -2
-        }
-        None => out.status.code().unwrap_or(-1),
     };
     let mut summary = String::new();
     let mut rows = String::new();
@@ -1651,7 +1643,7 @@ const SECRET: &str = "x)SECRETnot-a-real-key";
 fn said_all(a: &str, b: &str, env: &[(&str, &str)]) -> (i32, String) {
     let dir = std::env::temp_dir().join(format!("compara-said-{}-{}", std::process::id(), id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_compara"))
+    let child = Command::new(env!("CARGO_BIN_EXE_compara"))
         .args(["compare", a, b])
         .args(KEY)
         .arg("--json")
@@ -1665,12 +1657,7 @@ fn said_all(a: &str, b: &str, env: &[(&str, &str)]) -> (i32, String) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let started = std::time::Instant::now();
-    while child.try_wait().unwrap().is_none() && started.elapsed().as_secs() < 60 {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let _ = child.kill();
-    let out = child.wait_with_output().unwrap();
+    let out = child::within(child, Duration::from_secs(60)).unwrap_or_else(|killed| killed);
     let mut all = String::from_utf8_lossy(&out.stdout).into_owned();
     all.push_str(&String::from_utf8_lossy(&out.stderr));
     for name in ["summary.json", "report.html"] {
@@ -1903,16 +1890,9 @@ fn a_multipart_upload_lands_whole_under_a_partial_thread_budget() {
             .envs(borrowed(&env))
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn().unwrap();
-        let started = std::time::Instant::now();
-        while child.try_wait().unwrap().is_none() {
-            if started.elapsed() > std::time::Duration::from_secs(60) {
-                let _ = child.kill();
-                panic!("about {n} threads: no exit within 60 s");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let out = child.wait_with_output().unwrap();
+        let Ok(out) = child::within(cmd.spawn().unwrap(), Duration::from_secs(60)) else {
+            panic!("about {n} threads: no exit within 60 s");
+        };
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(want.0), "about {n} threads: {err}");
         let mut rows = String::new();
@@ -2206,7 +2186,7 @@ fn put_export(
     let name = format!("{mode}{}", id());
     let dest = format!("{}/bkt/{name}/", server.url);
     let started = std::time::Instant::now();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_compara"))
+    let child = Command::new(env!("CARGO_BIN_EXE_compara"))
         .arg("compare")
         .arg(root.0.join("a.csv"))
         .arg(root.0.join(b))
@@ -2216,11 +2196,7 @@ fn put_export(
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    while child.try_wait().unwrap().is_none() && started.elapsed().as_secs() < 60 {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let _ = child.kill();
-    let out = child.wait_with_output().unwrap();
+    let out = child::within(child, Duration::from_secs(60)).unwrap_or_else(|killed| killed);
     let written = std::fs::read(root.0.join("bkt").join(&name).join("added.csv")).ok();
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     (out.status, err, written, started.elapsed(), dest)
@@ -2864,7 +2840,7 @@ fn raw_server(
 /// `compara head` of `url` under `env`, killed after `limit`: its exit code
 /// (-2 if killed) and stderr.
 fn head_within(url: &str, env: &[(&str, &str)], limit: std::time::Duration) -> (i32, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_compara"))
+    let child = Command::new(env!("CARGO_BIN_EXE_compara"))
         .args(["head", url])
         .envs(env.iter().copied())
         .stdin(Stdio::null())
@@ -2872,22 +2848,14 @@ fn head_within(url: &str, env: &[(&str, &str)], limit: std::time::Duration) -> (
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let started = std::time::Instant::now();
-    let mut killed = false;
-    while child.try_wait().unwrap().is_none() {
-        if started.elapsed() > limit {
-            let _ = child.kill();
-            killed = true;
-            break;
+    let said = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+    match child::within(child, limit) {
+        Ok(out) => (out.status.code().unwrap_or(-1), said(&out)),
+        Err(out) => {
+            let err = said(&out);
+            (-2, format!("{err}\n(killed: no exit within {limit:?})"))
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    let out = child.wait_with_output().unwrap();
-    let err = String::from_utf8_lossy(&out.stderr).into_owned();
-    if killed {
-        return (-2, format!("{err}\n(killed: no exit within {limit:?})"));
-    }
-    (out.status.code().unwrap_or(-1), err)
 }
 
 /// Compares `a` and `b`, one of them `-`, given a bzip2 file's first bytes,
@@ -2920,21 +2888,11 @@ fn refused_beside(
         pause();
     }
     drop(stdin);
-    let refused = std::time::Instant::now();
-    let mut killed = false;
-    while child.try_wait().unwrap().is_none() {
-        if refused.elapsed().as_secs() >= 20 {
-            let _ = child.kill();
-            killed = true;
-            break;
-        }
-        pause();
-    }
-    let out = child.wait_with_output().unwrap();
+    let out = match child::within(child, Duration::from_secs(20)) {
+        Ok(out) => out,
+        Err(out) => return (-2, String::from_utf8_lossy(&out.stderr).into_owned()),
+    };
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
-    if killed {
-        return (-2, err);
-    }
     let left: Vec<_> = std::fs::read_dir(tmp).unwrap().flatten().collect();
     assert!(left.is_empty(), "left {left:?}: {err}");
     (out.status.code().unwrap_or(-1), err)

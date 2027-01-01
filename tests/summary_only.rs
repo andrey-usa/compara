@@ -15,6 +15,8 @@ use std::process::Command;
 
 use compara::gendata::{Compression, Format, generate_as};
 
+mod child;
+
 /// A number no other fixture in this process has. The tests run as parallel
 /// threads of one process, and the clock this used to take cannot tell them
 /// apart: macOS reports microseconds, and two fixtures made in the same one
@@ -1186,21 +1188,21 @@ fn a_refusal_does_not_wait_for_standard_input_to_end() {
             let mut stdin = child.stdin.take().unwrap();
             // The refusal can come first, and then nobody reads this.
             let _ = stdin.write_all(b"id,v\n1,2\n");
-            let started = Instant::now();
-            let mut ended = false;
-            while !ended && started.elapsed() < Duration::from_secs(20) {
+            let (started, mut ended) = (Instant::now(), true);
+            let out = child::looked_at(child, |child| {
                 // 4 MB every 10 ms at most: a run that does not stop reading
                 // is not given a disk's worth of them. A write that fails
                 // found the run ended.
                 if *pipe == "endless" {
                     let _ = stdin.write_all(&b"1,2\n".repeat(1 << 20));
                 }
+                if started.elapsed() > Duration::from_secs(20) {
+                    ended = false;
+                    let _ = child.kill();
+                }
                 std::thread::sleep(Duration::from_millis(10));
-                ended = child.try_wait().unwrap().is_some();
-            }
-            let _ = child.kill();
+            });
             drop(stdin);
-            let out = child.wait_with_output().unwrap();
             let err = String::from_utf8_lossy(&out.stderr);
             assert!(ended, "{pipe}, {sides:?}: still reading after 20 s: {err}");
             assert_eq!(out.status.code(), Some(2), "{pipe}, {sides:?}: {err}");

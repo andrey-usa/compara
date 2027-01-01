@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod child;
+
 const BIN: &str = env!("CARGO_BIN_EXE_compara");
 
 fn fixture(name: &str) -> PathBuf {
@@ -39,27 +41,20 @@ impl Drop for Scratch {
 
 /// Runs compara and insists on a refusal within `limit`.
 fn refused(args: &[&Path], extra: &[&str], limit: Duration) -> String {
-    let mut child = Command::new(BIN)
+    let child = Command::new(BIN)
         .args(args)
         .args(extra)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .expect("run compara");
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("wait for compara") {
-            break status;
-        }
-        if started.elapsed() > limit {
-            let _ = child.kill();
-            panic!("compara {args:?} {extra:?} was still running after {limit:?}");
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    let Ok(out) = child::within(child, limit) else {
+        panic!("compara {args:?} {extra:?} was still running after {limit:?}");
     };
-    let mut stderr = String::new();
-    std::io::Read::read_to_string(&mut child.stderr.take().expect("stderr"), &mut stderr)
-        .expect("read stderr");
+    let (status, stderr) = (
+        out.status,
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    );
     assert_eq!(
         status.code(),
         Some(2),

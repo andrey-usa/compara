@@ -36,7 +36,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+mod child;
 
 /// Enough rows that the index cannot fit in a few megabytes, small enough that
 /// writing it costs nothing: 120,000 rows is about 3.7 MB on disk and wants
@@ -134,7 +136,7 @@ fn run_compare(cap_kb: usize, env: &[(&str, &str)], args: &str) -> Run {
         env!("CARGO_BIN_EXE_compara"),
         args,
     );
-    let mut child = Command::new("bash")
+    let child = Command::new("bash")
         .arg("-c")
         .arg(&script)
         // The environment that deadlocked: set on every run rather than
@@ -146,52 +148,37 @@ fn run_compare(cap_kb: usize, env: &[(&str, &str)], args: &str) -> Run {
         .stderr(Stdio::piped())
         .spawn()
         .expect("bash");
-    // Read as it is written, not after the exit: a child whose error passes
-    // what a pipe holds (64 KB) waits for room there, and read only after
-    // its exit, it waited out the deadline below and read as hung.
-    let mut pipe = child.stderr.take().expect("stderr");
-    let reader = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut raw = Vec::new();
-        let _ = pipe.read_to_end(&mut raw);
-        String::from_utf8_lossy(&raw).into_owned()
-    });
-
     // A deadline rather than `wait`, because the failure this test exists to
     // catch included a deadlock: `wait` on a hung child is a hung test suite,
     // and a hung suite reads as an infrastructure problem rather than as this
     // bug.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    // Most runs here end within a few milliseconds, refused or answered, so
-    // the first looks come soon and the pause grows from there: a fixed 50 ms
-    // made each run cost at least that, which a band of a hundred runs pays
-    // a hundred times.
-    let mut pause = Duration::from_millis(1);
-    loop {
-        match child.try_wait().expect("wait") {
-            Some(status) => {
-                return Run {
-                    code: status.code(),
-                    stderr: reader.join().unwrap_or_default(),
-                    hung: false,
-                };
-            }
-            None if Instant::now() > deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return Run {
-                    code: None,
-                    stderr: String::new(),
-                    hung: true,
-                };
-            }
-            None => {
-                std::thread::sleep(pause);
-                pause = (pause * 2).min(Duration::from_millis(50));
-            }
-        }
+    let ended = child::within(child, Duration::from_secs(60));
+    let hung = ended.is_err();
+    let out = ended.unwrap_or_else(|killed| killed);
+    Run {
+        code: out.status.code(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        hung,
     }
+}
+
+/// Read only after the child's exit, a pipe that was full held the child for
+/// ever, and a long error read as a hang.
+#[test]
+fn a_child_that_writes_more_than_a_pipe_holds_is_read_while_it_runs() {
+    const MORE: usize = 1 << 20;
+    let child = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "head -c {MORE} /dev/zero >&2; head -c {MORE} /dev/zero"
+        ))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("bash");
+    let out = child::within(child, Duration::from_secs(20)).expect("an end");
+    assert!(out.status.success());
+    assert_eq!([out.stdout.len(), out.stderr.len()], [MORE; 2]);
 }
 
 #[test]
@@ -568,7 +555,7 @@ fn a_named_sortmerge_near_its_floor_answers_rather_than_aborting() {
     // Exit code (128 + the signal for one that killed it, as a shell says),
     // the counts (without the engine and its time) and stderr.
     let run = |limit_kb: Option<usize>, threads: usize| -> (Option<i32>, String, String) {
-        let mut child = Command::new("bash")
+        let child = Command::new("bash")
             .arg("-c")
             .arg(format!(
                 "{} exec {} compare {} {} -k account_id,txn_id -i updated_at,note \
@@ -589,16 +576,9 @@ fn a_named_sortmerge_near_its_floor_answers_rather_than_aborting() {
             .spawn()
             .expect("bash");
         // A wait for room that never ends is a failure too, not a hung suite.
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while child.try_wait().expect("wait").is_none() {
-            if Instant::now() > deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("{limit_kb:?} KB, {threads} threads: the run did not finish");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let out = child.wait_with_output().expect("output");
+        let Ok(out) = child::within(child, Duration::from_secs(120)) else {
+            panic!("{limit_kb:?} KB, {threads} threads: the run did not finish");
+        };
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let counts = stdout
             .rsplit_once(" | ")
@@ -820,7 +800,7 @@ fn a_refusal_at_the_heap_limit_is_written_not_aborted() {
     let run = |limit_kb: Option<usize>, n: usize| -> (Option<i32>, String, String) {
         let out_dir = dir.join(format!("out-{n}"));
         let _ = fs::remove_dir_all(&out_dir);
-        let mut child = Command::new("bash")
+        let child = Command::new("bash")
             .arg("-c")
             .arg(format!(
                 "{} exec {} compare {} {} -k account_id,txn_id -i updated_at \
@@ -841,16 +821,9 @@ fn a_refusal_at_the_heap_limit_is_written_not_aborted() {
             .stderr(Stdio::piped())
             .spawn()
             .expect("bash");
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while child.try_wait().expect("wait").is_none() {
-            if Instant::now() > deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("{limit_kb:?} KB: the run did not finish");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let out = child.wait_with_output().expect("output");
+        let Ok(out) = child::within(child, Duration::from_secs(60)) else {
+            panic!("{limit_kb:?} KB: the run did not finish");
+        };
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let counts = stdout
             .rsplit_once(" | ")

@@ -15,6 +15,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 
+mod child;
+
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -61,41 +63,13 @@ fn compare([a, b]: [&String; 2], args: &[&str]) -> Command {
 
 /// The exit code, what was said, and the most kilobytes of data mappings
 /// (`VmData`) seen while it ran.
-///
-/// While the kernel moves a block that grows, it counts the block at its old
-/// place and at its new one, which no limit counts and `VmPeak` does not keep
-/// (`move_vma`): a size over the last `VmPeak` read was such a moment, and is
-/// left out.
 fn watched([a, b]: &[String; 2], args: &[&str]) -> (i32, String, u64) {
-    let mut child = compare([a, b], args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("compara runs");
-    let status = format!("/proc/{}/status", child.id());
-    let (mut seen, mut peak) = (Vec::new(), 0);
-    while child.try_wait().expect("a child").is_none() {
-        let text = std::fs::read_to_string(&status).unwrap_or_default();
-        let kilobytes = |name: &str| -> Option<u64> {
-            let line = text.lines().find(|l| l.starts_with(name))?;
-            line.split_whitespace().nth(1)?.parse().ok()
-        };
-        if let (Some(size), Some(data), Some(most)) = (
-            kilobytes("VmSize:"),
-            kilobytes("VmData:"),
-            kilobytes("VmPeak:"),
-        ) {
-            seen.push((size, data));
-            peak = most;
-        }
-        std::thread::sleep(std::time::Duration::from_micros(200));
-    }
-    let held = seen.iter().filter(|(size, _)| *size <= peak);
-    let out = child.wait_with_output().expect("its output");
+    let mut command = compare([a, b], args);
+    let (out, held) = child::watched(command.stdout(Stdio::null()).stderr(Stdio::piped()));
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stderr).into_owned(),
-        held.map(|(_, data)| *data).max().unwrap_or(0),
+        held,
     )
 }
 
