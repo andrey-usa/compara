@@ -11,6 +11,8 @@ use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+mod child;
+
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -68,38 +70,8 @@ fn compara([a, b]: &[PathBuf; 2], args: &[&str]) -> Command {
 
 /// The exit code, the summary, what was said, and the most kilobytes of data
 /// mappings (`VmData`) seen while it ran.
-///
-/// While the kernel moves a block that grows, it counts the block at its old
-/// place and at its new one, which no limit counts and `VmPeak` does not keep
-/// (`move_vma`): a size over the last `VmPeak` read was such a moment, and is
-/// left out.
 fn watched(mut command: Command) -> (i32, String, String, u64) {
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("compara runs");
-    let status = format!("/proc/{}/status", child.id());
-    let (mut seen, mut peak) = (Vec::new(), 0);
-    while child.try_wait().expect("a child").is_none() {
-        let text = std::fs::read_to_string(&status).unwrap_or_default();
-        let kilobytes = |name: &str| -> Option<u64> {
-            let line = text.lines().find(|l| l.starts_with(name))?;
-            line.split_whitespace().nth(1)?.parse().ok()
-        };
-        if let (Some(size), Some(data), Some(most)) = (
-            kilobytes("VmSize:"),
-            kilobytes("VmData:"),
-            kilobytes("VmPeak:"),
-        ) {
-            seen.push((size, data));
-            peak = most;
-        }
-        std::thread::sleep(std::time::Duration::from_micros(200));
-    }
-    let held = seen.iter().filter(|(size, _)| *size <= peak);
-    let most = held.map(|(_, data)| *data).max().unwrap_or(0);
-    let out = child.wait_with_output().expect("its output");
+    let (out, most) = child::watched(command.stdout(Stdio::piped()).stderr(Stdio::piped()));
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),

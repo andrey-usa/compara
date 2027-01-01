@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
+mod child;
+
 const BIN: &str = env!("CARGO_BIN_EXE_compara");
 
 /// A temporary directory of the test's own, handed to the run as `TMPDIR`:
@@ -313,15 +315,7 @@ fn from_stdin(scratch: &Scratch) {
         .write_all(b"id,v\n1,2\n")
         .unwrap();
     // A sweep that opened a pipe would wait on it for ever.
-    let started = std::time::Instant::now();
-    while child.try_wait().unwrap().is_none() {
-        if started.elapsed() > Duration::from_secs(60) {
-            let _ = child.kill();
-            panic!("the run did not end in 60 s");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let out = child.wait_with_output().unwrap();
+    let out = child::within(child, Duration::from_secs(60)).expect("the run did not end in 60 s");
     assert!(
         out.status.code().is_some_and(|c| c <= 1),
         "{}",
