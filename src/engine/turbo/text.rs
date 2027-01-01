@@ -2482,7 +2482,7 @@ fn columns_end(row: &[u8], delimiter: u8, columns: usize) -> Option<usize> {
 /// walks the whole object — but only once, and one hash per key rather than a
 /// search per wanted column, which at twenty columns would be four hundred
 /// comparisons a row.
-pub(super) enum RowParser {
+pub(super) enum RowParser<'n> {
     Csv {
         delimiter: u8,
         last_needed: usize,
@@ -2502,8 +2502,9 @@ pub(super) enum RowParser {
     },
     Json {
         /// The key whose value belongs in each slot; `None` for a column this
-        /// file does not have.
-        wanted: Vec<Option<String>>,
+        /// file does not have. Borrowed: a name can be megabytes long, and
+        /// each file's parser held a copy of every one.
+        wanted: Vec<Option<&'n str>>,
         /// Open-addressed name to slot, so a key costs one hash.
         slots: Vec<i32>,
         slot_mask: usize,
@@ -2970,7 +2971,7 @@ pub(super) struct Runs {
     gap: Vec<usize>,
 }
 
-impl RowParser {
+impl<'n> RowParser<'n> {
     /// A slot of each column up to the last wanted one, in the file's order;
     /// nothing for one that no slot wants, and for JSON.
     pub(super) fn slots_in_order(&self) -> impl Iterator<Item = u32> + '_ {
@@ -3278,7 +3279,7 @@ fn past_fields<S: Scan>(
     Some(at)
 }
 
-impl RowParser {
+impl<'n> RowParser<'n> {
     /// The byte between a CSV's fields; `None` for JSON.
     pub(super) fn csv_delimiter(&self) -> Option<u8> {
         match self {
@@ -3381,7 +3382,7 @@ impl RowParser {
 
     /// Its lookups of the wanted names are asked for with a check each: a
     /// table of tens of thousands of columns makes them hundreds of kilobytes.
-    pub(super) fn json(wanted: Vec<Option<String>>, key_size: usize, array: bool) -> Result<Self> {
+    pub(super) fn json(wanted: Vec<Option<&'n str>>, key_size: usize, array: bool) -> Result<Self> {
         let wanted_count = wanted.len();
         let mut n = 16usize;
         while n < wanted_count * 4 {
@@ -3991,10 +3992,7 @@ impl RowParser {
             if i < 0 {
                 return None;
             }
-            if wanted[i as usize]
-                .as_deref()
-                .is_some_and(|w| is(w.as_bytes()))
-            {
+            if wanted[i as usize].is_some_and(|w| is(w.as_bytes())) {
                 return Some(i as usize);
             }
             at = (at + 1) & slot_mask;
@@ -4718,15 +4716,7 @@ mod tests {
         let Some(w) = Wide::detect() else {
             return;
         };
-        let p = json_parser(
-            vec![
-                Some("id".into()),
-                Some("amount".into()),
-                Some("note".into()),
-            ],
-            1,
-            false,
-        );
+        let p = json_parser([Some("id"), Some("amount"), Some("note")], 1, false);
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move || {
             seed ^= seed << 13;
@@ -4836,14 +4826,7 @@ mod tests {
     #[test]
     fn the_json_proof_holds_only_where_the_parsed_rows_agree() {
         use super::super::slab::same_bytes;
-        let p = json_parser(
-            ["id", "amount", "not\u{e9}"]
-                .iter()
-                .map(|w| Some(w.to_string()))
-                .collect(),
-            1,
-            false,
-        );
+        let p = json_parser(["id", "amount", "not\u{e9}"].map(Some), 1, false);
         // Each member's spellings: tracked ones first, then two untracked.
         let spellings: [&[&str]; 5] = [
             &["id", "\\u0069d"],
@@ -4959,14 +4942,7 @@ mod tests {
         let Some(w) = Wide::detect() else {
             return;
         };
-        let p = json_parser(
-            ["id", "amount", "not\u{e9}"]
-                .iter()
-                .map(|n| Some(n.to_string()))
-                .collect(),
-            1,
-            false,
-        );
+        let p = json_parser(["id", "amount", "not\u{e9}"].map(Some), 1, false);
         let names = [
             "id",
             "\\u0069d",
@@ -5443,7 +5419,7 @@ mod tests {
     /// missing key marked -- a bracket read as a row would show up here.
     fn array_keys(text: &str) -> Vec<String> {
         let slab = json_slab(text);
-        let parser = json_parser(vec![Some("k".into())], 1, true);
+        let parser = json_parser([Some("k")], 1, true);
         let mut out = vec![ABSENT; 1];
         let mut rows = Vec::new();
         let mut at = 0;
@@ -5560,9 +5536,8 @@ mod tests {
         let array = "[\n  {\n    \"k\": \"a\",\n    \"v\": \"w x\",\n    \"n\": {\"deep\": [1, 2]}\n  },\n  {\n    \"k\": \"b\"\n  }\n]\n";
         let slab = json_slab(array);
         assert!(!walk(array).repeats);
-        let full =
-            json_parser(vec![Some("k".into()), Some("v".into())], 1, true).names_unique(true);
-        let keys = json_parser(vec![Some("k".into())], 1, true).names_unique(true);
+        let full = json_parser([Some("k"), Some("v")], 1, true).names_unique(true);
+        let keys = json_parser([Some("k")], 1, true).names_unique(true);
         let mut out = vec![ABSENT; 2];
         let next = full.parse(slab.data(), 0, array.len(), &mut out);
         assert_eq!(slab.raw(out[0]), b"a");
@@ -5586,7 +5561,7 @@ mod tests {
     fn values_are_read_by_key_whatever_order_they_come_in() {
         let text = "{\"k\":\"1\",\"v\":\"a\"}\n{\"v\":\"b\",\"k\":\"2\"}\n";
         let slab = json_slab(text);
-        let parser = json_parser(vec![Some("k".into()), Some("v".into())], 0, false);
+        let parser = json_parser([Some("k"), Some("v")], 0, false);
         let mut out = vec![ABSENT; 2];
         let next = parser.parse(slab.data(), 0, text.len(), &mut out);
         assert_eq!(slab.raw(out[0]), b"1");
@@ -5629,7 +5604,7 @@ mod tests {
             ]
         );
         for key_size in [0, 1] {
-            let parser = json_parser(names.iter().cloned().map(Some).collect(), key_size, false);
+            let parser = json_parser(names.iter().map(|n| Some(n.as_str())), key_size, false);
             let mut out = vec![ABSENT; names.len()];
             let next = parser.parse(slab.data(), 0, text.len(), &mut out);
             let got: Vec<&[u8]> = out.iter().map(|&f| slab.raw(f)).collect();
@@ -5700,7 +5675,7 @@ mod tests {
             }
             written.push(k);
         }
-        let parser = json_parser(wanted, 0, false);
+        let parser = json_parser(wanted.iter().map(Option::as_deref), 0, false);
         for as_read in [false, true] {
             NAMES_AS_READ.with(|c| c.set(as_read));
             let mut found = 0;
@@ -5722,13 +5697,13 @@ mod tests {
         let text = "{\"k\":\"1\",\"v\":null,\"w\":{\"deep\":[1,\"]}\"]},\"x\":[1, 2],\"y\":3}\n";
         let slab = json_slab(text);
         let parser = json_parser(
-            vec![
-                Some("k".into()),
-                Some("v".into()),
-                Some("w".into()),
-                Some("x".into()),
-                Some("missing".into()),
-                Some("y".into()),
+            [
+                Some("k"),
+                Some("v"),
+                Some("w"),
+                Some("x"),
+                Some("missing"),
+                Some("y"),
             ],
             0,
             false,
@@ -5748,7 +5723,7 @@ mod tests {
     fn a_newline_inside_a_string_does_not_end_the_row() {
         let text = "{\"k\":\"a\\nb\",\"v\":\"1\"}\n{\"k\":\"c\",\"v\":\"2\"}\n";
         let slab = json_slab(text);
-        let parser = json_parser(vec![Some("k".into()), Some("v".into())], 0, false);
+        let parser = json_parser([Some("k"), Some("v")], 0, false);
         let mut out = vec![ABSENT; 2];
         let next = parser.parse(slab.data(), 0, text.len(), &mut out);
         assert_eq!(slab.logical(out[0]).collect::<Vec<u8>>(), b"a\nb");
@@ -5768,9 +5743,8 @@ mod tests {
         assert!(walked.repeats);
         for array in [false, true] {
             let unique = !walked.repeats;
-            let full = json_parser(vec![Some("k".into()), Some("v".into())], 1, array)
-                .names_unique(unique);
-            let keys = json_parser(vec![Some("k".into())], 1, array).names_unique(unique);
+            let full = json_parser([Some("k"), Some("v")], 1, array).names_unique(unique);
+            let keys = json_parser([Some("k")], 1, array).names_unique(unique);
             let mut out = vec![ABSENT; 2];
             let next = full.parse(slab.data(), 0, text.len(), &mut out);
             assert_eq!(slab.raw(out[0]), b"2");
@@ -5871,8 +5845,12 @@ mod tests {
             .collect()
     }
 
-    fn json_parser(wanted: Vec<Option<String>>, key_size: usize, array: bool) -> RowParser {
-        RowParser::json(wanted, key_size, array).expect("room")
+    fn json_parser<'n>(
+        wanted: impl IntoIterator<Item = Option<&'n str>>,
+        key_size: usize,
+        array: bool,
+    ) -> RowParser<'n> {
+        RowParser::json(wanted.into_iter().collect(), key_size, array).expect("room")
     }
 
     /// Names are held once each, in the order they came, and found where they
@@ -5919,7 +5897,7 @@ mod tests {
             let middle = "-".repeat(middle);
             let name = |i: usize| format!("customer_{middle}{i:06}_amount_usd");
             let wanted: Vec<_> = (0..count).map(|i| Some(name(i))).collect();
-            let parser = json_parser(wanted, 0, false);
+            let parser = json_parser(wanted.iter().map(Option::as_deref), 0, false);
             let RowParser::Json { whole, .. } = &parser else {
                 panic!("a JSON parser");
             };
@@ -6298,7 +6276,7 @@ mod tests {
             let plain = joined(|r| &r.1);
             let plain_slab = json_slab(&plain);
             let read = |slab: &Slab, wide: bool| {
-                let parser = json_parser(wanted.clone(), 1, framed);
+                let parser = json_parser(wanted.iter().map(Option::as_deref), 1, framed);
                 let (data, end) = (slab.data(), slab.data().len());
                 let mut out = vec![ABSENT; wanted.len()];
                 let (mut at, mut got) = (0, Vec::new());
@@ -6339,11 +6317,7 @@ mod tests {
                     {\"k\":\"4\",\"caf\\u00e9\":\"d\",\"caf\u{e9}\":null}\n";
         assert!(walk(text).repeats);
         let slab = json_slab(text);
-        let parser = json_parser(
-            vec![Some("k".into()), Some("v".into()), Some("caf\u{e9}".into())],
-            1,
-            false,
-        );
+        let parser = json_parser([Some("k"), Some("v"), Some("caf\u{e9}")], 1, false);
         let mut out = vec![ABSENT; 3];
         let mut at = 0;
         let mut got = Vec::new();
@@ -6589,12 +6563,7 @@ mod tests {
             ),
             (
                 json_parser(
-                    vec![
-                        Some("id".into()),
-                        Some("name".into()),
-                        Some("amount".into()),
-                        Some("note".into()),
-                    ],
+                    [Some("id"), Some("name"), Some("amount"), Some("note")],
                     1,
                     false,
                 ),
@@ -6715,11 +6684,7 @@ mod tests {
         // slot 2, and a right guess has to answer what the table does: slot 0.
         let text = "{\"k\":\"1\",\"v\":\"a\",\"k\":\"2\"}\n";
         let slab = json_slab(text);
-        let parser = json_parser(
-            vec![Some("k".into()), Some("v".into()), Some("k".into())],
-            1,
-            false,
-        );
+        let parser = json_parser([Some("k"), Some("v"), Some("k")], 1, false);
         let mut out = vec![ABSENT; 3];
         parser.parse(slab.data(), 0, text.len(), &mut out);
         assert_eq!(slab.raw(out[0]), b"2");

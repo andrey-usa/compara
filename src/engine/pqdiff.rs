@@ -4430,7 +4430,7 @@ pub(crate) fn compare_staged(
         changed_dup_keys: differing.len() as i64,
     };
 
-    let packed = PackedReport::new(counts, columns, lists, &opt.key, &resolved.compared)?;
+    let packed = PackedReport::new(counts, columns, lists);
     phases.mark("assemble");
     let meta = resolved.meta(&opt.key, a_meta.names.len(), b_meta.names.len())?;
     packed_result(meta, packed, dup_a, dup_b, opt, want_packed)

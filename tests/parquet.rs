@@ -17,7 +17,7 @@ use compara::contract::CompareResult;
 use compara::engine::{compare, compare_packed};
 use compara::options::{Engine, Options};
 use compara::render;
-use compara::report::render_packed;
+use compara::report::{PayloadHead, render_packed};
 
 /// A number no other fixture in this process has. The tests run as parallel
 /// threads of one process, and the clock this used to take cannot tell them
@@ -747,8 +747,8 @@ fn the_columnar_reports_packed_rows_are_its_cells() {
             for compress in [false, true] {
                 let want = render(&cells, compress).expect("render");
                 let got = render_packed(
-                    &packed.head(&result.meta),
-                    packed.sections(&result.dup_a, &result.dup_b),
+                    &PayloadHead::of(&result),
+                    packed.sections(&result),
                     compress,
                 )
                 .expect("render_packed");

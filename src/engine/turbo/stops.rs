@@ -17,7 +17,7 @@ use crate::{Error, Result};
 const AHEAD: usize = 64 << 10;
 
 pub(super) struct Stops<'a> {
-    pub(super) side: &'a Side,
+    pub(super) side: &'a Side<'a>,
     delimiter: u8,
     widest: Widest,
     /// Where the parts still to come start, and which of them is next.

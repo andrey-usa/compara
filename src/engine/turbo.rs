@@ -140,13 +140,13 @@ const JOIN_CHUNK: usize = 1 << 16;
 // ---------------------------------------------------------------------------
 
 /// How a file's rows are addressed.
-enum Rows {
+enum Rows<'n> {
     /// Text: a row is an offset into the mapping, re-parsed on demand. The index
     /// stores where a row starts rather than its fields, because an offset is
     /// eight bytes where the fields would be twenty times that, and re-parsing is
     /// cheap because the parser stops at the last needed column.
     Text {
-        parser: RowParser,
+        parser: RowParser<'n>,
         /// The same parser configured with the key columns alone, for the sweep.
         ///
         /// The sweep reads every row of the file and wants two things from each:
@@ -155,7 +155,7 @@ enum Rows {
         /// was most of what it cost -- a parser stops at the last column it was
         /// asked for, and asking for less makes the rest of the row a plain scan
         /// for the newline rather than a field-by-field walk.
-        keys: RowParser,
+        keys: RowParser<'n>,
         from: usize,
         /// The delimiter, where the key columns are the row's first fields,
         /// in order ([`RowParser::leading_fields`]).
@@ -167,9 +167,9 @@ enum Rows {
 }
 
 /// One file: the bytes its fields point into, and how to get a row's fields.
-struct Side {
+struct Side<'n> {
     slab: Slab,
-    rows: Rows,
+    rows: Rows<'n>,
     width: usize,
     stored: Stored,
     /// What both files' repeated keys may hold while the files are indexed,
@@ -233,7 +233,7 @@ impl Stored {
 /// What a refused list of the columns' types says it was for.
 const STORED: &str = "one type per column";
 
-impl Side {
+impl Side<'_> {
     /// The bytes this side holds of its file: a Parquet file's fields and
     /// decoded values, a spooled or decompressed text's bytes; nothing of a
     /// mapped text file.
@@ -261,7 +261,7 @@ impl Side {
     }
 
     /// The row parser, when rows are text and there is one.
-    fn parser(&self) -> Option<&RowParser> {
+    fn parser(&self) -> Option<&RowParser<'_>> {
         match &self.rows {
             Rows::Text { parser, .. } => Some(parser),
             Rows::Columnar { .. } => None,
@@ -993,10 +993,8 @@ fn sample_rows(
     };
     let place = crate::columns::places(header, wanted.iter().copied())?;
     let parser = if json {
-        let mut names = alloc::sized(wanted.len(), alloc::COLUMN_NAMES)?;
-        for (name, at) in wanted.iter().zip(&place) {
-            names.push(at.map(|_| alloc::name(name)).transpose()?);
-        }
+        let mut names = alloc::sized(wanted.len(), alloc::COLUMN_LOOKUP)?;
+        names.extend((wanted.iter().zip(&place)).map(|(n, at)| at.map(|_| n.as_str())));
         RowParser::json(names, wanted.len(), json_framed(data))?
     } else {
         RowParser::csv(*delimiter, place, header.len())?
@@ -4110,11 +4108,11 @@ fn ways_for(keys: usize) -> usize {
 /// counts land in. Built once per join and shared by every part; the fused join
 /// builds one too, so both paths join a row with the same code.
 struct JoinCtx<'a> {
-    a: &'a Side,
+    a: &'a Side<'a>,
     /// A's index, where the join runs after it is built: a pick's row is
     /// then found through it. `None` in the fused sweep, which builds it.
     ai: Option<&'a RowIndex>,
-    b: &'a Side,
+    b: &'a Side<'a>,
     bi: &'a RowIndex,
     opt: &'a Options,
     key_size: usize,
@@ -4823,8 +4821,8 @@ fn keep_skipped(ctx: &JoinCtx, out: &mut Part, mate: i32) {
 /// Everything both join paths build once: the row-join context and B's
 /// seen bitmap.
 fn join_setup<'a>(
-    a: &'a Side,
-    b: &'a Side,
+    a: &'a Side<'a>,
+    b: &'a Side<'a>,
     bi: &'a RowIndex,
     opt: &'a Options,
     nc: usize,
@@ -5465,13 +5463,11 @@ fn join_tail(
         changed_dup_keys,
     };
 
-    PackedReport::new(
+    Ok(PackedReport::new(
         counts,
         columns,
         [changed_rows, added_rows, removed_rows],
-        &opt.key,
-        compared,
-    )
+    ))
 }
 
 /// What the run holds besides the report's and export's lists once both
@@ -5604,9 +5600,9 @@ fn put_in_key_order(mut lists: [&mut RowList; 3], key_size: usize, threads: usiz
 
 /// What the changed-row export reads its rows through.
 struct ExportSides<'x> {
-    a: &'x Side,
+    a: &'x Side<'x>,
     ai: &'x RowIndex,
-    b: &'x Side,
+    b: &'x Side<'x>,
     bi: &'x RowIndex,
     /// The sweep's copies of rows, read before the files where they decode.
     kept: Option<&'x KeptRows>,
@@ -6058,8 +6054,8 @@ fn fused_held(seen: &[AtomicU64]) -> u64 {
 /// the parts come back with the chunks and are folded.
 #[allow(clippy::too_many_arguments)]
 fn fused_join<'x>(
-    a: &'x Side,
-    b: &'x Side,
+    a: &'x Side<'x>,
+    b: &'x Side<'x>,
     bi: &'x RowIndex,
     opt: &'x Options,
     nc: usize,
@@ -7610,13 +7606,13 @@ impl Input {
 
     /// Reads the file into the join's representation, keeping only `wanted`.
     /// `room` bounds what a Parquet file's decode may hold ([`Room`]).
-    fn project(
+    fn project<'n>(
         self,
-        wanted: &[&String],
+        wanted: &[&'n String],
         key_size: usize,
         threads: usize,
         room: Option<&Room>,
-    ) -> Result<Side> {
+    ) -> Result<Side<'n>> {
         let width = wanted.len();
         match self {
             Input::Text {
@@ -7633,16 +7629,13 @@ impl Input {
                 let place = crate::columns::places(&header, wanted.iter().copied())?;
                 let json = slab.dialect() == Dialect::Json;
                 let array = json && json_framed(slab.data());
-                let build = |names: &[&String]| -> Result<RowParser> {
+                let build = |names: &[&'n String]| -> Result<RowParser<'n>> {
                     let place = &place[..names.len()];
                     if json {
-                        // The parser looks its columns up by name, so it
-                        // holds a copy of each, taken with a check: a key is
-                        // as long as its file allows.
-                        let mut wanted = alloc::sized(names.len(), alloc::COLUMN_NAMES)?;
-                        for (n, at) in names.iter().zip(place) {
-                            wanted.push(at.map(|_| alloc::name(n)).transpose()?);
-                        }
+                        let mut wanted = alloc::sized(names.len(), alloc::COLUMN_LOOKUP)?;
+                        wanted.extend(
+                            (names.iter().zip(place)).map(|(n, at)| at.map(|_| n.as_str())),
+                        );
                         Ok(RowParser::json(wanted, key_size, array)?.names_unique(names_unique))
                     } else {
                         let mut source = alloc::sized(names.len(), alloc::COLUMN_LOOKUP)?;
@@ -8870,7 +8863,7 @@ fn compare_joined(
                    tag: &'static str,
                    side_at: usize,
                    path: &Path|
-     -> Result<(Side, RowIndex)> {
+     -> Result<(Side<'_>, RowIndex)> {
         let mut side =
             input.project(&wanted, key_size, plan.lanes, plan.rooms[side_at].as_ref())?;
         side.slab.set_json_text(json_text);
@@ -8900,7 +8893,7 @@ fn compare_joined(
         Ok((side, index))
     };
     let b_held = parallel::Once::new(b_input);
-    let read_b = || -> Result<(Side, RowIndex)> {
+    let read_b = || -> Result<(Side<'_>, RowIndex)> {
         let input = b_held
             .take()
             .ok_or_else(|| Error::new("the B side was read twice"))?;
@@ -8962,11 +8955,12 @@ fn compare_joined(
     let [dup_a, dup_b] = dups.sections([(&a, &ai), (&b, &bi)], opt)?;
 
     phases.mark("join");
-    let mut meta = resolved.meta(&opt.key, a_cols, b_cols)?;
-    (meta.a_uneven, meta.b_uneven) = (ai.uneven, bi.uneven);
+    let uneven = (ai.uneven, bi.uneven);
     // The rows the report shows are copied out: the files and their indexes
     // go here, before the report or the cells are made from the copies.
     drop((a, ai, b, bi));
+    let mut meta = resolved.meta(&opt.key, a_cols, b_cols)?;
+    (meta.a_uneven, meta.b_uneven) = uneven;
     let out = packed_result(meta, joined, dup_a, dup_b, opt, want_packed);
     phases.mark("assemble");
     out
@@ -9084,12 +9078,8 @@ pub fn head(path: &Path, want: usize, opt: &Options) -> Result<(Vec<String>, Vec
         } => {
             let width = header.len();
             let parser = if slab.dialect() == Dialect::Json {
-                // The parser looks its columns up by name, and holds a copy
-                // of each.
-                let mut names = alloc::sized(width, alloc::COLUMN_NAMES)?;
-                for name in &header {
-                    names.push(Some(alloc::name(name)?));
-                }
+                let mut names = alloc::sized(width, alloc::COLUMN_LOOKUP)?;
+                names.extend(header.iter().map(|name| Some(name.as_str())));
                 RowParser::json(names, 0, json_framed(slab.data()))?.names_unique(names_unique)
             } else {
                 let mut places = alloc::sized(width, alloc::COLUMN_LOOKUP)?;
@@ -10299,7 +10289,7 @@ mod stream_tests {
     use super::*;
 
     /// `text` written to a file of its own, opened and projected on `id`.
-    pub(super) fn side_of(text: &str, name: &str) -> (std::path::PathBuf, Side) {
+    pub(super) fn side_of(text: &str, name: &str) -> (std::path::PathBuf, Side<'static>) {
         let dir =
             std::env::temp_dir().join(format!("compara-stream-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -10307,8 +10297,10 @@ mod stream_tests {
         std::fs::write(&path, text).unwrap();
         let opt = Options::with_key(["id"]);
         let input = Input::open(&path, &opt).unwrap();
-        let (id, v) = ("id".to_string(), "v".to_string());
-        (dir, input.project(&[&id, &v], 1, 3, None).unwrap())
+        static NAMES: std::sync::LazyLock<[String; 2]> =
+            std::sync::LazyLock::new(|| ["id", "v"].map(String::from));
+        let [id, v] = &*NAMES;
+        (dir, input.project(&[id, v], 1, 3, None).unwrap())
     }
 
     /// A field whose chunk [`panic_at`] panics on.
