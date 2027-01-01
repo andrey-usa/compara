@@ -485,6 +485,7 @@ pub(super) fn settle(
     }
     let kinds = kinds(ctx)?;
     let bare = Bare::of(ctx, ai, &kinds)?;
+    let start = ctx.a.start_as(ctx.b);
     let sizes = [&repeats.a, &repeats.b].map(|list| task_of(list.len()));
     let tasks = [(&repeats.a, sizes[0]), (&repeats.b, sizes[1])];
     let tasks = tasks.map(|(list, size)| list.len().div_ceil(size));
@@ -501,6 +502,7 @@ pub(super) fn settle(
             ai,
             kinds: &kinds,
             bare: bare.as_ref(),
+            start,
             scratch: RowScratch::new(ctx.width, ctx.runs.as_ref().map_or(0, Runs::len))?,
             at: [None; 2],
             spans_of: None,
@@ -746,30 +748,188 @@ fn without_end(line: &[u8]) -> &[u8] {
     }
 }
 
+/// Whether the first byte in which two lines differ shows that their rows do,
+/// where a line is its row's cells ([`Bare::lines`]): `false` says nothing of them.
+///
+/// Up to there the two are read alike, so two bytes that are no quotes are told
+/// apart by the value they stand in, or by where it ends. A quote is another way
+/// to write the same value only where a cell begins, or before text that
+/// follows its end.
+fn apart(x: &[u8], y: &[u8], delimiter: u8) -> bool {
+    let at = first_unlike(x, y);
+    let shows = |line: &[u8]| {
+        let inside = at > 0 && line[at - 1] != delimiter;
+        inside
+            && line
+                .get(at + 1)
+                .is_none_or(|&next| next == b'"' || next == delimiter)
+    };
+    match (x.get(at), y.get(at)) {
+        (Some(b'"'), other) => other.is_some() && shows(x),
+        (other, Some(b'"')) => other.is_some() && shows(y),
+        _ => true,
+    }
+}
+
+/// The first place where `x` and `y` differ: where the shorter one ends, at the
+/// latest.
+fn first_unlike(x: &[u8], y: &[u8]) -> usize {
+    let mut at = 0;
+    for (p, q) in x.as_chunks::<8>().0.iter().zip(y.as_chunks::<8>().0) {
+        let unlike = u64::from_le_bytes(*p) ^ u64::from_le_bytes(*q);
+        if unlike != 0 {
+            return at + unlike.trailing_zeros() as usize / 8;
+        }
+        at += 8;
+    }
+    let rest = x[at..].iter().zip(&y[at..]);
+    at + rest.take_while(|(p, q)| p == q).count()
+}
+
+/// A hash of bytes that come in pieces: that of [`hash_bytes`] of all of them,
+/// and then of how many they are.
+struct Pieces {
+    h: u64,
+    mul: u64,
+    /// The bytes after the last whole word, and how many bits they are.
+    word: u64,
+    bits: usize,
+}
+
+impl Pieces {
+    /// Of bytes whose first words are hashed as `h`.
+    fn after(h: u64) -> Pieces {
+        let mul = keyhash::keys().mul;
+        let (word, bits) = (0, 0);
+        Pieces { h, mul, word, bits }
+    }
+
+    /// The low `n` bytes of `bytes`, at most eight, the others being zero.
+    #[inline(always)]
+    fn push(&mut self, bytes: u64, n: usize) {
+        let at = self.bits;
+        self.word |= bytes << at;
+        self.bits = at + 8 * n;
+        if self.bits >= 64 {
+            self.bits -= 64;
+            self.h = keyhash::word(self.h, self.word, self.mul);
+            // None are left of eight that began a word.
+            self.word = (bytes >> 1) >> (63 - at);
+        }
+    }
+
+    fn push_all(&mut self, bytes: &[u8]) {
+        let (words, tail) = bytes.as_chunks::<8>();
+        for word in words {
+            self.push(u64::from_le_bytes(*word), 8);
+        }
+        if !tail.is_empty() {
+            self.push(keyhash::tail_word(bytes, tail.len()), tail.len());
+        }
+    }
+
+    /// Where `len` bytes were given in all.
+    fn end(mut self, len: usize) -> u64 {
+        if self.bits > 0 {
+            self.h = keyhash::word(self.h, self.word, self.mul);
+        }
+        keyhash::word(self.h, len as u64, self.mul)
+    }
+}
+
 /// The hash of a line that is its row's cells, as [`Bare::hash`] makes it:
-/// `None` for one with a quote.
-fn line_hash(line: &[u8]) -> Option<u64> {
+/// `None` for one that [`unquoted_hash`] has none for.
+fn line_hash(line: &[u8], delimiter: u8) -> Option<u64> {
     let keys = keyhash::keys();
+    let mut h = keys.start;
     let (words, tail) = line.as_chunks::<8>();
-    let (mut h, mut quotes) = (keys.start, 0);
-    for word in words {
+    for (at, word) in words.iter().enumerate() {
         let word = u64::from_le_bytes(*word);
-        quotes |= quotes_of(word);
+        if quotes_of(word) != 0 {
+            return unquoted_hash(line, 8 * at, h, delimiter);
+        }
         h = keyhash::word(h, word, keys.mul);
     }
     if !tail.is_empty() {
         let word = keyhash::tail_word(line, tail.len());
-        quotes |= quotes_of(word);
+        if quotes_of(word) != 0 {
+            return unquoted_hash(line, 8 * words.len(), h, delimiter);
+        }
         h = keyhash::word(h, word, keys.mul);
     }
-    (quotes == 0).then(|| keyhash::word(h, line.len() as u64, keys.mul))
+    Some(keyhash::word(h, line.len() as u64, keys.mul))
 }
+
+/// [`line_hash`] of a line with a quote, its words before `from` hashed as `h`
+/// and without one: the quotes around a cell are left out, and one of each two
+/// that stand for one inside it. `None` where a quote is anywhere else, which
+/// the parser reads.
+///
+/// A word at a time, each byte told by whether the quotes up to it, itself too,
+/// are odd in number: then it is inside some.
+fn unquoted_hash(line: &[u8], from: usize, h: u64, delimiter: u8) -> Option<u64> {
+    let (mut out, mut len) = (Pieces::after(h), line.len());
+    // Of the byte before the word: whether it is inside quotes, which is said of
+    // every byte, and whether it lets a cell begin, or has ended one's quotes.
+    let mut inside = 0;
+    let mut begins = u64::from(from == 0 || line[from - 1] == delimiter);
+    let mut ended = 0;
+    let mut rest = &line[from..];
+    while !rest.is_empty() {
+        let (mut word, n) = match rest.split_first_chunk() {
+            Some((word, after)) => {
+                rest = after;
+                (u64::from_le_bytes(*word), 8)
+            }
+            None => {
+                let n = std::mem::take(&mut rest).len();
+                (keyhash::tail_word(line, n), n)
+            }
+        };
+        let quotes = every(word, b'"');
+        if quotes | ended == 0 {
+            begins = u64::from(word >> 56 == u64::from(delimiter));
+            out.push(word, n);
+            continue;
+        }
+        // The line's end ends a cell as a delimiter does.
+        let past = EACH << (4 * n) << (4 * n);
+        let delimiters = every(word, delimiter) | past;
+        let within = (quotes.wrapping_mul(EACH) ^ inside) & EACH;
+        let (opening, closing) = (quotes & within, quotes & !within);
+        let after = closing << 8 | ended;
+        let stray = opening & !(delimiters << 8 | begins | after);
+        if stray | (after & !(quotes | delimiters)) != 0 {
+            return None;
+        }
+        // The second of two inside quotes is the one that stays.
+        let mut left_out = quotes & !(opening & after);
+        let fewer = (left_out.wrapping_mul(EACH) >> 56) as usize;
+        while left_out != 0 {
+            let before = (1 << left_out.ilog2()) - 1;
+            word = word & before | word >> 8 & !before;
+            left_out &= before;
+        }
+        out.push(word, n - fewer);
+        len -= fewer;
+        inside = (within >> 56) * EACH;
+        (begins, ended) = (delimiters >> 56, closing >> 56);
+    }
+    (inside == 0).then(|| out.end(len))
+}
+
+const EACH: u64 = u64::from_ne_bytes([1; 8]);
 
 /// Not 0 where one of the eight bytes of `word` is a quote.
 fn quotes_of(word: u64) -> u64 {
-    const EACH: u64 = u64::from_ne_bytes([1; 8]);
     let apart = word ^ (EACH * b'"' as u64);
     apart.wrapping_sub(EACH) & !apart & (EACH << 7)
+}
+
+/// The lowest bit of each byte of `word` that is `byte`, and no other bit.
+fn every(word: u64, byte: u8) -> u64 {
+    let (apart, low) = (word ^ (EACH * u64::from(byte)), EACH * 0x7f);
+    !(((apart & low) + low) | apart | low) >> 7
 }
 
 impl Bare {
@@ -798,26 +958,25 @@ impl Bare {
     /// The hash of the bytes a row has where [`bare_span`] answers for it, of its
     /// fields: each cell's value, a delimiter between two.
     fn hash(&self, slab: &Slab, fields: &[Field]) -> u64 {
-        let keys = keyhash::keys();
-        let (mut h, mut word, mut len) = (keys.start, 0u64, 0u64);
-        let mut push = |byte: u8| {
-            word |= u64::from(byte) << (8 * (len % 8));
-            len += 1;
-            if len % 8 == 0 {
-                h = keyhash::word(h, word, keys.mul);
-                word = 0;
-            }
-        };
+        let (mut out, mut len) = (Pieces::after(keyhash::keys().start), 0);
         for (i, &slot) in self.slots.iter().enumerate() {
             if i > 0 {
-                push(self.delimiter);
+                out.push(u64::from(self.delimiter), 1);
+                len += 1;
             }
-            slab.logical(fields[slot as usize]).for_each(&mut push);
+            let field = fields[slot as usize];
+            if field::is_escaped(field) {
+                for byte in slab.logical(field) {
+                    out.push(u64::from(byte), 1);
+                    len += 1;
+                }
+            } else {
+                let bytes = slab.raw(field);
+                out.push_all(bytes);
+                len += bytes.len();
+            }
         }
-        if len % 8 != 0 {
-            h = keyhash::word(h, word, keys.mul);
-        }
-        keyhash::word(h, len, keys.mul)
+        out.end(len)
     }
 }
 
@@ -827,6 +986,8 @@ struct GroupRows<'c> {
     ai: &'c RowIndex,
     kinds: &'c [[bool; 2]],
     bare: Option<&'c Bare>,
+    /// How the first bytes of a row of each file show one key ([`Side::start_as`]).
+    start: Option<(u8, usize)>,
     /// The fields of a row of A's and one of B's, and which rows those are.
     scratch: RowScratch,
     at: [Option<u32>; 2],
@@ -901,15 +1062,12 @@ impl<'c> GroupRows<'c> {
         if lines.0 == lines.1 {
             return Some(true);
         }
-        let quoted = |line: &[u8]| line.contains(&b'"');
-        if self.bare?.lines && !quoted(lines.0) && !quoted(lines.1) {
+        let bare = self.bare?;
+        if bare.lines && apart(lines.0, lines.1, bare.delimiter) {
             return Some(false);
         }
         let bytes = self.bytes(true, a)?;
-        if ctx
-            .bi
-            .row_matches(ctx.b, b as i32, bytes, self.bare?.delimiter)
-        {
+        if ctx.bi.row_matches(ctx.b, b as i32, bytes, bare.delimiter) {
             return Some(true);
         }
         Some(self.bytes(false, b)? == bytes)
@@ -1094,7 +1252,7 @@ impl<'c> GroupRows<'c> {
 
     /// Whether `first` and `mate`, [`GroupRows::likely`]'s row, have one key.
     /// By their bytes where those are alike, and then the two rows are the
-    /// same; else by the fields, which telling the rows apart reads anyway.
+    /// same; else by the first bytes, or by the fields.
     fn confirmed(&mut self, of_a: bool, first: i32, mate: i32) -> bool {
         let (a, b) = if of_a { (first, mate) } else { (mate, first) };
         let rows = (a as u32, b as u32);
@@ -1105,6 +1263,16 @@ impl<'c> GroupRows<'c> {
             return true;
         }
         let ctx = self.ctx;
+        let from = [
+            self.ai.row_at.get(a as usize),
+            ctx.bi.row_at.get(b as usize),
+        ];
+        let at = [(ctx.a, from[0]), (ctx.b, from[1])];
+        let [x, y] = at.map(|(side, from)| (side.slab.data(), from as usize));
+        let alike = |(delimiter, columns)| text::same_start(x, y, delimiter, columns);
+        if self.start.is_some_and(alike) {
+            return true;
+        }
         if self.bare.is_some() {
             // The rows are told apart by their bytes: only the keys are read.
             self.at = [None; 2];
@@ -1177,8 +1345,8 @@ impl groups::Rows for GroupRows<'_> {
     /// Each cell by the reading that joins it with the most others: whichever
     /// makes two cells equal, they hash alike.
     fn hash(&mut self, of_a: bool, row: u32) -> u64 {
-        let lines = self.bare.is_some_and(|bare| bare.lines);
-        if let Some(hash) = lines.then(|| line_hash(self.line(of_a, row))).flatten() {
+        let lines = self.bare.filter(|bare| bare.lines);
+        if let Some(hash) = lines.and_then(|bare| line_hash(self.line(of_a, row), bare.delimiter)) {
             return hash;
         }
         if let Some(bytes) = self.bytes(of_a, row) {
@@ -1325,27 +1493,153 @@ mod tests {
         }
     }
 
-    /// A line has a hash where it has no quote, and that is the one its bytes
-    /// have as a row's cells.
-    #[test]
-    fn a_line_has_a_hash_unless_it_has_a_quote() {
-        let mut below = random(0x6A09_E667_F3BC_C909);
+    /// Every cell of a line as the parser reads it, and the hash made of those.
+    fn parsed(line: &[u8]) -> (Vec<Vec<u8>>, u64) {
+        const MOST: usize = 12;
+        let keep = (0..MOST).map(Some).collect();
+        let parser = text::RowParser::csv(b',', keep, MOST).expect("a parser");
+        let mut fields = [field::ABSENT; MOST];
+        parser.parse(line, 0, line.len(), &mut fields);
+        let slab = Slab::owned(line.to_vec(), slab::Dialect::Csv);
+        let real = fields.iter().take_while(|&&f| field::is_real(f)).count();
+        let cells = fields[..real].iter().map(|&f| slab.logical(f).collect());
+        let bare = Bare {
+            delimiter: b',',
+            slots: (0..real as u32).collect(),
+            lines: true,
+        };
+        (cells.collect(), bare.hash(&slab, &fields))
+    }
+
+    fn joined_hash(cells: &[Vec<u8>]) -> u64 {
         let keys = keyhash::keys();
-        for case in 0..if cfg!(miri) { 300 } else { 30_000 } {
-            // The bytes beside a quote's in value too, and those with the top bit.
-            let mut line: Vec<u8> = (0..below(40))
-                .map(|_| b"!#,a\xA2\xFF\0 "[below(8)])
-                .collect();
-            let want = keyhash::word(
-                hash_bytes(&line, keys.start, keys.mul),
-                line.len() as u64,
-                keys.mul,
-            );
-            assert_eq!(line_hash(&line), Some(want), "{line:?}");
-            if !line.is_empty() && case % 2 == 0 {
-                let at = below(line.len());
-                line[at] = b'"';
-                assert_eq!(line_hash(&line), None, "{line:?}");
+        let bytes = cells.join(&b',');
+        let h = hash_bytes(&bytes, keys.start, keys.mul);
+        keyhash::word(h, bytes.len() as u64, keys.mul)
+    }
+
+    /// A line's hash is that of its cells, each with or without quotes around it,
+    /// wherever in a word they stand; and a line of such cells has one.
+    #[test]
+    fn a_line_s_hash_is_that_of_its_cells_however_they_are_written() {
+        let mut below = random(0x6A09_E667_F3BC_C909);
+        let mut with = [0; 2];
+        for case in 0..if cfg!(miri) { 300 } else { 60_000 } {
+            let mut cells: Vec<Vec<u8>> = Vec::new();
+            let mut line = Vec::new();
+            let mut quotes = 0;
+            for column in 0..1 + below(5) {
+                let long = if below(4) == 0 { 30 } else { 4 };
+                // The bytes beside a quote's in value too, and those with the top bit.
+                let cell: Vec<u8> = (0..below(long))
+                    .map(|_| b"!#a\xA2\xFF\0 ,\n\""[below(if case % 2 == 0 { 7 } else { 10 })])
+                    .collect();
+                let bare = !cell.iter().any(|b| b",\n\"".contains(b));
+                line.extend((column > 0).then_some(b','));
+                if bare && below(2) == 0 {
+                    line.extend(&cell);
+                } else {
+                    let twice = |&b: &u8| std::iter::repeat_n(b, 1 + usize::from(b == b'"'));
+                    line.push(b'"');
+                    line.extend(cell.iter().flat_map(twice));
+                    line.push(b'"');
+                    quotes += 1;
+                }
+                cells.push(cell);
+            }
+            let want = joined_hash(&cells);
+            assert_eq!(line_hash(&line, b','), Some(want), "{line:?}");
+            with[usize::from(quotes > 0)] += 1;
+            if !line.is_empty() {
+                assert_eq!(parsed(&line), (cells, want), "{line:?}");
+            }
+        }
+        assert!(cfg!(miri) || with.iter().all(|&n| n > 5_000), "{with:?}");
+    }
+
+    /// Every line of six bytes and fewer of a quote, a delimiter and two letters:
+    /// one that has a hash has that of the cells the parser reads, and two that
+    /// their first unlike byte tells apart are two rows by the parser.
+    #[test]
+    fn a_line_s_quotes_are_read_as_the_parser_reads_them() {
+        let most = if cfg!(miri) { 3 } else { 6 };
+        let mut lines = vec![Vec::new()];
+        for from in 0.. {
+            let Some(line) = lines.get(from).filter(|line| line.len() < most) else {
+                break;
+            };
+            let longer = b"\",ab".map(|byte| [&line[..], &[byte]].concat());
+            lines.extend(longer);
+        }
+        // None that no engine reads: a quote is never closed.
+        let closed = |line: &[u8]| {
+            let mut walk = crate::strays::Walk::new(b',', 0);
+            walk.feed(line);
+            walk.open().is_none()
+        };
+        let all = lines.clone();
+        lines.retain(|line| !line.is_empty() && closed(line));
+        let read: Vec<_> = lines.iter().map(|line| parsed(line)).collect();
+        let mut none = 0;
+        for (line, (cells, hash)) in lines.iter().zip(&read) {
+            assert_eq!(*hash, joined_hash(cells), "{line:?}");
+            match line_hash(line, b',') {
+                Some(h) => assert_eq!(h, *hash, "{line:?}"),
+                // A stray quote.
+                None => none += 1,
+            }
+            assert!(line.contains(&b'"') || line_hash(line, b',').is_some());
+        }
+        // After one to eight letters, where a word of the line ends at each of their
+        // places: alone, and after a word that has a quoted cell.
+        for (line, n) in all.iter().flat_map(|line| (1..9).map(move |n| (line, n))) {
+            for before in [&b""[..], b"\"\",ababa"] {
+                let line = [before, &b"abababab"[..n], line].concat();
+                if closed(&line)
+                    && let Some(hash) = line_hash(&line, b',')
+                {
+                    assert_eq!(hash, parsed(&line).1, "{line:?}");
+                }
+            }
+        }
+        let (mut told, mut differ) = (0u64, 0u64);
+        for (x, (ours, _)) in lines.iter().zip(&read) {
+            for (y, (theirs, _)) in lines.iter().zip(&read) {
+                if x == y || ours.len() != theirs.len() {
+                    continue;
+                }
+                differ += u64::from(ours != theirs);
+                if apart(x, y, b',') {
+                    assert_ne!(ours, theirs, "{x:?} {y:?}");
+                    told += 1;
+                } else {
+                    assert!(x.contains(&b'"') || y.contains(&b'"'), "{x:?} {y:?}");
+                }
+            }
+        }
+        println!(
+            "{none} of {} lines have no hash; {told} of {differ} told apart",
+            lines.len()
+        );
+        assert!(told > differ / 2, "{told} of {differ}");
+    }
+
+    /// The first unlike byte, at every place in lines of every length.
+    #[test]
+    fn the_first_unlike_byte_is_found_at_every_place() {
+        for len in 0..40 {
+            let x = vec![b'x'; len];
+            assert_eq!(first_unlike(&x, &x), len);
+            for at in 0..len {
+                let mut y = x.clone();
+                y[at] = b'y';
+                // Not the last that differs, either.
+                y[len - 1] = b'z';
+                assert_eq!(first_unlike(&x, &y), at.min(len - 1));
+                assert_eq!(
+                    (first_unlike(&x, &x[..at]), first_unlike(&x[..at], &x)),
+                    (at, at)
+                );
             }
         }
     }
