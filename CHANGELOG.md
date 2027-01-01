@@ -53,10 +53,10 @@ All notable changes to this project are documented here. The format follows
 
 - In the report, a key whose rows are the same but for their number says that one
   file has more rows with it.
-- Files in which many keys repeat take longer, since all their rows are compared.
-  With 200,000 rows a side and one key in ten on two rows, `auto` takes 0.6% more
-  instructions on CSV and 10% more on Parquet
-  ([run 52990442653](https://github.com/andrey-usa/compara/actions/runs/52990442653)).
+- Files in which many keys repeat can take longer, since all their rows are compared.
+  With 200,000 rows a side and one key in ten on two rows, `auto` takes 10% more
+  instructions on Parquet and 0.7% fewer on CSV
+  ([run 53096323760](https://github.com/andrey-usa/compara/actions/runs/53096323760)).
   Where nearly every key repeats, a CSV pair takes up to 1.9 times as long as in 0.12.0
   on two threads and up to 2.6 times on one, and up to 94 MB more memory (3M rows a
   file, a local measurement).
