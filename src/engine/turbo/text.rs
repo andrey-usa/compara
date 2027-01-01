@@ -4648,7 +4648,7 @@ mod tests {
             (seed >> 33) as usize % n
         };
         let mut alike = [0; 2];
-        for round in 0..80_000 {
+        for round in 0..rounds(80_000) {
             let columns = 1 + random(3);
             let keep = (0..3).map(|c| (c < columns).then_some(c)).collect();
             let parser = RowParser::csv(b',', keep, 4).unwrap();
@@ -4693,7 +4693,8 @@ mod tests {
             }
             alike[usize::from(said)] += 1;
         }
-        assert!(alike[0] > 9_000 && alike[1] > 9_000, "{alike:?}");
+        let few = rounds(9_000);
+        assert!(alike[0] > few && alike[1] > few, "{alike:?}");
         // Keys past the words it looks at, and a row at the end of its file.
         let long = [&[b'a'; 70][..], b",x\n"].concat();
         assert!(!same_start((&long, 0), (&long, 0), b',', 1));
