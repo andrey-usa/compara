@@ -355,6 +355,8 @@ struct Ahead<'l> {
     run: &'l [u64],
     /// Where the other file's keys may have it.
     there: Option<usize>,
+    /// The rows that repeat it there, where that is B.
+    theirs: &'l [u64],
 }
 
 /// The rows that repeat a key which one task looks at, at the least.
@@ -528,6 +530,8 @@ pub(super) fn settle(
         }
         let end = own.len().min(at + size);
         let mut ahead: Vec<Ahead> = alloc::sized(AHEAD, groups::ROWS)?;
+        // Those of them that led to a key which B repeats too.
+        let mut led: Vec<usize> = alloc::sized(AHEAD, groups::ROWS)?;
         loop {
             ahead.clear();
             let mut listed = 0;
@@ -544,15 +548,17 @@ pub(super) fn settle(
                     first: index.first_row[key],
                     run,
                     there: None,
+                    theirs: &[],
                 });
             }
             if ahead.is_empty() {
                 break;
             }
             rows.fetch(of_a, &mut ahead, &blocks);
-            for &Ahead { first, run, there } in &ahead {
+            for key in &ahead {
+                let (first, run) = (key.first, key.run);
                 // Its hash is not in the other file.
-                if there.is_none() {
+                if key.there.is_none() {
                     continue;
                 }
                 let Some((mut mate, mut there)) = rows.likely(of_a, first) else {
@@ -566,9 +572,12 @@ pub(super) fn settle(
                     there = other.first_row.partition_point(|&row| row < mate);
                 }
                 let ((first_a, run_a), (first_b, run_b)) = if of_a {
-                    let run_b = blocks.run_of(&repeats.b, there);
+                    let run_b = match key.there == Some(there) {
+                        true => key.theirs,
+                        false => blocks.run_of(&repeats.b, there),
+                    };
                     if !run_b.is_empty() {
-                        met.mark(there);
+                        led.push(there);
                     }
                     if left_out && !run_b.is_empty() {
                         outside.mark(parts(run[0]).0);
@@ -604,6 +613,8 @@ pub(super) fn settle(
                     (group_a, group_b) = (Vec::new(), Vec::new());
                 }
             }
+            // Together: each waits for every read before it to end.
+            led.drain(..).for_each(|there| met.mark(there));
         }
         settle_picks(ctx, &mut out.part)?;
         Ok(out)
@@ -769,6 +780,82 @@ fn apart(x: &[u8], y: &[u8], delimiter: u8) -> bool {
         (other, Some(b'"')) => other.is_some() && shows(y),
         _ => true,
     }
+}
+
+/// How many of the cells that two lines begin with are the same, where a line is
+/// its row's cells ([`Bare::lines`]), however each is quoted: [`ALL`] where no
+/// cell is another. `None` where a quote is anywhere but around a cell or
+/// doubled inside one, which the parser reads, or one line has more cells.
+fn cells_alike(x: &[u8], y: &[u8], delimiter: u8) -> Option<usize> {
+    let (mut i, mut j) = (0, 0);
+    let mut cells = 0;
+    loop {
+        let [of_x, of_y] = [(x, i), (y, j)].map(|(line, at)| line.get(at) == Some(&b'"'));
+        i += usize::from(of_x);
+        j += usize::from(of_y);
+        loop {
+            let run = plain_run(&x[i..], &y[j..], delimiter);
+            i += run;
+            j += run;
+            match (
+                in_cell(&x[i..], of_x, delimiter)?,
+                in_cell(&y[j..], of_y, delimiter)?,
+            ) {
+                (None, None) => break,
+                (Some((p, n)), Some((q, m))) if p == q => {
+                    i += n;
+                    j += m;
+                }
+                _ => return Some(cells),
+            }
+        }
+        cells += 1;
+        i += usize::from(of_x);
+        j += usize::from(of_y);
+        match (i == x.len(), j == y.len()) {
+            (true, true) => return Some(ALL),
+            (false, false) => {
+                i += 1;
+                j += 1;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// What [`cells_alike`] says of two lines whose cells are all the same.
+const ALL: usize = usize::MAX;
+
+/// What a cell's value goes on with at the start of `rest`, and the bytes that
+/// spell it: nothing where it ends there. `None` where the parser is to be asked.
+fn in_cell(rest: &[u8], quoted: bool, delimiter: u8) -> Option<Option<(u8, usize)>> {
+    match *rest {
+        [b'"', b'"', ..] if quoted => Some(Some((b'"', 2))),
+        [b'"'] if quoted => Some(None),
+        [b'"', next, ..] if quoted && next == delimiter => Some(None),
+        [] if quoted => None,
+        [b'"', ..] => None,
+        [] => Some(None),
+        [byte, ..] if byte == delimiter && !quoted => Some(None),
+        [byte, ..] => Some(Some((byte, 1))),
+    }
+}
+
+/// How many bytes `x` and `y` both begin with, up to the first that is a quote or
+/// the delimiter.
+fn plain_run(x: &[u8], y: &[u8], delimiter: u8) -> usize {
+    let mut at = 0;
+    for (p, q) in x.as_chunks::<8>().0.iter().zip(y.as_chunks::<8>().0) {
+        let (p, q) = (u64::from_le_bytes(*p), u64::from_le_bytes(*q));
+        let stops = (p ^ q) | every(p, b'"') | every(p, delimiter);
+        if stops != 0 {
+            return at + stops.trailing_zeros() as usize / 8;
+        }
+        at += 8;
+    }
+    let rest = x[at..].iter().zip(&y[at..]);
+    let plain = |&(&p, &q): &(&u8, &u8)| p == q && p != b'"' && p != delimiter;
+    at + rest.take_while(plain).count()
 }
 
 /// The first place where `x` and `y` differ: where the shorter one ends, at the
@@ -1055,6 +1142,13 @@ impl<'c> GroupRows<'c> {
 
     /// Whether the two rows are the same, where their bytes tell that either way.
     fn told(&self, a: u32, b: u32) -> Option<bool> {
+        self.told_by(a, b, &mut 0)
+    }
+
+    /// [`GroupRows::told`], and into `cells` how many that the two lines begin with
+    /// were seen to be the same.
+    #[inline(always)]
+    fn told_by(&self, a: u32, b: u32, cells: &mut usize) -> Option<bool> {
         let ctx = self.ctx;
         ctx.guard?;
         // One shape, so one line is one row, whatever is in it.
@@ -1063,8 +1157,14 @@ impl<'c> GroupRows<'c> {
             return Some(true);
         }
         let bare = self.bare?;
-        if bare.lines && apart(lines.0, lines.1, bare.delimiter) {
-            return Some(false);
+        if bare.lines {
+            if apart(lines.0, lines.1, bare.delimiter) {
+                return Some(false);
+            }
+            if let Some(alike) = cells_alike(lines.0, lines.1, bare.delimiter) {
+                *cells = alike;
+                return Some(alike == ALL);
+            }
         }
         let bytes = self.bytes(true, a)?;
         if ctx.bi.row_matches(ctx.b, b as i32, bytes, bare.delimiter) {
@@ -1106,7 +1206,7 @@ impl<'c> GroupRows<'c> {
     /// Starts to fetch what `keys` of A or of B lead to in both files, a step of
     /// all of them at a time, and looks where the other file may have each. What
     /// a fetch is asked for here is read, and told, by the compare alone.
-    fn fetch(&self, of_a: bool, keys: &mut [Ahead], blocks: &Blocks) {
+    fn fetch(&self, of_a: bool, keys: &mut [Ahead<'c>], blocks: &Blocks) {
         let (own, other) = if of_a {
             (self.ai, self.ctx.bi)
         } else {
@@ -1147,7 +1247,7 @@ impl<'c> GroupRows<'c> {
                 }
             }
         }
-        for key in &*keys {
+        for key in &mut *keys {
             let Some(there) = key.there else { continue };
             self.fetch_row(of_a, key.first as u32);
             self.fetch_row(!of_a, other.first_row[there] as u32);
@@ -1157,19 +1257,19 @@ impl<'c> GroupRows<'c> {
                 }
             }
             if of_a {
-                let run = blocks.run_of(list, there);
-                if few(run) {
-                    for row in strewn(other.first_row[there], run) {
+                key.theirs = blocks.run_of(list, there);
+                if few(key.theirs) {
+                    for row in strewn(other.first_row[there], key.theirs) {
                         other.row_at.fetch(row as usize);
                     }
                 }
             }
         }
         if of_a {
-            for there in keys.iter().filter_map(|key| key.there) {
-                let run = blocks.run_of(list, there);
-                if few(run) {
-                    for row in strewn(other.first_row[there], run) {
+            for key in &*keys {
+                let Some(there) = key.there else { continue };
+                if few(key.theirs) {
+                    for row in strewn(other.first_row[there], key.theirs) {
                         self.fetch_row(false, row);
                     }
                 }
@@ -1256,10 +1356,15 @@ impl<'c> GroupRows<'c> {
     fn confirmed(&mut self, of_a: bool, first: i32, mate: i32) -> bool {
         let (a, b) = if of_a { (first, mate) } else { (mate, first) };
         let rows = (a as u32, b as u32);
-        let told = self.told(rows.0, rows.1);
+        // One file may quote what the other does not.
+        let mut cells = 0;
+        let told = self.told_by(rows.0, rows.1, &mut cells);
         let told = told.or_else(|| self.proved(rows.0, rows.1).then_some(true));
         self.met = told.map(|same| (rows, same));
         if told == Some(true) {
+            return true;
+        }
+        if self.start.is_some_and(|(_, columns)| cells >= columns) {
             return true;
         }
         let ctx = self.ctx;
@@ -1609,6 +1714,11 @@ mod tests {
                     continue;
                 }
                 differ += u64::from(ours != theirs);
+                match cells_alike(x, y, b',') {
+                    Some(cells) => assert_eq!(cells, first_cells(ours, theirs), "{x:?} {y:?}"),
+                    // A stray quote.
+                    None => assert!([x, y].iter().any(|line| line_hash(line, b',').is_none())),
+                }
                 if apart(x, y, b',') {
                     assert_ne!(ours, theirs, "{x:?} {y:?}");
                     told += 1;
@@ -1622,6 +1732,55 @@ mod tests {
             lines.len()
         );
         assert!(told > differ / 2, "{told} of {differ}");
+    }
+
+    /// What [`cells_alike`] is to say of two rows with as many cells.
+    fn first_cells(x: &[Vec<u8>], y: &[Vec<u8>]) -> usize {
+        let other = x.iter().zip(y).position(|(p, q)| p != q);
+        other.unwrap_or(ALL)
+    }
+
+    /// Two lines of longer cells, each quoted in one, in both or in none, and one
+    /// byte changed at any place of half of them.
+    #[test]
+    fn two_lines_are_alike_as_far_as_their_cells_are() {
+        let mut below = random(0xBB67_AE85_84CA_A73B);
+        let mut found = [0; 2];
+        for case in 0..if cfg!(miri) { 300 } else { 60_000 } {
+            let mut row = Vec::new();
+            for _ in 0..1 + below(5) {
+                let long = if below(4) == 0 { 30 } else { 4 };
+                let cell = (0..below(long)).map(|_| b"!#a\xA2\xFF\0 ,\n\""[below(10)]);
+                row.push(cell.collect::<Vec<u8>>());
+            }
+            let mut other = row.clone();
+            let cell = below(row.len());
+            if case % 2 == 0 && !row[cell].is_empty() {
+                let at = below(row[cell].len());
+                other[cell][at] = b"a,\"!"[below(4)];
+            }
+            let [x, y] = [&row, &other].map(|row| {
+                let mut line = Vec::new();
+                for (i, cell) in row.iter().enumerate() {
+                    line.extend((i > 0).then_some(b','));
+                    if below(2) == 0 && !cell.iter().any(|b| b",\n\"".contains(b)) {
+                        line.extend(cell);
+                        continue;
+                    }
+                    line.push(b'"');
+                    for &b in cell {
+                        line.extend(std::iter::repeat_n(b, 1 + usize::from(b == b'"')));
+                    }
+                    line.push(b'"');
+                }
+                line
+            });
+            let want = first_cells(&row, &other);
+            assert_eq!(cells_alike(&x, &y, b','), Some(want), "{x:?} {y:?}");
+            assert_eq!(cells_alike(&y, &x, b','), Some(want), "{x:?} {y:?}");
+            found[usize::from(want == ALL)] += 1;
+        }
+        assert!(cfg!(miri) || found.iter().all(|&n| n > 15_000), "{found:?}");
     }
 
     /// The first unlike byte, at every place in lines of every length.

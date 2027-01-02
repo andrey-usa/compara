@@ -154,8 +154,13 @@ fn settle_within(each: u64, rows: &mut impl Rows, a: &[u32], b: &[u32]) -> Resul
         let more = |list: &[u32]| (from < list.len()).then_some(from);
         return Ok(Settled::Differs(more(a), more(b)));
     }
-    if rows.carries() && rest[0].saturating_mul(rest[1]) <= FEW {
-        return Ok(settle_few(rows, a, b, from));
+    if rows.carries() {
+        if rest[0].saturating_mul(rest[1]) <= FEW {
+            return Ok(settle_few(rows, a, b, from));
+        }
+        if let Some(settled) = first_left(rows, a, b, from)? {
+            return Ok(settled);
+        }
     }
     let mut left = [None, None];
     let proved = pair_off(each, rows, (a, b), from, |of_a, at| {
@@ -194,6 +199,112 @@ fn settle_few(rows: &mut impl Rows, a: &[u32], b: &[u32], from: usize) -> Settle
         (None, None) => Settled::Same,
         (x, y) => Settled::Differs(x, y.map(|j| from + j)),
     }
+}
+
+/// A row of the shorter list as [`first_left`] finds it.
+#[derive(Clone, Copy)]
+struct Listed {
+    /// Half of its hash ([`half`]).
+    hash: u32,
+    /// One more than the place of the next row that is looked for where this one
+    /// is, and 0 after the last; once it has a partner, [`PAIRED`] and the
+    /// partner's place.
+    next: u32,
+}
+
+/// The mark of a row with a partner.
+const PAIRED: u32 = 1 << 31;
+
+/// [`settle`] for a group of any length, of which the rows from `from` on are
+/// left, where equality carries over. `None` where that turns on two rows that
+/// differ and share half a hash: [`pair_off`] tells those apart.
+///
+/// The shorter list's rows are found by their hashes, and the longer's looked up
+/// in file order, each of which takes the first that is still free: one step a
+/// row, and of rows that are all the same the last ones are left. A row that
+/// finds no hash like its own has no partner, whatever the others are; that each
+/// row before it has one is then seen by comparing those, and no others.
+fn first_left(rows: &mut impl Rows, a: &[u32], b: &[u32], from: usize) -> Result<Option<Settled>> {
+    let (a, b) = (&a[from..], &b[from..]);
+    let of_a = a.len() <= b.len();
+    let (list, other) = if of_a { (a, b) } else { (b, a) };
+    if other.len() >= PAIRED as usize {
+        return Ok(None);
+    }
+    // At most 16 bytes for each row of the shorter list: no more than `pair_off`
+    // takes, which may have to follow.
+    rows.holds(hashed_bytes(a.len() + b.len()))?;
+    let mut listed: Vec<Listed> = alloc::sized(list.len(), ROWS)?;
+    for next in list.chunks(SOON) {
+        if list.len() > SOON {
+            rows.soon(of_a, next);
+        }
+        listed.extend(next.iter().map(|&row| {
+            let hash = half(rows.hash(of_a, row));
+            Listed { hash, next: 0 }
+        }));
+    }
+    let mut heads = alloc::filled(0u32, list.len().next_power_of_two(), ROWS)?;
+    let mask = heads.len() - 1;
+    for (at, row) in listed.iter_mut().enumerate().rev() {
+        let head = &mut heads[row.hash as usize & mask];
+        row.next = std::mem::replace(head, at as u32 + 1);
+    }
+
+    let mut other_left = None;
+    for (chunk, next) in other.chunks(SOON).enumerate() {
+        if other.len() > SOON {
+            rows.soon(!of_a, next);
+        }
+        let mut hashes = [0; SOON];
+        for (hash, &row) in hashes.iter_mut().zip(next) {
+            *hash = half(rows.hash(!of_a, row));
+        }
+        for (i, &hash) in hashes[..next.len()].iter().enumerate() {
+            let at = chunk * SOON + i;
+            let head = &mut heads[hash as usize & mask];
+            let (mut before, mut found) = (None, *head);
+            while found != 0 && listed[found as usize - 1].hash != hash {
+                before = Some(found as usize - 1);
+                found = listed[found as usize - 1].next;
+            }
+            if found == 0 {
+                other_left = other_left.or(Some(at));
+                continue;
+            }
+            let after = std::mem::replace(&mut listed[found as usize - 1].next, PAIRED | at as u32);
+            match before {
+                None => *head = after,
+                Some(before) => listed[before].next = after,
+            }
+        }
+    }
+
+    let list_left = listed.iter().position(|row| row.next < PAIRED);
+    let [until, until_other] = [list_left, other_left].map(|left| left.unwrap_or(usize::MAX));
+    for (at, row) in listed.iter().enumerate() {
+        let partner = (row.next & !PAIRED) as usize;
+        if row.next < PAIRED || (at > until && partner > until_other) {
+            continue;
+        }
+        let (x, y) = (list[at], other[partner]);
+        let (x, y) = if of_a { (x, y) } else { (y, x) };
+        if !rows.same(x, y) {
+            return Ok(None);
+        }
+    }
+    let [list_left, other_left] = [list_left, other_left].map(|left| left.map(|at| from + at));
+    Ok(Some(match (list_left, other_left) {
+        (None, None) => Settled::Same,
+        (x, y) if of_a => Settled::Differs(x, y),
+        (y, x) => Settled::Differs(x, y),
+    }))
+}
+
+/// Half a hash is enough: two rows that differ and share it are told apart as any
+/// are.
+fn half(hash: u64) -> u32 {
+    ((hash ^ (hash << 32)) >> 32) as u32
 }
 
 /// Pairs equal rows of `a` and `b` off, those before `from` apart, and gives
@@ -236,8 +347,7 @@ pub(crate) fn pair_off(
 }
 
 /// The rows of `list` from `from` on by hash, those of one hash in file order:
-/// each a word, half of its hash over its place in `list`. Half a hash is
-/// enough: two rows that differ and share it are told apart as any are.
+/// each a word, [`half`] of its hash over its place in `list`.
 fn hashed(rows: &mut impl Rows, of_a: bool, list: &[u32], from: usize) -> Result<Vec<u64>> {
     let mut out = alloc::sized(list.len() - from, ROWS)?;
     for next in list[from..].chunks(SOON) {
@@ -246,7 +356,7 @@ fn hashed(rows: &mut impl Rows, of_a: bool, list: &[u32], from: usize) -> Result
         }
         for &row in next {
             let (hash, at) = (rows.hash(of_a, row), from + out.len());
-            out.push((hash ^ (hash << 32)) >> 32 << 32 | at as u64);
+            out.push(u64::from(half(hash)) << 32 | at as u64);
         }
     }
     out.sort_unstable();
