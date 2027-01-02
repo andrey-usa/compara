@@ -355,6 +355,8 @@ struct Ahead<'l> {
     run: &'l [u64],
     /// Where the other file's keys may have it.
     there: Option<usize>,
+    /// The rows that repeat it there, where that is B.
+    theirs: &'l [u64],
 }
 
 /// The rows that repeat a key which one task looks at, at the least.
@@ -528,6 +530,8 @@ pub(super) fn settle(
         }
         let end = own.len().min(at + size);
         let mut ahead: Vec<Ahead> = alloc::sized(AHEAD, groups::ROWS)?;
+        // Those of them that led to a key which B repeats too.
+        let mut led: Vec<usize> = alloc::sized(AHEAD, groups::ROWS)?;
         loop {
             ahead.clear();
             let mut listed = 0;
@@ -544,15 +548,17 @@ pub(super) fn settle(
                     first: index.first_row[key],
                     run,
                     there: None,
+                    theirs: &[],
                 });
             }
             if ahead.is_empty() {
                 break;
             }
             rows.fetch(of_a, &mut ahead, &blocks);
-            for &Ahead { first, run, there } in &ahead {
+            for key in &ahead {
+                let (first, run) = (key.first, key.run);
                 // Its hash is not in the other file.
-                if there.is_none() {
+                if key.there.is_none() {
                     continue;
                 }
                 let Some((mut mate, mut there)) = rows.likely(of_a, first) else {
@@ -566,9 +572,12 @@ pub(super) fn settle(
                     there = other.first_row.partition_point(|&row| row < mate);
                 }
                 let ((first_a, run_a), (first_b, run_b)) = if of_a {
-                    let run_b = blocks.run_of(&repeats.b, there);
+                    let run_b = match key.there == Some(there) {
+                        true => key.theirs,
+                        false => blocks.run_of(&repeats.b, there),
+                    };
                     if !run_b.is_empty() {
-                        met.mark(there);
+                        led.push(there);
                     }
                     if left_out && !run_b.is_empty() {
                         outside.mark(parts(run[0]).0);
@@ -604,6 +613,8 @@ pub(super) fn settle(
                     (group_a, group_b) = (Vec::new(), Vec::new());
                 }
             }
+            // Together: each waits for every read before it to end.
+            led.drain(..).for_each(|there| met.mark(there));
         }
         settle_picks(ctx, &mut out.part)?;
         Ok(out)
@@ -1131,6 +1142,13 @@ impl<'c> GroupRows<'c> {
 
     /// Whether the two rows are the same, where their bytes tell that either way.
     fn told(&self, a: u32, b: u32) -> Option<bool> {
+        self.told_by(a, b, &mut 0)
+    }
+
+    /// [`GroupRows::told`], and into `cells` how many that the two lines begin with
+    /// were seen to be the same.
+    #[inline(always)]
+    fn told_by(&self, a: u32, b: u32, cells: &mut usize) -> Option<bool> {
         let ctx = self.ctx;
         ctx.guard?;
         // One shape, so one line is one row, whatever is in it.
@@ -1143,8 +1161,9 @@ impl<'c> GroupRows<'c> {
             if apart(lines.0, lines.1, bare.delimiter) {
                 return Some(false);
             }
-            if let Some(cells) = cells_alike(lines.0, lines.1, bare.delimiter) {
-                return Some(cells == ALL);
+            if let Some(alike) = cells_alike(lines.0, lines.1, bare.delimiter) {
+                *cells = alike;
+                return Some(alike == ALL);
             }
         }
         let bytes = self.bytes(true, a)?;
@@ -1187,7 +1206,7 @@ impl<'c> GroupRows<'c> {
     /// Starts to fetch what `keys` of A or of B lead to in both files, a step of
     /// all of them at a time, and looks where the other file may have each. What
     /// a fetch is asked for here is read, and told, by the compare alone.
-    fn fetch(&self, of_a: bool, keys: &mut [Ahead], blocks: &Blocks) {
+    fn fetch(&self, of_a: bool, keys: &mut [Ahead<'c>], blocks: &Blocks) {
         let (own, other) = if of_a {
             (self.ai, self.ctx.bi)
         } else {
@@ -1228,7 +1247,7 @@ impl<'c> GroupRows<'c> {
                 }
             }
         }
-        for key in &*keys {
+        for key in &mut *keys {
             let Some(there) = key.there else { continue };
             self.fetch_row(of_a, key.first as u32);
             self.fetch_row(!of_a, other.first_row[there] as u32);
@@ -1238,19 +1257,19 @@ impl<'c> GroupRows<'c> {
                 }
             }
             if of_a {
-                let run = blocks.run_of(list, there);
-                if few(run) {
-                    for row in strewn(other.first_row[there], run) {
+                key.theirs = blocks.run_of(list, there);
+                if few(key.theirs) {
+                    for row in strewn(other.first_row[there], key.theirs) {
                         other.row_at.fetch(row as usize);
                     }
                 }
             }
         }
         if of_a {
-            for there in keys.iter().filter_map(|key| key.there) {
-                let run = blocks.run_of(list, there);
-                if few(run) {
-                    for row in strewn(other.first_row[there], run) {
+            for key in &*keys {
+                let Some(there) = key.there else { continue };
+                if few(key.theirs) {
+                    for row in strewn(other.first_row[there], key.theirs) {
                         self.fetch_row(false, row);
                     }
                 }
@@ -1337,10 +1356,15 @@ impl<'c> GroupRows<'c> {
     fn confirmed(&mut self, of_a: bool, first: i32, mate: i32) -> bool {
         let (a, b) = if of_a { (first, mate) } else { (mate, first) };
         let rows = (a as u32, b as u32);
-        let told = self.told(rows.0, rows.1);
+        // One file may quote what the other does not.
+        let mut cells = 0;
+        let told = self.told_by(rows.0, rows.1, &mut cells);
         let told = told.or_else(|| self.proved(rows.0, rows.1).then_some(true));
         self.met = told.map(|same| (rows, same));
         if told == Some(true) {
+            return true;
+        }
+        if self.start.is_some_and(|(_, columns)| cells >= columns) {
             return true;
         }
         let ctx = self.ctx;
@@ -1352,16 +1376,6 @@ impl<'c> GroupRows<'c> {
         let [x, y] = at.map(|(side, from)| (side.slab.data(), from as usize));
         let alike = |(delimiter, columns)| text::same_start(x, y, delimiter, columns);
         if self.start.is_some_and(alike) {
-            return true;
-        }
-        // One file may quote what the other does not.
-        let unquoted = self
-            .start
-            .filter(|_| self.bare.is_some_and(|bare| bare.lines));
-        if unquoted.is_some_and(|(delimiter, columns)| {
-            let (x, y) = (self.line(true, rows.0), self.line(false, rows.1));
-            cells_alike(x, y, delimiter).is_some_and(|cells| cells >= columns)
-        }) {
             return true;
         }
         if self.bare.is_some() {
