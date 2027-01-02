@@ -771,6 +771,82 @@ fn apart(x: &[u8], y: &[u8], delimiter: u8) -> bool {
     }
 }
 
+/// How many of the cells that two lines begin with are the same, where a line is
+/// its row's cells ([`Bare::lines`]), however each is quoted: [`ALL`] where no
+/// cell is another. `None` where a quote is anywhere but around a cell or
+/// doubled inside one, which the parser reads, or one line has more cells.
+fn cells_alike(x: &[u8], y: &[u8], delimiter: u8) -> Option<usize> {
+    let (mut i, mut j) = (0, 0);
+    let mut cells = 0;
+    loop {
+        let [of_x, of_y] = [(x, i), (y, j)].map(|(line, at)| line.get(at) == Some(&b'"'));
+        i += usize::from(of_x);
+        j += usize::from(of_y);
+        loop {
+            let run = plain_run(&x[i..], &y[j..], delimiter);
+            i += run;
+            j += run;
+            match (
+                in_cell(&x[i..], of_x, delimiter)?,
+                in_cell(&y[j..], of_y, delimiter)?,
+            ) {
+                (None, None) => break,
+                (Some((p, n)), Some((q, m))) if p == q => {
+                    i += n;
+                    j += m;
+                }
+                _ => return Some(cells),
+            }
+        }
+        cells += 1;
+        i += usize::from(of_x);
+        j += usize::from(of_y);
+        match (i == x.len(), j == y.len()) {
+            (true, true) => return Some(ALL),
+            (false, false) => {
+                i += 1;
+                j += 1;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// What [`cells_alike`] says of two lines whose cells are all the same.
+const ALL: usize = usize::MAX;
+
+/// What a cell's value goes on with at the start of `rest`, and the bytes that
+/// spell it: nothing where it ends there. `None` where the parser is to be asked.
+fn in_cell(rest: &[u8], quoted: bool, delimiter: u8) -> Option<Option<(u8, usize)>> {
+    match *rest {
+        [b'"', b'"', ..] if quoted => Some(Some((b'"', 2))),
+        [b'"'] if quoted => Some(None),
+        [b'"', next, ..] if quoted && next == delimiter => Some(None),
+        [] if quoted => None,
+        [b'"', ..] => None,
+        [] => Some(None),
+        [byte, ..] if byte == delimiter && !quoted => Some(None),
+        [byte, ..] => Some(Some((byte, 1))),
+    }
+}
+
+/// How many bytes `x` and `y` both begin with, up to the first that is a quote or
+/// the delimiter.
+fn plain_run(x: &[u8], y: &[u8], delimiter: u8) -> usize {
+    let mut at = 0;
+    for (p, q) in x.as_chunks::<8>().0.iter().zip(y.as_chunks::<8>().0) {
+        let (p, q) = (u64::from_le_bytes(*p), u64::from_le_bytes(*q));
+        let stops = (p ^ q) | every(p, b'"') | every(p, delimiter);
+        if stops != 0 {
+            return at + stops.trailing_zeros() as usize / 8;
+        }
+        at += 8;
+    }
+    let rest = x[at..].iter().zip(&y[at..]);
+    let plain = |&(&p, &q): &(&u8, &u8)| p == q && p != b'"' && p != delimiter;
+    at + rest.take_while(plain).count()
+}
+
 /// The first place where `x` and `y` differ: where the shorter one ends, at the
 /// latest.
 fn first_unlike(x: &[u8], y: &[u8]) -> usize {
@@ -1063,8 +1139,13 @@ impl<'c> GroupRows<'c> {
             return Some(true);
         }
         let bare = self.bare?;
-        if bare.lines && apart(lines.0, lines.1, bare.delimiter) {
-            return Some(false);
+        if bare.lines {
+            if apart(lines.0, lines.1, bare.delimiter) {
+                return Some(false);
+            }
+            if let Some(cells) = cells_alike(lines.0, lines.1, bare.delimiter) {
+                return Some(cells == ALL);
+            }
         }
         let bytes = self.bytes(true, a)?;
         if ctx.bi.row_matches(ctx.b, b as i32, bytes, bare.delimiter) {
@@ -1271,6 +1352,16 @@ impl<'c> GroupRows<'c> {
         let [x, y] = at.map(|(side, from)| (side.slab.data(), from as usize));
         let alike = |(delimiter, columns)| text::same_start(x, y, delimiter, columns);
         if self.start.is_some_and(alike) {
+            return true;
+        }
+        // One file may quote what the other does not.
+        let unquoted = self
+            .start
+            .filter(|_| self.bare.is_some_and(|bare| bare.lines));
+        if unquoted.is_some_and(|(delimiter, columns)| {
+            let (x, y) = (self.line(true, rows.0), self.line(false, rows.1));
+            cells_alike(x, y, delimiter).is_some_and(|cells| cells >= columns)
+        }) {
             return true;
         }
         if self.bare.is_some() {
@@ -1609,6 +1700,11 @@ mod tests {
                     continue;
                 }
                 differ += u64::from(ours != theirs);
+                match cells_alike(x, y, b',') {
+                    Some(cells) => assert_eq!(cells, first_cells(ours, theirs), "{x:?} {y:?}"),
+                    // A stray quote.
+                    None => assert!([x, y].iter().any(|line| line_hash(line, b',').is_none())),
+                }
                 if apart(x, y, b',') {
                     assert_ne!(ours, theirs, "{x:?} {y:?}");
                     told += 1;
@@ -1622,6 +1718,55 @@ mod tests {
             lines.len()
         );
         assert!(told > differ / 2, "{told} of {differ}");
+    }
+
+    /// What [`cells_alike`] is to say of two rows with as many cells.
+    fn first_cells(x: &[Vec<u8>], y: &[Vec<u8>]) -> usize {
+        let other = x.iter().zip(y).position(|(p, q)| p != q);
+        other.unwrap_or(ALL)
+    }
+
+    /// Two lines of longer cells, each quoted in one, in both or in none, and one
+    /// byte changed at any place of half of them.
+    #[test]
+    fn two_lines_are_alike_as_far_as_their_cells_are() {
+        let mut below = random(0xBB67_AE85_84CA_A73B);
+        let mut found = [0; 2];
+        for case in 0..if cfg!(miri) { 300 } else { 60_000 } {
+            let mut row = Vec::new();
+            for _ in 0..1 + below(5) {
+                let long = if below(4) == 0 { 30 } else { 4 };
+                let cell = (0..below(long)).map(|_| b"!#a\xA2\xFF\0 ,\n\""[below(10)]);
+                row.push(cell.collect::<Vec<u8>>());
+            }
+            let mut other = row.clone();
+            let cell = below(row.len());
+            if case % 2 == 0 && !row[cell].is_empty() {
+                let at = below(row[cell].len());
+                other[cell][at] = b"a,\"!"[below(4)];
+            }
+            let [x, y] = [&row, &other].map(|row| {
+                let mut line = Vec::new();
+                for (i, cell) in row.iter().enumerate() {
+                    line.extend((i > 0).then_some(b','));
+                    if below(2) == 0 && !cell.iter().any(|b| b",\n\"".contains(b)) {
+                        line.extend(cell);
+                        continue;
+                    }
+                    line.push(b'"');
+                    for &b in cell {
+                        line.extend(std::iter::repeat_n(b, 1 + usize::from(b == b'"')));
+                    }
+                    line.push(b'"');
+                }
+                line
+            });
+            let want = first_cells(&row, &other);
+            assert_eq!(cells_alike(&x, &y, b','), Some(want), "{x:?} {y:?}");
+            assert_eq!(cells_alike(&y, &x, b','), Some(want), "{x:?} {y:?}");
+            found[usize::from(want == ALL)] += 1;
+        }
+        assert!(cfg!(miri) || found.iter().all(|&n| n > 15_000), "{found:?}");
     }
 
     /// The first unlike byte, at every place in lines of every length.
