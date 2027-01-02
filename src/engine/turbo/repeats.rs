@@ -63,13 +63,15 @@ impl Repeats {
     }
 
     /// Puts both lists in order on `threads` threads: in place, or where there is
-    /// room to `spare` by a copy of each, in less time.
-    fn sort(&mut self, threads: usize, spare: bool) {
-        let lists = std::sync::Mutex::new([&mut self.a, &mut self.b].into_iter());
+    /// room to `spare` by a copy of each, in less time. `keys` is how many keys
+    /// each file has.
+    fn sort(&mut self, threads: usize, spare: bool, keys: [usize; 2]) {
+        let lists = [&mut self.a, &mut self.b].into_iter().zip(keys);
+        let lists = std::sync::Mutex::new(lists);
         let parts = on_threads(threads.min(2), || {
             let mut parts = Vec::new();
-            while let Some(list) = next_of(&lists) {
-                match spare.then(|| counted(list)).flatten() {
+            while let Some((list, keys)) = next_of(&lists) {
+                match spare.then(|| counted(list, keys)).flatten() {
                     Some(sorted) => *list = sorted,
                     None => parts.extend(by_key(list)),
                 }
@@ -116,39 +118,46 @@ const PARTED: usize = 1 << 14;
 const PARTS: usize = 256;
 
 /// The rows of `list` in order, in a list of their own: counted by blocks of
-/// keys, then each written once, to its block. The insertion noted them in file
-/// order, so where a block is one key nothing is left to sort. `None` for a list
-/// that is short or in order, or where there is no room.
-fn counted(list: &[u64]) -> Option<Vec<u64>> {
+/// keys, of which there are `keys`, then each written once, to its block. The
+/// insertion notes them in file order: where that is seen and a block is one key,
+/// nothing is left to sort. `None` for a list that is short or in order, or where
+/// there is no room.
+fn counted(list: &[u64], keys: usize) -> Option<Vec<u64>> {
     if list.len() < PARTED || list.is_sorted() {
         return None;
     }
-    let most = list.iter().fold(0, |most, &later| most.max(parts(later).0));
     // About four rows a block or more.
-    let shift = (most / (list.len() / 4) + 1)
-        .next_power_of_two()
-        .trailing_zeros();
+    let shift = keys.div_ceil(list.len() / 4).next_power_of_two();
+    let shift = shift.trailing_zeros();
     let block = |later: u64| parts(later).0 >> shift;
-    let blocks = (most >> shift) + 1;
+    let blocks = keys.div_ceil(1 << shift);
     let mut next: Vec<u32> = alloc::tried(blocks + 1)?;
     next.resize(blocks + 1, 0);
-    let mut out: Vec<u64> = alloc::tried(list.len())?;
-    out.resize(list.len(), 0);
-    list.iter().for_each(|&later| next[block(later) + 1] += 1);
+    let (mut rising, mut before) = (true, -1);
+    for &later in list {
+        let row = parts(later).1;
+        rising &= before < row;
+        before = row;
+        next[block(later) + 1] += 1;
+    }
     let mut at = 0;
     for next in &mut next {
         at += *next;
         *next = at;
     }
+    let mut out: Vec<u64> = alloc::tried(list.len())?;
+    out.resize(list.len(), 0);
     for &later in list {
         let to = &mut next[block(later)];
         out[*to as usize] = later;
         *to += 1;
     }
-    let mut from = 0;
-    for &end in &next[..blocks] {
-        out[from..end as usize].sort_unstable();
-        from = end as usize;
+    if shift > 0 || !rising {
+        let mut from = 0;
+        for &end in &next[..blocks] {
+            out[from..end as usize].sort_unstable();
+            from = end as usize;
+        }
     }
     Some(out)
 }
@@ -457,7 +466,8 @@ pub(super) fn settle(
     if repeats.a.is_empty() && repeats.b.is_empty() {
         return Ok(Groups::default());
     }
-    repeats.sort(threads, repeats.spare(ctx.opt));
+    let keys = [ai, ctx.bi].map(|index| index.first_row.len());
+    repeats.sort(threads, repeats.spare(ctx.opt), keys);
     // Nothing leads from one file to the other's repeats where either has none.
     let both = !repeats.a.is_empty() && !repeats.b.is_empty();
     let keys = if both { ctx.bi.first_row.len() } else { 0 };
@@ -1570,12 +1580,19 @@ mod tests {
                 list.sort_unstable();
                 list
             });
+            // One that no insertion made: its rows do not rise.
+            let turned: Vec<u64> = lists[0].iter().rev().copied().collect();
+            let in_order = counted(&turned, keys);
+            assert!(
+                in_order.is_none_or(|list| list == sorted[0]),
+                "{len} rows of {keys} keys, turned"
+            );
             for (threads, spare) in [(1, false), (4, false), (1, true), (4, true)] {
                 let [a, b] = lists.clone();
                 let mut repeats = Repeats { a, b };
                 // The second time in order already.
                 for _ in 0..2 {
-                    repeats.sort(threads, spare);
+                    repeats.sort(threads, spare, [keys; 2]);
                     assert!(repeats.a == sorted[0], "{len} rows of {keys} keys");
                     assert!(repeats.b == sorted[1], "{len} rows of {keys} keys, skewed");
                 }
