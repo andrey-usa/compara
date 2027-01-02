@@ -43,6 +43,12 @@ pub(crate) trait Rows {
     /// first.
     fn soon(&mut self, _of_a: bool, _rows: &[u32]) {}
 
+    /// Half the hash ([`half`]) of each of `rows`, at most [`SOON`], where the engine
+    /// has noted them: 0 for one that it did not. `false` where it noted none.
+    fn noted(&mut self, _of_a: bool, _rows: &[u32], _halves: &mut [u32]) -> bool {
+        false
+    }
+
     /// Told before the group's own lists take `bytes` in all, for an engine
     /// that counts them: an error stops there.
     fn holds(&mut self, _bytes: u64) -> Result<()> {
@@ -235,14 +241,16 @@ fn first_left(rows: &mut impl Rows, a: &[u32], b: &[u32], from: usize) -> Result
     // takes, which may have to follow.
     rows.holds(hashed_bytes(a.len() + b.len()))?;
     let mut listed: Vec<Listed> = alloc::sized(list.len(), ROWS)?;
+    // Whether the rows were told without a look at them, those compared below too.
+    let mut unread = false;
     for next in list.chunks(SOON) {
-        if list.len() > SOON {
-            rows.soon(of_a, next);
-        }
-        listed.extend(next.iter().map(|&row| {
-            let hash = half(rows.hash(of_a, row));
-            Listed { hash, next: 0 }
-        }));
+        let (hashes, noted) = halves(rows, of_a, next, list.len());
+        unread |= noted;
+        listed.extend(
+            hashes[..next.len()]
+                .iter()
+                .map(|&hash| Listed { hash, next: 0 }),
+        );
     }
     let mut heads = alloc::filled(0u32, list.len().next_power_of_two(), ROWS)?;
     let mask = heads.len() - 1;
@@ -253,13 +261,8 @@ fn first_left(rows: &mut impl Rows, a: &[u32], b: &[u32], from: usize) -> Result
 
     let mut other_left = None;
     for (chunk, next) in other.chunks(SOON).enumerate() {
-        if other.len() > SOON {
-            rows.soon(!of_a, next);
-        }
-        let mut hashes = [0; SOON];
-        for (hash, &row) in hashes.iter_mut().zip(next) {
-            *hash = half(rows.hash(!of_a, row));
-        }
+        let (hashes, noted) = halves(rows, !of_a, next, other.len());
+        unread |= noted;
         for (i, &hash) in hashes[..next.len()].iter().enumerate() {
             let at = chunk * SOON + i;
             let head = &mut heads[hash as usize & mask];
@@ -282,14 +285,23 @@ fn first_left(rows: &mut impl Rows, a: &[u32], b: &[u32], from: usize) -> Result
 
     let list_left = listed.iter().position(|row| row.next < PAIRED);
     let [until, until_other] = [list_left, other_left].map(|left| left.unwrap_or(usize::MAX));
-    for (at, row) in listed.iter().enumerate() {
-        let partner = (row.next & !PAIRED) as usize;
-        if row.next < PAIRED || (at > until && partner > until_other) {
-            continue;
+    for (chunk, next) in listed.chunks(SOON).enumerate() {
+        let (mut pairs, mut n) = ([[0; SOON]; 2], 0);
+        for (i, row) in next.iter().enumerate() {
+            let at = chunk * SOON + i;
+            let partner = (row.next & !PAIRED) as usize;
+            if row.next >= PAIRED && (at < until || partner < until_other) {
+                (pairs[usize::from(!of_a)][n], pairs[usize::from(of_a)][n]) =
+                    (list[at], other[partner]);
+                n += 1;
+            }
         }
-        let (x, y) = (list[at], other[partner]);
-        let (x, y) = if of_a { (x, y) } else { (y, x) };
-        if !rows.same(x, y) {
+        let [x, y] = pairs.each_ref().map(|rows| &rows[..n]);
+        if unread {
+            rows.soon(true, x);
+            rows.soon(false, y);
+        }
+        if !x.iter().zip(y).all(|(&x, &y)| rows.same(x, y)) {
             return Ok(None);
         }
     }
@@ -303,8 +315,37 @@ fn first_left(rows: &mut impl Rows, a: &[u32], b: &[u32], from: usize) -> Result
 
 /// Half a hash is enough: two rows that differ and share it are told apart as any
 /// are.
-fn half(hash: u64) -> u32 {
+pub(crate) fn half(hash: u64) -> u32 {
     ((hash ^ (hash << 32)) >> 32) as u32
+}
+
+/// [`half`] the hash of each of `next`, rows of a group of `len`, and whether the
+/// engine had them without reading the rows.
+fn halves(rows: &mut impl Rows, of_a: bool, next: &[u32], len: usize) -> ([u32; SOON], bool) {
+    let mut halves = [0; SOON];
+    let noted = rows.noted(of_a, next, &mut halves[..next.len()]);
+    let (mut unknown, mut n) = ([0; SOON], 0);
+    for (at, _) in halves[..next.len()]
+        .iter()
+        .enumerate()
+        .filter(|&(_, &half)| half == 0)
+    {
+        unknown[n] = at;
+        n += 1;
+    }
+    let unknown = &unknown[..n];
+    if len > SOON && n > 0 {
+        let mut ahead = [0; SOON];
+        unknown
+            .iter()
+            .zip(&mut ahead)
+            .for_each(|(&at, row)| *row = next[at]);
+        rows.soon(of_a, &ahead[..n]);
+    }
+    for &at in unknown {
+        halves[at] = half(rows.hash(of_a, next[at]));
+    }
+    (halves, noted && n < next.len())
 }
 
 /// Pairs equal rows of `a` and `b` off, those before `from` apart, and gives
@@ -351,12 +392,9 @@ pub(crate) fn pair_off(
 fn hashed(rows: &mut impl Rows, of_a: bool, list: &[u32], from: usize) -> Result<Vec<u64>> {
     let mut out = alloc::sized(list.len() - from, ROWS)?;
     for next in list[from..].chunks(SOON) {
-        if list.len() > SOON {
-            rows.soon(of_a, next);
-        }
-        for &row in next {
-            let (hash, at) = (rows.hash(of_a, row), from + out.len());
-            out.push(u64::from(half(hash)) << 32 | at as u64);
+        let (hashes, _) = halves(rows, of_a, next, list.len());
+        for &hash in &hashes[..next.len()] {
+            out.push(u64::from(hash) << 32 | (from + out.len()) as u64);
         }
     }
     out.sort_unstable();

@@ -918,6 +918,77 @@ fn rows_left_to_the_groups_of_repeated_keys_give_the_ordinary_answer() {
 }
 
 #[test]
+fn rows_strewn_over_both_files_pair_off_by_notes_of_their_lines() {
+    // 600 keys of 40 rows, each file in an order of its own: every line is asked
+    // for by its key, far from the one before. Then both files' lines are hashed
+    // in file order first, and the groups read those notes. A note that is not its
+    // row's makes two rows that are the same look unlike: what differs is known
+    // here, and is what a run under a budget says, which makes no notes. Where
+    // both files hold their rows by key, notes would save nothing and none are made.
+    const KEYS: usize = 600;
+    const ROWS: usize = KEYS * 40;
+    // Notes pay where most keys differ, by rows that are met early: then few lines
+    // are read after their hashes. Of the other keys a wrong note would be seen.
+    let differs = |key: usize| key % 4 != 3;
+    let fewer = |key: usize| key % 50 == 11;
+    let row = |row: usize, in_b: bool| {
+        let (key, n) = (row / 40, row % 40);
+        // Each row is there twice.
+        let name = match row % 5 {
+            // A quote that only the parser reads, which B doubles inside two more.
+            0 if in_b => format!("\"{}\"\" pipe\"", n % 20),
+            0 => format!("{}\" pipe", n % 20),
+            1 => format!("\"{}, of {key}\"", n % 20),
+            2 if in_b => format!("\"{}\"", n % 20),
+            _ => format!("{}", n % 20),
+        };
+        let changed = in_b && differs(key) && n % 2 == 1;
+        let end = if in_b && row % 3 == 0 { "\r\n" } else { "\n" };
+        format!("k{key},{name},{}{end}", if changed { "new" } else { "old" })
+    };
+    let fx = Fixture::new();
+    let write = |name: &str, step: usize, in_b: bool| {
+        let rows = (0..ROWS).map(|i| i * step % ROWS);
+        let kept = rows.filter(|row| !(in_b && row % 40 == 30 && fewer(row / 40)));
+        let text = kept.fold("id,name,v\n".to_string(), |text, at| text + &row(at, in_b));
+        fs::write(fx.path(name), text).expect("a file");
+    };
+    write("a.csv", 7_919, false);
+    write("b.csv", 104_729, true);
+    write("by-key-a.csv", 1, false);
+    write("by-key-b.csv", 1, true);
+
+    let changed = (0..KEYS).filter(|&key| differs(key) || fewer(key)).count();
+    let line = format!("matched {KEYS} (changed {changed}, {changed} of them repeated keys)");
+    let answer = |files: [&str; 2], more: &[&str], fused: &str, noted: bool| {
+        let args = ["compare", files[0], files[1], "-k", "id", "--no-compress"];
+        let args = [&args[..], &["-o", "report.html"], more].concat();
+        let env = [("COMPARA_FUSED_JOIN", fused), ("COMPARA_PHASES", "1")];
+        let (code, out, err) = run_with(&fx.0, &args, &env);
+        let case = format!("{args:?}, fused {fused}");
+        assert_eq!(code, 1, "{case}: {err}");
+        assert!(out.contains(&line), "{case}: {out}");
+        assert_eq!(err.contains("repeated keys' lines"), noted, "{case}: {err}");
+        report_payload(&fx.path("report.html"))
+    };
+    let strewn = ["a.csv", "b.csv"];
+    for threads in ["1", "4"] {
+        let without = answer(
+            strewn,
+            &["--threads", threads, "--memory", "1G"],
+            "0",
+            false,
+        );
+        for fused in ["0", "1"] {
+            let noted = answer(strewn, &["--threads", threads], fused, true);
+            // Not by assert_eq!, which would print both reports.
+            assert!(noted == without, "--threads {threads}, fused {fused}");
+        }
+    }
+    answer(["by-key-a.csv", "by-key-b.csv"], &[], "0", false);
+}
+
+#[test]
 fn keys_that_share_a_hash_are_told_apart() {
     // Narrowed to so few bits, a hash is shared by five to ten keys that
     // differ, which whole hashes do about never: the insertion, the probe and

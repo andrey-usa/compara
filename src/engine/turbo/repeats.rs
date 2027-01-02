@@ -506,10 +506,8 @@ pub(super) fn settle(
     // A's keys that B repeats too: the sweep left their rows out.
     let outside = Met::of(a_keys)?;
     let blocks = Blocks::of(if both { &repeats.b } else { &[] })?;
-    let one = |of_a: bool, task: usize| -> Result<Settled> {
-        let size = sizes[usize::from(!of_a)];
-        let at = task * size;
-        let mut rows = GroupRows {
+    let reader = |notes| -> Result<GroupRows> {
+        Ok(GroupRows {
             ctx,
             ai,
             kinds: &kinds,
@@ -519,11 +517,33 @@ pub(super) fn settle(
             at: [None; 2],
             spans_of: None,
             met: None,
+            notes,
             weighed: &weighed,
             repeats: &repeats,
             beside: 0,
             most: 0,
-        };
+        })
+    };
+    let notes = match &bare {
+        Some(bare) if bare.lines && both && repeats.spare(ctx.opt) => {
+            let strewn = notes_pay(&mut reader(None)?, &blocks)?;
+            let mut phases = Phases::new("");
+            let files = [(ctx.a, ai), (ctx.b, ctx.bi)];
+            let files = files.map(|(side, index)| (side.slab.data(), &index.row_at));
+            let notes = strewn
+                .then(|| Notes::of(files, bare.delimiter, threads))
+                .flatten();
+            if notes.is_some() {
+                phases.mark("  repeated keys' lines (par)");
+            }
+            notes
+        }
+        _ => None,
+    };
+    let one = |of_a: bool, task: usize| -> Result<Settled> {
+        let size = sizes[usize::from(!of_a)];
+        let at = task * size;
+        let mut rows = reader(notes.as_ref())?;
         let mut out = Settled {
             part: Part::blank(ctx.nc)?,
             firsts: Vec::new(),
@@ -678,6 +698,136 @@ pub(super) fn settle(
         groups.taken_back = back;
     }
     Ok(groups)
+}
+
+/// Half the hash of every row's line in A and in B ([`half_of`]), made in one pass
+/// over each file: where a key's rows are strewn over it, a line is a miss to
+/// memory each time it is asked for by its key.
+struct Notes([Vec<u32>; 2]);
+
+/// How far before a byte is read its line is fetched.
+const SOONER: usize = 1 << 10;
+
+/// The rows of a file that a thread notes at once.
+const NOTED: usize = 1 << 16;
+
+impl Notes {
+    /// Of A and of B, each its bytes and where its rows start. `None` where there is
+    /// no room.
+    fn of(files: [(&[u8], &Offsets); 2], delimiter: u8, threads: usize) -> Option<Notes> {
+        let mut notes = Notes(Default::default());
+        for (halves, (_, row_at)) in notes.0.iter_mut().zip(files) {
+            *halves = alloc::tried(row_at.len())?;
+            halves.resize(row_at.len(), 0);
+        }
+        let parts = notes.0.iter_mut().zip(files).flat_map(|(halves, file)| {
+            let parts = halves.chunks_mut(NOTED).enumerate();
+            parts.map(move |(i, part)| (file, i * NOTED, part))
+        });
+        let parts = std::sync::Mutex::new(parts);
+        on_threads::<()>(threads, || {
+            while let Some(((data, row_at), first, part)) = next_of(&parts) {
+                for (row, half) in (first..).zip(part) {
+                    let (from, end) = row_at.span(row, data.len());
+                    // Not every machine brings what is read in order by itself.
+                    (from..end)
+                        .step_by(64)
+                        .for_each(|at| fetch(data, at + SOONER));
+                    *half = half_of(&data[from..end], delimiter);
+                }
+            }
+            Vec::new()
+        });
+        Some(notes)
+    }
+}
+
+/// How many of the repeated keys are looked at before the files' lines are noted.
+const SAMPLED: usize = 8;
+
+/// Whether [`Notes`] take less time than they save: some of A's keys are compared,
+/// and it is counted how many lines of theirs were read for a hash alone.
+fn notes_pay(rows: &mut GroupRows, blocks: &Blocks) -> Result<bool> {
+    let list = &rows.repeats.a;
+    let all = rows.ai.row_at.len() + rows.ctx.bi.row_at.len();
+    let listed = list.len() + rows.repeats.b.len();
+    let (mut saved, mut looked_at) = (0, 0);
+    for i in 0..SAMPLED {
+        let key = parts(list[list.len() * (2 * i + 1) / (2 * SAMPLED)]).0;
+        let (first, run) = (rows.ai.first_row[key], run_of(list, key));
+        let Some((mate, there)) = rows.likely(true, first) else {
+            continue;
+        };
+        let run_b = blocks.run_of(&rows.repeats.b, there);
+        let len = run.len() + run_b.len();
+        // One that long would be a part of the work, and lies close.
+        if len > all / (64 * SAMPLED) {
+            continue;
+        }
+        looked_at += len;
+        // The lines of few rows are fetched before the group is looked at.
+        if run.len().min(run_b.len()) < groups::SOON {
+            continue;
+        }
+        let group = |first: i32, run: &[u64]| -> Result<Vec<u32>> {
+            let mut group = alloc::sized(1 + run.len(), groups::ROWS)?;
+            group.push(first as u32);
+            group.extend(run.iter().map(|&later| parts(later).1 as u32));
+            Ok(group)
+        };
+        let (a, b) = (group(first, run)?, group(mate, run_b)?);
+        let far = [&a, &b].map(|rows| rows.windows(2).filter(|w| w[1] - w[0] > NEAR).count());
+        let (hashed, read) = (0, 0);
+        let mut counted = Counted { rows, hashed, read };
+        groups::settle(&mut counted, &a, &b)?;
+        let once = counted.hashed.saturating_sub(2 * counted.read);
+        saved += once * (far[0] + far[1]) / len;
+    }
+    Ok(looked_at > 0 && saved as u64 * listed as u64 * 2 > looked_at as u64 * all as u64)
+}
+
+/// Rows no further apart than this are brought by the CPU as it reads on.
+const NEAR: u32 = 16;
+
+/// A group's rows, counted as they are asked for.
+struct Counted<'r, 'c> {
+    rows: &'r mut GroupRows<'c>,
+    /// The rows whose hash was asked for.
+    hashed: usize,
+    /// The pairs compared after that.
+    read: usize,
+}
+
+impl groups::Rows for Counted<'_, '_> {
+    fn same(&mut self, a: u32, b: u32) -> bool {
+        self.read += usize::from(self.hashed > 0);
+        self.rows.same(a, b)
+    }
+
+    fn hash(&mut self, of_a: bool, row: u32) -> u64 {
+        self.hashed += 1;
+        self.rows.hash(of_a, row)
+    }
+
+    fn carries(&self) -> bool {
+        self.rows.carries()
+    }
+
+    fn tolerance(&self) -> f64 {
+        self.rows.tolerance()
+    }
+
+    fn numbers(&mut self, of_a: bool, row: u32, out: &mut Vec<Option<f64>>) -> Result<()> {
+        self.rows.numbers(of_a, row, out)
+    }
+
+    fn soon(&mut self, of_a: bool, rows: &[u32]) {
+        self.rows.soon(of_a, rows);
+    }
+
+    fn holds(&mut self, bytes: u64) -> Result<()> {
+        self.rows.holds(bytes)
+    }
 }
 
 /// Compares one group, `a` its rows in A and `b` in B, into `out`.
@@ -957,6 +1107,12 @@ fn line_hash(line: &[u8], delimiter: u8) -> Option<u64> {
     Some(keyhash::word(h, line.len() as u64, keys.mul))
 }
 
+/// Half a line's hash, which is its row's where a line is its row's cells: 0 for
+/// one that the parser is to be asked of, or whose half that is.
+fn half_of(line: &[u8], delimiter: u8) -> u32 {
+    line_hash(without_end(line), delimiter).map_or(0, groups::half)
+}
+
 /// [`line_hash`] of a line with a quote, its words before `from` hashed as `h`
 /// and without one: the quotes around a cell are left out, and one of each two
 /// that stand for one inside it. `None` where a quote is anywhere else, which
@@ -1093,6 +1249,7 @@ struct GroupRows<'c> {
     /// The two rows last looked at as they were found, and whether they are the
     /// same, where their bytes told that.
     met: Option<((u32, u32), bool)>,
+    notes: Option<&'c Notes>,
     weighed: &'c Weighed,
     repeats: &'c Repeats,
     /// What the group's lists of rows take, beside those [`groups`] makes.
@@ -1434,6 +1591,20 @@ impl groups::Rows for GroupRows<'_> {
         }
     }
 
+    fn noted(&mut self, of_a: bool, rows: &[u32], halves: &mut [u32]) -> bool {
+        let Some(Notes(notes)) = self.notes else {
+            return false;
+        };
+        let notes = &notes[usize::from(!of_a)];
+        for &row in rows {
+            fetch(notes, row as usize);
+        }
+        for (half, &row) in halves.iter_mut().zip(rows) {
+            *half = notes[row as usize];
+        }
+        true
+    }
+
     fn same(&mut self, a: u32, b: u32) -> bool {
         let met = self.met.filter(|&(rows, _)| rows == (a, b));
         if let Some(same) = met.map(|(_, same)| same).or_else(|| self.told(a, b)) {
@@ -1631,6 +1802,62 @@ mod tests {
             lines: true,
         };
         (cells.collect(), bare.hash(&slab, &fields))
+    }
+
+    /// A row's note is half the hash of its cells as the parser reads them, however
+    /// they are written and whatever ends the row, in each of two files at every
+    /// width of an offset; 0 where a quote stands bare inside a cell, and there alone.
+    #[test]
+    fn a_row_s_note_is_half_the_hash_of_its_cells() {
+        let mut below = random(0xBB67_AE85_84CA_A73B);
+        // A's rows are noted in two parts.
+        let rows = if cfg!(miri) {
+            [40, 9]
+        } else {
+            [NOTED + 1_000, 3_000]
+        };
+        let files = rows.map(|rows| {
+            let (mut data, mut starts, mut want) = (Vec::new(), Vec::new(), Vec::new());
+            let mut strays = 0;
+            for row in 0..rows {
+                let cells = [
+                    "ab",
+                    "",
+                    "a\"b",
+                    "\"a,b\"",
+                    "\"a\"\"b\"",
+                    "\"\"",
+                    "\"a\nb\"",
+                ];
+                let cells = [(); 3].map(|()| cells[below(cells.len())]);
+                let line = format!("{row},{}", cells.join(",")).into_bytes();
+                let stray = cells.contains(&"a\"b");
+                let hash = groups::half(parsed(&line).1);
+                want.push(if stray { 0 } else { hash });
+                strays += usize::from(stray);
+                starts.push(data.len() as u64);
+                data.extend(line);
+                if row + 1 < rows {
+                    data.extend(["\n", "\r\n", "\n\n", "\r\n\r\n"][below(4)].bytes());
+                }
+            }
+            assert!(strays > 0 && strays < rows, "{strays} of {rows}");
+            (data, starts, want)
+        });
+        for (width, threads) in [4, 5, 8].into_iter().flat_map(|w| [(w, 1), (w, 4)]) {
+            let row_at = files.each_ref().map(|(_, starts, _)| {
+                let mut row_at = Offsets::sized(width, starts.len(), "offsets").expect("room");
+                row_at.extend(starts);
+                row_at
+            });
+            let sides = [0, 1].map(|i| (&files[i].0[..], &row_at[i]));
+            let Notes(notes) = Notes::of(sides, b',', threads).expect("room");
+            for (i, (notes, (_, _, want))) in notes.iter().zip(&files).enumerate() {
+                let unlike = notes.iter().zip(want).position(|(note, want)| note != want);
+                assert_eq!(unlike, None, "file {i}, width {width}, {threads} threads");
+                assert_eq!(notes.len(), want.len());
+            }
+        }
     }
 
     fn joined_hash(cells: &[Vec<u8>]) -> u64 {
